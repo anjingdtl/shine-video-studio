@@ -334,6 +334,29 @@ class TemporalBeat(APIModel):
     action: str = Field(min_length=1, max_length=600)
     expression: str = Field(default="", max_length=400)
     camera: str = Field(default="", max_length=400)
+    # Immersion fields (compiler 2.9.0).  Both are optional and omitted while
+    # empty, so a window frozen before them keeps its byte-identical spec and hash.
+    #: How the wider set answers this window's action in the same seconds.
+    world_reaction: str = Field(
+        default="",
+        max_length=300,
+        description="Synchronized background crowd, animals, weather, dust, or set reaction in this window.",
+    )
+    #: The physical sound of this window, anchored to its own action.
+    sfx: str = Field(
+        default="",
+        max_length=300,
+        description="Time-anchored physical Foley and diegetic environmental sound effects (strictly non-vocal).",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_immersion_keys(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for optional in ("world_reaction", "sfx"):
+                if not data.get(optional):
+                    data.pop(optional, None)
+        return data
 
 
 class ShotSpec(APIModel):

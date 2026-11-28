@@ -122,7 +122,12 @@ class DirectedShot(APIModel):
     ambience: str = Field(
         default="", max_length=600,
         description="English non-vocal sound bed of this segment. Never a voice, speech, singing or mumbling.")
-    music: str = Field(default="", max_length=300, description="An English music cue, or 'none'.")
+    music: str = Field(
+        default="",
+        max_length=300,
+        description="Write 'none'. The renderer scores no shot by default; its audio goes to the dialogue, "
+                    "the Foley and the ambience.",
+    )
     blocking: ShotBlocking
     environment: ShotEnvironment
     timeline: list[TemporalBeat] = Field(min_length=1, max_length=8)
@@ -153,6 +158,55 @@ class SceneShotBoard(APIModel):
                     "same condition as prompt_style.")
 
 
+def _episode_scene_count(episode_progress: dict | None) -> int:
+    """How many scenes the episode holds; 0 when the context does not say."""
+    if not isinstance(episode_progress, dict):
+        return 0
+    try:
+        return int(episode_progress.get("scene_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _short_drama_rhythm(scene_budget_seconds: float | None, scene_count: int = 1) -> str:
+    """The short-drama shape of ONE EPISODE, told to the scene being directed.
+
+    A scene that is the whole episode is told the hook / escalation / climax /
+    coda parts of the 60-second form (8–12s, 20–24s, 18–22s, 6–8s) as shares of
+    its own budget, written out in seconds it can use. When the episode holds
+    several scenes, each scene is one part of that shape — the architect already
+    shared the episode's seconds by dramatic weight — so the director is told
+    only the contrast between short and long shots, never a second whole arc:
+    a scene of a few seconds that is told to be an arc of its own overruns its
+    share, and every scene's overrun adds up on the episode.
+    """
+    if scene_count > 1:
+        return (
+            "SHORT-DRAMA CONTRAST: let tension decide a shot's length instead of a row of "
+            "even-length stationary shots — punchy exchanges and physical inserts short, "
+            "emotional turns and aftermath longer — and inside a longer shot use internal_cuts "
+            "for 2–3s high-energy insert beats (hooves shattering loess, a shield wall locking, "
+            "a blade breaking earth). "
+        )
+    budget = float(scene_budget_seconds or 60.0)
+
+    def span(low: float, high: float) -> str:
+        first, last = round(low * budget), round(high * budget)
+        return f"{first}s" if first == last else f"{first}–{last}s"
+
+    return (
+        "SHORT-DRAMA RHYTHM: shape the scene as hook, escalation, climax and coda instead of a row of "
+        "even-length stationary shots. The opening hook takes "
+        f"{span(0.13, 0.2)} (a high wide that establishes the scale while both sides' edge shows); the "
+        f"escalation {span(0.33, 0.4)} (short punchy lines handed over to action and sound, with 2–3s "
+        "high-energy insert beats inside 6–8s shots through internal_cuts: hooves shattering loess, a shield "
+        "wall locking, a blade breaking earth); the climax is the longest part, "
+        f"{span(0.3, 0.37)} (the scene at full force, in a battle the whole line charging, dust rolling, the "
+        "leads fighting blade to blade under dense Foley); the coda "
+        f"{span(0.1, 0.133)} (a held emotional image or a pull-back onto the aftermath). "
+    )
+
+
 def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predecessor: bool,
                           translation_supplied: bool, narration_allowed: bool,
                           scene_budget_seconds: float | None = None,
@@ -167,10 +221,18 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
     """
     ceiling = int(max_shot_seconds) if max_shot_seconds is not None else 15
     exchange = f"ONE segment of 8 to {ceiling} seconds" if ceiling > 8 else "ONE segment of about 8 seconds"
+    scene_count = _episode_scene_count(episode_progress)
     if scene_budget_seconds is not None and scene_budget_seconds > 0:
         effective_max = min(float(ceiling), 8.5)
         min_shots = max(1, math.ceil(scene_budget_seconds / effective_max))
         max_shots = max(min_shots + 1, round(scene_budget_seconds / 5.5))
+        # The budget wording is the earlier one for every scene.  Tightening it
+        # for a scene that is one of several (its share, a few seconds either
+        # way, the shot count that share can hold) was measured on the real
+        # model and withdrawn: a scene that holds a spoken line cannot keep a
+        # few seconds without breaking the speech and internal-cut contracts,
+        # and the unit blocked on those refusals.  An episode of several short
+        # scenes still overruns its target; that is a known limit, not a gate.
         segment_budget = (
             f"Treat production_context.scene_budget_seconds ({scene_budget_seconds:g}s) as a SOFT target "
             "with ±10 seconds of natural elasticity (never chop an emotional beat or flatten pre-speech "
@@ -238,6 +300,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         if narration_allowed else
         "Narration is switched off for this production: never write a narrator line or a voice-over."
     )
+    rhythm = _short_drama_rhythm(scene_budget_seconds, scene_count)
     return (
         "You are Shine's scene director. The brief is a drama scene script: numbered beats, each its visible "
         "action and its spoken lines written as 说话方：台词. The same scene is in inputs as a structured "
@@ -318,6 +381,21 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "physically possible, and whenever a character moves across a room/landmark (e.g. entering from a door "
         "to a counter, or walking around a counter) or draws a hidden prop (e.g. taking a key from a pocket), "
         "stage the complete visible reach/walk/draw motion in timeline rather than teleporting between cuts. "
+        f"{rhythm}"
+        "EPIC SCALE & THREE-PLANE DEPTH: when the script involves war, armies, great crowds, a vast desert or "
+        "any grand spectacle, NEVER leave the set as a bare 'soldiers', 'cavalry', 'troops' or 'crowd'. "
+        "environment.depth and visual_description must give three planes with their magnitude: FOREGROUND, the "
+        "leads with the edge of their weapons and banners and the dust rushing past the lens; MIDGROUND, an "
+        "unbroken wall of shields, a forest of spears, ranks of armored horse; FAR BACKGROUND TO THE HORIZON, a "
+        "dense sea of thousands of armored infantry and cavalry ranks stretching all the way to the distant "
+        "horizon under a forest of hundreds of fluttering war banners vanishing into towering dust clouds. Such "
+        "a scene gives at least 1–2 shots to a high_angle or overhead crane/wide that establishes that scale at "
+        "the opening or at the peak, and keeps the far plane populated in every wide or pull-back shot. "
+        "FULL-SCENE ECOLOGY LINKAGE: the world behind the leads is never a waxwork while they act. When a lead "
+        "strikes, draws, shouts or holds a standoff, the set answers in the same seconds: the ranks lock shields "
+        "or surge, warhorses stamp, toss their heads, rear or wheel, banners and cloaks whip in the wind, dust "
+        "and smoke roll, firelight flares. environment.micro_motion states what is continuously in motion in "
+        "this place; each timeline window's world_reaction states how that motion answers this window's action. "
         "The server decides cut or last_frame from that reason; you never set a mode. "
         f"handoff_cue says in one phrase how the boundary joins. {opening} "
         "Blocking and the 180-degree axis: blocking.placements MUST include ONLY characters whose name is "
@@ -383,15 +461,22 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "materials; environment.light the practical sources, their colour and where the shadows fall — keep the "
         "same key-light direction, color temperature, and monotonic lighting progression across consecutive "
         "shots in the same space without oscillating warm/cool or dark/bright; "
-        "environment.micro_motion is ONLY continuous ambient air/set motion (rain on glass, dust motes, "
-        "flickering lamp) — NEVER put one-shot prop or character actions (like 'the key slides across the "
+        "environment.micro_motion is the living backdrop of the place: ambient and continuous only (rain on "
+        "glass, dust motes, flickering lamp; in a battle, crowd or open-weather scene also the ranks shifting "
+        "behind the leads, horses stamping, banners ripping in the wind, dust and smoke rolling) — NEVER put "
+        "one-shot prop or character actions (like 'the key slides across the "
         "counter') into micro_motion. Write only what is physically in this "
         "place at this hour. entry_state is the picture the shot opens on; exit_state the picture it settles "
         "on. timeline holds 2 or 3 windows that cover the shot from its first second to its last: action is "
         "the physical start, contact and end of what the body does (execute each discrete one-shot prop "
         "reveal or room movement ONCE in one window and advance forward to reaction/stillness in the next, "
         "never split or repeat the same draw/place gesture across two windows); expression is how the eyes, "
-        "mouth, jaw and breath change across the window; camera is what the camera does in it. A window never "
+        "mouth, jaw and breath change across the window; camera is what the camera does in it; world_reaction "
+        "(optional, at most 14 words) is how the wider set answers this window's action in the same seconds "
+        "(the ranks, the horses, the banners, the dust); sfx (optional, at most 12 words) is the physical sound "
+        "of this window's own action and setting (impacts, steel, leather, hooves, wind, drums), written with "
+        "no voice, speech, singing or shouting. Give both to every window that has a physical action or a "
+        "living backdrop. A window never "
         "contains speech. "
         "Language: every prose field is English. Copy location, blocking.placements[].character, "
         "dialogue[].speaker_id and dialogue[].text verbatim from the scene (even when they contain Chinese). "
@@ -410,9 +495,10 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "image is the single source of costume truth unless the scene script or locked_story_facts explicitly "
         "states a costume change). Keep physical directions such as door opening inward vs outward consistent "
         "across visual_description, camera.composition and timeline. "
-        "Spoken lines exist only in dialogue, never inside prose. ambience is the non-vocal sound of the place; "
-        "never describe a voice, speech, singing or humming in it, and on a shot without dialogue the "
-        "soundtrack stays entirely non-vocal. "
+        "Spoken lines exist only in dialogue, never inside prose. ambience is the non-vocal sound of the place "
+        "(wind, dust, hooves, armor, distant battle); never describe a voice, speech, singing or humming in it. "
+        "music is 'none' on every shot: the renderer scores no shot by default, so its audio belongs to the "
+        "dialogue, the Foley and the ambience. "
         "asset_ids lists only approved asset ids from the context: the character masters that appear, the "
         "confirmed master of this place when there is one, and EVERY approved core prop that is visible, "
         "held, or acted upon in this shot (never drop a core weapon/prop asset id across consecutive shots "
@@ -424,9 +510,11 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "JSON shape: emit compact minified single-line JSON (no indentation spaces or newlines between keys) "
         f"with 1–2 concise sentences per prose field (<=1,400 chars per shot, {json_shot_cap}, keeping the "
         "entire response cleanly under 15,000 characters without repeating wording). "
-        "Keep every shot lean (~1200-1600 chars): visual_description 15-25 words, camera.composition 12-20 words, "
-        "environment.{depth,light,micro_motion} / entry_state / exit_state 6-12 words each, and 2 timeline windows "
-        "with 6-10 word action/expression/camera (never repeat environment prose inside visual or timeline). "
+        "Keep every shot lean (~1300-1800 chars): visual_description 15-30 words, camera.composition 12-20 words, "
+        "environment.depth 15-40 words, environment.{light,micro_motion} / entry_state / exit_state 6-14 words each, "
+        "and 2 timeline windows with 6-10 word action/expression/camera plus, where the window has a physical "
+        "action or a living backdrop, 6-14 word world_reaction/sfx (never repeat environment prose inside visual "
+        "or timeline). "
         f"{tail_grouping}"
         "so ALL shots covering EVERY beat B1..Bn fit comfortably in one response. "
         "Inside each shots entry, camera contains ONLY {composition, shot_size, angle, lens, move, motive, "

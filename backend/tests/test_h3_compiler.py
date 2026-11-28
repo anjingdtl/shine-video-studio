@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import pytest
 
+from shine.foundation.h3_audio import DIEGETIC_SOUNDSCAPE_CONTRACT
 from shine.h3.compiler import (
+    LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
+    LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     LEGACY_PRE_SANITIZE_COMPILER_VERSION,
     LEGACY_TIMELINE_COMPILER_VERSION,
     H3PromptCompiler,
@@ -106,21 +109,34 @@ def test_t2va_uses_the_three_official_fields_in_order():
                                         compiler_version=LEGACY_TIMELINE_COMPILER_VERSION)
     assert "Visual style constraints from the frozen Style Bible (version style-v1)" in legacy.prompt
     assert "夜雨中的旧码头" in compiled.sections["overall_soundscape"]
-    assert compiled.sections["non_diegetic_music"].startswith("Sparse low strings")
+    # 2.9.0: the renderer scores no shot, whatever cue a spec carries.
+    assert compiled.sections["non_diegetic_music"] == "N/A"
+    released = H3PromptCompiler().compile(
+        spec=spec(), style=STYLE, manifest=[], compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert released.sections["non_diegetic_music"].startswith("Sparse low strings")
     assert len(compiled.prompt_sha256) == 64
 
 
 def test_the_prompt_states_the_spoken_language_contract():
-    """The prompt anchors every voice to the project language and describes a
-    non-vocal soundtrack for a silent shot.
+    """The prompt anchors every voice to the project language and states, once,
+    that a silent shot has no dialogue.
 
     The whole prompt is written in English.  Without an explicit instruction the
     model invents English speech, and it invents speech at all in a silent shot.
     The contract is a positive sound description: enumerating forbidden vocal
     acts primed the model to render them (unscripted foreign-language narration).
+    Since 2.9.0 a silent shot also says what its soundtrack does hold.
     """
     silent = compile_prompt([])
-    assert "This shot has no dialogue: the soundtrack is entirely non-vocal" in silent.sections["overall_soundscape"]
+    soundscape = silent.sections["overall_soundscape"]
+    assert soundscape.startswith(f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: ")
+    assert "The scene takes place in a Chinese-language world; this shot has no dialogue." in soundscape
+    # A request frozen under 2.8.0 keeps the contract it was compiled with.
+    released = H3PromptCompiler().compile(
+        spec=spec(), style=STYLE, manifest=[], compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert "This shot has no dialogue: the soundtrack is entirely non-vocal" in released.sections["overall_soundscape"]
 
     spoken = spec(
         characters=["R01 杜万山"],
@@ -152,8 +168,23 @@ def test_ref2va_references_and_music_cannot_instruct_speech_carryover():
     assert "Use <Audio 1> for non-vocal ambience only" in compiled.sections["detailed_description"]
     assert "Use the visual track only" in compiled.sections["retention_analysis"]
     assert "referenced only for non-vocal ambience" in compiled.sections["retention_analysis"]
-    assert "Instrumental only" in compiled.sections["non_diegetic_music"]
-    assert "below the dialogue" not in compiled.sections["non_diegetic_music"]
+    # 2.9.0: the renderer scores no shot that did not ask for a score.
+    assert compiled.sections["non_diegetic_music"] == "N/A"
+    # A cue that is passed through (an explicit opt-in) is instrumental and never
+    # mixed against dialogue a silent shot does not have.
+    shot = spec(
+        continuity={"mode": "audio_reference", "previous_shot_id": "source"},
+        sound={"music": "Sparse low strings", "music_opt_in": "true"},
+    )
+    opted_in = compile_prompt(manifest, shot=shot)
+    assert opted_in.sections["non_diegetic_music"] == "Sparse low strings. Instrumental only."
+    assert "below the dialogue" not in opted_in.sections["non_diegetic_music"]
+    released = H3PromptCompiler().compile(
+        spec=spec(continuity={"mode": "audio_reference", "previous_shot_id": "source"}), style=STYLE,
+        manifest=manifest, compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert "Instrumental only" in released.sections["non_diegetic_music"]
+    assert "below the dialogue" not in released.sections["non_diegetic_music"]
 
 
 def test_visual_text_cannot_emit_a_dialogue_block():
@@ -174,11 +205,8 @@ def test_a_dialogue_free_shot_never_quotes_the_speech_style_dimension():
         locked_story_facts=[continuity], prompt_story_facts=[continuity],
     ))
     assert "frozen sound rule" not in silent.sections["overall_soundscape"]
-    assert "the soundtrack is entirely non-vocal" in silent.sections["overall_soundscape"]
-    assert (
-        "Performance and sound: this shot is performed without dialogue; "
-        "its soundtrack is entirely non-vocal." in silent.prompt
-    )
+    assert silent.sections["overall_soundscape"].startswith(f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: ")
+    assert "Performance and sound:" not in silent.prompt
     # 2.0.0 states the same rule in one short lead instead of a meta paragraph.
     assert "Background story facts, for the picture only and never heard:" in silent.prompt
     assert "Story continuity facts below" not in silent.prompt
@@ -189,10 +217,22 @@ def test_a_dialogue_free_shot_never_quotes_the_speech_style_dimension():
     )
     assert "Story continuity facts below are silent background context for the picture only" in legacy.prompt
     assert "they inform the visuals and are never heard as audio" in legacy.prompt
+    # Up to 2.8.0 the speech dimension was replaced by two sentences saying the
+    # track is non-vocal; 2.9.0 states the voice contract once, in the soundscape.
+    released = H3PromptCompiler().compile(
+        spec=spec(locked_story_facts=[continuity], prompt_story_facts=[continuity]),
+        style=STYLE, manifest=[], compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert "the soundtrack is entirely non-vocal" in released.sections["overall_soundscape"]
+    assert (
+        "Performance and sound: this shot is performed without dialogue; "
+        "its soundtrack is entirely non-vocal." in released.prompt
+    )
     assert (
         "Words quoted in the story facts or visual description stay silent context and are never heard"
-        in silent.prompt
+        in released.prompt
     )
+    assert silent.sections["overall_soundscape"].count("has no dialogue") == 1
     assert "普通话自然语速" not in silent.prompt
 
     spoken = spec(
@@ -577,12 +617,21 @@ _PRIMING_VOCABULARY = (
 
 def test_the_fixed_sentences_never_enumerate_vocal_acts():
     silent = compile_prompt([], shot=spec(sound={}))
-    assert (
-        "Natural room ambience continues throughout the video; the soundtrack stays entirely non-vocal."
-        in silent.sections["overall_soundscape"]
-    )
+    # 2.9.0 opens a silent shot's soundscape with what the track holds, and its one
+    # voice contract ("this shot has no dialogue") names no vocal act either.
+    assert silent.sections["overall_soundscape"].startswith(f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: ")
+    assert silent.sections["overall_soundscape"].endswith("this shot has no dialogue.")
     for token in (*_PRIMING_VOCABULARY, "narration"):
         assert token not in silent.prompt.lower(), token
+    # The sentence 2.8.0 used is still what a 2.8.0 request replays, under its own version.
+    released = H3PromptCompiler().compile(
+        spec=spec(sound={}), style=STYLE, manifest=[],
+        compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert (
+        "Natural room ambience continues throughout the video; the soundtrack stays entirely non-vocal."
+        in released.sections["overall_soundscape"]
+    )
 
     spoken = spec(
         characters=["R01 杜万山"],
@@ -618,10 +667,20 @@ def test_a_narrated_shot_keeps_its_narrator_and_gains_the_language_anchor():
 
 
 def test_the_music_section_is_instrumental_without_naming_vocals():
-    compiled = compile_prompt([])
-    music = compiled.sections["non_diegetic_music"]
+    # 2.9.0: the renderer scores no shot unless the spec explicitly opts in.
+    assert compile_prompt([]).sections["non_diegetic_music"] == "N/A"
+    opted_in = compile_prompt([], shot=spec(sound={
+        "environment": "夜雨中的旧码头", "music": "Sparse low strings", "music_opt_in": "true",
+    }))
+    music = opted_in.sections["non_diegetic_music"]
     assert music.endswith("Instrumental only.")
     assert "vocals" not in music and "lyrics" not in music
+    # A cue compiled under 2.8.0 still expands exactly the way that request was frozen.
+    released = H3PromptCompiler().compile(
+        spec=spec(), style=STYLE, manifest=[], compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert released.sections["non_diegetic_music"].endswith("Instrumental only.")
+    assert "vocals" not in released.sections["non_diegetic_music"]
 
 
 #: Prompt hashes captured from the pre-1.3.0 compiler on the fixtures below.
@@ -892,7 +951,7 @@ def test_silent_shot_sanitizes_dialogue_ambience_and_anchors_project_language():
     assert "dialogue" not in soundscape.lower().replace("has no dialogue", "")
     assert "beneath the original dialogue" not in soundscape.lower()
     assert "Chinese-language world" in soundscape
-    assert "the soundtrack is entirely non-vocal" in soundscape
+    assert soundscape.endswith("this shot has no dialogue.")
     assert "reference appearance" in silent.sections["subject_definitions"]
     for token in (*_PRIMING_VOCABULARY, "narration"):
         assert token not in silent.prompt.lower(), token
@@ -1094,7 +1153,7 @@ def test_the_released_140_compiler_keeps_its_exact_prompt_bytes():
     compiler = H3PromptCompiler()
     # 当前版本的哨兵：提升版本号必须是有意为之，并同时保证每个已发布版本的字节不变
     # （见 test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay）。
-    assert COMPILER_VERSION == "shine-h3-compiler/2.8.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.9.0"
     for name, (shot, manifest, style) in _v14_hash_fixtures().items():
         compiled = compiler.compile(
             spec=shot, style=style, manifest=manifest,
@@ -1721,8 +1780,8 @@ def test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay():
     )
     current_260 = compile_prompt(manifest, shot=shot, style=en_style)
 
-    # Current version is 2.7.0; 2.2.0..2.6.0 keep their exact released bytes.
-    assert COMPILER_VERSION == "shine-h3-compiler/2.8.0"
+    # Current version is 2.9.0; 2.1.0..2.6.0 keep their exact released bytes.
+    assert COMPILER_VERSION == "shine-h3-compiler/2.9.0"
     assert current_260.compiler_version == COMPILER_VERSION
     assert acting_250.compiler_version == LEGACY_ACTING_V25_COMPILER_VERSION
     assert continuity_240.compiler_version == LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION
@@ -1862,13 +1921,22 @@ def test_230_scoping_counterexamples_and_opening_last_frame_handoff():
     assert desc_230.index("At 0.0s, open seamlessly") < desc_230.index("It opens on")
     assert "held prop placement at 0.0s" in cont_230.sections["retention_analysis"]
 
-    cont_240 = compile_prompt(m_cont, shot=cont_spec)
+    # 2.4.0 keeps the opening sentence its requests were frozen with.
+    cont_240 = compiler.compile(
+        spec=cont_spec, style=STYLE, manifest=m_cont, project_language="Chinese",
+        compiler_version=LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
+    )
     desc_240_cont = cont_240.sections["detailed_description"]
     assert desc_240_cont.index("At 0.0s, continue directly from <Picture 3>") < desc_240_cont.index("It opens on")
     assert "without overriding the lighting, exposure or color temperature" in cont_240.sections["subject_definitions"]
     assert "identical color grading, white balance, exposure" in desc_240_cont
     assert "without rewinding, replaying earlier motion, or resetting the lighting" in desc_240_cont
     assert "opening continuity anchor): fully_preserved" in cont_240.sections["retention_analysis"]
+    # The current compiler still opens on the same anchor; its sentence is the
+    # dense 2.9.0 form (see test_h3_compiler_v29_immersion).
+    desc_current = compile_prompt(m_cont, shot=cont_spec).sections["detailed_description"]
+    assert desc_current.index("At 0.0s, continue directly from <Picture 3>") < desc_current.index("It opens on")
+    assert "identical color grading, white balance, exposure" not in desc_current
 
     cut_spec = solo_zero_prop.model_copy(update={"continuity": {"mode": "cut"}})
     cut_desc = compile_prompt(m_solo, shot=cut_spec).sections["detailed_description"]

@@ -17,6 +17,7 @@ from shine.director.contracts import DEFAULT_TOLERANCE_SECONDS, duration_target_
 from shine.h3.compiler import (
     COMPILER_VERSION,
     LEGACY_ACTING_V25_COMPILER_VERSION,
+    LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
     LEGACY_HANDOFF_V23_COMPILER_VERSION,
     SKILL_SHA256,
@@ -235,7 +236,9 @@ def test_v25_interleaves_environment_pre_speech_delivery_and_continuation():
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
     )
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.8.0"
+    # The current version sentinel: a version bump is deliberate, and every
+    # released version keeps its bytes (see test_h3_compiler_v29_immersion).
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.9.0"
     desc = compiled.sections["detailed_description"]
 
     # 1. Static environment and background story facts are fronted BEFORE timeline & dialogue.
@@ -459,14 +462,16 @@ def test_v26_resolves_blocking_tokens_omits_duplicate_story_beat_and_anchors_las
         spec=shot, style=EN_STYLE, manifest=manifest, project_language="Chinese",
         compiler_version=LEGACY_ACTING_V25_COMPILER_VERSION,
     )
-    c260 = compiler.compile(spec=shot, style=EN_STYLE, manifest=manifest, project_language="Chinese")
-
     # 2.5.0 kept the historical literal token & story_beat spoiler (byte-identical replay).
     assert "gaze fixed on {{C2}}" in c250.sections["detailed_description"]
     assert "<Subject 2> withdraws a rusted silver key" in c250.sections["detailed_description"]
 
     # 2.6.0 resolves {{Ck}} inside blocking posture, omits pre-timeline story_beat spoiler,
     # and strengthens last_frame spatial-side & visible-prop-motion anchor.
+    c260 = compiler.compile(
+        spec=shot, style=EN_STYLE, manifest=manifest, project_language="Chinese",
+        compiler_version=LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
+    )
     desc260 = c260.sections["detailed_description"]
     assert "{{" not in desc260
     assert "gaze fixed on <Subject 2>" in desc260
@@ -474,6 +479,17 @@ def test_v26_resolves_blocking_tokens_omits_duplicate_story_beat_and_anchors_las
     assert "withdraws a rusted silver key" not in desc260
     assert "same physical side of fixed set landmarks" in desc260
     assert "never materialize an unseen prop without a visible continuous motion" in desc260
+    # The current compiler keeps every one of those guarantees; only the opening
+    # sentence is shorter (2.9.0).
+    desc_current = compiler.compile(
+        spec=shot, style=EN_STYLE, manifest=manifest, project_language="Chinese",
+    ).sections["detailed_description"]
+    assert "{{" not in desc_current
+    assert "gaze fixed on <Subject 2>" in desc_current
+    assert "watching <Subject 1>" in desc_current
+    assert "withdraws a rusted silver key" not in desc_current
+    assert "on the same side of fixed set landmarks" in desc_current
+    assert "prop appearing without a visible continuous motion" in desc_current
 
     # When timeline is empty, 2.6.0 still emits story_beat so timeline-less shots stay intact.
     no_tl = shot.model_copy(update={"timeline": []})

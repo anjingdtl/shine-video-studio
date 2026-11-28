@@ -13,7 +13,13 @@ Shared across both Manual4 and Director7 pipelines under the Three Principles
 * Execution (Post-render): ``enforce_h3_render_audio_contract`` keeps real H3
   audio untouched on authorized spoken shots, and deterministically replaces
   unconditioned H3 vocal hallucinations with a stereo silent AAC track on
-  dialogue-free renders without re-encoding video frames.
+  dialogue-free renders without re-encoding video frames.  The one exception is
+  a request whose frozen prompt carries the 2.9.0 diegetic soundscape contract:
+  that prompt asked H3 for a full non-vocal soundscape, so its own track is the
+  product and is kept.
+* Truth (Foley): ``sanitize_foley_sfx_text`` is the one cleaner for a timeline
+  window's ``sfx`` / ``world_reaction`` text; the compiler and the acting pass
+  both read it, so no vocal cue reaches H3 through a window.
 """
 
 from __future__ import annotations
@@ -106,6 +112,153 @@ def sanitize_non_vocal_style_text(text: str) -> str:
         out = pattern.sub(repl, out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     return out
+
+
+# --- Foley / world-reaction sanitizer (H3PromptCompiler 2.9.0) -------------------
+
+#: Human speech, narration, singing and vocalisation cues.  A Foley note that
+#: carries one tells H3 to voice a shot whose contract says it has no dialogue.
+_VOCAL_CUE_RE = re.compile(
+    r"\b(?:"
+    r"narrat\w*|voice[\s-]?overs?|voices?|dialog(?:ue)?s?|monologues?|speech|speaks?|speaking|spoken|"
+    r"talks?|talking|talked|says?|saying|said|exclaim\w*|tells?|telling|told|"
+    r"whispers?|whispering|whispered|mutters?|muttering|mumbles?|mumbling|"
+    r"sings?|singing|sang|sung|songs?|lyrics?|librettos?|arias?|hymns?|chants?|chanting|chorus(?:es)?|"
+    r"vocals?|vocally|hums?|humming|hummed|recit\w*|commentary|subtitles?|"
+    r"languages?|mandarin|cantonese|chinese|english|words?|"
+    r"shouts?|shouting|shouted|yells?|yelling|yelled|holler\w*|whoops?|whooping|cheer\w*|uproar|clamou?r(?:s|ing)?|"
+    r"babbl\w*|"
+    r"cr(?:y|ies|ying)|screams?|screaming|screamed|roars?|roaring|roared|"
+    r"bellows?|bellowing|bellowed|wails?|wailing|wailed|moans?|moaning|moaned|"
+    r"grunts?|grunting|grunted|groans?|groaning|groaned|"
+    r"sobs?|sobbing|sobbed|weeps?|weeping|wept|laughs?|laughing|laughter|chuckles?|giggles?|"
+    r"murmurs?|murmuring"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+#: Animal and physical sound that borrows a vocal verb.  These phrases are masked
+#: before the vocal cues are read and restored afterwards, so ``horses neighing``,
+#: ``howling desert wind`` and ``the roar of ten thousand hooves`` survive intact.
+_PROTECTED_SOUND_RE = re.compile(
+    r"\b(?:"
+    # Wind that borrows a vocal verb, in either order.
+    r"(?:howl|scream|shriek|whistle|moan|wail|whisper|hum|sigh|sing|roar|growl|sob|groan|keen)"
+    r"(?:s|ing)?\s+(?:\w+\s+){0,2}?(?:wind|gale|storm|blizzard|breeze)\b"
+    r"|(?:wind|gale|storm|blizzard|breeze|draft)s?\s+"
+    r"(?:howl|scream|shriek|whistle|moan|wail|whisper|hum|sigh|sing|roar|groan|cry|sob|keen)(?:s|ing)?\b"
+    # A massed, mechanical or natural roar.
+    r"|roar(?:s|ing)?\s+of\s+(?:the\s+)?(?:\w+\s+){0,3}?"
+    r"(?:hooves|horses'? hooves|thunder|wind|fire|flames?|engines?|cannon|guns?|surf|rapids|waterfalls?|rain|"
+    r"rivers?|wheels?|chains?|metal|steel|horns?|trumpets?|bugles?|drums?|lions?|tigers?|bears?|dragons?|beasts?)\b"
+    r"|roaring\s+(?:\w+\s+){0,2}?"
+    r"(?:hooves|thunder|wind|fire|flames?|engines?|cannon|guns?|surf|rapids|waterfalls?|rain|rivers?|wheels?|chains?)\b"
+    # Timber, leather and metal that groans or moans.
+    r"|(?:groan|moan)(?:s|ing)?\s+of\s+(?:the\s+)?(?:\w+\s+){0,1}?"
+    r"(?:wood|timbers?|ice|leather|metal|steel|hull|ship|axles?|carts?|wagons?|ropes?|beams?|planks?|stone|gates?|doors?)\b"
+    r"|(?:wood|timbers?|ice|leather|metal|steel|hull|ship|axles?|carts?|wagons?|ropes?|beams?|planks?|floorboards?|"
+    r"gates?|doors?|saddle|bowstave)\s+(?:groan|moan|creak)(?:s|ing)?\b"
+    r"|(?:groaning|moaning|creaking)\s+(?:\w+\s+){0,1}?"
+    r"(?:wood|timbers?|ice|leather|metal|steel|hull|ship|axles?|carts?|wagons?|ropes?|beams?|planks?|stone|saddles?|bowstave|gates?)\b"
+    # Animal cries and bellows.
+    r"|(?:cr(?:y|ies)|shrieks?|screams?|wails?|call(?:s|ing)?|screech(?:es|ing)?)\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?"
+    r"(?:hawks?|eagles?|gulls?|owls?|wolves|wolf|crows?|ravens?|herons?|cranes?|foxes|dogs?|jackals?|coyotes?|elk|deer|"
+    r"stags?|bulls?|ox(?:en)?|cows?|horses?|stallions?|mares?|falcons?|kites|kestrels?|buzzards?|vultures?|loons?|"
+    r"curlews?|lapwings?|nightingales?|larks?|cuckoos?|grouse|timbers?|wood|hinges?|metal|steel)\b"
+    r"|(?:screaming|shrieking|howling|wailing|screeching|trumpeting|bugling|bellowing|braying)\s+(?:\w+\s+){0,1}?"
+    r"(?:hawks?|eagles?|gulls?|owls?|wolves|wolf|crows?|ravens?|foxes|dogs?|jackals?|coyotes?|elephants?|elk|stags?)\b"
+    r"|(?:bulls?|ox(?:en)?|cows?|yaks?|bison|stags?|bull elk|lions?|tigers?|bears?|dragons?|beasts?)\s+"
+    r"(?:bellows?|bellowing|roars?|roaring|howls?|snarls?|growls?)\b"
+    r"|bellow(?:s|ing)?\s+of\s+(?:the\s+)?(?:bulls?|ox(?:en)?|cows?|yaks?|bison|stags?)\b"
+    # Sirens, pipes and shells that wail or scream.
+    r"|(?:wail|wailing|scream|screaming|shriek|shrieking|moan|moaning|howl|howling)\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?"
+    r"(?:sirens?|whistles?|pipes?|bagpipes?|shells?|bombs?|flutes?|horns?|steel|blades?|arrows?)\b"
+    r"|(?:sirens?|alarms?|whistles?|pipes?|bagpipes?|flutes?|shells?|bombs?)\s+"
+    r"(?:wail|scream|shriek|moan|cry|howl|keen|whine)(?:s|ing)?\b"
+    # Steel, arrows and the like that sing, hum or scream.
+    r"|(?:singing|humming|whistling|screaming|howling|shrieking|moaning|whispering)\s+"
+    r"(?:steel|blades?|swords?|saber|sabres?|arrows?|spears?|bullets?|axes?|metal|iron|hinges?|brakes|tyres?|tires?|bowstrings?)\b"
+    r"|(?:steel|blade|blades|sword|swords|arrow|arrows|metal|iron|hinge|hinges|bowstring|string)\s+"
+    r"(?:sings?|singing|hums?|humming|whistles?|shrieks?|screams?|moans?|groans?|cr(?:y|ies))\b"
+    r"|song\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?(?:steel|wind|blades?|swords?|iron|arrows?|birds?|nightingales?|larks?|cicadas?|crickets)\b"
+    r"|chorus\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?"
+    r"(?:horns?|drums?|steel|blades?|swords?|thunder|birds?|cicadas?|crickets|frogs|bells?|trumpets?|bugles?|arrows?|hooves)\b"
+    # Water and insects that murmur, hum or babble; matter that whispers.
+    r"|(?:murmur|murmuring|babble|babbling|whisper|whispering)\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?"
+    r"(?:brook|stream|water|waters|river|insects?|bees?|flies|crickets|cicadas?|sand|dust|leaves|grass|rain|silk|banners?|flags?|steel)\b"
+    r"|(?:murmuring|babbling|humming|whispering)\s+(?:brook|stream|water|river|insects?|bees?|flies|crickets|cicadas|wind)\b"
+    r"|hum(?:s|ming)?\s+of\s+(?:the\s+)?(?:\w+\s+){0,2}?(?:insects?|bees?|flies|crickets|cicadas?|wind|engines?|bowstrings?|strings?)\b"
+    # A voice that is not a person's.
+    r"|voice\s+of\s+(?:the\s+)?(?:thunder|storm|wind|steel)\b"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+#: The separators a sound list is built from: list punctuation and the
+#: conjunctions that join one sound to the next.  A conjunction counts only as
+#: its own word, so the ``over`` of ``voice-over`` never splits a cue in two.
+_FOLEY_SEPARATOR_RE = re.compile(
+    r"(\s*(?:,|;|\.(?=\s|$))\s*|\s+(?:and|as|while|when|with|over|under|beneath)\s+)"
+)
+_FOLEY_DANGLING_TAIL_RE = re.compile(
+    r"(?:\s+(?:and|as|while|when|with|over|under|beneath)|\s*[,;.])+\s*$", re.IGNORECASE
+)
+_FOLEY_PLACEHOLDER_RE = re.compile(r"\x00(\d+)\x00")
+
+
+def sanitize_foley_sfx_text(text: str) -> str:
+    """Drop human-speech, narration and vocalisation cues from a Foley or world note.
+
+    A window's ``sfx`` carries physical sound: impacts, steel, hooves, wind.  When
+    a voice, a spoken word or a narration cue slips in, H3 reads it as an
+    instruction to speak on a shot whose contract says it has no dialogue.  Only
+    the clause carrying the vocal cue is dropped.  Animal and physical sound that
+    borrows a vocal verb (``horses neighing``, ``howling desert wind``, ``the roar
+    of ten thousand hooves``) is kept, and a note with no vocal cue is returned
+    unchanged apart from whitespace.
+    """
+    cleaned = " ".join(str(text or "").replace("\x00", "").split())
+    if not cleaned or not _VOCAL_CUE_RE.search(cleaned):
+        return cleaned
+    kept_phrases: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        kept_phrases.append(match.group(0))
+        return f"\x00{len(kept_phrases) - 1}\x00"
+
+    parts = _FOLEY_SEPARATOR_RE.split(_PROTECTED_SOUND_RE.sub(_mask, cleaned))
+    kept = [index for index in range(0, len(parts), 2) if not _VOCAL_CUE_RE.search(parts[index])]
+    if len(kept) * 2 - 1 == len(parts):
+        return cleaned
+    rebuilt: list[str] = []
+    for position, index in enumerate(kept):
+        segment = parts[index].strip()
+        if not segment:
+            continue
+        if rebuilt:
+            # Neighbours that were already adjacent keep their own separator.
+            rebuilt.append(parts[index - 1].strip() if kept[position - 1] == index - 2 else ",")
+        rebuilt.append(segment)
+    joined = _FOLEY_PLACEHOLDER_RE.sub(lambda match: kept_phrases[int(match.group(1))], " ".join(rebuilt))
+    joined = _FOLEY_DANGLING_TAIL_RE.sub("", joined)
+    joined = re.sub(r"\s+([,;.])", r"\1", joined)
+    return " ".join(joined.split()).strip()
+
+
+#: H3PromptCompiler 2.9.0 opens the ``overall_soundscape`` of every dialogue-free
+#: shot with this sentence.  It is the one place a frozen request states that its
+#: soundtrack is a soundscape H3 was asked to generate, with zero spoken dialogue.
+DIEGETIC_SOUNDSCAPE_CONTRACT = "Full, dynamic diegetic soundscape throughout"
+_DIEGETIC_SOUNDSCAPE_CONTRACT_RE = re.compile(re.escape(DIEGETIC_SOUNDSCAPE_CONTRACT))
+
+
+def has_diegetic_soundscape_contract(prompt_text: str) -> bool:
+    """Whether a frozen prompt carries the 2.9.0 diegetic soundscape contract.
+
+    Read from the prompt text itself, so the answer follows the request's own
+    frozen bytes and no second flag has to travel beside it.
+    """
+    return bool(_DIEGETIC_SOUNDSCAPE_CONTRACT_RE.search(prompt_text or ""))
 
 
 def _has_non_empty_dialogue(dialogue: Iterable[Any] | None) -> bool:
@@ -330,13 +483,19 @@ def enforce_h3_render_audio_contract(
 
     * Authorized speech present (``<d>...</d>`` or script dialogue): keep H3's real
       synthesized Chinese dialogue track untouched.
-    * Dialogue-free shot: strip H3's unconditioned vocal hallucination by replacing
-      the audio stream with clean 48 kHz stereo silent AAC while stream-copying the
-      video frames lossless (``-c:v copy``).
+    * Dialogue-free shot whose frozen prompt carries the 2.9.0 diegetic soundscape
+      contract: keep H3's own track.  The prompt asked for full physical Foley and
+      ambience with zero spoken dialogue; replacing the track with silence would
+      delete every impact, hoofbeat and gust the shot asked for.
+    * Any other dialogue-free shot: strip H3's unconditioned vocal hallucination by
+      replacing the audio stream with clean 48 kHz stereo silent AAC while
+      stream-copying the video frames lossless (``-c:v copy``).
     """
     if not mp4_bytes:
         return mp4_bytes
     if has_authorized_h3_speech(prompt_text, dialogue=dialogue, references=references):
+        return mp4_bytes
+    if has_diegetic_soundscape_contract(prompt_text):
         return mp4_bytes
     # Ignore tiny/synthetic offline unit test stubs (e.g. make_mp4_fixture or b"video-bytes")
     if len(mp4_bytes) < 4096 or b"ftyp" not in mp4_bytes[:64]:

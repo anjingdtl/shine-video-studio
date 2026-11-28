@@ -1698,9 +1698,11 @@ class FilmAgentDispatcher:
                             role,
                             system=sys_prompt,
                             user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
-                            schema=acting_schema,
-                            budget={"completion_cap": 2048},
-                        )
+                        schema=acting_schema,
+                        # 2.9.0 windows also carry world_reaction and sfx: a 4-shot
+                        # group of 3-window shots no longer fits in 2048 tokens.
+                        budget={"completion_cap": 3072},
+                    )
                         return res.parsed if res.parsed is not None else res.raw_text
 
                     payload, acting_warnings, acting_meta = polish_scene_board_acting(

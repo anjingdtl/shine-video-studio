@@ -6,7 +6,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shine.asset_identity import character_reference_matches
-from shine.foundation.h3_audio import sanitize_h3_dialogue_text, sanitize_non_vocal_style_text
+from shine.foundation.h3_audio import (
+    DIEGETIC_SOUNDSCAPE_CONTRACT,
+    sanitize_foley_sfx_text,
+    sanitize_h3_dialogue_text,
+    sanitize_non_vocal_style_text,
+)
 from shine.h3.film_type import film_type_sentence
 from shine.h3.narrator import is_narrator_speaker, narrator_sentence
 from shine.h3.spoken_language import (
@@ -123,8 +128,18 @@ LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION = "shine-h3-compiler/2.7.0"
 # described background ensembles/armies/crowds against empty scene plates so
 # pull-back wide shots never evaporate secondary figures, and instructs clean
 # final-syllable speech completion with a closed-mouth beat before the cut.
-# All <=2.7.0 historical versions stay byte-identical for exact provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.8.0"
+LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION = "shine-h3-compiler/2.8.0"
+# 2.9.0 (plan 20261128, cinematic immersion): (1) a dialogue-free shot asks for a
+# full diegetic soundscape (window ``sfx`` summarized with the ambience) instead
+# of repeating that it is non-vocal four times; (2) each timeline window weaves
+# its ``world_reaction`` behind the action and its ``sfx`` in front of the
+# camera, so one window carries picture, set and sound together; (3) the model's
+# own music is off by default (``non_diegetic_music`` is ``N/A`` unless
+# ``sound.music_opt_in`` is ``"true"``); (4) the last_frame opening sentence is
+# one dense anchor.  The soundscape head sentence is the contract the post-render
+# audio boundary reads: a 2.9.0 dialogue-free render keeps H3's own track.  All
+# <=2.8.0 historical versions stay byte-identical for exact provenance replay.
+COMPILER_VERSION = "shine-h3-compiler/2.9.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -141,6 +156,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_ACTING_V25_COMPILER_VERSION,
     LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
+    LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -202,6 +218,13 @@ LEGACY_260_VERSIONS = (
 LEGACY_270_VERSIONS = (
     *LEGACY_260_VERSIONS,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
+)
+#: Versions that keep the 2.8.0 behaviour (music from a cue, the repeated
+#: non-vocal contract on dialogue-free shots, five-key timeline windows, the long
+#: last_frame opening sentence).
+LEGACY_280_VERSIONS = (
+    *LEGACY_270_VERSIONS,
+    LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -289,6 +312,10 @@ class _Context:
     #: 2.8.0+: preserve described background crowds/formations against empty scene
     #: plates and enforce clean final-syllable speech completion before the cut.
     narrative_continuity_v28: bool = False
+    #: 2.9.0+: diegetic soundscape on dialogue-free shots, world reaction and sfx
+    #: woven into each timeline window, self-generated music off, dense last_frame
+    #: opening sentence.
+    immersion_foley_v29: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -315,6 +342,7 @@ def _style_sentences(
     legacy_semantics: bool = False,
     pre_sanitize: bool = False,
     thin_shell: bool = False,
+    immersion_foley: bool = False,
 ) -> str:
     if include_sound:
         sound_clause = f"Performance and sound: {style.sound_performance}."
@@ -345,6 +373,10 @@ def _style_sentences(
         # the UUID only spent the text encoder's attention.
         if include_sound:
             sound_clause = f"Performance and sound: {_clause(style.sound_performance)}"
+        elif immersion_foley:
+            # 2.9.0: a dialogue-free shot states its sound once, in
+            # ``overall_soundscape``, instead of repeating here that it is non-vocal.
+            sound_clause = ""
         return (
             f"{film_prefix}Photography language: {_clause(style.photography_language)} "
             f"Blocking: {_clause(blocking)} Color palette: {_clause(style.color_palette)} "
@@ -832,6 +864,13 @@ def _continuity_sentences(ctx: _Context) -> list[str]:
     continuation = next((ref for ref in ctx.manifest if ref.role == "continuity_derivative"), None)
     if continuation:
         if mode == ContinuityMode.LAST_FRAME:
+            if ctx.immersion_foley_v29:
+                return [
+                    f"At 0.0s, continue directly from {continuation.label} (the preceding shot's final frame): "
+                    "the same color grading, exposure, framing, posture, gaze and held props, with each performer "
+                    "on the same side of fixed set landmarks; time moves strictly forward with no rewind, replayed "
+                    "motion, reset lighting or prop appearing without a visible continuous motion."
+                ]
             if ctx.continuity_clean_v26:
                 return [
                     f"At 0.0s, continue directly from {continuation.label} (the preceding shot's final frame) "
@@ -870,6 +909,13 @@ def _continuity_sentences(ctx: _Context) -> list[str]:
             ]
         return []
     if mode == ContinuityMode.LAST_FRAME and prev_shot_id:
+        if ctx.immersion_foley_v29:
+            return [
+                f"At 0.0s, continue directly from the approved final frame of shot {prev_shot_id}: "
+                "the same color grading, exposure, framing, posture, gaze and held props, with each performer "
+                "on the same side of fixed set landmarks; time moves strictly forward with no rewind, replayed "
+                "motion, reset lighting or prop appearing without a visible continuous motion."
+            ]
         if ctx.continuity_clean_v26:
             return [
                 "At 0.0s, continue directly from the approved final frame of shot "
@@ -930,6 +976,14 @@ def _performance_sentence(ctx: _Context) -> str:
             "Deliver only the timed dialogue blocks below, exactly as written; between those "
             "lines the performers react silently and the scene sound stays non-vocal."
         )
+    if ctx.immersion_foley_v29:
+        # 2.9.0: the picture is stated positively, and the single voice contract of a
+        # dialogue-free shot lives in ``overall_soundscape``.
+        return (
+            "Performers act with closed mouths, expressing reactions through gaze, gestures and "
+            "movement; every physical action lands with its full weight and speed, and the world "
+            "around the performers keeps moving in step with it."
+        )
     return (
         "Show reactions through gaze, gestures and movement with no speaking or mouthing words. "
         "Use only non-vocal scene sounds."
@@ -982,10 +1036,30 @@ def _placement_sentence(ctx: _Context) -> str:
     return "In frame: " + "; ".join(placements) + "."
 
 
-def _timeline_sentence(beats) -> str:
-    """The performance as second-by-second prose: action, then the face, then the camera."""
+def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
+    """The performance as second-by-second prose: action, then the face, then the camera.
+
+    2.9.0 weaves a window's ``world_reaction`` in behind its action and its ``sfx``
+    in front of its camera, so the same seconds carry the performer, the set and
+    the sound together.  A window without either key reads exactly as before.
+    """
     windows: list[str] = []
     for beat in beats:
+        if ctx is not None and ctx.immersion_foley_v29:
+            world = _resolve_character_tokens(
+                sanitize_foley_sfx_text(getattr(beat, "world_reaction", "")), ctx
+            ).rstrip(".")
+            sfx = _resolve_character_tokens(sanitize_foley_sfx_text(getattr(beat, "sfx", "")), ctx).rstrip(".")
+            window = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {beat.action.strip().rstrip('.')}"
+            if world:
+                window += f"; {world}"
+            window += f"; {beat.expression.strip().rstrip('.')}." if beat.expression.strip() else "."
+            if sfx:
+                window += f" Sound: {sfx}."
+            if beat.camera.strip():
+                window += f" {beat.camera.strip().rstrip('.')}."
+            windows.append(window)
+            continue
         window = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {beat.action.strip().rstrip('.')}"
         if beat.expression.strip():
             window += f"; {beat.expression.strip().rstrip('.')}."
@@ -1302,6 +1376,7 @@ def _shot_text_thin(ctx: _Context) -> str:
         _prompt_style(spec, ctx.style, legacy_style=ctx.legacy_style), spec.style_version_id,
         include_sound=bool(spec.dialogue), legacy_sound=ctx.legacy_sound,
         legacy_semantics=ctx.legacy_semantics, pre_sanitize=ctx.pre_sanitize, thin_shell=True,
+        immersion_foley=ctx.immersion_foley_v29,
     ))
     cast = _cast_order(ctx)
     if cast:
@@ -1359,7 +1434,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             )
         for idx, beat in enumerate(sorted(spec.timeline, key=lambda item: item.start_s)):
             per_block_events[block_of(beat.start_s)].append(
-                (float(beat.start_s), 1, idx, _resolve_character_tokens(_timeline_sentence([beat]), ctx))
+                (float(beat.start_s), 1, idx, _resolve_character_tokens(_timeline_sentence([beat], ctx=ctx), ctx))
             )
         for block_idx, events in enumerate(per_block_events):
             events.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -1367,7 +1442,9 @@ def _shot_text_thin(ctx: _Context) -> str:
                 blocks[block_idx].append(sentence)
     else:
         for beat in sorted(spec.timeline, key=lambda item: item.start_s):
-            blocks[block_of(beat.start_s)].append(_resolve_character_tokens(_timeline_sentence([beat]), ctx))
+            blocks[block_of(beat.start_s)].append(
+                _resolve_character_tokens(_timeline_sentence([beat], ctx=ctx), ctx)
+            )
         if environment:
             blocks[0].append(f"The scene is set in {environment}.")
         blocks[0].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
@@ -1466,9 +1543,63 @@ def _spoken_language_sentence(
     )
 
 
+#: How much of a shot's window ``sfx`` the ``overall_soundscape`` repeats.  The full
+#: list already sits inside its own timeline windows, so this stays a summary.
+_FOLEY_SUMMARY_MAX_CLAUSES = 6
+_FOLEY_SUMMARY_MAX_CHARS = 300
+
+
+def _foley_summary(spec: ShotSpec) -> str:
+    """The shot's window ``sfx`` as one list: every sound once, in time order."""
+    clauses: list[str] = []
+    seen: set[str] = set()
+    for beat in sorted(spec.timeline, key=lambda item: item.start_s):
+        for clause in re.split(r"\s*[,;]\s*|\s+and\s+", sanitize_foley_sfx_text(getattr(beat, "sfx", ""))):
+            clause = clause.strip().rstrip(".")
+            if clause and clause.casefold() not in seen:
+                seen.add(clause.casefold())
+                clauses.append(clause)
+    clauses = clauses[:_FOLEY_SUMMARY_MAX_CLAUSES]
+    while len(clauses) > 1 and len(" ".join(clauses)) > _FOLEY_SUMMARY_MAX_CHARS:
+        clauses.pop()
+    if not clauses:
+        return ""
+    if len(clauses) == 1:
+        return clauses[0]
+    return ", ".join(clauses[:-1]) + " and " + clauses[-1]
+
+
+def _diegetic_soundscape(spec: ShotSpec, environment: str, ambience: str, language: str) -> str:
+    """The 2.9.0 ``overall_soundscape`` of a dialogue-free shot: what is heard, said once.
+
+    2.8.0 told H3 four times that such a shot is non-vocal and wordless and never
+    said what its soundtrack does hold, so a battle read as silence.  Here the
+    track is described by its content: the window Foley, then the ambience, then
+    the single voice contract.  That contract still names no vocal act: naming
+    one (voice-over, whispering, singing...) is what primed the unscripted
+    narration the 1.3.0 round removed.  The opening sentence is the contract the
+    post-render audio boundary reads (``has_diegetic_soundscape_contract``).
+    """
+    head = (
+        f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: vivid physical Foley, impact acoustics, environmental "
+        "wind and movement sounds synced to every action"
+    )
+    foley = _foley_summary(spec)
+    if foley:
+        head += f"; the sounds of this shot are {foley}"
+    sentences = [head + "."]
+    sentences.extend(piece.rstrip(".") + "." for piece in (environment, ambience) if piece)
+    sentences.append(
+        f"The scene takes place in a {language}-language world; this shot has no dialogue."
+        if language
+        else "This shot has no dialogue."
+    )
+    return " ".join(sentences)
+
+
 def _soundscape(
     spec: ShotSpec, style: StyleBible, project_language: str = "", *,
-    legacy_sound: bool = False, pre_anchor: bool = False,
+    legacy_sound: bool = False, pre_anchor: bool = False, immersion_foley: bool = False,
 ) -> str:
     style = _prompt_style(spec, style)
     environment = spec.sound.get("environment", "").strip()
@@ -1476,12 +1607,21 @@ def _soundscape(
     if not spec.dialogue and not legacy_sound and not pre_anchor:
         environment = non_vocal_ambience_text(environment)
         ambience = non_vocal_ambience_text(ambience)
+    if immersion_foley and not spec.dialogue:
+        return _diegetic_soundscape(spec, environment, ambience, project_language.strip())
+    foley = ""
+    if immersion_foley:
+        summary = _foley_summary(spec)
+        if summary:
+            foley = f"Foley synced to the on-screen action: {summary}."
     if not environment and not ambience:
         if spec.dialogue:
             sentences = [
                 f"Natural room ambience continues throughout the video, shaped by the frozen sound rule: "
                 f"{style.sound_performance}."
             ]
+            if foley:
+                sentences.insert(0, foley)
         else:
             # The frozen sound-performance dimension describes voices and speech;
             # in a dialogue-free shot it contradicts the no-speech contract below
@@ -1493,15 +1633,22 @@ def _soundscape(
             ]
     else:
         pieces = [piece.rstrip(".") + "." for piece in (environment, ambience) if piece]
-        sentences = pieces
+        sentences = ([foley] if foley else []) + pieces
     spoken = _spoken_language_sentence(spec, project_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor)
     if spoken:
         sentences.append(spoken)
     return " ".join(sentences)
 
 
-def _music(spec: ShotSpec, *, legacy_audio: bool, legacy_sound: bool = False) -> str:
+def _music(
+    spec: ShotSpec, *, legacy_audio: bool, legacy_sound: bool = False, immersion_foley: bool = False,
+) -> str:
     policy = (spec.sound.get("music") or spec.sound.get("music_policy") or "").strip()
+    if immersion_foley and (spec.sound.get("music_opt_in") or "").strip().lower() != "true":
+        # 2.9.0: H3 no longer scores each shot.  A cue written per 6–8 second shot
+        # changed key and instrument at every cut and sat on top of the dialogue,
+        # the Foley and the ambience; the model's audio goes to the diegetic track.
+        return "N/A"
     if not policy:
         return "N/A"
     lowered = policy.lower()
@@ -1950,6 +2097,7 @@ class H3PromptCompiler:
         continuity_clean_v26 = compiler_version not in LEGACY_250_VERSIONS
         scene_angle_v27 = compiler_version not in LEGACY_260_VERSIONS
         narrative_continuity_v28 = compiler_version not in LEGACY_270_VERSIONS
+        immersion_foley_v29 = compiler_version not in LEGACY_280_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -1985,6 +2133,7 @@ class H3PromptCompiler:
             continuity_clean_v26=continuity_clean_v26,
             scene_angle_v27=scene_angle_v27,
             narrative_continuity_v28=narrative_continuity_v28,
+            immersion_foley_v29=immersion_foley_v29,
         )
         if language_fallback:
             ctx.warnings.append(
@@ -2006,9 +2155,12 @@ class H3PromptCompiler:
         if mode in {GenerationMode.T2VA, GenerationMode.I2VA, GenerationMode.FL2VA, GenerationMode.L2VA}:
             sections["integrated_multimodal_description"] = shots
             sections["overall_soundscape"] = _soundscape(
-                spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor
+                spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor,
+                immersion_foley=immersion_foley_v29,
             )
-            sections["non_diegetic_music"] = _music(spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound)
+            sections["non_diegetic_music"] = _music(
+                spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,
+            )
             instruction = _align_instruction(mode, manifest, spec.duration_target_s)
             body = "\n".join(f"{name}: {sections[name]}" for name in BASE_SECTION_ORDER)
             prompt = f"{instruction}\n\n{body}" if instruction else body
@@ -2019,9 +2171,12 @@ class H3PromptCompiler:
             sections["retention_analysis"] = _retention(ctx)
             sections["detailed_description"] = shots
             sections["overall_soundscape"] = _soundscape(
-                spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor
+                spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor,
+                immersion_foley=immersion_foley_v29,
             )
-            sections["non_diegetic_music"] = _music(spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound)
+            sections["non_diegetic_music"] = _music(
+                spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,
+            )
             prompt = "\n\n".join(f"{name}:\n{sections[name]}" for name in REF_SECTION_ORDER)
             section_order = REF_SECTION_ORDER
 

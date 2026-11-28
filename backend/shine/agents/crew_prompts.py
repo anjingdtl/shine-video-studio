@@ -274,8 +274,13 @@ def series_architect_prompt() -> str:
         "first scene of each episode and otherwise says how this scene joins the one before it; "
         "and a weight from 0.5 to 6 for how much of the episode's running time the scene "
         "deserves by dramatic importance. A turning point, a confrontation or a reveal weighs "
-        "more than a passage that only connects. Weights are relative inside one episode; the "
-        "server turns them into each scene's seconds. "
+        "more than a passage that only connects. Shape an episode like a short drama instead "
+        "of spreading its seconds evenly: the scenes that open it take about 15–20% of its "
+        "running time, the build-up about 35–40%, the scenes that hold the climax at full force "
+        "at least 30% and the heaviest weights of the episode, and the scene that closes it "
+        "about 10%; an episode of one or two scenes simply weighs its climax scene the "
+        "heaviest. Weights are relative inside one episode; the server turns them into each "
+        "scene's seconds. "
         "Finally episodes has one entry per episode with its episode_id and, as visible events, "
         "the opening_hook of its first seconds, the climax_beat and the cliffhanger it ends on. "
         "Write goals and beats in the source language of the novel, never as themes or summaries "
@@ -305,6 +310,17 @@ def drama_screenwriter_prompt(
         )
     else:
         beat_sizing = "Keep each scene compact at 8 to 14 beats (at most 15 beats): "
+    # The short-drama proportions are the shape of ONE EPISODE. They belong to
+    # this scene only when the scene is the whole episode; inside a multi-scene
+    # episode the architect already shared the episode's seconds by dramatic
+    # weight, and a scene told to be a whole arc of its own overruns its share.
+    whole_episode = isinstance(episode_progress, dict) and episode_progress.get("scene_count") == 1
+    beat_weighting = (
+        "Weight the beats like a short drama instead of spreading them evenly: about the first "
+        "15–20% of the beats open on a hook, the next 35–40% escalate, at least 30% are the climax "
+        "at full force, and about 10% close on the afterimage. "
+        if whole_episode else ""
+    )
     progress_clause = ""
     if isinstance(episode_progress, dict) and episode_progress.get("scene_count"):
         s_idx = episode_progress.get("scene_index")
@@ -376,6 +392,11 @@ def drama_screenwriter_prompt(
         f"31 characters. {beat_sizing}bundle silent actions "
         "or combine two short same-speaker clauses (total <= 28 chars, keeping punctuation) into two "
         "spoken_lines of one beat. "
+        f"{beat_weighting}"
+        "visible_action also states the real scale of what is on screen: when the "
+        "passage involves armies, great crowds or a vast landscape, write the extent concretely (thousands in "
+        "ranks reaching the horizon) instead of 'some soldiers', and write what the world does in answer to a "
+        "lead's action (the ranks, the horses, the wind and the dust). "
         "The scene's length is decided here, "
         "not cut later: aim the whole scene at production_context.scene_budget_seconds by choosing "
         "how many beats it has, and when the passage holds more story than that budget, compress each "

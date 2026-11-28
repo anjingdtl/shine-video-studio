@@ -3,7 +3,11 @@
 Elevates a continuity-approved ``SceneShotBoard`` (or a single ``ShotSpec``)
 with anatomical micro-expression performance ramps, adaptive pre-speech pauses,
 four-dimensional controlled vocal delivery cues, and cross-group emotional
-carry-over across multi-shot dramatic exchanges.
+carry-over across multi-shot dramatic exchanges.  Since compiler 2.9.0 each
+window also carries how the wider set answers the action (``world_reaction``)
+and the physical sound of that action (``sfx``); the pass is the one place
+those two are written after the scene director, and the single Foley sanitizer
+(``sanitize_foley_sfx_text``) cleans them on the way in.
 
 Architectural guarantees (``AGENTS.md`` three principles):
 * **One truth**: writes patches back into the same ``SceneShotBoard`` /
@@ -31,6 +35,7 @@ from pydantic import Field, ValidationError
 
 from shine.agents import continuity_engine as engine
 from shine.agents.crew_salvage import normalize_vocal_delivery
+from shine.foundation.h3_audio import sanitize_foley_sfx_text
 from shine.schemas import APIModel, VocalDelivery
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -62,6 +67,11 @@ class ActingWindowPatch(APIModel):
     action: str = Field(min_length=1, max_length=400)
     expression: str = Field(min_length=1, max_length=400)
     camera_beat: str = Field(default="", max_length=200)
+    # 2.9.0: how the wider set answers this window, and the physical sound of its
+    # action.  Optional: a window with nothing physical to see or hear leaves both
+    # empty, and a shot the pass cannot polish keeps what the scene director wrote.
+    world_reaction: str = Field(default="", max_length=300)
+    sfx: str = Field(default="", max_length=300)
 
 
 class ActingDialoguePatch(APIModel):
@@ -281,7 +291,14 @@ def _build_window_slots(
         e = round(min(duration_s, float(win.get("end_s") or 0.0)), 3)
         if e > s + 0.05:
             role = "delivery" if opening_lines and idx == 0 else "action"
-            cleaned.append({"start_s": s, "end_s": e, "role": role})
+            slot = {"start_s": s, "end_s": e, "role": role}
+            # 2.9.0: a window that keeps its boundaries keeps the world reaction and
+            # the sound the scene director already wrote for it, so the acting pass
+            # refines them instead of dropping them when it rebuilds the timeline.
+            for key in ("world_reaction", "sfx"):
+                if str(win.get(key) or "").strip():
+                    slot[key] = str(win[key]).strip()[:300]
+            cleaned.append(slot)
             prev_end = e
     if cleaned:
         return cleaned[:6]
@@ -433,7 +450,16 @@ def acting_director_system_prompt() -> str:
         "9. PHYSICAL STATE & CLEAN SPEECH COMPLETION: Never contradict entry_state/exit_state weapon orientation "
         "(blade-up vs planted blade-down), mount/foot posture, or background armies/crowd presence; when a shot "
         "has dialogue, finish speaking cleanly before the final aftermath window with lips closed in the closing "
-        "breath so speech is never truncated at the cut."
+        "breath so speech is never truncated at the cut.\n"
+        "10. WORLD REACTION & ACTION FOLEY (compiler 2.9.0): For every window whose action, weather, animals or a "
+        "background ensemble can be seen or heard, write world_reaction (<= 14 words, pure English, only "
+        "allowed_tokens) and sfx (<= 12 words, pure English). world_reaction is how the wider set answers this "
+        "window's action in the same seconds: formations locking shields or surging, horses stamping, rearing or "
+        "galloping, banners snapping, dust and smoke rolling, firelight flaring. sfx is the physical sound of this "
+        "window's own action and setting: impacts, steel, leather, hooves, wind, drums, rain. sfx is strictly "
+        "non-vocal: never speech, narration, voice-over, singing, shouting, cries or spoken words (breath is "
+        "fine). Anchor each sound to the action of its own window and never move it to another window. Leave both "
+        "empty when nothing physical moves or sounds, and keep them short so the whole patch stays compact."
     )
 
 
@@ -474,6 +500,12 @@ def build_acting_group_payload(
             "visual_summary": str(shot.get("visual_description") or shot.get("story_beat") or "")[:300],
             "entry_state": str(shot.get("entry_state") or "")[:200],
             "exit_state": str(shot.get("exit_state") or "")[:200],
+            # 2.9.0: what there is to hear and what fills the frame behind the
+            # performers, so world_reaction and sfx are written from the shot's
+            # own set rather than invented.
+            "ambience": str(shot.get("ambience") or "")[:200],
+            "set_depth": str((shot.get("environment") or {}).get("depth") or "")[:200],
+            "micro_motion": str((shot.get("environment") or {}).get("micro_motion") or "")[:160],
             "beat_energies": list(energies),
             "allowed_tokens": allowed,
             "window_slots": list(plan.window_slots),
@@ -559,13 +591,19 @@ def _salvage_one_shot_patch(raw_item: Any, *, idx: int) -> tuple[ActingShotPatch
         if not action or not expression or e <= s:
             notes.append(f"{shot_id}.windows[{w_idx}]:incomplete_window_dropped")
             continue
-        clean_windows.append({
+        clean_window: dict[str, Any] = {
             "start_s": s,
             "end_s": e,
             "action": action,
             "expression": expression,
             **({"camera_beat": camera_beat} if camera_beat else {}),
-        })
+        }
+        # 2.9.0: optional per-window world reaction and sound; absent means absent.
+        for key in ("world_reaction", "sfx"):
+            optional = str(w.get(key) or "").strip()[:300]
+            if optional:
+                clean_window[key] = optional
+        clean_windows.append(clean_window)
 
     if not clean_windows:
         return None, "no_valid_windows", notes
@@ -697,6 +735,28 @@ def _valid_camera_beat(
     return True
 
 
+def _usable_window_text(
+    *candidates: str, allowed_tokens: set[str], has_token_map: bool
+) -> str:
+    """The first usable version of a window's world reaction or sound, cleaned.
+
+    Usable is pure English, names only cast tokens the shot may show, and still
+    says something once vocal cues are removed.  An unusable patch value falls
+    back to what the scene director wrote for the same window; when neither is
+    usable the window simply carries none, and the shot is still polished.
+    """
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        if not text or _CJK_RE.search(text):
+            continue
+        if has_token_map and set(_CHAR_TOKEN_RE.findall(text)) - allowed_tokens:
+            continue
+        cleaned = sanitize_foley_sfx_text(text)[:300]
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def apply_shot_patch(
     shot: dict[str, Any],
     patch: ActingShotPatch,
@@ -728,13 +788,22 @@ def apply_shot_patch(
             if _valid_camera_beat(candidate_cam, allowed_tokens=allowed_tokens, has_token_map=has_token_map)
             else fallback_cam
         )
-        merged_timeline.append({
+        merged_window: dict[str, Any] = {
             "start_s": float(slot["start_s"]),
             "end_s": float(slot["end_s"]),
             "action": patch_win.action.strip(),
             "expression": patch_win.expression.strip(),
             "camera": cam_text,
-        })
+        }
+        # 2.9.0: the patch's own world reaction and sound win when they are usable;
+        # otherwise the window keeps what the scene director wrote for it.
+        for key, written in (("world_reaction", patch_win.world_reaction), ("sfx", patch_win.sfx)):
+            text = _usable_window_text(
+                written, str(slot.get(key) or ""), allowed_tokens=allowed_tokens, has_token_map=has_token_map
+            )
+            if text:
+                merged_window[key] = text
+        merged_timeline.append(merged_window)
     updated["timeline"] = merged_timeline
 
     # Apply server-shifted dialogue timestamps + attach normalized VocalDelivery by line_index.

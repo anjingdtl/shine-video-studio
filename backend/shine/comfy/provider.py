@@ -731,9 +731,12 @@ class ComfyUIRenderService:
                     if extracted_prompt:
                         speech_allowed = has_authorized_h3_speech(extracted_prompt)
                 if speech_allowed is False:
+                    # The boundary reads the frozen soundscape contract from the text that
+                    # actually ran: a 2.9.0 diegetic soundscape is kept, anything else
+                    # dialogue-free is muted exactly as before.
                     content = enforce_h3_render_audio_contract(
                         content,
-                        prompt_text="",
+                        prompt_text=extract_comfy_prompt_texts(record.get("prompt")),
                         dialogue=(),
                         ffmpeg_path=self.ffmpeg_path,
                     )

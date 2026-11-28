@@ -11,6 +11,7 @@ from shine.agents.crew_prompts import drama_screenwriter_prompt
 from shine.agents.scene_director import scene_director_prompt
 from shine.h3.compiler import (
     COMPILER_VERSION,
+    LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
     H3PromptCompiler,
 )
@@ -452,8 +453,15 @@ def test_h3_compiler_280_ensemble_guard_speech_completion_and_270_replay():
         ),
     ]
     compiler = H3PromptCompiler()
-    c280 = compiler.compile(spec=spec, style=style, manifest=manifest, mode_hint=GenerationMode.REF2VA)
-    assert c280.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.8.0"
+    # 2.8.0 is a released version: its two safeguards are what a stored 2.8.0 request replays.
+    c280 = compiler.compile(
+        spec=spec,
+        style=style,
+        manifest=manifest,
+        mode_hint=GenerationMode.REF2VA,
+        compiler_version=LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    )
+    assert c280.compiler_version == LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION == "shine-h3-compiler/2.8.0"
     assert "Keep any background crowds, formations, or secondary figures" in c280.prompt
     assert "finishing every final syllable cleanly before the shot ends" in c280.prompt
     findings = review_h3_prompt(
@@ -477,6 +485,12 @@ def test_h3_compiler_280_ensemble_guard_speech_completion_and_270_replay():
     assert c270.compiler_version == "shine-h3-compiler/2.7.0"
     assert "Keep any background crowds" not in c270.prompt
     assert "finishing every final syllable cleanly" not in c270.prompt
+
+    # The current compiler carries both safeguards forward.
+    current = compiler.compile(spec=spec, style=style, manifest=manifest, mode_hint=GenerationMode.REF2VA)
+    assert current.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.9.0"
+    assert "Keep any background crowds, formations, or secondary figures" in current.prompt
+    assert "finishing every final syllable cleanly before the shot ends" in current.prompt
 
     # Prompt contracts include the new continuity safeguards.
     dp = drama_screenwriter_prompt(scene_budget_seconds=60)

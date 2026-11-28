@@ -36,7 +36,8 @@ the same episode exists.  A scene's or an episode's first shot therefore can
 never inherit another place's last frame.
 
 What it only reports: a prop that appears from nowhere in a continued take, a
-shot so full of speech that nobody breathes.
+shot so full of speech that nobody breathes, a silent shot with a physical
+action nobody wrote a sound for, and an army described without its scale.
 """
 
 from __future__ import annotations
@@ -282,7 +283,7 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
                    for cut_index, cut in enumerate(shot.get("internal_cuts") or [])]
         fields += [(f"{root}.timeline[{window_index}].{key}", str((window or {}).get(key) or ""))
                    for window_index, window in enumerate(shot.get("timeline") or [])
-                   for key in ("action", "expression", "camera")]
+                   for key in ("action", "expression", "camera", "world_reaction", "sfx")]
         for place_index, placement in enumerate(blocking.get("placements") or []):
             fields.append((f"{root}.blocking.placements[{place_index}].posture",
                            str((placement or {}).get("posture") or "")))
@@ -335,6 +336,7 @@ def review_scene_board(board: dict[str, Any], scene: dict[str, Any], context: di
     _report_process_postures(verdict, views, shots)
     _report_camera_rhythm(verdict, views, shots)
     _report_parallax_hygiene(verdict, views, shots)
+    _report_immersion_foley(verdict, views, shots)
     return verdict
 
 
@@ -935,6 +937,54 @@ def _report_parallax_hygiene(verdict: BoardVerdict, views: list[ShotView], shots
                 "shot_id": view.id,
                 "cue": match.group(0).lower(),
                 "foreground_parallax": fg[:160],
+            })
+
+
+#: A physical action whose contact, impact or motion the audience must hear.
+_ACTION_FOLEY_CUE_RE = re.compile(
+    r"\b(?:draw(?:s|ing)?|slam(?:s|ming)?|strik(?:e|es|ing)|charg(?:e|es|ing)|gallop\w*|clash(?:es|ing)?|"
+    r"thrust\w*|whip\w*|unsheath\w*|smash\w*|collid\w*|slash\w*|stab\w*|punch\w*|kick\w*|stomp\w*|"
+    r"crash\w*|shatter\w*|pound\w*)\b",
+    flags=re.IGNORECASE,
+)
+#: A body of fighters named in a shot's set, and the words that say how big it is.
+_EPIC_ENSEMBLE_RE = re.compile(r"\b(?:soldiers?|cavalry|arm(?:y|ies)|troops?)\b", flags=re.IGNORECASE)
+_EPIC_SCALE_RE = re.compile(
+    r"\b(?:thousands?|ranks?|sea of|horizon|massed|stretch(?:es|ing)?|endless|dense)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _report_immersion_foley(verdict: BoardVerdict, views: list[ShotView], shots: list[dict[str, Any]]) -> None:
+    """Lightweight non-blocking warnings for sound and scale (H3PromptCompiler 2.9.0).
+
+    A dialogue-free shot whose timeline shows a physical action but carries no
+    ``sfx`` on any window renders with nothing to hear but the ambience.  A set
+    that names an army without saying how vast it is renders as a handful of
+    people.  Both are the director's to answer on the next pass; neither refuses
+    the board.
+    """
+    for view in views:
+        shot = shots[view.index]
+        windows = [window for window in (shot.get("timeline") or []) if isinstance(window, dict)]
+        action_text = " ".join(
+            [str(window.get("action") or "") for window in windows]
+            + [str((cut or {}).get("visual_description") or "") for cut in (shot.get("internal_cuts") or [])]
+        )
+        cue = _ACTION_FOLEY_CUE_RE.search(action_text)
+        if not view.lines and cue and not any(str(window.get("sfx") or "").strip() for window in windows):
+            verdict.warnings.append({
+                "code": "MISSING_ACTION_FOLEY",
+                "shot_id": view.id,
+                "cue": cue.group(0).lower(),
+            })
+        depth = str(((shot.get("environment") or {}).get("depth")) or "")
+        ensemble = _EPIC_ENSEMBLE_RE.search(depth)
+        if ensemble and not _EPIC_SCALE_RE.search(depth):
+            verdict.warnings.append({
+                "code": "EPIC_SCALE_UNDERSTATED",
+                "shot_id": view.id,
+                "cue": ensemble.group(0).lower(),
             })
 
 

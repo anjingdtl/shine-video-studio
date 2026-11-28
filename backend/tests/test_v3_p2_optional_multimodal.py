@@ -26,6 +26,7 @@ from shine.foundation.h3 import (
     H3ReferenceInput,
     compile_h3_ref2va_graph,
 )
+from shine.foundation.h3_audio import DIEGETIC_SOUNDSCAPE_CONTRACT
 from shine.h3.compiler import H3PromptCompiler
 from shine.models import AppSetting, Job, MediaArtifact, RelayUpscaleItem
 from shine.schemas import (
@@ -341,9 +342,12 @@ def test_7stage_worker_multimodal_video_and_sound_anti_regression(api, fake_comf
     assert submitted["26"]["inputs"]["force_rate"] == 24.0
     assert submitted["31"]["inputs"]["ref_videos.ref_video_0"] == ["26", 0]
     assert "ref_video_audios.ref_video_audio_0" not in submitted["31"]["inputs"]
-    # Sound anti-regression: silent shot with video reference still enforces non-vocal contract.
+    # Sound anti-regression: a silent shot with a video reference still states its voice
+    # contract (2.9.0: the diegetic soundscape, then "this shot has no dialogue") and uses
+    # only the visual track of the reference.
     prompt_text = submitted["31"]["inputs"]["prompt"]
-    assert "This shot has no dialogue: the soundtrack is entirely non-vocal." in prompt_text
+    assert f"{DIEGETIC_SOUNDSCAPE_CONTRACT}:" in prompt_text
+    assert "this shot has no dialogue." in prompt_text
     assert "Use the visual track only." in prompt_text
 
 
@@ -437,7 +441,9 @@ def test_sound_anti_regression_compiler_preserves_silent_and_dialogue_contracts(
         spec=silent_spec, style=style, manifest=[img_item, vid_item],
         project_language="Chinese", mode_hint=GenerationMode.REF2VA,
     )
-    assert "This shot has no dialogue: the soundtrack is entirely non-vocal." in compiled_silent.prompt
+    # 2.9.0: a silent shot's contract is its diegetic soundscape plus one "has no dialogue".
+    assert f"{DIEGETIC_SOUNDSCAPE_CONTRACT}:" in compiled_silent.prompt
+    assert "this shot has no dialogue." in compiled_silent.prompt
     assert "Use the visual track only." in compiled_silent.prompt
     assert "Every voice in this shot speaks" not in compiled_silent.prompt
 
