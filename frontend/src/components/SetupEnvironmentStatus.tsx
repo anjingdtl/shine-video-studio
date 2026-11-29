@@ -246,6 +246,8 @@ export function SetupEnvironmentStatus({
   }
 
   const preparation = summary?.preparation;
+  const prepActive = preparation?.status === 'QUEUED' || preparation?.status === 'RUNNING';
+  const prepWaitHint = prepActive ? '后台正在整备另一项能力，请等待完成后继续' : undefined;
   const verdict = summary
     ? (summary.action_required
       ? summary.action_required.reason
@@ -327,35 +329,40 @@ export function SetupEnvironmentStatus({
                 return <p className="run-hint">运行合同已核对，可在作品的「⑥ 视频生产」开始真实试镜。</p>;
               }
               if (cap.two_step.files.state === 'MISSING') {
-                return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy}
+                return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                   <Download size={12} /> 下载安装缺文件
                 </button>;
               }
               if (key === 'relayvsr') {
                 if (!action || action.action === 'SCAN') return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy}
+                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                   <Download size={12} /> 一键整备 RelayVSR
                 </button>;
               }
               if (key === 'image_loras') {
                 if (!action) return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy}
+                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                   <Download size={12} /> 整备生图风格 LoRA
                 </button>;
               }
               if (key === 'character_sheet') {
                 if (!action) return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy}
+                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                   <Download size={12} /> 整备角色五视图定妆照
                 </button>;
               }
               // 文件已齐但运行未核验：交给同一个「一键准备」后台任务核对运行
               // 合同 / 真实出图小样。首次真实 H3 运行走「开拍」，不在这里空点试镜。
-              return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy}
+              return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
+                title={prepWaitHint}
                 onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                 <Check size={12} /> 一键绑定渲染器并核对运行合同
               </button>;
@@ -445,7 +452,8 @@ export function SetupEnvironmentStatus({
         && !(summary.action_required.action === 'TRIAL' && summary.action_required.capability === 'h3')
         && !summary.installation.choice_required
         && <div className="setup-primary-action">
-          <button type="button" className="btn-primary" disabled={!!busy} onClick={() => void handleAction()}>
+          <button type="button" className="btn-primary" disabled={!!busy || prepActive} title={prepWaitHint}
+            onClick={() => void handleAction()}>
             {busy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
             {summary.action_required.label}
           </button>

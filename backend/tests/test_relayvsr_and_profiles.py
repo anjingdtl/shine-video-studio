@@ -156,3 +156,197 @@ def test_four_step_lives_in_the_nvfp4_candidate_catalog():
     ids = {c["component_id"] for c in catalog["components"]}
     assert "minimax-h3-turbo-4step" in ids
     assert capability.catalog_capability("h3-ref2va-nvfp4-lowend-windows-x64", catalog) == "h3"
+
+
+def test_publish_validated_renderer_relocates_review_paths(api, tmp_path, monkeypatch):
+    """Publishing a patched RelayVSR renderer must also relocate old review paths."""
+    import hashlib
+    import json
+
+    from shine.comfy.graph_compiler import INT8_VARIANT_ID
+    from shine.comfy.workflow import graph_hash
+    from shine.comfyops import relay_core, setup_reconcile
+    from shine.comfyops.installer import durable_json
+    from shine.comfyops.managed_recipe import adapter_identity, recipe_path
+    from shine.comfyops.mode_capabilities import core_mode_node_types
+    from shine.comfyops.models import ComfyInstance
+    from shine.comfyops.runtime_configuration import (
+        _current_identity,
+        activate_runtime,
+        load_runtime_recipe,
+        publish_validated_renderer,
+        record_candidate,
+        record_service_evidence,
+        runtime_report,
+    )
+    from shine.models import Project
+
+    _client, factory, settings = api
+    comfy = tmp_path / "ComfyUI"
+    (comfy / "comfy").mkdir(parents=True)
+    (comfy / "main.py").write_text("# base entry\n", encoding="utf-8")
+    (comfy / "comfyui_version.py").write_text('__version__ = "0.39.0"\n', encoding="utf-8")
+    adapter = comfy / "custom_nodes" / "shine_comfy_handoff"
+    adapter.mkdir(parents=True)
+    (adapter / "__init__.py").write_text("# adapter\n", encoding="utf-8")
+    (adapter / "barrier.py").write_text("# barrier\n", encoding="utf-8")
+    (comfy / "custom_nodes" / "shine_h3_sampling_mode.py").write_text("# sampling\n", encoding="utf-8")
+    python = tmp_path / "python_embeded" / "python.exe"
+    python.parent.mkdir()
+    python.write_bytes(b"synthetic python")
+
+    weight_bytes = b"synthetic h3 diffusion"
+    weight_file = comfy / "models" / "diffusion_models" / "h3.safetensors"
+    weight_file.parent.mkdir(parents=True, exist_ok=True)
+    weight_file.write_bytes(weight_bytes)
+    catalog = {
+        "catalog_id": "test-h3-reloc",
+        "catalog_version": "1",
+        "components": [{
+            "component_id": "minimax-h3-test",
+            "kind": "model",
+            "status": "READY",
+            "revision": "r1",
+            "license_id": "TEST",
+            "usage": "research",
+            "dependencies": [],
+            "destination_family": "diffusion_models",
+            "files": [{
+                "relative_path": "h3.safetensors",
+                "sha256": hashlib.sha256(weight_bytes).hexdigest(),
+                "size": len(weight_bytes),
+                "url": "https://example.invalid/h3.safetensors",
+            }],
+        }],
+    }
+    monkeypatch.setattr(deployment, "load_default_catalog", lambda: catalog)
+    monkeypatch.setattr(setup_reconcile, "_capability_catalog", lambda _cap: catalog)
+    monkeypatch.setattr(deployment, "ENV_PATH", tmp_path / "test.env")
+    monkeypatch.setattr("shine.comfyops.host_env.probe_gpu", lambda: {"status": "OK", "uuid": "GPU-test"})
+    monkeypatch.setattr("shine.comfyops.adoption.probe_comfy_service",
+                        lambda _port: {"is_comfyui": False, "version": None})
+    monkeypatch.setattr("shine.comfyops.adoption.adopted_installation_blockers", lambda *_a, **_kw: [])
+
+    # Prepare live review manifests and runtime dir in settings.comfyops_dir.
+    manifests_dir = settings.comfyops_dir / "setup" / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("asr.json", "vlm.json"):
+        (manifests_dir / name).write_text("{}", encoding="utf-8")
+    (settings.comfyops_dir / "setup" / "review-runtime").mkdir(parents=True, exist_ok=True)
+    (settings.comfyops_dir / "adopted-runtime" / "inst-reloc").mkdir(parents=True, exist_ok=True)
+    (settings.comfyops_dir / "logs").mkdir(parents=True, exist_ok=True)
+
+    # Prepare RelayVSR core directory with all required pins.
+    core = tmp_path / "relay-core" / "ComfyUI-2f89433"
+    core.mkdir(parents=True)
+    (core / "main.py").write_text("# relay core\n", encoding="utf-8")
+    for pin in relay_core.CORE_PINS:
+        pin_path = core / pin
+        pin_path.parent.mkdir(parents=True, exist_ok=True)
+        pin_path.write_text("# pin\n", encoding="utf-8")
+    monkeypatch.setattr(relay_core, "core_root", lambda _settings: core)
+
+    with factory() as db:
+        adopted = setup_reconcile.reconcile_installation(
+            db, settings, path=str(comfy), capability="h3", adopt=True, port=8188,
+        )
+        instance_id = adopted["adoption"]["instance_id"]
+        instance = db.get(ComfyInstance, instance_id)
+        instance_sha = instance.sha256
+    with factory.begin() as db:
+        project = Project(title="reloc-test")
+        db.add(project)
+        db.flush()
+        project_id = project.id
+
+    bootstrap = deployment.REPO_ROOT / "scripts" / "managed_comfy_bootstrap.py"
+    review_script = deployment.REPO_ROOT / "scripts" / "local_review_isolated_server.py"
+    old_comfyops = tmp_path / "retired-acceptance" / "comfyops"
+    path = recipe_path(settings)
+    durable_json(path, {
+        "renderer": {
+            "instance_id": instance_id,
+            "python": str(python),
+            "root": str(comfy),
+            "base_directory": str(comfy),
+            "runtime_data_root": str(old_comfyops / "adopted-runtime" / "inst-reloc"),
+            "bootstrap": str(bootstrap),
+            "adapter_dir": str(adapter),
+            "adapter_sha256": adapter_identity(adapter),
+            "gpu_uuid": "GPU-test",
+            "min_ram_mb": 8192,
+            "min_vram_mb": 12000,
+            "port": 8188,
+            "log_file": str(old_comfyops / "logs" / f"renderer-{instance_id}.log"),
+            "installation": {"id": instance_id, "sha256": instance_sha},
+            "argv": ["{python}", str(bootstrap), "--port", "{port}"],
+            "pinned_files": [
+                "{python}", "{root}\\main.py", "{adapter_dir}\\__init__.py",
+                "{adapter_dir}\\barrier.py", "{bootstrap}",
+                "{root}\\custom_nodes\\shine_h3_sampling_mode.py",
+            ],
+        },
+        "reviews": {
+            "ASR": {
+                "service_id": "shine-local-asr",
+                "python": str(python),
+                "manifest": str(old_comfyops / "setup" / "manifests" / "asr.json"),
+                "runtime_packages": str(old_comfyops / "setup" / "review-runtime"),
+                "port": 8117,
+                "argv": ["{python}", str(review_script), "--manifest", "{manifest}",
+                         "--runtime-packages", "{runtime_packages}", "--port", "{port}"],
+            },
+            "VLM": {
+                "service_id": "shine-local-vlm",
+                "python": str(python),
+                "manifest": str(old_comfyops / "setup" / "manifests" / "vlm.json"),
+                "runtime_packages": str(old_comfyops / "setup" / "review-runtime"),
+                "port": 8116,
+                "argv": ["{python}", str(review_script), "--manifest", "{manifest}",
+                         "--runtime-packages", "{runtime_packages}", "--port", "{port}"],
+            },
+        },
+    })
+
+    evidence_base = {
+        "validated_at": "2026-11-29T10:00:00+08:00",
+        "node_count": 100,
+        "node_inventory_sha256": graph_hash({"nodes": 100}),
+        "workflow_profiles": {},
+        "mode_capabilities": {
+            "variant_id": INT8_VARIANT_ID,
+            "required_nodes": sorted(core_mode_node_types(INT8_VARIANT_ID)),
+        },
+        "optional_capabilities": {"relayvsr": {"available": True, "blockers": []}},
+        "renderer_port": 8188,
+        "services_stopped": True,
+        "project_id": project_id,
+    }
+    with factory() as db:
+        record_candidate(db, settings, project_id, path, variant_id=INT8_VARIANT_ID)
+        db.flush()
+        ident = _current_identity(db, settings)
+        record_service_evidence(db, ident, evidence_base)
+        db.commit()
+    with factory() as db:
+        activate_runtime(db, settings, project_id, ident["recipe_sha256"], "local-user")
+        db.commit()
+        assert runtime_report(db, settings)["services_verified"] is True
+
+    patched_renderer = relay_core.with_core(load_runtime_recipe(settings)[0]["renderer"], core)
+    with factory() as db:
+        previous_identity = _current_identity(db, settings)
+        publish_validated_renderer(
+            db, settings, previous_identity=previous_identity, renderer=patched_renderer,
+            evidence=evidence_base, claim_guard=lambda _db: None,
+        )
+
+    reloaded, _ = load_runtime_recipe(settings)
+    assert reloaded["renderer"]["root"] == str(core)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["reviews"]["ASR"]["manifest"] == str(manifests_dir / "asr.json")
+    assert written["reviews"]["VLM"]["manifest"] == str(manifests_dir / "vlm.json")
+    with factory() as db:
+        report = runtime_report(db, settings)
+        assert report["status"] == "ACTIVE"
+        assert report["services_verified"] is True

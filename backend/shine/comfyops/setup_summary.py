@@ -893,6 +893,12 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
     else:
         if files["state"] == "MISSING":
             reason = "文件未就绪，先补齐文件"
+        elif (
+            capability in IMAGE_LORA_PACK_CAPABILITIES
+            and facts.get("FILES_VERIFIED")
+            and not facts.get("RESOURCE_REGISTERED")
+        ):
+            reason = reason or "已核验字节尚未放入受管目录，点击整备即可复用落位（无需重新下载）"
         run = {"state": "BLOCKED", "label": "跑不通",
                "reason": reason or "资源尚未绑定到本机渲染器或运行合同未核对"}
     if preparing and run["state"] != "READY":

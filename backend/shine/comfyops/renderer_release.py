@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -33,6 +34,8 @@ from shine.models import AppSetting, AuditEvent, Job, JobAttempt, MediaArtifact,
 
 RENDERER_PREFIX = "renderer-startup:"
 REVIEW_PREFIX = "review-startup:"
+STOP_CONFIRM_TIMEOUT_SECONDS = 5.0
+STOP_CONFIRM_POLL_SECONDS = 0.05
 # A record in one of these stages already states that its process is gone.
 STOPPED_STAGES = {"STOPPED", "RECONCILE_COMPLETE", "RELEASED", "FAILED"}
 # A record in this stage describes an uncertain event, not a running renderer:
@@ -584,22 +587,34 @@ def release_managed_processes(
         try:
             evidence = terminate_named_group(facts["job_name"], timeout=20)
         except (OSError, ValueError, RuntimeError) as exc:
-            entry["outcome"] = "unverified"
-            entry["reason"] = type(exc).__name__
-            refused.append(entry)
-            continue
-        if evidence.get("active_processes") != 0:
-            entry["outcome"] = "unverified"
-            entry["reason"] = "the owned group still has members"
-            refused.append(entry)
-            continue
-        stopped_facts = _stopped_process_facts(record)
-        if not all(stopped_facts.values()):
-            entry["outcome"] = "unverified"
-            entry["reason"] = "renderer exit or port release is not fully proven"
-            entry["stop_checks"] = stopped_facts
-            refused.append(entry)
-            continue
+            if isinstance(exc, ValueError) and str(exc) == "NAMED_JOB_NOT_FOUND":
+                stopped_facts = _wait_for_stopped_facts(record)
+                if all(stopped_facts.values()):
+                    evidence = {"job_name": facts["job_name"], "active_processes": 0, "already_exited": True}
+                else:
+                    entry["outcome"] = "unverified"
+                    entry["reason"] = type(exc).__name__
+                    entry["stop_checks"] = stopped_facts
+                    refused.append(entry)
+                    continue
+            else:
+                entry["outcome"] = "unverified"
+                entry["reason"] = type(exc).__name__
+                refused.append(entry)
+                continue
+        else:
+            if evidence.get("active_processes") != 0:
+                entry["outcome"] = "unverified"
+                entry["reason"] = "the owned group still has members"
+                refused.append(entry)
+                continue
+            stopped_facts = _wait_for_stopped_facts(record)
+            if not all(stopped_facts.values()):
+                entry["outcome"] = "unverified"
+                entry["reason"] = "renderer exit or port release is not fully proven"
+                entry["stop_checks"] = stopped_facts
+                refused.append(entry)
+                continue
         outcome = _release_lease(db, record.get("lease_id"))
         _mark_instance_stopped(db, facts["job_name"], record.get("instance_id"))
         _write_stopped(db, record)
@@ -617,6 +632,27 @@ def release_managed_processes(
               {"reason": reason, "stopped": [item.get("id") for item in stopped],
                "refused": [item.get("id") for item in refused]})
     return {"stopped": stopped, "refused": refused, "released": released, "reason": reason}
+
+
+def _wait_for_stopped_facts(
+    record: dict[str, Any],
+    *,
+    timeout: float | None = None,
+    poll_interval: float | None = None,
+) -> dict[str, bool]:
+    """Wait briefly for Windows socket teardown after the owned group exited."""
+    facts = _stopped_process_facts(record)
+    if all(facts.values()):
+        return facts
+    window = STOP_CONFIRM_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    interval = STOP_CONFIRM_POLL_SECONDS if poll_interval is None else float(poll_interval)
+    deadline = time.monotonic() + max(0.0, window)
+    while time.monotonic() < deadline:
+        time.sleep(max(0.005, interval))
+        facts = _stopped_process_facts(record)
+        if all(facts.values()):
+            return facts
+    return facts
 
 
 def _stopped_process_facts(record: dict[str, Any]) -> dict[str, bool]:

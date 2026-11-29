@@ -258,3 +258,20 @@ def test_project_generate_and_preview_share_snapshot_and_delete_protection(studi
     deletion = client.delete(f"/api/v1/loras/{selection['lora_id']}", headers=headers)
     assert deletion.status_code == 409, deletion.text
     assert deletion.json()["detail"]["code"] == "LORA_IN_USE"
+
+
+def test_lora_pack_two_step_projection_reports_placement_when_verified_on_disk():
+    from shine.comfyops.setup_summary import _two_step_projection
+
+    for cap in ("image_loras", "character_sheet"):
+        projection = _two_step_projection(
+            cap,
+            {"FILES_FOUND": True, "FILES_VERIFIED": True, "RESOURCE_REGISTERED": False},
+            missing_bytes=0,
+            missing_files=[],
+            advisories=[],
+        )
+        assert projection["files"]["state"] == "READY"
+        assert projection["run"]["state"] == "BLOCKED"
+        assert "受管目录" in projection["run"]["reason"]
+        assert "渲染器" not in projection["run"]["reason"]

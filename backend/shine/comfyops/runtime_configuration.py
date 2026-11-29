@@ -703,6 +703,7 @@ def publish_validated_renderer(db, settings, *, previous_identity: dict, rendere
                                evidence: dict, claim_guard) -> None:
     """Commit an already probed renderer through the existing candidate and activation ledger."""
     from shine.comfyops.installer import durable_json
+    from shine.comfyops.managed_recipe import _relocated
 
     db.execute(text("BEGIN IMMEDIATE"))
     claim_guard(db)
@@ -718,10 +719,16 @@ def publish_validated_renderer(db, settings, *, previous_identity: dict, rendere
         db.commit()
         return
     previous = json.loads(path.read_text(encoding="utf-8"))
+    roots = _recorded_roots(previous, settings)
+    anchored_previous = (
+        _relocated(previous, lambda value: _anchored(value, roots))
+        if roots
+        else previous
+    )
     backup = path.with_suffix(".relay-backup.json")
     durable_json(backup, previous)
     try:
-        durable_json(path, {**previous, "renderer": renderer})
+        durable_json(path, {**anchored_previous, "renderer": renderer})
         record_candidate(db, settings, old.get("project_id"), path, variant_id=old.get("variant_id"))
         db.flush()
         identity = db.get(AppSetting, CANDIDATE_KEY).value["identity"]

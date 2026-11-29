@@ -710,3 +710,108 @@ def test_handoff_restart_rebind_refuses_a_changed_installation_pin(api, monkeypa
     assert processes[0]["ownership_evidence"] == "startup_record"
     assert processes[0]["state"] == "UNVERIFIED"
     assert physical["alive"] is True
+
+
+def test_release_waits_briefly_for_port_teardown_after_terminate(api, monkeypatch):
+    client, factory, _settings = api
+    physical = _owned(monkeypatch)
+    checks = {"port": 0}
+
+    def terminate(name, *, timeout=10):
+        physical.update(alive=False, members=0)
+        return {"job_name": name, "active_processes": 0, "total_processes": 1}
+
+    def listeners(_port):
+        if physical["alive"]:
+            return [("127.0.0.1", 4242)]
+        checks["port"] += 1
+        return [("127.0.0.1", 4242)] if checks["port"] < 3 else []
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate)
+    monkeypatch.setattr(release, "windows_port_listeners", listeners)
+    monkeypatch.setattr(release, "STOP_CONFIRM_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(release, "STOP_CONFIRM_POLL_SECONDS", 0.005)
+    with factory.begin() as db:
+        lease = _lease(db)
+        _record(db, lease_id=lease.id)
+        lease_id = lease.id
+    with factory.begin() as db:
+        report = release.release_managed_processes(db, actor="local-user", reason="test")
+    assert report["refused"] == []
+    assert report["stopped"][0]["outcome"] == "stopped"
+    assert checks["port"] == 3
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == "RELEASED"
+        assert db.get(AppSetting, "renderer-startup:renderer-1").value["stage"] == "STOPPED"
+
+
+def test_release_still_refuses_when_port_stays_busy_past_grace(api, monkeypatch):
+    client, factory, _settings = api
+    physical = _owned(monkeypatch)
+
+    def terminate(name, *, timeout=10):
+        physical.update(alive=False, members=0)
+        return {"job_name": name, "active_processes": 0, "total_processes": 1}
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate)
+    monkeypatch.setattr(release, "STOP_CONFIRM_TIMEOUT_SECONDS", 0.04)
+    monkeypatch.setattr(release, "STOP_CONFIRM_POLL_SECONDS", 0.01)
+    with factory.begin() as db:
+        lease = _lease(db)
+        _record(db, lease_id=lease.id)
+        lease_id = lease.id
+    with factory.begin() as db:
+        report = release.release_managed_processes(db, actor="local-user", reason="test")
+    assert report["stopped"] == []
+    assert report["refused"][0]["outcome"] == "unverified"
+    assert report["refused"][0]["stop_checks"] == {
+        "process_exited": True, "group_empty": True, "port_free": False,
+    }
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == "ACTIVE"
+
+
+def test_release_resolves_named_job_not_found_only_when_all_three_stop_proofs_pass(api, monkeypatch):
+    client, factory, _settings = api
+    physical = _owned(monkeypatch)
+
+    def terminate_already_gone(_name, *, timeout=10):
+        physical.update(alive=False, members=0, port_busy=False)
+        raise ValueError("NAMED_JOB_NOT_FOUND")
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate_already_gone)
+    with factory.begin() as db:
+        lease = _lease(db)
+        _record(db, lease_id=lease.id)
+        lease_id = lease.id
+    with factory.begin() as db:
+        report = release.release_managed_processes(db, actor="local-user", reason="test")
+    assert report["refused"] == []
+    assert report["stopped"][0]["outcome"] == "stopped"
+    assert report["stopped"][0]["evidence"]["already_exited"] is True
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == "RELEASED"
+
+    physical_busy = _owned(monkeypatch)
+
+    def terminate_still_listening(_name, *, timeout=10):
+        physical_busy.update(alive=False, members=0, port_busy=True)
+        raise ValueError("NAMED_JOB_NOT_FOUND")
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate_still_listening)
+    monkeypatch.setattr(release, "STOP_CONFIRM_TIMEOUT_SECONDS", 0.04)
+    monkeypatch.setattr(release, "STOP_CONFIRM_POLL_SECONDS", 0.01)
+    with factory.begin() as db:
+        lease2 = _lease(db, owner="h3:job-2")
+        _record(db, instance_id="renderer-2", lease_id=lease2.id)
+        lease2_id = lease2.id
+    with factory.begin() as db:
+        report2 = release.release_managed_processes(db, actor="local-user", reason="test")
+    assert [(row["id"], row["outcome"]) for row in report2["stopped"]] == [
+        ("renderer-1", "already_stopped"),
+    ]
+    assert report2["refused"][0]["id"] == "renderer-2"
+    assert report2["refused"][0]["outcome"] == "unverified"
+    assert report2["refused"][0]["stop_checks"]["port_free"] is False
+    with factory() as db:
+        assert db.get(ResourceLease, lease2_id).status == "ACTIVE"
