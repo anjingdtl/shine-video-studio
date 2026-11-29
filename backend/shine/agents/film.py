@@ -1038,11 +1038,23 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
                       "provider_error" if isinstance(exc, LLMError) else "contract_or_policy")
         schema_errors = None
         if isinstance(exc, ValidationError):
-            schema_errors = [
-                {"path": ".".join(str(part) for part in err.get("loc", ())),
-                 "type": err.get("type")}
-                for err in exc.errors()[:20]
-            ]
+            schema_errors = []
+            for err in exc.errors(include_input=False, include_url=False)[:20]:
+                entry: dict[str, Any] = {
+                    "path": ".".join(str(part) for part in err.get("loc", ())),
+                    "type": err.get("type"),
+                }
+                ctx = err.get("ctx")
+                if isinstance(ctx, dict):
+                    if isinstance(ctx.get("expected"), str) and ctx["expected"]:
+                        entry["expected"] = ctx["expected"][:180]
+                    elif isinstance(ctx.get("min_length"), int):
+                        entry["min_length"] = ctx["min_length"]
+                    elif isinstance(ctx.get("ge"), int | float):
+                        entry["ge"] = ctx["ge"]
+                    elif isinstance(ctx.get("le"), int | float):
+                        entry["le"] = ctx["le"]
+                schema_errors.append(entry)
         _transport_evidence = {}
         if isinstance(exc, LLMError):
             _transport_evidence = {key: exc.details[key] for key in (
@@ -1665,9 +1677,23 @@ class FilmAgentDispatcher:
                 # unknown keys and fills documented aliases, never content.
                 # An answer that stays unusable re-raises the original
                 # ValidationError, so the refusal code stays honest.
-                from shine.agents.crew_salvage import parse_with_salvage
+                from shine.agents.crew_salvage import (
+                    parse_with_salvage,
+                    sanitize_off_frame_prose_tokens,
+                )
 
                 proposal, salvage_notes = parse_with_salvage(response_data, contract)
+                if isinstance(proposal, scene_director.SceneShotBoard):
+                    token_map = continuity_engine._character_token_map(
+                        (context.get("production_context") or {}).get("character_tokens"),
+                        None,
+                    )
+                    if token_map:
+                        board_dict = proposal.model_dump(mode="json")
+                        off_frame_notes = sanitize_off_frame_prose_tokens(board_dict, token_map)
+                        if off_frame_notes:
+                            proposal = scene_director.SceneShotBoard.model_validate(board_dict)
+                            salvage_notes = [*salvage_notes, *off_frame_notes]
             if salvage_notes:
                 task.trace = {**task.trace, "salvage_notes": salvage_notes}
                 db.commit()

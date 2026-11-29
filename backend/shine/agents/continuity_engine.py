@@ -73,7 +73,11 @@ CAMERA_MOVES = (
 BIG_MOVES_IN_CUT_SEGMENT = frozenset({"crane", "orbit", "zoom", "whip_pan"})
 #: The word a shot's movement prose must contain for the move it declares.
 _MOVE_WORDS = {
-    "static": ("static", "still", "locked", "fixed", "held", "holds", "steady", "immobile", "no movement"),
+    "static": (
+        "static", "still", "locked", "fixed", "held", "holds", "hold",
+        "steady", "immobile", "stationary", "motionless", "unmoving",
+        "no movement", "no motion", "does not move", "doesn't move",
+    ),
     "push_in": ("push",), "pull_back": ("pull",), "pan": ("pan",), "tilt": ("tilt",),
     "track": ("track", "dolly", "trucking", "following"),
     "handheld": ("handheld", "hand-held"), "crane": ("crane", "jib"),
@@ -84,8 +88,10 @@ _DEPTH_RANK = {"fg": 0, "mg": 1, "bg": 2}
 _FRONT_FACINGS = frozenset({"facing_camera", "three_quarter_left", "three_quarter_right"})
 _CONFRONTATION_PROSE_RE = re.compile(
     r"\b(?:confront\w*|stand[- ]?off|face[- ]to[- ]face|facing\s+off|face\s+off|"
-    r"face\s+each\s+other|oppos(?:e|ing)|rival\w*|adversar\w*|charg(?:e|es|ing)|"
-    r"clash\w*|collid\w*|duel\w*|parry\w*|block(?:s|ing)?|lock(?:s|ing|ed)?\s+blades?|"
+    r"face\s+each\s+other|oppos(?:e|ing)\s+(?:force|army|ranks|rider|warrior|foe|rival|side|line)|"
+    r"rival\w*|adversar\w*|charg(?:e|es|ing)|"
+    r"clash\w*|collid\w*|duel\w*|parry\w*|block(?:s|ing)?\s+(?:the\s+)?(?:strike|blow|blade|sword|attack|charge|thrust)|"
+    r"lock(?:s|ing|ed)?\s+blades?|"
     r"blade[- ]to[- ]blade|melee|skirmish|square\s+off|deadlock|"
     r"rush(?:es|ing)?\s+toward|gallop\w*\s+toward|surge\w*\s+forward|"
     r"advanc\w*\s+toward|intercept\w*|lung\w*|interrogat\w*|quarrel\w*)\b"
@@ -99,7 +105,7 @@ _FACING_RIGHT = frozenset({"facing_right", "three_quarter_right"})
 
 _CHAR_TOKEN_RE = re.compile(r"\{\{C\d+\}\}")
 _MULTI_PERSON_PHRASE_RE = re.compile(
-    r"\b(?:two[- ]shot|both figures|the pair|between them|opposite each other)\b",
+    r"\b(?:two[- ]shot|both figures|both characters|both performers|two people|the pair|opposite each other)\b",
     flags=re.IGNORECASE,
 )
 _EXPLICIT_MAN_RE = re.compile(
@@ -538,14 +544,31 @@ def _judge_speaker_focus(
     cam = shot.get("camera") or {}
     focus_raw = str(cam.get("focus_subject") or "").strip()
     if focus_raw and not _text_matches_character(focus_raw, speaker, token_map):
-        verdict.refusals.append({
-            "code": "SPEAKER_NOT_PRIMARY_FOCUS",
-            "shot_id": view.id,
-            "detail": "focus_subject_not_speaker",
-            "speaker": speaker,
-            "focus_subject": focus_raw[:80],
-        })
-        return
+        other_chars = [
+            name
+            for name in dict.fromkeys(list(view.beat_cast) + list(token_map.values()))
+            if name and not is_narrator_speaker(name) and not _text_matches_character(name, speaker, token_map)
+        ]
+        targets_silent_char = any(
+            _text_matches_character(focus_raw, other, token_map)
+            for other in other_chars
+        )
+        if targets_silent_char:
+            verdict.refusals.append({
+                "code": "SPEAKER_NOT_PRIMARY_FOCUS",
+                "shot_id": view.id,
+                "detail": "focus_subject_not_speaker",
+                "speaker": speaker,
+                "focus_subject": focus_raw[:80],
+            })
+            return
+        if str(cam.get("camera_setup") or "").strip().lower() != "insert_detail":
+            verdict.warnings.append({
+                "code": "SPEAKER_FOCUS_ON_PROP",
+                "shot_id": view.id,
+                "speaker": speaker,
+                "focus_subject": focus_raw[:80],
+            })
 
     placements = [
         p for p in ((shot.get("blocking") or {}).get("placements") or [])
@@ -602,7 +625,7 @@ def _judge_confrontation_staging(
         return
 
     front_fg = [p for p in fg if str(p.get("facing") or "").strip().lower() in _FRONT_FACINGS]
-    if not front_fg and setup != "flank_axis_two_shot":
+    if not front_fg:
         return
 
     beat_prose = " ".join(
@@ -705,14 +728,35 @@ def _judge_reverse_angle_coverage(
             if val:
                 explicit_angles.add(val)
 
+    single_angle_stuck = bool(explicit_angles) and len(explicit_angles) == 1
     missing_focus: list[str] = []
     if len(speaking_chars) >= 2:
+        speaker_shot_counts: dict[str, int] = {sp: 0 for sp in speaking_chars}
+        for view in views:
+            shot_speakers = {
+                name
+                for line in view.lines
+                for name in split_character_names(str(line.get("speaker_id") or ""))
+                if name and not is_narrator_speaker(name)
+            }
+            for sp in shot_speakers:
+                if sp in speaker_shot_counts:
+                    speaker_shot_counts[sp] += 1
+        if len(speaking_chars) >= 3 and not single_angle_stuck:
+            required_speakers = [sp for sp in speaking_chars if speaker_shot_counts.get(sp, 0) >= 2]
+            if not required_speakers:
+                required_speakers = sorted(
+                    speaking_chars,
+                    key=lambda sp: speaker_shot_counts.get(sp, 0),
+                    reverse=True,
+                )[:2]
+        else:
+            required_speakers = speaking_chars
         missing_focus = [
-            sp for sp in speaking_chars
+            sp for sp in required_speakers
             if not any(_shot_focuses_on(shots[v.index], v, sp, all_cast, token_map) for v in views)
         ]
 
-    single_angle_stuck = bool(explicit_angles) and len(explicit_angles) == 1
     if single_angle_stuck or missing_focus:
         verdict.refusals.append({
             "code": "MISSING_REVERSE_ANGLE_COVERAGE",
@@ -1497,24 +1541,41 @@ def _judge_continuation_openings(
         )
 
 
+_PROP_SURFACES = (
+    rf"table|counter|desk|velvet|tray|bedding|quilt|mattress|bed|step|steps|stairs|"
+    rf"threshold|sill|bench|mat|pillow|{_GROUND_WORDS}"
+)
 _PROP_PLACED_RE = re.compile(
     rf"(?:\b(?:places?|sets?|lays?|rests?|puts?|leaves?)\b[^.;\n]{{0,36}}\b(?:on|onto|upon|across)\s+(?:the\s+)?"
-    rf"(?:table|counter|desk|velvet|tray|{_GROUND_WORDS})\b|"
+    rf"(?:stone\s+|wooden\s+)?(?:{_PROP_SURFACES})\b|"
     rf"\b(?:planted|placed|resting|laid|set)\b[^.;\n]{{0,24}}\b(?:on|onto|upon|in|into)\s+(?:the\s+)?"
-    rf"(?:table|counter|desk|velvet|tray|{_GROUND_WORDS})\b|"
-    r"(?:放在|搁在|置于|摆在)[^，。;\n]{0,12}(?:柜台|桌|绒布|地面))",
+    rf"(?:stone\s+|wooden\s+)?(?:{_PROP_SURFACES})\b|"
+    r"(?:放在|搁在|置于|摆在)[^，。;\n]{0,12}(?:柜台|桌|绒布|被褥|石阶|台阶|地面))",
     flags=re.IGNORECASE,
 )
 _PROP_PICKUP_RE = re.compile(
-    rf"(?:\b(?:pulls?|pulled|pulling|yanks?|yanked|wrenches?|wrenched|wrenching|draws?|drew|lifts?|lifted|"
-    rf"picks?\s+up|takes?|grabs?|snatches?|retrieves?|raises?)\b"
-    rf"[^.;\n]{{0,40}}(?:\b(?:out\s+of|from|off)\s+(?:the\s+)?(?:(?:packed|yellow|dry|churned)\s+)?(?:{_GROUND_WORDS}|table|"
-    r"counter|desk|velvet|tray)\b|\b(?:watch|key|letter|blade|sword|modao|dagger|lantern|cup|prop)\b)|"
-    r"(?:拿起|拾起|抓起|拿回|取回|拔出|抽出))",
+    rf"(?:\b(?:picks?\s+up|picked\s+up|picking\s+up|retrieves?|retrieved|retrieving|"
+    rf"scoops?\s+up|scooped\s+up|gathers?\s+up|snatches?\s+up)\b|"
+    rf"\b(?:pulls?|pulled|pulling|yanks?|yanked|wrenches?|wrenched|wrenching|"
+    rf"draws?|drew|lifts?|lifted|lifting|takes?|took|taking|grabs?|grabbed|grabbing|"
+    rf"grasps?|grasped|grasping|clutches?|clutched|clutching|snatches?|snatched|"
+    rf"raises?|raised|raising)\b[^.;\n]{{0,40}}\b(?:out\s+of|from|off)\s+(?:the\s+)?"
+    rf"(?:(?:packed|yellow|dry|churned|stone|wooden|cold)\s+)?(?:{_PROP_SURFACES})\b|"
+    rf"\b(?:picks?\s+up|picked\s+up|retrieves?|grabs?|grabbed|grasps?|grasped|"
+    rf"clutches?|clutched|snatches?|snatched)\s+(?:the\s+|a\s+|an\s+|her\s+|his\s+)?"
+    rf"(?:[a-z]+\s+){{0,2}}(?:ingot|gold|silver|coin|watch|key|letter|blade|sword|modao|"
+    rf"dagger|lantern|cup|prop|scroll|book|pendant|jade|bowl|box|bundle|parcel|seal|token|"
+    rf"amulet|fan|umbrella|weapon|spear|knife)\b|"
+    rf"\bcloses?\s+(?:her|his|their)\s+(?:fingers?|hand|palm)\s+(?:around|over|on)\b|"
+    rf"\b(?:holds?|holding|clutches?|clutching|grips?|gripping)\s+(?:the\s+|a\s+)?"
+    rf"(?:[a-z]+\s+){{0,2}}(?:ingot|gold|coin|watch|key|letter|scroll|pendant|jade|bundle|box)"
+    rf"\s+(?:in\s+(?:her|his|their)\s+(?:hand|palm|fingers?)|tightly)\b|"
+    r"(?:拿起|拾起|拾取|抓起|拿回|取回|握入掌中|拔出|抽出))",
     flags=re.IGNORECASE,
 )
 _PROP_DRAW_RE = re.compile(
-    r"(?:\b(?:draws?|unsheathes?|withdraws?|pulls?\s+out|takes?\s+out|produces?|reveals?)\b|"
+    r"(?:\b(?:draws?|unsheathes?|withdraws?|pulls?\s+out|takes?\s+out|produces?|reveals?|"
+    r"fetches?|retrieves?|extracts?|brings?\s+out|slips?\s+out)\b|"
     r"(?:拔出|抽出|掏出|取出|拿出))",
     flags=re.IGNORECASE,
 )
@@ -1596,10 +1657,17 @@ def _closing_prop_state_map(shot: dict[str, Any] | None) -> dict[str, str]:
             st = "concealed"
             for w in timeline:
                 act = str(w.get("action") or "")
-                if _PROP_DRAW_RE.search(act):
+                if _PROP_DRAW_RE.search(act) or _PROP_PICKUP_RE.search(act):
                     st = "held"
                 if _BLADE_PLANTED_RE.search(act) or _PROP_PLACED_RE.search(act):
                     st = "planted_or_placed"
+            if (
+                (_BLADE_PLANTED_RE.search(exit_text) or _PROP_PLACED_RE.search(exit_text))
+                and not _PROP_PICKUP_RE.search(exit_text)
+            ):
+                st = "planted_or_placed"
+            elif _PROP_DRAW_RE.search(exit_text) or _PROP_PICKUP_RE.search(exit_text):
+                st = "held"
             out[char] = st
 
     if out:
@@ -1764,6 +1832,8 @@ def _judge_cross_shot_physical_state(
                 break
             if prev_st == "planted_or_placed":
                 if cur_st == "held":
+                    if has_pull_or_pickup and entry_pole != "raised" and blocking_pole != "raised":
+                        continue
                     verdict.refusals.append({
                         "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
                         "shot_id": view.id,

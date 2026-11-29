@@ -140,6 +140,8 @@ _VOCAL_SYNONYMS: dict[str, dict[str, str]] = {
         "clenched": "strained",
         "tight_throated": "strained",
         "strangled": "strained",
+        "firm": "crisp",
+        "soft": "warm",
         "soft_warm": "warm",
         "gentle": "warm",
         "tender": "warm",
@@ -609,12 +611,274 @@ _PROP_STATE_SYNONYMS: dict[str, str] = {
 }
 
 
+_CAMERA_MOVES = frozenset({
+    "static", "push_in", "pull_back", "pan", "tilt", "track", "handheld",
+    "crane", "orbit", "zoom", "whip_pan",
+})
+_CAMERA_MOVE_PACE_PREFIXES = (
+    "slow_", "gentle_", "subtle_", "slight_", "fast_", "quick_",
+    "dynamic_", "steady_", "gradual_", "smooth_", "urgent_",
+)
+_CAMERA_MOVE_SYNONYMS: dict[str, str] = {
+    "still": "static",
+    "locked": "static",
+    "locked_off": "static",
+    "lock_off": "static",
+    "fixed": "static",
+    "hold": "static",
+    "held": "static",
+    "holds_still": "static",
+    "stationary": "static",
+    "motionless": "static",
+    "unmoving": "static",
+    "none": "static",
+    "static_shot": "static",
+    "tripod": "static",
+    "push": "push_in",
+    "slow_push": "push_in",
+    "slow_push_in": "push_in",
+    "dolly_in": "push_in",
+    "dolly_forward": "push_in",
+    "push_forward": "push_in",
+    "creep_in": "push_in",
+    "inward_push": "push_in",
+    "move_in": "push_in",
+    "forward_track": "push_in",
+    "pushing_in": "push_in",
+    "pull": "pull_back",
+    "slow_pull": "pull_back",
+    "slow_pull_back": "pull_back",
+    "dolly_out": "pull_back",
+    "dolly_back": "pull_back",
+    "pull_out": "pull_back",
+    "pull_away": "pull_back",
+    "retreat": "pull_back",
+    "back_out": "pull_back",
+    "pulling_back": "pull_back",
+    "pan_left": "pan",
+    "pan_right": "pan",
+    "slow_pan": "pan",
+    "wide_pan": "pan",
+    "horizontal_pan": "pan",
+    "panning": "pan",
+    "tilt_up": "tilt",
+    "tilt_down": "tilt",
+    "slow_tilt": "tilt",
+    "tilting": "tilt",
+    "boom_up": "tilt",
+    "pedestal_up": "tilt",
+    "pedestal_down": "tilt",
+    "tracking": "track",
+    "dolly": "track",
+    "truck": "track",
+    "trucking": "track",
+    "follow": "track",
+    "following": "track",
+    "lateral_track": "track",
+    "side_track": "track",
+    "tracking_shot": "track",
+    "steadicam": "track",
+    "glide": "track",
+    "slide": "track",
+    "slider": "track",
+    "hand_held": "handheld",
+    "subtle_handheld": "handheld",
+    "shaky": "handheld",
+    "urgent_handheld": "handheld",
+    "handheld_follow": "handheld",
+    "crane_up": "crane",
+    "crane_down": "crane",
+    "rising_crane": "crane",
+    "jib": "crane",
+    "jib_up": "crane",
+    "jib_down": "crane",
+    "boom": "crane",
+    "aerial": "crane",
+    "sweeping_crane": "crane",
+    "arc": "orbit",
+    "arc_shot": "orbit",
+    "circle": "orbit",
+    "circling": "orbit",
+    "orbiting": "orbit",
+    "360_orbit": "orbit",
+    "half_orbit": "orbit",
+    "around": "orbit",
+    "zoom_in": "zoom",
+    "zoom_out": "zoom",
+    "slow_zoom": "zoom",
+    "snap_zoom": "zoom",
+    "crash_zoom": "zoom",
+    "push_zoom": "zoom",
+    "whip": "whip_pan",
+    "swish_pan": "whip_pan",
+    "snap_pan": "whip_pan",
+    "whip_pan_left": "whip_pan",
+    "whip_pan_right": "whip_pan",
+    "fast_pan": "whip_pan",
+}
+_FRAME_ZONES = frozenset({
+    "left_fg", "center_fg", "right_fg",
+    "left_mg", "center_mg", "right_mg",
+    "left_bg", "center_bg", "right_bg",
+})
+_FRAME_ZONE_SYNONYMS: dict[str, str] = {
+    "fg_left": "left_fg",
+    "foreground_left": "left_fg",
+    "front_left": "left_fg",
+    "left_foreground": "left_fg",
+    "fg_center": "center_fg",
+    "fg_centre": "center_fg",
+    "foreground_center": "center_fg",
+    "front_center": "center_fg",
+    "center_foreground": "center_fg",
+    "fg_right": "right_fg",
+    "foreground_right": "right_fg",
+    "front_right": "right_fg",
+    "right_foreground": "right_fg",
+    "left": "left_mg",
+    "mid_left": "left_mg",
+    "mg_left": "left_mg",
+    "midground_left": "left_mg",
+    "left_mid": "left_mg",
+    "left_midground": "left_mg",
+    "center": "center_mg",
+    "centre": "center_mg",
+    "middle": "center_mg",
+    "mid_center": "center_mg",
+    "mg_center": "center_mg",
+    "mg_centre": "center_mg",
+    "midground_center": "center_mg",
+    "center_mid": "center_mg",
+    "center_midground": "center_mg",
+    "right": "right_mg",
+    "mid_right": "right_mg",
+    "mg_right": "right_mg",
+    "midground_right": "right_mg",
+    "right_mid": "right_mg",
+    "right_midground": "right_mg",
+    "bg_left": "left_bg",
+    "background_left": "left_bg",
+    "back_left": "left_bg",
+    "far_left": "left_bg",
+    "left_background": "left_bg",
+    "bg_center": "center_bg",
+    "bg_centre": "center_bg",
+    "background_center": "center_bg",
+    "back_center": "center_bg",
+    "center_background": "center_bg",
+    "bg_right": "right_bg",
+    "background_right": "right_bg",
+    "back_right": "right_bg",
+    "far_right": "right_bg",
+    "right_background": "right_bg",
+}
+_FACINGS = frozenset({
+    "facing_camera", "facing_left", "facing_right",
+    "three_quarter_left", "three_quarter_right", "back_to_camera",
+})
+_FACING_SYNONYMS: dict[str, str] = {
+    "left": "facing_left",
+    "profile_left": "facing_left",
+    "looking_left": "facing_left",
+    "face_left": "facing_left",
+    "right": "facing_right",
+    "profile_right": "facing_right",
+    "looking_right": "facing_right",
+    "face_right": "facing_right",
+    "camera": "facing_camera",
+    "front": "facing_camera",
+    "facing_front": "facing_camera",
+    "forward": "facing_camera",
+    "toward_camera": "facing_camera",
+    "towards_camera": "facing_camera",
+    "back": "back_to_camera",
+    "away": "back_to_camera",
+    "back_turned": "back_to_camera",
+    "facing_away": "back_to_camera",
+    "rear": "back_to_camera",
+    "from_behind": "back_to_camera",
+    "3_4_left": "three_quarter_left",
+    "34_left": "three_quarter_left",
+    "three_quarters_left": "three_quarter_left",
+    "quarter_left": "three_quarter_left",
+    "front_left": "three_quarter_left",
+    "3_4_right": "three_quarter_right",
+    "34_right": "three_quarter_right",
+    "three_quarters_right": "three_quarter_right",
+    "quarter_right": "three_quarter_right",
+    "front_right": "three_quarter_right",
+}
+_TRANSITION_MOTIVATIONS = frozenset({
+    "continuous_action", "emotional_hold", "match_on_action",
+    "shot_reverse_shot", "eyeline_match", "establishing_reset", "time_or_space_jump",
+})
+_TRANSITION_MOTIVATION_SYNONYMS: dict[str, str] = {
+    "continuous": "continuous_action",
+    "continue": "continuous_action",
+    "action_continuity": "continuous_action",
+    "hold": "emotional_hold",
+    "emotional": "emotional_hold",
+    "match_action": "match_on_action",
+    "action_match": "match_on_action",
+    "reverse_shot": "shot_reverse_shot",
+    "reverse": "shot_reverse_shot",
+    "srs": "shot_reverse_shot",
+    "shot_reverse": "shot_reverse_shot",
+    "eyeline": "eyeline_match",
+    "eye_line": "eyeline_match",
+    "eyeline_cut": "eyeline_match",
+    "establishing": "establishing_reset",
+    "reset": "establishing_reset",
+    "establish": "establishing_reset",
+    "scene_open": "establishing_reset",
+    "opening": "establishing_reset",
+    "time_jump": "time_or_space_jump",
+    "space_jump": "time_or_space_jump",
+    "location_change": "time_or_space_jump",
+    "hard_cut": "time_or_space_jump",
+    "cut": "time_or_space_jump",
+}
+
+
+def _resolve_camera_move_token(raw_move: Any) -> str | None:
+    tok = _slug_token(raw_move)
+    if not tok:
+        return None
+    if tok in _CAMERA_MOVES:
+        return tok
+    if tok in _CAMERA_MOVE_SYNONYMS:
+        return _CAMERA_MOVE_SYNONYMS[tok]
+    for prefix in _CAMERA_MOVE_PACE_PREFIXES:
+        if tok.startswith(prefix):
+            rest = tok[len(prefix):]
+            if rest in _CAMERA_MOVES:
+                return rest
+            if rest in _CAMERA_MOVE_SYNONYMS:
+                return _CAMERA_MOVE_SYNONYMS[rest]
+    return None
+
+
 def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, path: str) -> None:
-    """Losslessly normalize DirectedCamera optional enum typos (scene_angle / camera_height / camera_setup)."""
+    """Losslessly normalize DirectedCamera optional enum typos (move / scene_angle / camera_height / camera_setup)."""
     for alias_key, canonical_key in _FIELD_ALIASES.get("DirectedCamera", {}).items():
         if alias_key in working and canonical_key not in working:
             working[canonical_key] = working.pop(alias_key)
             notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+
+    raw_move = working.get("move")
+    if raw_move is not None:
+        resolved_move = _resolve_camera_move_token(raw_move)
+        if resolved_move:
+            if raw_move != resolved_move:
+                tok_m = _slug_token(raw_move)
+                working["move"] = resolved_move
+                if tok_m == resolved_move:
+                    notes.append(f"{path}.move:normalized_to_{resolved_move}")
+                else:
+                    notes.append(f"{path}.move:synonym_folded_{tok_m}_to_{resolved_move}")
+    if (working.get("move") in (None, "static")) and str(working.get("movement") or "").strip() == "":
+        working["movement"] = "The camera holds still."
+        notes.append(f"{path}.movement:default_static_prose_filled")
 
     for field_name in ("scene_angle", "scene_angle_end"):
         raw_val = working.get(field_name)
@@ -678,11 +942,35 @@ def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, pat
 
 
 def _normalize_character_placement(working: dict[str, Any], notes: list[str], *, path: str) -> None:
-    """Losslessly normalize CharacterPlacement optional enums and aliases (gaze_target / prop_state)."""
+    """Losslessly normalize CharacterPlacement optional enums and aliases (zone / facing / gaze_target / prop_state)."""
     for alias_key, canonical_key in _FIELD_ALIASES.get("CharacterPlacement", {}).items():
         if alias_key in working and canonical_key not in working:
             working[canonical_key] = working.pop(alias_key)
             notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+
+    raw_zone = working.get("zone")
+    if isinstance(raw_zone, str) and raw_zone.strip():
+        tok_z = _slug_token(raw_zone)
+        if tok_z in _FRAME_ZONES:
+            if raw_zone != tok_z:
+                working["zone"] = tok_z
+                notes.append(f"{path}.zone:normalized_to_{tok_z}")
+        elif tok_z in _FRAME_ZONE_SYNONYMS:
+            mapped_z = _FRAME_ZONE_SYNONYMS[tok_z]
+            working["zone"] = mapped_z
+            notes.append(f"{path}.zone:synonym_folded_{tok_z}_to_{mapped_z}")
+
+    raw_facing = working.get("facing")
+    if isinstance(raw_facing, str) and raw_facing.strip():
+        tok_f = _slug_token(raw_facing)
+        if tok_f in _FACINGS:
+            if raw_facing != tok_f:
+                working["facing"] = tok_f
+                notes.append(f"{path}.facing:normalized_to_{tok_f}")
+        elif tok_f in _FACING_SYNONYMS:
+            mapped_f = _FACING_SYNONYMS[tok_f]
+            working["facing"] = mapped_f
+            notes.append(f"{path}.facing:synonym_folded_{tok_f}_to_{mapped_f}")
 
     raw_state = working.get("prop_state")
     if raw_state is not None:
@@ -775,6 +1063,17 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
     elif model.__name__ == "StageActorAnchor":
         _normalize_stage_actor(working, notes, path=path)
     if model.__name__ == "DirectedShot":
+        raw_motivation = working.get("transition_motivation")
+        if isinstance(raw_motivation, str) and raw_motivation.strip():
+            tok_mot = _slug_token(raw_motivation)
+            if tok_mot in _TRANSITION_MOTIVATIONS:
+                if raw_motivation != tok_mot:
+                    working["transition_motivation"] = tok_mot
+                    notes.append(f"{path}.transition_motivation:normalized_to_{tok_mot}")
+            elif tok_mot in _TRANSITION_MOTIVATION_SYNONYMS:
+                mapped_mot = _TRANSITION_MOTIVATION_SYNONYMS[tok_mot]
+                working["transition_motivation"] = mapped_mot
+                notes.append(f"{path}.transition_motivation:synonym_folded_{tok_mot}_to_{mapped_mot}")
         beat_ids = working.get("beat_ids")
         cuts = working.get("internal_cuts")
         if isinstance(beat_ids, list) and isinstance(cuts, list) and len(beat_ids) > 1 and cuts:
@@ -960,5 +1259,117 @@ def parse_with_salvage(data: Any, contract: type[BaseModel]) -> tuple[BaseModel,
     normalized, notes = salvage_crew_answer(data, contract)
     try:
         return contract.model_validate(normalized), notes
-    except ValidationError:
+    except ValidationError as salvaged_exc:
+        if len(salvaged_exc.errors()) < len(direct.errors()):
+            raise salvaged_exc from None
         raise direct from None  # type: ignore[misc]
+
+
+_OFF_FRAME_TOKEN_PATTERNS = (
+    # e.g. "toward off-frame {{C6}}", "towards an off-screen left {{C6}}"
+    re.compile(
+        r"\b(?:toward|towards|at|to)\s+(?:an?\s+)?off[- ]?(?:frame|screen)(?:\s+(?:left|right))?\s+(\{\{C\d+\}\})",
+        flags=re.IGNORECASE,
+    ),
+    # e.g. "off-frame toward {{C6}}", "off-screen left at {{C6}}"
+    re.compile(
+        r"\boff[- ]?(?:frame|screen)(?:\s+(?:left|right))?\s+(?:toward|towards|at|to)\s+(\{\{C\d+\}\})",
+        flags=re.IGNORECASE,
+    ),
+    # e.g. "toward {{C6}} off-frame", "at {{C6}} off-screen"
+    re.compile(
+        r"\b(?:toward|towards|at|to)\s+(\{\{C\d+\}\})\s+off[- ]?(?:frame|screen)(?:\s+(?:left|right))?",
+        flags=re.IGNORECASE,
+    ),
+    # e.g. "off-frame {{C6}}", "off-screen {{C6}}"
+    re.compile(
+        r"\boff[- ]?(?:frame|screen)\s+(\{\{C\d+\}\})",
+        flags=re.IGNORECASE,
+    ),
+)
+
+
+def _replace_off_frame_tokens(text: str, off_cast_tokens: set[str], seen_tokens: list[str]) -> str:
+    updated = text
+    for pattern in _OFF_FRAME_TOKEN_PATTERNS:
+        def _sub(match: re.Match[str]) -> str:
+            tok = match.group(1)
+            if tok not in off_cast_tokens:
+                return match.group(0)
+            if tok not in seen_tokens:
+                seen_tokens.append(tok)
+            raw_prefix = match.group(0)[:match.start(1) - match.start(0)].lstrip().lower()
+            if raw_prefix.startswith(("toward", "towards", "at ", "to ")):
+                prep = match.group(0).split(None, 1)[0]
+                return f"{prep} off-frame"
+            return "off-frame"
+        updated = pattern.sub(_sub, updated)
+    return updated
+
+
+def sanitize_off_frame_prose_tokens(board_dict: dict[str, Any], token_map: dict[str, str]) -> list[str]:
+    """Strip ``{{Ck}}`` ONLY from explicit off-frame/off-screen gaze clauses naming unframed characters.
+
+    Uses the exact same framed-cast rule as ``continuity_engine.read_board``
+    (``blocking.placements[].character`` union non-narrator ``dialogue[].speaker_id``).
+    On-frame mentions (without ``off-frame``/``off-screen``) are untouched so
+    ``PROSE_CHARACTER_NOT_IN_CAST`` continues to refuse them.
+    """
+    from shine.asset_identity import split_character_names
+    from shine.h3.narrator import is_narrator_speaker
+
+    shots = board_dict.get("shots")
+    if not isinstance(shots, list) or not token_map:
+        return []
+    notes: list[str] = []
+    for idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        placed = {
+            str(pl.get("character") or "").strip()
+            for pl in ((shot.get("blocking") or {}).get("placements") or [])
+            if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+        }
+        speakers = {
+            name
+            for line in (shot.get("dialogue") or [])
+            if isinstance(line, dict)
+            for name in split_character_names(str(line.get("speaker_id") or ""))
+            if name and not is_narrator_speaker(name)
+        }
+        framed_set = placed | speakers
+        off_cast_tokens = {tok for tok, char in token_map.items() if char not in framed_set}
+        if not off_cast_tokens:
+            continue
+
+        def _scrub_field(
+            container: dict[str, Any],
+            key: str,
+            label: str,
+            *,
+            _idx: int = idx,
+            _off_cast_tokens: set[str] = off_cast_tokens,
+        ) -> None:
+            val = container.get(key)
+            if not isinstance(val, str) or "{{" not in val:
+                return
+            seen: list[str] = []
+            cleaned = _replace_off_frame_tokens(val, _off_cast_tokens, seen)
+            if cleaned != val:
+                container[key] = cleaned
+                for tok in seen:
+                    notes.append(f"$.shots[{_idx}].{label}:off_frame_token_sanitized({tok})")
+
+        for top_key in ("visual_description", "entry_state", "exit_state"):
+            _scrub_field(shot, top_key, top_key)
+        cam = shot.get("camera")
+        if isinstance(cam, dict):
+            _scrub_field(cam, "composition", "camera.composition")
+        for c_idx, cut in enumerate(shot.get("internal_cuts") or []):
+            if isinstance(cut, dict):
+                _scrub_field(cut, "visual_description", f"internal_cuts[{c_idx}].visual_description")
+        for w_idx, win in enumerate(shot.get("timeline") or []):
+            if isinstance(win, dict):
+                for w_key in ("action", "expression"):
+                    _scrub_field(win, w_key, f"timeline[{w_idx}].{w_key}")
+    return notes

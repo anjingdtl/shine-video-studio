@@ -102,6 +102,7 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
     action: { label: '去重新生成分镜', target: 'plan-stage' },
   },
   // 场景导演 / 连续性引擎（V4）
+  SCHEMA_VALIDATION_FAILED: { reason: '返回结构不符合分镜契约，缺少必填字段或枚举值不合法', action: { label: '重试这一场', target: 'retry-scene' } },
   BEAT_NOT_COVERED: { reason: '有戏剧动作拍没有被任何镜头拍到', action: { label: '重试这一场', target: 'retry-scene' } },
   DIALOGUE_NOT_IN_SCENE: { reason: '镜头里有台词不是这一场戏写出来的', action: { label: '重试这一场', target: 'retry-scene' } },
   DIALOGUE_DROPPED: { reason: '这一场戏的台词被漏掉了', action: { label: '重试这一场', target: 'retry-scene' } },

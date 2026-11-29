@@ -1953,3 +1953,104 @@ def test_blocking_last_episode_finishes_directly_in_needs_review_without_phantom
     assert s2["error_code"] == "DIRECTOR_STORYBOARD_EPISODE_BLOCKED"
     assert s2["cursor"] == 4
     assert streamline.run_pending_director_storyboard(factory, settings, "w1", gateway=gw2) is False
+
+
+def test_crew_salvage_normalizes_camera_move_zone_facing_motivation_and_surfaces_residual_error():
+    from pydantic import ValidationError
+
+    from shine.agents.crew_salvage import parse_with_salvage, sanitize_off_frame_prose_tokens
+    from shine.agents.scene_director import SceneShotBoard
+
+    shot_base = {
+        "id": "S3_01",
+        "beat_ids": ["B1"],
+        "duration_s": 6.0,
+        "visual_description": "{{C8}} looks off-frame toward {{C6}} across the cold courtyard.",
+        "asset_ids": [],
+        "location": "荒寺西厢",
+        "dialogue": [{"speaker": "聂小倩", "text": "一个人睡不着？", "start_s": 0.5, "end_s": 2.4,
+                      "delivery": {"volume": "quiet", "pace": "slow", "voice_quality": "firm", "pitch": "steady"}}],
+        "camera": {
+            "composition": "Medium close-up of {{C8}} looking off-frame toward {{C6}}.",
+            "shot_size": "MCU",
+            "angle": "eye-level",
+            "lens": "50mm",
+            "move": "dolly_in",
+            "motive": "Move closer as she speaks.",
+            "movement": "Slow push in toward her face.",
+            "lighting": "Dim lantern glow.",
+            "scene_angle": "front",
+        },
+        "blocking": {
+            "axis": "group_1",
+            "placements": [
+                {
+                    "character": "聂小倩",
+                    "zone": "fg_left",
+                    "facing": "left",
+                    "posture": "standing by doorway",
+                    "props": [],
+                    "gaze_target": "off-frame toward {{C6}}",
+                }
+            ],
+        },
+        "environment": {"depth": "Wooden threshold.", "light": "Warm lantern.", "micro_motion": "Night wind."},
+        "timeline": [{"start_s": 0.0, "end_s": 6.0, "action": "{{C8}} steps inside and looks off-frame toward {{C6}}.",
+                      "expression": "Guarded.", "camera": "Slow push in."}],
+        "entry_state": "{{C8}} enters from the doorway looking toward {{C6}} off-frame.",
+        "exit_state": "{{C8}} pauses inside.",
+        "transition_motivation": "establishing",
+        "handoff_cue": "cut from yard",
+        "ambience": "wind in courtyard",
+        "music": "none",
+    }
+    board, notes = parse_with_salvage({"shots": [shot_base]}, SceneShotBoard)
+    assert board.shots[0].camera.move == "push_in"
+    assert board.shots[0].blocking.placements[0].zone.value == "left_fg"
+    assert board.shots[0].blocking.placements[0].facing.value == "facing_left"
+    assert board.shots[0].transition_motivation.value == "establishing_reset"
+    assert board.shots[0].dialogue[0].speaker_id == "聂小倩"
+    assert board.shots[0].dialogue[0].delivery.voice_quality == "crisp"
+    assert any("move:synonym_folded_dolly_in_to_push_in" in n for n in notes)
+
+    # Static with blank movement gets deterministic static prose filled cleanly.
+    static_shot = {
+        **shot_base,
+        "camera": {**shot_base["camera"], "move": "locked", "motive": "", "movement": ""},
+    }
+    static_board, static_notes = parse_with_salvage({"shots": [static_shot]}, SceneShotBoard)
+    assert static_board.shots[0].camera.move == "static"
+    assert static_board.shots[0].camera.movement == "The camera holds still."
+    assert any("default_static_prose_filled" in n for n in static_notes)
+
+    # When salvage fixes 5 speaker->speaker_id aliases leaving 1 genuine invalid camera.move,
+    # the surfaced ValidationError reports ONLY the residual invalid field, never buried aliases.
+    mixed_bad = {
+        "shots": [
+            {**shot_base, "id": "S1", "camera": {**shot_base["camera"], "move": "teleport_warp"}},
+            {**shot_base, "id": "S2"},
+            {**shot_base, "id": "S3"},
+        ]
+    }
+    with pytest.raises(ValidationError) as exc_info:
+        parse_with_salvage(mixed_bad, SceneShotBoard)
+    locs = [".".join(str(p) for p in err["loc"]) for err in exc_info.value.errors()]
+    assert locs == ["shots.0.camera.move"], locs
+
+    # Off-frame token sanitizer strips ONLY explicit off-frame/off-screen mentions of unframed chars,
+    # preserving on-frame mentions so PROSE_CHARACTER_NOT_IN_CAST still catches real framing violations.
+    token_map = {"{{C6}}": "宁采臣", "{{C8}}": "聂小倩"}
+    dumped = board.model_dump(mode="json")
+    off_notes = sanitize_off_frame_prose_tokens(dumped, token_map)
+    assert len(off_notes) == 4
+    assert "{{C6}}" not in dumped["shots"][0]["visual_description"]
+    assert "off-frame" in dumped["shots"][0]["visual_description"]
+    # Gaze target in blocking.placements stays intact for continuity engine reference.
+    assert dumped["shots"][0]["blocking"]["placements"][0]["gaze_target"] == "off-frame toward {{C6}}"
+
+    import copy
+
+    on_frame_bad = copy.deepcopy(dumped)
+    on_frame_bad["shots"][0]["visual_description"] = "{{C8}} approaches {{C6}} at the bed."
+    assert sanitize_off_frame_prose_tokens(on_frame_bad, token_map) == []
+    assert "{{C6}}" in on_frame_bad["shots"][0]["visual_description"]

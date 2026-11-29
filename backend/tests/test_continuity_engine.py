@@ -670,5 +670,128 @@ def test_repair_notes_for_refusals_combines_distinct_codes():
     assert combined.count("false depth confrontation") == 1
 
 
+def test_scene_3_real_failure_patterns_no_longer_false_refuse():
+    # 1) Gold ingot placed on bedding -> thrown onto stone steps -> picked up in Beat 8 -> held in Beat 9
+    #    plus "pale bone showing between them" in single-cast Beat 8, stationary camera prose, and doorway blocking.
+    scene = {
+        "location": "荒寺西厢",
+        "beats": [
+            {"beat_type": "action", "visible_action": "姥姥挥手催促。", "characters": ["姥姥", "聂小倩"],
+             "spoken_lines": [{"speaker": "姥姥", "text": "去吧。别叫我等。"}]},
+            {"beat_type": "dialogue_exchange", "visible_action": "聂小倩留下金锭。", "characters": ["宁采臣", "聂小倩"],
+             "spoken_lines": [{"speaker": "聂小倩", "text": "留下这金锭，我便走。"}]},
+            {"beat_type": "action", "visible_action": "宁采臣把金锭扔出门外石阶。", "characters": ["宁采臣", "聂小倩"],
+             "spoken_lines": [{"speaker": "宁采臣", "text": "你的金，收回去。"}]},
+            {"beat_type": "reaction",
+             "visible_action": "聂小倩在石阶拾起金锭，指缝露出灰白骨节。",
+             "characters": ["聂小倩"],
+             "spoken_lines": []},
+            {"beat_type": "reveal",
+             "visible_action": "聂小倩握紧金锭抬头看宁采臣。",
+             "characters": ["宁采臣", "聂小倩"],
+             "spoken_lines": [{"speaker": "聂小倩", "text": "还真有人不收。"}]},
+        ],
+    }
+    ctx = {
+        "max_shot_seconds": 12.0,
+        "continuity_predecessor": False,
+        "registered_locations": [{"name": "荒寺西厢"}],
+        "character_tokens": {"{{C6}}": "宁采臣", "{{C7}}": "姥姥", "{{C8}}": "聂小倩"},
+    }
+    def _s3_shot(sid, beat_id_str, *, duration=6.0, placements, dialogue=(), camera, timeline=None,
+                 entry_state="Inside the west wing.", exit_state="Still frame.", motivation="match_on_action"):
+        return {
+            **shot(sid, [beat_id_str], duration=duration, location="荒寺西厢",
+                   placements=placements, dialogue=dialogue, motivation=motivation),
+            "camera": {**camera, "lighting": camera.get("lighting", "Dim lantern.")},
+            **({"timeline": timeline} if timeline is not None else {}),
+            "entry_state": entry_state,
+            "exit_state": exit_state,
+        }
+
+    shots = [
+        _s3_shot("S1", "B1", duration=6.0,
+                 placements=[
+                     {"character": "姥姥", "zone": "left_mg", "facing": "facing_right",
+                      "posture": "standing in courtyard", "props": []},
+                     {"character": "聂小倩", "zone": "right_mg", "facing": "facing_left",
+                      "posture": "standing by steps", "props": ["gold ingot"], "prop_state": "concealed"},
+                 ],
+                 dialogue=[{"speaker_id": "姥姥", "text": "去吧。别叫我等。", "start_s": 1.0, "end_s": 3.0}],
+                 camera={"composition": "Courtyard two-shot.", "move": "static", "motive": "",
+                         "movement": "The camera remains stationary.", "lighting": "Cold moon.",
+                         "camera_setup": "establishing_wide", "focus_subject": "{{C7}}", "scene_angle": "front"},
+                 motivation="establishing_reset"),
+        _s3_shot("S2", "B2", duration=6.0,
+                 placements=[
+                     {"character": "宁采臣", "zone": "left_mg", "facing": "facing_right",
+                      "posture": "standing by doorway", "props": []},
+                     {"character": "聂小倩", "zone": "right_mg", "facing": "facing_left",
+                      "posture": "leaning over bedding", "props": ["gold ingot"], "prop_state": "concealed"},
+                 ],
+                 dialogue=[{"speaker_id": "聂小倩", "text": "留下这金锭，我便走。", "start_s": 1.0, "end_s": 3.8}],
+                 camera={"composition": "Inside room over bedding.", "move": "push_in",
+                         "motive": "Draw focus onto the bribe.", "movement": "Slow push in toward the ingot.",
+                         "lighting": "Dim lantern.", "camera_setup": "reverse_focus",
+                         "focus_subject": "the gold ingot", "scene_angle": "reverse"},
+                 timeline=[{"start_s": 0.0, "end_s": 6.0,
+                            "action": "{{C8}} draws a gold ingot from her sash and places it on the bedding.",
+                            "expression": "Coy.", "camera": "Slow push in."}],
+                 entry_state="{{C8}} stands beside the bed.",
+                 exit_state="The gold ingot rests on the bedding.",
+                 motivation="shot_reverse_shot"),
+        _s3_shot("S3", "B3", duration=6.0,
+                 placements=[
+                     {"character": "宁采臣", "zone": "left_mg", "facing": "facing_right",
+                      "posture": "standing blocking the doorway opposite the bed", "props": []},
+                     {"character": "聂小倩", "zone": "right_mg", "facing": "facing_left",
+                      "posture": "standing beside bed", "props": []},
+                 ],
+                 dialogue=[{"speaker_id": "宁采臣", "text": "你的金，收回去。", "start_s": 0.8, "end_s": 3.2}],
+                 camera={"composition": "Medium shot on {{C6}}.", "move": "static", "motive": "",
+                         "movement": "The camera holds still.", "lighting": "Dim lantern.",
+                         "camera_setup": "single_focus", "focus_subject": "{{C6}}", "scene_angle": "left"},
+                 timeline=[{"start_s": 0.0, "end_s": 6.0,
+                            "action": "{{C6}} picks up the gold ingot from the bedding "
+                                      "and hurls it onto the stone steps.",
+                            "expression": "Resolute.", "camera": "Hold."}],
+                 entry_state="{{C6}} stands opposite the bed blocking the doorway.",
+                 exit_state="The gold ingot lies on the stone steps outside.",
+                 motivation="shot_reverse_shot"),
+        _s3_shot("S4", "B4", duration=5.0,
+                 placements=[
+                     {"character": "聂小倩", "zone": "right_fg", "facing": "facing_left",
+                      "posture": "crouching by stone steps", "props": ["gold ingot"], "prop_state": "planted_or_placed",
+                      "gaze_target": "the gold ingot on the steps"},
+                 ],
+                 camera={"composition": "Close-up of {{C8}}'s hand.", "move": "static", "motive": "",
+                         "movement": "The camera holds still.", "lighting": "Moonlight.",
+                         "camera_setup": "insert_detail", "focus_subject": "gold ingot", "scene_angle": "right"},
+                 timeline=[{"start_s": 0.0, "end_s": 5.0,
+                            "action": "{{C8}} picks up the gold ingot from the stone steps, "
+                                      "her fingers spreading with pale bone showing between them.",
+                            "expression": "Cold.", "camera": "Static."}],
+                 entry_state="The gold ingot rests on the stone steps.",
+                 exit_state="{{C8}} closes her pale bony fingers around the gold ingot.",
+                 motivation="match_on_action"),
+        _s3_shot("S5", "B5", duration=5.0,
+                 placements=[
+                     {"character": "宁采臣", "zone": "left_mg", "facing": "facing_right",
+                      "posture": "standing inside doorway", "props": []},
+                     {"character": "聂小倩", "zone": "right_fg", "facing": "facing_left",
+                      "posture": "crouching holding gold ingot", "props": ["gold ingot"], "prop_state": "held"},
+                 ],
+                 dialogue=[{"speaker_id": "聂小倩", "text": "还真有人不收。", "start_s": 0.8, "end_s": 3.0}],
+                 camera={"composition": "Reverse close-up of {{C8}}.", "move": "static", "motive": "",
+                         "movement": "The camera holds still.", "lighting": "Moonlight.",
+                         "camera_setup": "reverse_focus", "focus_subject": "{{C8}}", "scene_angle": "reverse"},
+                 entry_state="{{C8}} crouches holding the gold ingot in her palm.",
+                 exit_state="{{C8}} glares toward {{C6}}.",
+                 motivation="shot_reverse_shot"),
+    ]
+    verdict = engine.review_scene_board({"shots": shots}, scene, ctx)
+    assert verdict.accepted, verdict.refusals
+
+
 
 

@@ -1130,14 +1130,13 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
                 failed_trace = {}
                 reconciliation = None
             if failed_trace.get("rejection_reason_code"):
+                from shine.agents.execution import retry_lesson_from_trace
+
                 # The refusal's name is prompt guidance, never an authorisation:
                 # every retry carries it so its first call does not buy the same
                 # refusal again.  Mock lanes are included — a mock retry that
                 # repeats a refusal is just as wasteful as a real one.
-                lesson = {key: failed_trace.get(key) for key in (
-                    "rejection_reason_code", "visual_field", "visual_fields",
-                    "invalid_asset_ids", "approved_assets_empty",
-                    "provider_finish_reason", "refusal_details")}
+                lesson = retry_lesson_from_trace(failed_trace)
             # A real provider's decided refusal needs the one-call replay
             # authorisation; a mock record never replays through that gate
             # (the API boundary refuses mock targets by design).
@@ -1497,6 +1496,15 @@ def _rejection_reason_label(rejection: dict) -> str:
         return ("模型输出被截断，格式解析失败（LLM_FORMAT）"
                 if rejection.get("provider_finish_reason") == "length"
                 else "模型返回的格式无法解析（LLM_FORMAT）")
+    if code == "SCHEMA_VALIDATION_FAILED":
+        paths = list(dict.fromkeys(
+            str(item.get("path")).strip()
+            for item in (rejection.get("schema_errors") or [])
+            if isinstance(item, dict) and str(item.get("path") or "").strip()
+        ))[:3]
+        if paths:
+            return f"返回结构不符合分镜契约（字段：{', '.join(paths)}）（SCHEMA_VALIDATION_FAILED）"
+        return "返回结构不符合分镜契约，缺少必填字段或枚举值不合法（SCHEMA_VALIDATION_FAILED）"
     if (code in {"LLM_TIMEOUT", "LLM_CONNECTION", "LLM_SERVER"}
             and rejection.get("external_outcome") == "UNKNOWN"):
         timeout = rejection.get("network_timeout_s")

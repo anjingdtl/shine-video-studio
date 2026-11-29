@@ -81,6 +81,26 @@ def _blocking_facts(row: AgentTaskRecord) -> dict:
             "phase": row.trace.get("phase")}
 
 
+RETRY_LESSON_TRACE_KEYS = (
+    "rejection_reason_code",
+    "visual_field",
+    "visual_fields",
+    "invalid_asset_ids",
+    "approved_assets_empty",
+    "refusal_details",
+    "provider_finish_reason",
+    "schema_errors",
+    "provider_schema_path",
+    "provider_schema_validator",
+)
+
+
+def retry_lesson_from_trace(trace: dict | None) -> dict:
+    """Single canonical projection of safe refusal facts from task trace to retry lesson."""
+    source = trace if isinstance(trace, dict) else {}
+    return {key: source.get(key) for key in RETRY_LESSON_TRACE_KEYS}
+
+
 def rejection_reason(exc):
     """Never store exception text or a provider's rejected output."""
     if isinstance(exc, ValidationError):

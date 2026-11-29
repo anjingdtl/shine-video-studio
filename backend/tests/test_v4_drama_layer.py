@@ -615,3 +615,42 @@ def test_v5_explicit_none_zero_preserved_and_forbidden_narration_repairs(api):
     assert writer_calls[0].context["narration_level"] == "none"
     assert writer_calls[0].context["dialogue_ratio_percent"] == 0
     assert "narration_level is 'none'" in writer_calls[1].system
+
+
+def test_schema_validation_failed_manual_retry_seeds_schema_errors_and_labels_chinese(api):
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=1)
+    project = prepared["project"]
+    _book_and_queue(client, project, episode_count=1, target_seconds=60)
+
+    broken = {"on": True}
+
+    def bad_schema(call, answer):
+        if call.title == "SceneShotBoard" and broken["on"]:
+            answer["shots"][0]["camera"]["move"] = "teleport_warp"
+        return answer
+
+    gateway, calls = _recording(settings, _master(client, project), answer_for=bad_schema)
+    _drive(factory, settings, gateway)
+    state = _state(client, project)
+    episode = state["episodes"][0]
+    assert state["status"] == "NEEDS_REVIEW" and episode["status"] == "BLOCKED"
+    blocker = episode["blocker"]
+    assert blocker["failed_role"] == "scene_board"
+    assert blocker["rejections"][0]["rejection_reason_code"] == "SCHEMA_VALIDATION_FAILED"
+    assert blocker["rejections"][0]["schema_errors"][0]["path"] == "shots.0.camera.move"
+    assert "返回结构不符合分镜契约" in blocker["summary"]
+
+    broken["on"] = False
+    retry = client.post(
+        f"/api/v1/projects/{project}/director/storyboard/episodes/ep-01/retry",
+        json={"expected_state_version": state["state_version"]},
+        headers=LOCAL,
+    )
+    assert retry.status_code == 202, retry.text
+    _drive(factory, settings, gateway)
+    assert _state(client, project)["status"] == "SUCCEEDED"
+
+    director_calls = [call for call in calls if call.title == "SceneShotBoard"]
+    assert len(director_calls) >= 2
+    assert "shots.0.camera.move" in director_calls[-1].system

@@ -675,6 +675,7 @@ const REFUSAL_LABELS: Record<string, string> = {
   DRAMA_DIALOGUE_TOO_SPARSE: '本场对白过稀或单句过碎，不足以支撑角色交锋',
   STORY_ARCHITECTURE_SUPERSEDED: '集纲架构已过期（大纲或分集计划变了），需要重新生成分镜',
   // 场景导演 / 连续性引擎（V4）：
+  SCHEMA_VALIDATION_FAILED: '返回结构不符合分镜契约，缺少必填字段或枚举值不合法',
   BOARD_WITHOUT_SHOTS: '镜头板里没有任何镜头',
   DUPLICATE_SHOT_ID: '镜头板里有两个镜头用了同一个编号',
   SHOT_WITHOUT_BEAT: '有镜头没有说明拍的是哪个动作拍',

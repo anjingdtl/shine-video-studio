@@ -280,6 +280,19 @@ describe('镜头拆解被阻塞：哪一场、为什么、能点什么', () => {
     expect(callout.textContent).toContain('人物的左右站位跨过了 180° 轴线');
     expect(screen.getByRole('button', { name: '重试这一场' })).toBeEnabled();
   });
+
+  it('V4 场景导演结构校验拒绝：报出人话说明而非裸码 SCHEMA_VALIDATION_FAILED', async () => {
+    stubBlockedPanel({
+      external_outcome: 'RESPONSE_RECEIVED', role: 'scene_board',
+      code: 'CONTRACT_OR_POLICY_REJECTED', reason: 'SCHEMA_VALIDATION_FAILED',
+    });
+    render(<EpisodeStoryboardPanel projectId={PROJECT} />);
+
+    const callout = await screen.findByText(/第 2 场/);
+    expect(callout.textContent).toContain('场景导演');
+    expect(callout.textContent).toContain('返回结构不符合分镜契约');
+    expect(screen.getByRole('button', { name: '重试这一场' })).toBeEnabled();
+  });
 });
 
 describe('重跑拆镜后：当前镜头事实跟随最新 run，而非陈旧确认方案', () => {

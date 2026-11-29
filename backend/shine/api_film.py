@@ -1521,14 +1521,9 @@ def generate_storyboard(
             # the provider, produced the refusal.
             if (seed.get("external_outcome") == "RESPONSE_RECEIVED"
                     or seed.get("received_result_sha256")):
-                lesson = lesson or {
-                    "rejection_reason_code": seed.get("rejection_reason_code"),
-                    "visual_field": seed.get("visual_field"),
-                    "visual_fields": seed.get("visual_fields"),
-                    "invalid_asset_ids": seed.get("invalid_asset_ids"),
-                    "approved_assets_empty": seed.get("approved_assets_empty"),
-                    "refusal_details": seed.get("refusal_details"),
-                    "provider_finish_reason": seed.get("provider_finish_reason")}
+                from shine.agents.execution import retry_lesson_from_trace
+
+                lesson = lesson or retry_lesson_from_trace(seed)
         if role == storyboard_step_role(body.start_role) and (lesson or {}).get(
                 "rejection_reason_code"):
             # The lesson is prompt guidance only: it authorizes nothing and
@@ -1666,13 +1661,30 @@ def generate_storyboard(
         if reason == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE":
             return _visual_language_note(failure) + _invalid_assets_note(failure)
         if reason == "SCHEMA_VALIDATION_FAILED":
-            paths = [item.get("path") for item in (failure.get("schema_errors") or [])
-                     if isinstance(item, dict) and item.get("path")]
-            where = f" at: {', '.join(paths[:5])}" if paths else ""
+            formatted_errors: list[str] = []
+            for item in (failure.get("schema_errors") or [])[:6]:
+                if not isinstance(item, dict) or not item.get("path"):
+                    continue
+                parts: list[str] = []
+                if isinstance(item.get("type"), str) and item["type"]:
+                    parts.append(item["type"])
+                if isinstance(item.get("expected"), str) and item["expected"]:
+                    parts.append(f"expected: {item['expected']}")
+                elif isinstance(item.get("min_length"), int):
+                    parts.append(f"min_length: {item['min_length']}")
+                elif isinstance(item.get("ge"), int | float):
+                    parts.append(f"min: {item['ge']}")
+                elif isinstance(item.get("le"), int | float):
+                    parts.append(f"max: {item['le']}")
+                detail = f" ({'; '.join(parts)})" if parts else ""
+                formatted_errors.append(f"{item['path']}{detail}")
+            where = f" at: {', '.join(formatted_errors)}" if formatted_errors else ""
             return (
                 " The previous answer did not satisfy the JSON contract" + where + ". Return every "
-                "required field of the contract with the right type and no extra keys; do not omit "
-                "any required field, and return one JSON object only."
+                "required field of the contract with the exact canonical key name (such as "
+                "dialogue[].speaker_id, camera.move, blocking.placements[].zone, "
+                "blocking.placements[].facing, transition_motivation) and allowed literal/enum "
+                "values, with no extra keys, and return one JSON object only."
             )
         if reason == "SHOT_DURATION_OVER_LIMIT":
             return (
