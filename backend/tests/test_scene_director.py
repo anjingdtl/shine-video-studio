@@ -211,3 +211,15 @@ def test_scene_director_prompt_sizes_shot_count_to_scene_budget():
     assert "production_context.scene_budget_seconds (40s)" in mid_prompt
     assert "5 to 7 shots" in mid_prompt
     assert "6 to 10 shots" not in mid_prompt
+
+
+def test_scene_director_prompt_instructs_empty_asset_ids_when_no_approved_assets():
+    no_assets = director.scene_director_prompt(
+        max_shot_seconds=10.0,
+        continuity_predecessor=False,
+        translation_supplied=False,
+        narration_allowed=False,
+        has_approved_assets=False,
+    )
+    assert "set asset_ids to [] on EVERY shot" in no_assets
+    assert "blocking.placements[].props in short English words ONLY" in no_assets

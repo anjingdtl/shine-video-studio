@@ -302,8 +302,19 @@ class CharacterPlacement(APIModel):
     character: str = Field(min_length=1, max_length=80)
     zone: FrameZone
     facing: Facing
-    posture: str = Field(default="", max_length=200)
-    props: list[str] = Field(default_factory=list, max_length=6)
+    posture: str = Field(
+        default="",
+        max_length=200,
+        description="English 0.0s static opening posture only (no Chinese).",
+    )
+    props: list[str] = Field(
+        default_factory=list,
+        max_length=6,
+        description=(
+            "Short English names of 0.0s already-held props ONLY (e.g. 'iron key', 'cloth bundle'; "
+            "NEVER Chinese)."
+        ),
+    )
     gaze_target: str = Field(
         default="",
         max_length=120,
@@ -329,7 +340,15 @@ class CharacterPlacement(APIModel):
 class ShotBlocking(APIModel):
     """The spatial blocking of one shot: the axis and every placement on it."""
 
-    axis: str = Field(default="", max_length=200)
+    axis: str = Field(
+        default="",
+        max_length=200,
+        description=(
+            "Short constant spatial-group ID (e.g. 'group_1'). Reuse the EXACT same string across "
+            "consecutive shots in the same arrangement; ONLY change it on time_or_space_jump, "
+            "establishing_reset, or match_on_action."
+        ),
+    )
     placements: list[CharacterPlacement] = Field(default_factory=list, max_length=12)
 
 

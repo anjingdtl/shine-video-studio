@@ -1135,7 +1135,9 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
                 # refusal again.  Mock lanes are included — a mock retry that
                 # repeats a refusal is just as wasteful as a real one.
                 lesson = {key: failed_trace.get(key) for key in (
-                    "rejection_reason_code", "visual_field", "provider_finish_reason", "refusal_details")}
+                    "rejection_reason_code", "visual_field", "visual_fields",
+                    "invalid_asset_ids", "approved_assets_empty",
+                    "provider_finish_reason", "refusal_details")}
             # A real provider's decided refusal needs the one-call replay
             # authorisation; a mock record never replays through that gate
             # (the API boundary refuses mock targets by design).
@@ -1251,13 +1253,20 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
                                         "resume_steps": resume_steps,
                                         "last_blocked_result": result,
                                         "rejections": rejections}}
-        state = {**state, "blocked_episodes": blocked, "cursor": cursor,
+        next_cursor = cursor
+        while next_cursor < len(units) and units[next_cursor]["episode_id"] in blocked:
+            next_cursor += 1
+        state = {**state, "blocked_episodes": blocked, "cursor": next_cursor,
                  "failed_unit_index": cursor,
                  "failed_role": failed_role,
                  "failed_task_id": failed_task_id,
                  "resume_steps": resume_steps,
                  "last_blocked_result": result}
-        _finish_step(factory, task_id, version, worker_id, state, "QUEUED")
+        if next_cursor >= len(units):
+            _finish_step(factory, task_id, version, worker_id, state, "NEEDS_REVIEW",
+                         "DIRECTOR_STORYBOARD_EPISODE_BLOCKED")
+        else:
+            _finish_step(factory, task_id, version, worker_id, state, "QUEUED")
         return
     # Land the shots through the same gate the expert apply uses.
     steps = result["steps"]
@@ -1475,6 +1484,7 @@ _REFUSAL_LABELS = {
     "DRAMA_LINE_EMPTY": "改编剧本里有空的台词",
     "DRAMA_LINE_TOO_LONG": "有一句台词太长，按正常语速一个镜头说不完，需要拆句",
     "DRAMA_BEAT_SPEECH_TOO_LONG": "一个动作拍的台词太多，一个镜头装不下，需要拆到别的动作拍",
+    "DRAMA_VISIBLE_CHARACTER_OMITTED": "改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物",
 }
 
 

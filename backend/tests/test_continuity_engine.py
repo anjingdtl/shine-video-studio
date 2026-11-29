@@ -641,5 +641,34 @@ def test_process_action_in_blocking_posture_emits_non_blocking_warning():
     assert any(w["code"] == "BLOCKING_POSTURE_PROCESS_ACTION" and w["shot_id"] == "S2" for w in verdict.warnings)
 
 
+def test_axis_allows_explicit_non_partner_gaze_target_while_refusing_empty_or_partner_turn_away():
+    def _board_with_gaze(gaze_target: str):
+        pl = placement(GUEST, "right_fg", "facing_right")
+        if gaze_target is not None:
+            pl["gaze_target"] = gaze_target
+        return board(first_of(), SECOND_SHOT, shot("S3", ["B3"], duration=5.0, placements=[pl]))
+
+    # Explicit story-world target (e.g. walking away toward south room door) passes cleanly.
+    door_ok = engine.review_scene_board(_board_with_gaze("south room door"), SCENE, CONTEXT)
+    assert door_ok.accepted, door_ok.refusals
+
+    # Generic off-frame or looking at partner while facing away still triggers AXIS_FACING_REVERSED.
+    for bad_gaze in ("", "off-frame", ZHOU):
+        v = engine.review_scene_board(_board_with_gaze(bad_gaze), SCENE, CONTEXT)
+        assert "AXIS_FACING_REVERSED" in codes(v), bad_gaze
+
+
+def test_repair_notes_for_refusals_combines_distinct_codes():
+    combined = engine.repair_notes_for_refusals([
+        {"code": "SPEAKER_NOT_PRIMARY_FOCUS", "shot_id": "S2", "speaker": ZHOU, "focus_subject": GUEST},
+        {"code": "STAGING_BACK_TO_OPPONENT", "shot_id": "S2", "fg_chars": [GUEST], "bg_chars": [ZHOU]},
+        {"code": "SPEAKER_NOT_PRIMARY_FOCUS", "shot_id": "S3", "speaker": GUEST, "focus_subject": ZHOU},
+    ])
+    assert combined is not None
+    assert "speaker visual focus" in combined
+    assert "false depth confrontation" in combined
+    assert combined.count("false depth confrontation") == 1
+
+
 
 

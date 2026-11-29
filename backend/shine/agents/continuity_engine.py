@@ -351,7 +351,7 @@ def review_scene_board(board: dict[str, Any], scene: dict[str, Any], context: di
     _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")))
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
     _judge_cross_shot_physical_state(verdict, views, shots, previous_shot=context.get("previous_shot"))
-    _judge_axis(verdict, views, shots, previous_blocking=context.get("previous_blocking"))
+    _judge_axis(verdict, views, shots, previous_blocking=context.get("previous_blocking"), token_map=token_map)
     _report_props(verdict, views, shots)
     _report_bare_emotions(verdict, views, shots)
     _report_process_postures(verdict, views, shots)
@@ -970,19 +970,39 @@ def _placed(shot: dict[str, Any]) -> list[tuple[str, int, str]]:
     return rows
 
 
+_GENERIC_OFF_FRAME_RE = re.compile(
+    r"off[- ]?(?:frame|screen)(?:\s+(?:left|right))?",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_explicit_non_partner_gaze(gaze: str, other: str, token_map: dict[str, str]) -> bool:
+    """True when ``gaze_target`` explicitly names a non-partner story target (e.g. a door, lock, or path).
+
+    Empty gaze or generic ``off-frame`` preserves strict partner-facing 180-degree checks.
+    """
+    cleaned = gaze.strip()
+    if not cleaned or _GENERIC_OFF_FRAME_RE.fullmatch(cleaned):
+        return False
+    return not _text_matches_character(cleaned, other, token_map)
+
+
 def _judge_axis(
     verdict: BoardVerdict,
     views: list[ShotView],
     shots: list[dict[str, Any]],
     *,
     previous_blocking: dict[str, Any] | None = None,
+    token_map: dict[str, str] | None = None,
 ) -> None:
     """The 180-degree rule, read from where the board puts people.
 
     The first two performers a group shows together fix which of them stands
     on which side; every later pair shown together adds its own order.  In
     every later shot of the group two performers may not swap sides, and a
-    performer may not look away from the person they were last shown with.
+    performer may not look away from the person they were last shown with
+    unless ``gaze_target`` explicitly names a non-partner story-world target
+    (such as a door or prop they turn away to act upon).
     A new arrangement needs a new group, and a group may only begin at a
     boundary that can carry people to new places.  When ``previous_blocking``
     is supplied from the episode's prior landed shot, the opening shot of the
@@ -993,6 +1013,7 @@ def _judge_axis(
     label: str | None = None
     order: set[tuple[str, str]] = set()
     partner: dict[str, str] = {}
+    resolved_tokens = token_map or {}
     if isinstance(previous_blocking, dict):
         prev_axis = str(previous_blocking.get("axis") or "").strip()
         if prev_axis:
@@ -1023,6 +1044,11 @@ def _judge_axis(
             partner[first], partner[second] = second, first
         sides = {name: side for name, side, _ in rows}
         facings = {name: facing for name, _, facing in rows}
+        gaze_targets = {
+            str(pl.get("character") or "").strip(): str(pl.get("gaze_target") or "").strip()
+            for pl in (shot.get("blocking") or {}).get("placements") or []
+            if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+        }
         for left, right in order:
             if left in sides and right in sides and sides[left] > sides[right]:
                 verdict.refusals.append({"code": "AXIS_ORDER_FLIPPED", "shot_id": view.id,
@@ -1032,6 +1058,8 @@ def _judge_axis(
         for name, facing in facings.items():
             other = partner.get(name)
             if other is None or other == name:
+                continue
+            if _is_explicit_non_partner_gaze(gaze_targets.get(name, ""), other, resolved_tokens):
                 continue
             away = (_FACING_LEFT if (name, other) in order
                     else _FACING_RIGHT if (other, name) in order else None)
@@ -2011,3 +2039,14 @@ def repair_note(code: str, refusals: list[dict[str, Any]]) -> str | None:
         min_sub_shot_seconds=first.get("min_sub_shot_seconds", MIN_SUB_SHOT_SECONDS),
         characters=first.get("characters", "?"), needs_seconds=first.get("needs_seconds", "?"))
     return " " + template.format_map(values)
+
+
+def repair_notes_for_refusals(refusals: list[dict[str, Any]]) -> str | None:
+    """Combine targeted repair instructions for every distinct refusal code in one verdict."""
+    codes = list(dict.fromkeys(
+        str(item.get("code") or "").strip()
+        for item in refusals
+        if isinstance(item, dict) and str(item.get("code") or "").strip()
+    ))
+    notes = [note for code in codes if (note := repair_note(code, refusals))]
+    return "".join(notes) if notes else None

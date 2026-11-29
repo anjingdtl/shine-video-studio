@@ -257,7 +257,8 @@ def _short_drama_rhythm(scene_budget_seconds: float | None, scene_count: int = 1
 def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predecessor: bool,
                           translation_supplied: bool, narration_allowed: bool,
                           scene_budget_seconds: float | None = None,
-                          episode_progress: dict | None = None) -> str:
+                          episode_progress: dict | None = None,
+                          has_approved_assets: bool = True) -> str:
     """The scene director's system prompt.
 
     States three kinds of thing and nothing else: the director's authority,
@@ -348,6 +349,19 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "Narration is switched off for this production: never write a narrator line or a voice-over."
     )
     rhythm = _short_drama_rhythm(scene_budget_seconds, scene_count)
+    asset_clause = (
+        "asset_ids lists only approved asset ids from the context: the character masters that appear, the "
+        "confirmed master of this place when there is one, and EVERY approved core prop that is visible, "
+        "held, or acted upon in this shot (never drop a core weapon/prop asset id across consecutive shots "
+        "where that object stays visible). Keep character ids in asset_ids in one consistent canonical order "
+        "(matching production_context.characters order) across consecutive shots of a scene so subject ordinals "
+        "never swap. "
+        "When a character has no approved master yet, leave it out: the material stage prepares it. "
+        "Never list a style or last-frame image, and never list an asset twice. "
+        if has_approved_assets else
+        "No approved master assets exist yet (context.assets is empty): set asset_ids to [] on EVERY shot; "
+        "never put character names, tokens, or guessed ids into asset_ids. "
+    )
     return (
         "You are Shine's scene director. The brief is a drama scene script: numbered beats, each its visible "
         "action and its spoken lines written as 说话方：台词. The same scene is in inputs as a structured "
@@ -484,7 +498,10 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "when the character turns away or walks with their back to the lens). "
         "Whoever stands on the left keeps standing "
         "on the left in every shot of the scene and faces right; whoever stands on the right faces left; a "
-        "single of either keeps that side and that facing. blocking.axis labels the spatial group with a short "
+        "single of either keeps that side and that facing. When a performer physically turns away from their "
+        "partner to walk away or interact with a door, prop, or landmark, set gaze_target to that specific "
+        "non-partner target (e.g. 'south room door') rather than leaving gaze_target empty. blocking.axis "
+        "labels the spatial group with a short "
         "constant identifier (such as 'group_1', never a per-shot angle description): reuse the exact same string "
         "across every shot of that arrangement, and change it only at a cut whose motivation is "
         "time_or_space_jump, establishing_reset or match_on_action. "
@@ -545,6 +562,8 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "contains speech. "
         "Language: every prose field is English. Copy location, blocking.placements[].character, "
         "dialogue[].speaker_id and dialogue[].text verbatim from the scene (even when they contain Chinese). "
+        "Write blocking.placements[].posture and blocking.placements[].props in short English words ONLY "
+        "(e.g. ['iron key', 'cloth bundle']; never copy Chinese prop nouns from the scene script). "
         "Never put Chinese names, titles, stage directions or lyrics inside visual, camera, environment, timeline, "
         "blocking.placements[].posture/props, or entry/exit_state fields. "
         "Subject anchoring and costume consistency: when production_context.character_tokens lists tokens such as "
@@ -564,14 +583,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "(wind, dust, hooves, armor, distant battle); never describe a voice, speech, singing or humming in it. "
         "music is 'none' on every shot: the renderer scores no shot by default, so its audio belongs to the "
         "dialogue, the Foley and the ambience. "
-        "asset_ids lists only approved asset ids from the context: the character masters that appear, the "
-        "confirmed master of this place when there is one, and EVERY approved core prop that is visible, "
-        "held, or acted upon in this shot (never drop a core weapon/prop asset id across consecutive shots "
-        "where that object stays visible). Keep character ids in asset_ids in one consistent canonical order "
-        "(matching production_context.characters order) across consecutive shots of a scene so subject ordinals "
-        "never swap. "
-        "When a character has no approved master yet, leave it out: the material stage prepares it. "
-        "Never list a style or last-frame image, and never list an asset twice. "
+        f"{asset_clause}"
         "JSON shape: emit compact minified single-line JSON (no indentation spaces or newlines between keys) "
         f"with 1–2 concise sentences per prose field (<=1,400 chars per shot, {json_shot_cap}, keeping the "
         "entire response cleanly under 15,000 characters without repeating wording). "

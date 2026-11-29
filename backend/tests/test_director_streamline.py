@@ -1923,3 +1923,33 @@ def test_director_storyboard_state_flags_stale_for_basis_after_new_style_freeze(
     after = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
     assert after["stale_for_basis"] is True
     assert after["basis_changed_reason"] == "STYLE_UPDATED"
+
+
+def test_blocking_last_episode_finishes_directly_in_needs_review_without_phantom_queued_tick(api):
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=4)
+    project = prepared["project"]
+    book = _storyboard_book(client, project, episode_count=2, target_seconds=60)
+    _confirm_book(client, project, book["plan_version"], book["plan_sha256"])
+    client.post(f"/api/v1/projects/{project}/director/storyboard/generate", json={}, headers=LOCAL)
+
+    ep1_sec = prepared["outline"]["sections"][0]["production_section_id"]
+    ep2_sec = prepared["outline"]["sections"][2]["production_section_id"]
+    from shine.director import streamline
+
+    gw1 = LLMGateway(SecretStore(settings.secret_store_dir),
+                     mock_responder=_chain_responder({}, fail_section=ep1_sec))
+    assert streamline.run_pending_director_storyboard(factory, settings, "w1", gateway=gw1) is True
+    s1 = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    assert s1["status"] == "QUEUED"
+    assert s1["cursor"] == 2
+
+    # Blocking the final unblocked episode lands directly in NEEDS_REVIEW on that same tick.
+    gw2 = LLMGateway(SecretStore(settings.secret_store_dir),
+                     mock_responder=_chain_responder({}, fail_section=ep2_sec))
+    assert streamline.run_pending_director_storyboard(factory, settings, "w1", gateway=gw2) is True
+    s2 = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    assert s2["status"] == "NEEDS_REVIEW"
+    assert s2["error_code"] == "DIRECTOR_STORYBOARD_EPISODE_BLOCKED"
+    assert s2["cursor"] == 4
+    assert streamline.run_pending_director_storyboard(factory, settings, "w1", gateway=gw2) is False

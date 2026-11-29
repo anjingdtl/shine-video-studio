@@ -666,6 +666,7 @@ const REFUSAL_LABELS: Record<string, string> = {
   ARCHITECTURE_EPISODE_COVERAGE: '集纲架构没有逐集覆盖已确认的分集计划',
   DRAMA_LINE_TOO_LONG: '有一句台词太长，按正常语速一个镜头说不完，需要拆句',
   DRAMA_BEAT_SPEECH_TOO_LONG: '一个动作拍的台词太多，一个镜头装不下',
+  DRAMA_VISIBLE_CHARACTER_OMITTED: '改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物',
   STORY_ARCHITECTURE_SUPERSEDED: '集纲架构已过期（大纲或分集计划变了），需要重新生成分镜',
   // 场景导演 / 连续性引擎（V4）：
   BOARD_WITHOUT_SHOTS: '镜头板里没有任何镜头',
@@ -793,6 +794,13 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     if (active) void load().catch(() => undefined);
   }, [active, load]);
   const running = state?.status === 'QUEUED' || state?.status === 'RUNNING';
+  const activelyRunning = state?.status === 'RUNNING';
+  useEffect(() => {
+    if (!activelyRunning && failure instanceof ApiError && failure.code === 'DIRECTOR_STORYBOARD_NOT_RETRIABLE') {
+      setFailure(null);
+      setProblem('');
+    }
+  }, [activelyRunning, failure]);
   // 右轨读 journey：任务推进时跟读同一刷新执行者，投影不留在旧事实上。
   // 回调用 ref 持有：App 每次渲染都新建回调，进依赖会不断重置定时器。
   const journeyRefreshRef = useRef(onJourneyRefresh);
@@ -1097,15 +1105,21 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
               <TriangleAlert size={14} />
               <span>{blocker.summary ?? fallback}</span>
               {uncertain
-                ? <button type="button" className="btn-secondary" disabled={busy !== ''}
-                    title="先核对上次请求；结果仍未知时，你的点击授权一次新请求"
+                ? <button type="button" className="btn-secondary" disabled={busy !== '' || activelyRunning}
+                    title={activelyRunning
+                      ? '后台正在推进另一集，完成后或先点「暂停后台分镜」即可重试'
+                      : '先核对上次请求；结果仍未知时，你的点击授权一次新请求'}
                     onClick={() => reconcileAndRetryEpisode(episode.episode_id, reconcileId, reconcileVersion)}>
                     <ShieldCheck size={12} /> 核对这次请求并重试
                   </button>
-                : <button type="button" className="btn-secondary" disabled={busy !== ''}
+                : <button type="button" className="btn-secondary" disabled={busy !== '' || activelyRunning}
+                    title={activelyRunning
+                      ? '后台正在推进另一集，完成后或先点「暂停后台分镜」即可重试'
+                      : undefined}
                     onClick={() => retryEpisode(episode.episode_id)}>
                     <RefreshCw size={12} /> {blockedUnit ? '重试这一场' : '重试这一集'}
                   </button>}
+              {activelyRunning && <span className="run-hint">后台正在跑另一集，稍后或暂停后可点重试</span>}
             </div>;
           })()}
           {table && (table.shots.length > 0 || (frontierUnit && (blocked || running))) && <>

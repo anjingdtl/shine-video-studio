@@ -55,6 +55,19 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
     why: '一个动作拍的台词合计最多 31 字；重试会让编剧把其中一句移到另一个动作拍。',
     action: { label: '重试这一集', target: 'retry-scene' },
   },
+  DRAMA_VISIBLE_CHARACTER_OMITTED: {
+    reason: '改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物',
+    why: '重试会提示编剧把画面动作中出现的已登记角色完整列入该拍出场人物列表。',
+    action: { label: '重试这一集', target: 'retry-scene' },
+  },
+  DIRECTOR_STORYBOARD_NOT_RETRIABLE: {
+    reason: '后台分镜正在推进另一集，当前不能同时重试',
+    why: '请等待当前场次结束（页面会自动变为可重试状态），或先点「暂停后台分镜」再重试这一场。',
+  },
+  VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE: {
+    reason: '画面或动作字段里混入了中文，需要按提示词语言（英文）重写',
+    action: { label: '重试这一场', target: 'retry-scene' },
+  },
   ARCHITECTURE_SCENE_COVERAGE: {
     reason: '集纲架构没有给每一场各排一个场次槽位',
     action: { label: '重试这一集', target: 'retry-scene' },

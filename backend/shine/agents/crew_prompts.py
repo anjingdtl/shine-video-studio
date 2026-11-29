@@ -421,6 +421,7 @@ def crew_prompt(
     translation_supplied: bool = False,
     scene_budget_seconds: float | None = None,
     episode_progress: dict | None = None,
+    has_approved_assets: bool = True,
 ) -> str:
     """The system prompt of one crew role."""
     if tool == "series_architecture":
@@ -440,6 +441,7 @@ def crew_prompt(
             narration_allowed=narration_level in {"low", "high"},
             scene_budget_seconds=scene_budget_seconds,
             episode_progress=episode_progress,
+            has_approved_assets=has_approved_assets,
         )
     if tool == "script_prepare":
         return script_prepare_prompt()

@@ -424,4 +424,26 @@ describe('重跑拆镜后：当前镜头事实跟随最新 run，而非陈旧确
       .toEqual({ acknowledge_duration_deviation: false });
     expect(await screen.findByRole('button', { name: '去素材准备' })).toBeInTheDocument();
   });
+
+  it('主任务 RUNNING 时禁用单集重试按钮并在退回 NEEDS_REVIEW 后恢复可点', async () => {
+    let runStatus: 'RUNNING' | 'NEEDS_REVIEW' = 'RUNNING';
+    stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/state$/,
+      respond: () => jsonResponse({
+        ...blockedState({ external_outcome: 'RESPONSE_RECEIVED', role: 'scene_board', reason: 'AXIS_FACING_REVERSED' }),
+        status: runStatus,
+      }) });
+    stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/episodes\/ep-01\/shots$/,
+      respond: () => jsonResponse({ episode_id: 'ep-01', shots: [], total_editorial_seconds: 0, shot_count: 0 }) });
+    stub.add({ method: 'GET', pattern: /projects\/p1\/episode-plans$/,
+      respond: () => jsonResponse([]) });
+
+    render(<EpisodeStoryboardPanel projectId={PROJECT} />);
+    const btn = await screen.findByRole('button', { name: '重试这一场' });
+    expect(btn).toBeDisabled();
+    expect(screen.getByText(/后台正在跑另一集/)).toBeInTheDocument();
+
+    runStatus = 'NEEDS_REVIEW';
+    await userEvent.setup().click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '重试这一场' })).toBeEnabled());
+  });
 });

@@ -424,3 +424,83 @@ def test_drama_writer_and_scene_director_prompts_align_with_scene_budget(api):
     assert prior_after_scene1 >= 1
     assert "already landed" in writer_calls[1].system
     assert f"already landed {prior_after_scene1} shots" in board_calls[1].system
+
+
+def test_scene_board_surfaces_all_co_occurring_issues_in_one_retry(api):
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=1)
+    project = prepared["project"]
+    _book_and_queue(client, project, episode_count=1, target_seconds=60)
+
+    attempts = {"count": 0}
+
+    def multi_fault_then_clean(call, answer):
+        if call.title != "SceneShotBoard":
+            return answer
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            # Co-occurring: continuity refusal + CJK in props + unapproved asset id.
+            bad = json.loads(json.dumps(answer))
+            bad["shots"][0]["camera"]["move"] = "push_in"
+            bad["shots"][0]["camera"]["motive"] = ""
+            bad["shots"][0]["camera"]["movement"] = "The camera pushes in."
+            bad["shots"][0]["blocking"]["placements"][0]["props"] = ["铜钥匙"]
+            bad["shots"][0]["asset_ids"] = ["nonexistent-id"]
+            return bad
+        return answer
+
+    gateway, calls = _recording(settings, _master(client, project), answer_for=multi_fault_then_clean)
+    _drive(factory, settings, gateway)
+    assert _state(client, project)["status"] == "SUCCEEDED"
+
+    board_calls = [call for call in calls if call.title == "SceneShotBoard"]
+    assert len(board_calls) == 2
+    # Retry 2 already received ALL co-occurring issues from attempt 1 in one note.
+    retry_prompt = board_calls[1].system
+    assert "moved the camera without saying why" in retry_prompt
+    assert "blocking.placements[0].props" in retry_prompt
+    assert "nonexistent-id" in retry_prompt
+
+
+def test_drama_visible_character_omitted_surfaces_named_code_and_repair_note(api):
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=1)
+    project = prepared["project"]
+    _book_and_queue(client, project, episode_count=1, target_seconds=60)
+
+    omitted_once = {"done": False}
+
+    def omit_visible_char(call, answer):
+        if call.title == "DramaSceneScript" and not omitted_once["done"]:
+            omitted_once["done"] = True
+            return {
+                "location": "钟表铺",
+                "beats": [
+                    {
+                        "visible_action": "老周把怀表贴近耳朵。",
+                        "characters": [],
+                        "spoken_lines": [],
+                    }
+                ],
+            }
+        return answer
+
+    gateway, calls = _recording(settings, _master(client, project), answer_for=omit_visible_char)
+    _drive(factory, settings, gateway)
+    assert _state(client, project)["status"] == "SUCCEEDED"
+
+    writer_prompts = [call.system for call in calls if call.title == "DramaSceneScript"]
+    assert len(writer_prompts) == 2
+    assert "老周" in writer_prompts[1]
+    with factory() as db:
+        refused = [
+            row
+            for row in db.scalars(
+                select(AgentTaskRecord).where(
+                    AgentTaskRecord.project_id == project,
+                    AgentTaskRecord.role_id == "scriptwriter",
+                )
+            )
+            if row.trace.get("rejection_reason_code") == "DRAMA_VISIBLE_CHARACTER_OMITTED"
+        ]
+        assert len(refused) == 1

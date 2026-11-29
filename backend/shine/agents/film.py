@@ -9,6 +9,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import select, text
@@ -690,17 +691,42 @@ def validate_output(role: str, proposal, body: FilmRunRequest, inputs: list[Agen
                 "character_tokens": production.get("character_tokens") or [],
             },
         )
-        if verdict.refusals:
-            raise _refusal_error(verdict.first_code(), verdict.refusals)
-        for field, text_value in continuity_engine.english_prose_fields(payload):
-            if re.search(r"[㐀-鿿]", descriptive_text(text_value)):
-                raise _visual_language_error(field)
+        offending_visual_fields = [
+            field
+            for field, text_value in continuity_engine.english_prose_fields(payload)
+            if re.search(r"[㐀-鿿]", descriptive_text(text_value))
+        ]
         assets_by_id = {a["id"]: a for a in context["assets"]}
+        invalid_asset_ids: list[str] = []
+        excluded_ref_used = False
         for shot in proposal.shots:
-            if not set(shot.asset_ids).issubset(assets_by_id):
-                raise ValueError("UNAPPROVED_ASSET_OR_UNKNOWN_BEAT")
-            if any(assets_by_id[aid]["role"] in SHOT_REFERENCE_EXCLUDED_ROLES for aid in shot.asset_ids):
-                raise ValueError("EXCLUDED_REFERENCE_USED")
+            for aid in shot.asset_ids:
+                if aid not in assets_by_id:
+                    if aid not in invalid_asset_ids:
+                        invalid_asset_ids.append(aid)
+                elif assets_by_id[aid]["role"] in SHOT_REFERENCE_EXCLUDED_ROLES:
+                    excluded_ref_used = True
+        extra_details: dict[str, Any] = {}
+        if offending_visual_fields:
+            extra_details["visual_field"] = offending_visual_fields[0]
+            extra_details["visual_fields"] = offending_visual_fields[:8]
+        if invalid_asset_ids:
+            extra_details["invalid_asset_ids"] = invalid_asset_ids[:6]
+            extra_details["approved_assets_empty"] = not assets_by_id
+        if verdict.refusals:
+            err = _refusal_error(verdict.first_code(), verdict.refusals)
+            err.details.update(extra_details)
+            raise err
+        if offending_visual_fields:
+            err = _visual_language_error(offending_visual_fields[0])
+            err.details.update(extra_details)
+            raise err
+        if invalid_asset_ids:
+            err = ValueError("UNAPPROVED_ASSET_OR_UNKNOWN_BEAT")
+            err.details = dict(extra_details)
+            raise err
+        if excluded_ref_used:
+            raise ValueError("EXCLUDED_REFERENCE_USED")
         style_values = (context.get("style") or {}).values()
         if any(re.search(r"[\u3400-\u9fff]", value) for value in style_values if isinstance(value, str)):
             translated_style = proposal.prompt_style
@@ -1011,6 +1037,13 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
                       **({"visual_field": exc.details["visual_field"]}
                          if isinstance(getattr(exc, "details", None), dict)
                          and isinstance(exc.details.get("visual_field"), str) else {}),
+                      **({"visual_fields": exc.details["visual_fields"]}
+                         if isinstance(getattr(exc, "details", None), dict)
+                         and isinstance(exc.details.get("visual_fields"), list) else {}),
+                      **({"invalid_asset_ids": exc.details["invalid_asset_ids"],
+                          "approved_assets_empty": bool(exc.details.get("approved_assets_empty"))}
+                         if isinstance(getattr(exc, "details", None), dict)
+                         and isinstance(exc.details.get("invalid_asset_ids"), list) else {}),
                       **({"offending_line": exc.details["offending_line"][:200],
                           "offending_speaker": exc.details.get("speaker")}
                          if isinstance(getattr(exc, "details", None), dict)
@@ -1467,16 +1500,18 @@ class FilmAgentDispatcher:
                     translation_supplied=False,
                     scene_budget_seconds=(context.get("production_context") or {}).get("scene_budget_seconds"),
                     episode_progress=(context.get("production_context") or {}).get("episode_progress"),
+                    has_approved_assets=bool(context.get("assets")),
                 )
             if repair_visual_language:
                 prompt_text += (
-                    " The previous proposal failed the visual language check. Rewrite all visual and camera "
-                    "descriptions in English, including every segment's cuts. Never copy a Chinese name, title, "
-                    "stage direction or lyric into a visual or camera field: refer to a person by an English "
-                    "role label such as 'the lead performer', 'the woman in the grey cloak' or 'the guard', and "
-                    "describe what they do instead of naming them. A name belongs in the asset ids and the "
-                    "character fields, never in the prose the renderer reads. Keep the original timeline, "
-                    "approved references and dialogue contract exactly."
+                    " The previous proposal failed the visual language check. Rewrite every visual, camera, "
+                    "blocking.placements[].posture, blocking.placements[].props, timeline, environment, "
+                    "entry_state, exit_state, and scene_stage field in English, including every cut. Never copy "
+                    "a Chinese name, title, prop noun, stage direction, or lyric into those fields: refer to "
+                    "people by English role labels or {{Ck}} tokens, and write props in short English nouns "
+                    "(e.g. 'iron key'). Character names belong only in blocking.placements[].character and "
+                    "dialogue[].speaker_id. Keep the original timeline, approved references, and dialogue "
+                    "contract exactly."
                 )
             if repair_contract_note:
                 # The refusal is named by the server, never by the provider's text:

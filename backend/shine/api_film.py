@@ -1519,6 +1519,10 @@ def generate_storyboard(
                 lesson = lesson or {
                     "rejection_reason_code": seed.get("rejection_reason_code"),
                     "visual_field": seed.get("visual_field"),
+                    "visual_fields": seed.get("visual_fields"),
+                    "invalid_asset_ids": seed.get("invalid_asset_ids"),
+                    "approved_assets_empty": seed.get("approved_assets_empty"),
+                    "refusal_details": seed.get("refusal_details"),
                     "provider_finish_reason": seed.get("provider_finish_reason")}
         if role == storyboard_step_role(body.start_role) and (lesson or {}).get(
                 "rejection_reason_code"):
@@ -1529,7 +1533,10 @@ def generate_storyboard(
             reason = lesson["rejection_reason_code"]
             repair_visual_language = (
                 role in {"director", "cinematographer"}
-                and reason == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE")
+                and (
+                    reason == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE"
+                    or bool((lesson or {}).get("visual_fields"))
+                ))
             escalate_output_budget = lesson.get("provider_finish_reason") in {
                 "length", "max_tokens", "content_filter"}
             repair_contract_note = _contract_repair_note(reason, lesson)
@@ -1579,7 +1586,10 @@ def generate_storyboard(
                 # overwriting the lesson with the truncation's note made the
                 # second call answer the old mistake again.
                 if (role in {"director", "cinematographer"}
-                        and failure.get("rejection_reason_code") == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE"):
+                        and (
+                            failure.get("rejection_reason_code") == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE"
+                            or bool(failure.get("visual_fields"))
+                        )):
                     repair_visual_language = True
                 # A truncated answer (finish_reason=length) is a budget miss, not
                 # a content refusal: one bounded retry may spend up to the verified
@@ -1596,6 +1606,47 @@ def generate_storyboard(
                     repair_contract_note = (repair_contract_note or "") + note
         raise last  # pragma: no cover - the loop always raises or returns
 
+    def _visual_language_note(failure: dict) -> str:
+        fields = [
+            str(f).strip()
+            for f in (failure.get("visual_fields") or [])
+            if isinstance(f, str) and f.strip()
+        ]
+        if not fields and isinstance(failure.get("visual_field"), str) and failure["visual_field"].strip():
+            fields = [failure["visual_field"].strip()]
+        where = (
+            f" The Chinese text was in {', '.join(fields[:8])}."
+            if fields else ""
+        )
+        return (
+            where + " Rewrite every affected field in English prose and re-check all visual, camera, "
+            "blocking.placements[].posture, blocking.placements[].props, timeline, environment, "
+            "entry_state, exit_state, and scene_stage fields (including all cuts): no Chinese names, "
+            "titles, prop nouns, stage directions or lyrics outside dialogue blocks; refer to people by "
+            "English role labels or {{Ck}} tokens, and write props in short English nouns (e.g. 'iron key'). "
+            "A Chinese inscription the shot must show verbatim may stay only inside quotation marks "
+            "(「」, “” or \"\"), never as bare prose."
+        )
+
+    def _invalid_assets_note(failure: dict) -> str:
+        invalid_ids = [
+            str(item).strip()
+            for item in (failure.get("invalid_asset_ids") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        if not invalid_ids and not failure.get("approved_assets_empty"):
+            return ""
+        if failure.get("approved_assets_empty"):
+            return (
+                " Note: context.assets is empty right now, so NO approved masters exist yet — set "
+                "asset_ids to [] on EVERY shot (never put character names, {{Ck}} tokens, or guessed "
+                f"ids such as {invalid_ids[:4]} into asset_ids)."
+            )
+        return (
+            f" Remove unrecognized ids {invalid_ids[:4]} from shots[].asset_ids and list ONLY ids "
+            "copied verbatim from context.assets."
+        )
+
     def _contract_repair_note(reason: str | None, failure: dict) -> str | None:
         """The one instruction a retry may add, named by the refusal itself."""
         if reason == "LLM_FORMAT":
@@ -1608,15 +1659,7 @@ def generate_storyboard(
                 "one JSON object only."
             )
         if reason == "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE":
-            field = failure.get("visual_field")
-            where = f" The Chinese text was in {field}." if isinstance(field, str) and field else ""
-            return (
-                where + " Rewrite that field in English prose and re-check every visual and camera "
-                "field, including all cuts: no Chinese names, titles, stage directions or lyrics "
-                "outside dialogue blocks; refer to people by English role labels. A Chinese "
-                "inscription the shot must show verbatim may stay only inside quotation marks "
-                "(「」, “” or \"\"), never as bare prose."
-            )
+            return _visual_language_note(failure) + _invalid_assets_note(failure)
         if reason == "SCHEMA_VALIDATION_FAILED":
             paths = [item.get("path") for item in (failure.get("schema_errors") or [])
                      if isinstance(item, dict) and item.get("path")]
@@ -1663,8 +1706,17 @@ def generate_storyboard(
         if drama_note:
             return drama_note
         if reason in continuity_engine.refusal_codes():
-            return continuity_engine.repair_note(reason, failure.get("refusal_details") or [])
+            details = failure.get("refusal_details") or []
+            note = continuity_engine.repair_notes_for_refusals(details) or continuity_engine.repair_note(
+                reason, details) or ""
+            if failure.get("visual_fields") or failure.get("visual_field"):
+                note += _visual_language_note(failure)
+            if failure.get("invalid_asset_ids"):
+                note += _invalid_assets_note(failure)
+            return note or None
         note = CONTRACT_REPAIR_NOTES.get(reason or "")
+        if reason == "UNAPPROVED_ASSET_OR_UNKNOWN_BEAT" and note is not None:
+            note += _invalid_assets_note(failure)
         if reason == "DIALOGUE_NOT_IN_USER_SCRIPT" and isinstance(failure.get("offending_line"), str):
             note += (
                 f" The refused line was: «{failure['offending_line']}». It does not appear in the "
@@ -1689,6 +1741,9 @@ def generate_storyboard(
                     labels.append(label)
             return " and ".join(labels[:6])
 
+        omitted = ", ".join(
+            dict.fromkeys(str(d.get("character")) for d in details if d.get("character"))
+        ) or "a character"
         lines = {
             "DRAMA_LOCATION_MISSING": (
                 " The previous answer left location empty. Copy it from production_context.scene_slot.location."),
@@ -1717,6 +1772,11 @@ def generate_storyboard(
                 f" The previous answer put {first.get('seconds', '?')} s of speech in one beat "
                 f"({refused()}); one beat carries at most 7.5 s (31 characters). Move a line into its own "
                 "beat with its own action."),
+            "DRAMA_VISIBLE_CHARACTER_OMITTED": (
+                f" The previous answer mentioned {omitted} "
+                f"in visible_action ({refused() or 'a beat'}) without listing them in that beat's "
+                "characters[]. List EVERY character who appears in visible_action or speaks in "
+                "spoken_lines inside that beat's characters[] array."),
             "ARCHITECTURE_LOCATIONS_MISSING": (
                 " The previous answer registered no place. locations needs one entry per distinct place "
                 "the scenes are staged in."),
@@ -1787,6 +1847,12 @@ def generate_storyboard(
                     rejection[key] = value
             if isinstance(task.trace.get("schema_errors"), list):
                 rejection["schema_errors"] = task.trace["schema_errors"]
+            if isinstance(task.trace.get("visual_fields"), list):
+                rejection["visual_fields"] = task.trace["visual_fields"]
+            if isinstance(task.trace.get("invalid_asset_ids"), list):
+                rejection["invalid_asset_ids"] = task.trace["invalid_asset_ids"]
+            if isinstance(task.trace.get("approved_assets_empty"), bool):
+                rejection["approved_assets_empty"] = task.trace["approved_assets_empty"]
             # What the server's own verdict refused (which beat, line or
             # section): computed numbers and indexes, so a retry may be told.
             if isinstance(task.trace.get("refusal_details"), list):
