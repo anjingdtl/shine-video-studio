@@ -54,6 +54,15 @@ def test_a_beat_may_not_carry_more_speech_than_one_shot_can_hold():
     ]})
     assert split.refusals == []
     assert round(drama.beat_speech_seconds({"spoken_lines": [{"text": "遗" * 14}] * 2}), 2) == 6.67
+    # MAX_BEAT_SPEECH_SECONDS is 8.5s (about 35 chars across lines of one beat).
+    assert drama.MAX_BEAT_SPEECH_SECONDS == 8.5
+    exchange = drama.check_drama_scene({"location": "钟表铺", "beats": [
+        {"visible_action": "老周压低声音反问。", "spoken_lines": [
+            {"speaker": "老周", "text": "遗" * 17},
+            {"speaker": "客人", "text": "遗" * 17},
+        ]},
+    ]})
+    assert exchange.accepted
 
 
 def test_an_unregistered_place_or_a_missing_bridge_is_refused():
@@ -62,15 +71,107 @@ def test_an_unregistered_place_or_a_missing_bridge_is_refused():
     assert [refusal["code"] for refusal in unknown.refusals] == ["DRAMA_LOCATION_UNKNOWN"]
     # With no registry the writer names the place freely.
     assert drama.check_drama_scene(base).accepted
-    continued = drama.check_drama_scene(
-        {**base, "location": "钟表铺"}, locations=("钟表铺",), transition="continuous_time")
-    assert [refusal["code"] for refusal in continued.refusals] == ["DRAMA_ENTRY_BRIDGE_MISSING"]
+    for transition in ("continuous_time", "same_day_later", "time_jump", "location_switch",
+                       "flashback_in", "flashback_out"):
+        missing = drama.check_drama_scene(
+            {**base, "location": "钟表铺"}, locations=("钟表铺",), transition=transition)
+        assert "DRAMA_ENTRY_BRIDGE_MISSING" in [refusal["code"] for refusal in missing.refusals]
     bridged = drama.check_drama_scene(
         {**base, "location": "钟表铺", "entry_bridge": "老周没有抬头，手里仍攥着怀表。"},
         locations=("钟表铺",), transition="continuous_time")
     assert bridged.accepted
     assert [refusal["code"] for refusal in drama.check_drama_scene(
         {"location": "", "beats": []}).refusals] == ["DRAMA_LOCATION_MISSING", "DRAMA_BEATS_MISSING"]
+
+
+def test_narrator_is_exempt_from_cast_omission_and_governed_by_narration_level():
+    narrated = {"location": "钟表铺", "entry_bridge": "雨水顺着屋檐滴落。", "beats": [
+        {"visible_action": "老周把怀表贴近耳朵。", "characters": ["老周"],
+         "spoken_lines": [{"speaker": "旁白", "text": "三年前的雨夜就是从这块表开始的。"}]},
+        {"visible_action": "老周推开柜台抽屉取出旧账本。", "characters": ["老周"],
+         "spoken_lines": [{"speaker": "老周", "text": "你终于把当年那本账带来核对了。"}]},
+        {"visible_action": "客人把一枚铜钥匙拍在柜台上。", "characters": ["老周", "客人"],
+         "spoken_lines": [{"speaker": "客人", "text": "我要的不是对账，而是当年那个人。"}]},
+    ]}
+    # Low narration permits <=2 narrator lines and <=35% narrator characters without listing 旁白 in characters[].
+    low_verdict = drama.check_drama_scene(
+        narrated, cast=("老周", "客人", "旁白"), locations=("钟表铺",),
+        transition="time_jump", narration_level="low", dialogue_ratio_percent=60)
+    assert low_verdict.accepted, low_verdict
+    assert not any(w["code"] == "DRAMA_CHARACTER_UNESTABLISHED" for w in low_verdict.warnings)
+
+    # None mode forbids any narrator line.
+    none_verdict = drama.check_drama_scene(
+        narrated, cast=("老周", "客人"), locations=("钟表铺",),
+        transition="time_jump", narration_level="none", dialogue_ratio_percent=60)
+    assert [r["code"] for r in none_verdict.refusals] == ["DRAMA_NARRATION_FORBIDDEN"]
+
+    # Low mode refuses when narrator chars exceed 35% of total spoken chars or >2 lines.
+    heavy = {
+        "location": "钟表铺", "entry_bridge": "雨声渐大。",
+        "beats": [
+            {"visible_action": "老周擦拭表盘。", "characters": ["老周"],
+             "spoken_lines": [{"speaker": "旁白", "text": "十年前的那场火灾烧毁了半条长街与所有账册。"}]},
+            {"visible_action": "客人盯着柜台。", "characters": ["客人"],
+             "spoken_lines": [{"speaker": "旁白", "text": "没人想到幸存者竟会在雨夜回到钟表铺。"}]},
+            {"visible_action": "老周抬头。", "characters": ["老周"],
+             "spoken_lines": [{"speaker": "老周", "text": "坐吧，这里只修旧表不问来路。"}]},
+        ],
+    }
+    ratio_verdict = drama.check_drama_scene(
+        heavy, cast=("老周", "客人"), locations=("钟表铺",),
+        transition="location_switch", narration_level="low", dialogue_ratio_percent=60)
+    assert "DRAMA_NARRATION_RATIO_EXCEEDED" in [r["code"] for r in ratio_verdict.refusals]
+
+    # High mode allows continuous narration across beats.
+    high_verdict = drama.check_drama_scene(
+        heavy, cast=("老周", "客人"), locations=("钟表铺",),
+        transition="location_switch", narration_level="high", dialogue_ratio_percent=60)
+    assert high_verdict.accepted
+
+
+def test_dialogue_sparsity_respects_conflict_mode_ratio_zero_and_orientation_warning():
+    sparse_dialogue_scene = {
+        "location": "钟表铺", "entry_bridge": "雨夜推门声。",
+        "beats": [
+            {"visible_action": "老周看着怀表。", "characters": ["老周"], "spoken_lines": []},
+            {"visible_action": "客人走近柜台。", "characters": ["客人"],
+             "spoken_lines": [{"speaker": "客人", "text": "好。"}]},
+            {"visible_action": "老周点头递过盒子。", "characters": ["老周"],
+             "spoken_lines": [{"speaker": "老周", "text": "嗯。"}]},
+        ],
+    }
+    refused = drama.check_drama_scene(
+        sparse_dialogue_scene, cast=("老周", "客人"), locations=("钟表铺",),
+        transition="time_jump", narration_level="low", dialogue_ratio_percent=60,
+        scene_conflict_mode="dialogue")
+    assert [r["code"] for r in refused.refusals] == ["DRAMA_DIALOGUE_TOO_SPARSE"]
+    assert [w["code"] for w in refused.warnings] == ["DRAMA_ORIENTATION_WEAK"]
+
+    # Explicit dialogue_ratio_percent=0 disables the sparse dialogue refusal while keeping orientation warning.
+    silent_ok = drama.check_drama_scene(
+        sparse_dialogue_scene, cast=("老周", "客人"), locations=("钟表铺",),
+        transition="time_jump", narration_level="low", dialogue_ratio_percent=0,
+        scene_conflict_mode="dialogue")
+    assert silent_ok.accepted
+    assert [w["code"] for w in silent_ok.warnings] == ["DRAMA_ORIENTATION_WEAK"]
+
+    # Action scene only requires >=25% spoken beats (1/4 beats) and is not refused for short callouts.
+    action_scene = {
+        "location": "钟表铺",
+        "beats": [
+            {"visible_action": "黑衣人踹门冲入巷口。", "characters": [], "spoken_lines": []},
+            {"visible_action": "老周翻身跃过柜台抄起铜尺格挡。", "characters": [], "spoken_lines": []},
+            {"visible_action": "黑衣人挥刀劈断吊灯，火花四溅。", "characters": [], "spoken_lines": []},
+            {"visible_action": "黑衣人收刀退向门外暗影。", "characters": [],
+             "spoken_lines": [{"speaker": "黑衣人", "text": "撤！"}]},
+        ],
+    }
+    action_verdict = drama.check_drama_scene(
+        action_scene, transition="episode_open", narration_level="low",
+        dialogue_ratio_percent=60, scene_conflict_mode="action")
+    assert action_verdict.accepted
+    assert [w["code"] for w in action_verdict.warnings] == ["DRAMA_ORIENTATION_WEAK"]
 
 
 def test_an_inner_state_is_reported_never_refused():
@@ -212,6 +313,19 @@ SCENE = {"location": "钟表铺", "time_of_day": "night", "weather_atmosphere": 
 
 def test_the_scene_verdict_reads_the_same_cast_and_places_the_writer_read():
     assert drama.scene_verdict(SCENE, scene_context()).accepted
+    # Unset context fields default to narration_level="low", dialogue_ratio_percent=60,
+    # and scene_conflict_mode="dialogue".
+    sparse_3beats = {
+        "location": "钟表铺", "entry_bridge": "老周推开木门。",
+        "beats": [
+            {"visible_action": "老周坐下。", "characters": ["老周"], "spoken_lines": []},
+            {"visible_action": "客人走近。", "characters": ["客人"], "spoken_lines": []},
+            {"visible_action": "老周抬手。", "characters": ["老周"], "spoken_lines": []},
+        ],
+    }
+    assert [item["code"] for item in drama.scene_verdict(sparse_3beats, scene_context()).refusals] == [
+        "DRAMA_DIALOGUE_TOO_SPARSE"
+    ]
     # An unregistered place is a refusal; a person the story never established
     # is only reported.
     refused = drama.scene_verdict({**SCENE, "location": "山顶"}, scene_context())

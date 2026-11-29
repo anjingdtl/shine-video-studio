@@ -52,12 +52,32 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
   },
   DRAMA_BEAT_SPEECH_TOO_LONG: {
     reason: '一个动作拍的台词太多，一个镜头装不下',
-    why: '一个动作拍的台词合计最多 31 字；重试会让编剧把其中一句移到另一个动作拍。',
+    why: '一个动作拍的台词合计最多 35 字（8.5 秒）；重试会让编剧把其中一句移到另一个动作拍。',
     action: { label: '重试这一集', target: 'retry-scene' },
   },
   DRAMA_VISIBLE_CHARACTER_OMITTED: {
     reason: '改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物',
     why: '重试会提示编剧把画面动作中出现的已登记角色完整列入该拍出场人物列表。',
+    action: { label: '重试这一集', target: 'retry-scene' },
+  },
+  DRAMA_ENTRY_BRIDGE_MISSING: {
+    reason: '非开场转场的戏缺少开场衔接动作或时空落点',
+    why: '重试会要求编剧补齐承接上一场或交待时空落点的 entry_bridge。',
+    action: { label: '重试这一集', target: 'retry-scene' },
+  },
+  DRAMA_NARRATION_FORBIDDEN: {
+    reason: '无旁白模式下写了画外旁白',
+    why: '当前分镜书已设为无旁白，重试会要求把旁白改写为人物台词或可见动作。',
+    action: { label: '重试这一集', target: 'retry-scene' },
+  },
+  DRAMA_NARRATION_RATIO_EXCEEDED: {
+    reason: '少旁白模式下旁白条数或字数占比超标',
+    why: '少旁白模式下每场最多 1–2 句短旁白且字数不超过全场说话总字数的 35%，重试会要求精简旁白并补强人物对白。',
+    action: { label: '重试这一集', target: 'retry-scene' },
+  },
+  DRAMA_DIALOGUE_TOO_SPARSE: {
+    reason: '本场对白过稀或单句过碎',
+    why: '重试会要求编剧用更紧凑且信息量充足的口语对白推进冲突与人物立场。',
     action: { label: '重试这一集', target: 'retry-scene' },
   },
   DIRECTOR_STORYBOARD_NOT_RETRIABLE: {

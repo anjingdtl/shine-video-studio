@@ -420,6 +420,31 @@ def test_every_named_contract_refusal_surfaces_as_itself():
     for code in ("ARBITRATION_ISSUE_COVERAGE", "ARBITRATION_UNKNOWN_RULE",
                  "NARRATOR_NOT_LISTED_IN_BEAT", "SHOT_DURATION_OVER_LIMIT",
                  "UNAPPROVED_VOICE", "EDL_SOURCE_NOT_PASSED_OR_INVALID_RANGE",
-                 "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE", "EDITORIAL_TIMING_CONFLICT"):
+                 "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE", "EDITORIAL_TIMING_CONFLICT",
+                 "DRAMA_NARRATION_FORBIDDEN", "DRAMA_NARRATION_RATIO_EXCEEDED",
+                 "DRAMA_DIALOGUE_TOO_SPARSE"):
         assert rejection_reason(ValueError(code)) == code
     assert rejection_reason(ValueError("SOME_UNLISTED_FAULT")) == "SCHEMA_OR_POLICY_REJECTED"
+
+
+def test_v5_architect_and_drama_screenwriter_prompts_follow_narrative_policy():
+    arch = crew_prompt("scriptwriter", tool="series_architecture")
+    for field in ("scene_conflict_mode", "causal_link_from_prev", "viewer_must_know"):
+        assert field in arch
+
+    low_default = crew_prompt("scriptwriter", tool="drama_scene")
+    assert "dialogue_ratio_percent=60" in low_default
+    assert "narration_level='low'" in low_default
+    assert "35 characters (8.5 s)" in low_default
+    assert "viewer_must_know" in low_default
+    assert "narration cannot be filmed" not in low_default
+    assert "a beat without dialogue is normal" not in low_default
+    assert "Aim for dialogue in at least" not in low_default
+
+    high_p = crew_prompt("scriptwriter", tool="drama_scene", narration_level="high", dialogue_ratio_percent=70)
+    assert "narration_level='high'" in high_p
+    assert "dialogue_ratio_percent=70" in high_p
+
+    off_zero = crew_prompt("scriptwriter", tool="drama_scene", narration_level="none", dialogue_ratio_percent=0)
+    assert "narration_level='none'" in off_zero
+    assert "dialogue_ratio_percent is 0" in off_zero

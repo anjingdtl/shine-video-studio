@@ -67,6 +67,27 @@ from shine.schemas import DEFAULT_MAX_SHOT_SECONDS
 from shine.security import is_loopback_url
 from shine.services import add_audit, mark_stale_descendants, require_project, try_transition
 
+DEFAULT_NARRATION_LEVEL = "low"
+DEFAULT_DIALOGUE_RATIO_PERCENT = 60
+
+
+def _effective_narrative_policy(style_snapshot: dict | None) -> tuple[str, int]:
+    """Single source of truth for effective narration_level and dialogue_ratio_percent.
+
+    When unset in the style snapshot, defaults to ``("low", 60)`` (V5: high-density
+    dialogue + brief key-transition narration). Explicit ``"none"`` or ``0`` are
+    strictly preserved; frozen snapshots and their hashes are never rewritten.
+    """
+    snapshot = style_snapshot or {}
+    raw_narration = snapshot.get("narration_level")
+    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else DEFAULT_NARRATION_LEVEL
+    raw_ratio = snapshot.get("dialogue_ratio_percent")
+    if isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool):
+        dialogue_ratio = raw_ratio
+    else:
+        dialogue_ratio = DEFAULT_DIALOGUE_RATIO_PERCENT
+    return narration_level, dialogue_ratio
+
 
 def asset_context(db: Session, project_id: str) -> list[dict]:
     assets = db.scalars(
@@ -519,8 +540,14 @@ def validate_output(role: str, proposal, body: FilmRunRequest, inputs: list[Agen
                     raise error
                 if is_narration and narration_level in {"low", "high"}:
                     # Narration is a chosen style, so the ratio gate does not
-                    # apply to it; its cast and its window still do.
-                    if any(name not in beat.characters for name in speakers):
+                    # apply to it; its cast and its window still do. On the V4/V5
+                    # drama_scene_script path the narrator speaks off-screen
+                    # without entering visible beat.characters.
+                    creative_source = (context.get("production_context") or {}).get("creative_source")
+                    if (
+                        creative_source != "drama_scene_script"
+                        and any(name not in beat.characters for name in speakers)
+                    ):
                         raise ValueError("NARRATOR_NOT_LISTED_IN_BEAT")
                     window = timing[index] if index < len(timing) else 15
                     if (not line.text.strip() or line.end_s > window
@@ -1209,28 +1236,21 @@ class FilmAgentDispatcher:
             else [],
         }
         if contract is DramaSceneScript:
-            # The narration policy is the storyboard's own frozen decision; the
-            # drama writer reads the same one the beat breakdown reads.
-            narration = ((style.snapshot or {}).get("narration_level") if style else None)
-            context["narration_level"] = narration if narration in {"none", "low", "high"} else "none"
+            # The narration & dialogue policy is derived once by
+            # _effective_narrative_policy (never rewriting the frozen snapshot).
+            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot if style else None)
+            context["narration_level"] = narration_level
+            context["dialogue_ratio_percent"] = dialogue_ratio
             context["project_spoken_language"] = (
                 canonical_spoken_language(project.language) or DEFAULT_SPOKEN_LANGUAGE
             )
         if contract is ScriptBreakdown and project.frozen_style_version_id and style:
-            ratio = style.snapshot.get("dialogue_ratio_percent")
-            if ratio is not None:
-                context["dialogue_ratio_percent"] = ratio
-                context["project_spoken_language"] = (
-                    canonical_spoken_language(project.language) or DEFAULT_SPOKEN_LANGUAGE
-                )
-            narration = style.snapshot.get("narration_level")
-            # Plan P0-E: an unset narration level means narration is NOT authorized
-            # for newly created storyboard tasks.  The effective policy is derived
-            # here in the existing style decision layer (no second config item);
-            # the frozen snapshot and its hash are never rewritten, so old frozen
-            # styles keep their bytes.  Explicit low/high still follow the script
-            # and style; "none" never converts exposition into a narrator line.
-            context["narration_level"] = narration if narration in {"none", "low", "high"} else "none"
+            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot)
+            context["dialogue_ratio_percent"] = dialogue_ratio
+            context["project_spoken_language"] = (
+                canonical_spoken_language(project.language) or DEFAULT_SPOKEN_LANGUAGE
+            )
+            context["narration_level"] = narration_level
         if project.frozen_style_version_id and style:
             # The per-shot ceiling is a production decision frozen with the
             # storyboard book, read here for every role so the editorial
@@ -1242,8 +1262,9 @@ class FilmAgentDispatcher:
         if body.tool == "scene_board":
             if context.get("max_shot_seconds") is None:
                 context["max_shot_seconds"] = DEFAULT_MAX_SHOT_SECONDS
-            narration = ((style.snapshot or {}).get("narration_level") if style else None)
-            context["narration_level"] = narration if narration in {"none", "low", "high"} else "none"
+            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot if style else None)
+            context["narration_level"] = narration_level
+            context["dialogue_ratio_percent"] = dialogue_ratio
         if body.production_context is not None:
             # The architect addresses the whole confirmed plan; every other
             # caller is one unit of the source.

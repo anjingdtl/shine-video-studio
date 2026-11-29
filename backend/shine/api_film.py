@@ -17,6 +17,7 @@ from shine.agents.editorial_timing import editorial_timing_preview
 from shine.agents.execution import UNKNOWN_CODES
 from shine.agents.film import (
     FilmAgentDispatcher,
+    _effective_narrative_policy,
     asset_context,
     load_inputs,
     material_request_issues,
@@ -27,6 +28,7 @@ from shine.api_operator import Operator
 from shine.asset_identity import resolve_character_asset, split_character_names
 from shine.director_styles.service import camera_style_text, resolve_frozen_binding, sound_style_text
 from shine.h3.compiler import non_vocal_ambience_text
+from shine.h3.narrator import is_narrator_speaker
 from shine.h3.rulebook import PACK_ID, H3RulebookRegistry, RuleValidationReport, digest
 from shine.llm.base import LLMError, text_provider_snapshot
 from shine.llm.gateway import LLMGateway
@@ -1316,7 +1318,10 @@ def _character_coverage(assets: list[dict], breakdown: dict) -> list[str]:
             for part in split_character_names(speaker if isinstance(speaker, str) else None):
                 if part not in named:
                     named.append(part)
-    return [name for name in named if resolve_character_asset(name, character_assets) is None]
+    return [
+        name for name in named
+        if not is_narrator_speaker(name) and resolve_character_asset(name, character_assets) is None
+    ]
 
 
 def _location_coverage(assets: list[dict], location: str | None) -> list[str]:
@@ -1755,8 +1760,9 @@ def generate_storyboard(
                 " The previous answer had no beats. Write the scene as at least one beat with a visible "
                 "action."),
             "DRAMA_ENTRY_BRIDGE_MISSING": (
-                " The previous answer left entry_bridge empty for a scene that continues the previous one. "
-                "Write the visible action or sound that picks up the previous scene's exit state."),
+                f" The previous answer left entry_bridge empty for transition "
+                f"'{first.get('transition', 'non-opening')}'. Write a concrete visible action, sound, "
+                "or time/space anchor that bridges from the previous scene into this scene's opening beat."),
             "DRAMA_ACTION_MISSING": (
                 f" The previous answer has a beat without a visible action ({refused()}). Give every beat the "
                 "action a camera records."),
@@ -1770,13 +1776,34 @@ def generate_storyboard(
                 "it shorter; never squeeze it into one."),
             "DRAMA_BEAT_SPEECH_TOO_LONG": (
                 f" The previous answer put {first.get('seconds', '?')} s of speech in one beat "
-                f"({refused()}); one beat carries at most 7.5 s (31 characters). Move a line into its own "
+                f"({refused()}); one beat carries at most 8.5 s (35 characters). Move a line into its own "
                 "beat with its own action."),
             "DRAMA_VISIBLE_CHARACTER_OMITTED": (
                 f" The previous answer mentioned {omitted} "
                 f"in visible_action ({refused() or 'a beat'}) without listing them in that beat's "
                 "characters[]. List EVERY character who appears in visible_action or speaks in "
                 "spoken_lines inside that beat's characters[] array."),
+            "DRAMA_NARRATION_FORBIDDEN": (
+                f" The previous answer included narrator line(s) in {refused(True) or 'the scene'}, "
+                "but narration_level is 'none'. Remove every narrator/voice-over line and convey the "
+                "information through on-screen character dialogue or visible action instead."),
+            "DRAMA_NARRATION_RATIO_EXCEEDED": (
+                f" The previous answer overused narration under narration_level='low': "
+                f"{first.get('narration_lines', '?')} narrator lines (max {first.get('max_narration_lines', 2)}), "
+                f"{first.get('narration_chars', '?')} narrator chars out of {first.get('total_spoken_chars', '?')} "
+                f"total spoken chars ({first.get('narration_ratio_percent', '?')}%, max "
+                f"{first.get('max_ratio_percent', 35)}%). Keep at most {first.get('max_narration_lines', 2)} brief "
+                "narrator line(s) solely for opening orientation or time/place transitions, and convert "
+                "the remaining exposition into crisp character dialogue."),
+            "DRAMA_DIALOGUE_TOO_SPARSE": (
+                f" The previous answer had too little informative dialogue for a "
+                f"'{first.get('scene_conflict_mode', 'dialogue')}' scene: only "
+                f"{first.get('spoken_beats', '?')}/{first.get('beats_total', '?')} beats carried speech "
+                f"(need at least {first.get('min_spoken_beats', 2)} beats) with average non-narrator line "
+                f"length {first.get('avg_dialogue_chars', '?')} chars (minimum "
+                f"{first.get('min_avg_dialogue_chars', 6)} chars for dialogue/hybrid scenes). Rewrite "
+                "key confrontation/exchange beats as concrete 8-24 character spoken lines that advance stakes "
+                "or reveal facts, eliminating empty one-word filler."),
             "ARCHITECTURE_LOCATIONS_MISSING": (
                 " The previous answer registered no place. locations needs one entry per distinct place "
                 "the scenes are staged in."),
@@ -2104,7 +2131,8 @@ def generate_storyboard(
         frozen_style = (
             db.get(StyleVersion, project.frozen_style_version_id) if project.frozen_style_version_id else None
         )
-        ratio = frozen_style.snapshot.get("dialogue_ratio_percent") if frozen_style else None
+        _, ratio = _effective_narrative_policy(frozen_style.snapshot if frozen_style else None)
+        explicit_ratio = frozen_style.snapshot.get("dialogue_ratio_percent") if frozen_style else None
         prior_roles = (STORYBOARD_CHAIN if start_role == "director_arbitration"
                        else STORYBOARD_CHAIN[:STORYBOARD_CHAIN.index(start_role)]
                        if start_role in STORYBOARD_CHAIN else [])
@@ -2125,7 +2153,10 @@ def generate_storyboard(
             if role == "scriptwriter":
                 task = db.get(AgentTaskRecord, artifact.source_task_id)
                 previous_ratio = (task.trace.get("dialogue_coverage") or {}).get("target_percent") if task else None
-                if previous_ratio != ratio:
+                if previous_ratio is None:
+                    if explicit_ratio is not None:
+                        raise HTTPException(409, "STORYBOARD_DIALOGUE_RATIO_CHANGED")
+                elif previous_ratio != ratio:
                     raise HTTPException(409, "STORYBOARD_DIALOGUE_RATIO_CHANGED")
             steps[step_name] = {"artifact_id": artifact.id, "kind": artifact.kind, "sha256": artifact.sha256}
 

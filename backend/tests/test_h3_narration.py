@@ -86,3 +86,65 @@ def test_visible_character_still_requires_its_reference():
             mode_hint=GenerationMode.REF2VA, project_language="Chinese",
         )
     assert excinfo.value.code == "H3_CHARACTER_REFERENCE_MISSING"
+
+
+def test_drama_scene_narrator_omitted_from_visible_characters_still_compiles():
+    """V5: DramaSceneScript keeps '旁白' out of visible beat.characters[]; L0 & H3 still accept it."""
+    from shine.api_film import _character_coverage
+    from shine.literary import drama
+
+    scene = {
+        "location": "钟表铺",
+        "entry_bridge": "雨声敲打木窗。",
+        "beats": [
+            {
+                "visible_action": "Lin stands by the rain-streaked window.",
+                "characters": ["Lin"],
+                "spoken_lines": [
+                    {"speaker": "旁白", "text": "三年前的雨夜。"},
+                    {"speaker": "Lin", "text": "你终于把当年的怀表带回来了。"},
+                ],
+            },
+            {
+                "visible_action": "Lin turns toward the wooden counter.",
+                "characters": ["Lin"],
+                "spoken_lines": [
+                    {"speaker": "Lin", "text": "今天必须把十年前的旧账算清。"},
+                ],
+            },
+        ],
+    }
+    assert drama.check_drama_scene(
+        scene, cast=("Lin",), locations=("钟表铺",), transition="time_jump", narration_level="low",
+    ).accepted
+    assert _character_coverage(
+        [{"kind": "image", "role": "character", "entity_id": "Lin", "id": "asset-lin"}],
+        {
+            "beats": [
+                {
+                    "characters": beat["characters"],
+                    "dialogue": [{"speaker_id": line["speaker"]} for line in beat["spoken_lines"]],
+                }
+                for beat in scene["beats"]
+            ]
+        },
+    ) == []
+    # Downstream ShotSpec carries the spoken-line speakers while _character_names excludes narrator.
+    spec = ShotSpec(
+        story_beat="Lin stands by the rain-streaked window.",
+        duration_target_s=8,
+        style_version_id="style-1",
+        characters=["Lin", "旁白"],
+        dialogue=[
+            DialogueLine(speaker_id="旁白", text="三年前的雨夜。", start_s=0.5, end_s=2.5),
+            DialogueLine(speaker_id="Lin", text="你终于把当年的怀表带回来了。", start_s=3.0, end_s=6.5),
+        ],
+    )
+    assert _character_names({"characters": spec.characters,
+                             "dialogue": [line.model_dump(mode="json") for line in spec.dialogue]}) == ["Lin"]
+    compiled = H3PromptCompiler().compile(
+        spec=spec, style=_style(), manifest=_manifest(),
+        mode_hint=GenerationMode.REF2VA, project_language="Chinese",
+    )
+    assert "off-screen narrator" in compiled.prompt
+    assert "三年前的雨夜。" in compiled.prompt

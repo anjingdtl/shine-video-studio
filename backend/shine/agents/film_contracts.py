@@ -247,6 +247,10 @@ class SceneSlot(APIModel):
     #: How much of its episode's running time the scene deserves by dramatic
     #: importance.  Relative inside one episode; the server turns it into seconds.
     weight: float = Field(default=1.0, ge=0.1, le=10, allow_inf_nan=False)
+    #: V5 narrative coherence fields (all optional with defaults for backward compatibility).
+    scene_conflict_mode: Literal["dialogue", "action", "hybrid"] = "dialogue"
+    causal_link_from_prev: str = Field(default="", max_length=200)
+    viewer_must_know: list[str] = Field(default_factory=list, max_length=3)
 
 
 class SeriesArchitecture(APIModel):

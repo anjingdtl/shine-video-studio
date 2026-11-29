@@ -504,3 +504,114 @@ def test_drama_visible_character_omitted_surfaces_named_code_and_repair_note(api
             if row.trace.get("rejection_reason_code") == "DRAMA_VISIBLE_CHARACTER_OMITTED"
         ]
         assert len(refused) == 1
+
+
+def test_v5_default_policy_and_explicit_none_zero_and_repair_loops(api):
+    from shine.agents.film_contracts import SeriesArchitecture
+
+    # 1. Backward compatibility: legacy 1.0 SeriesArchitecture payload without V5 fields still validates.
+    legacy_arch = SeriesArchitecture.model_validate({
+        "locations": [{"name": "钟表铺"}],
+        "episodes": [{"episode_id": "ep-01"}],
+        "scene_slots": [{
+            "production_section_id": "sec-01", "location": "钟表铺",
+            "transition_from_prev": "episode_open", "weight": 1.0,
+        }],
+    })
+    assert legacy_arch.scene_slots[0].scene_conflict_mode == "dialogue"
+    assert legacy_arch.scene_slots[0].causal_link_from_prev == ""
+    assert legacy_arch.scene_slots[0].viewer_must_know == []
+
+    # 2. Unset narration_level / dialogue_ratio_percent default to ("low", 60) in DramaSceneScript
+    #    context without mutating the frozen style snapshot, and DRAMA_DIALOGUE_TOO_SPARSE triggers repair.
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=1)
+    project = prepared["project"]
+    book = _storyboard_book(client, project, episode_count=1, target_seconds=60)
+    confirmed = client.post(
+        f"/api/v1/projects/{project}/director/storyboard-book/confirm",
+        json={
+            "plan_version": book["plan_version"],
+            "expected_sha256": book["plan_sha256"],
+            "style": {"profile_id": "wong-kar-wai", "film_type": "live_action"},
+        },
+        headers=LOCAL,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    client.post(f"/api/v1/projects/{project}/director/storyboard/generate", json={}, headers=LOCAL)
+
+    sparse_once = {"done": False}
+
+    def sparse_then_good(call, answer):
+        if call.title == "DramaSceneScript" and not sparse_once["done"]:
+            sparse_once["done"] = True
+            return {
+                "location": "钟表铺",
+                "beats": [
+                    {"visible_action": "老周低头看表。", "characters": ["老周"], "spoken_lines": []},
+                    {"visible_action": "老周拧动发条。", "characters": ["老周"],
+                     "spoken_lines": [{"speaker": "老周", "text": "嗯。"}]},
+                    {"visible_action": "老周推开窗。", "characters": ["老周"], "spoken_lines": []},
+                ],
+            }
+        return answer
+
+    gateway, calls = _recording(settings, _master(client, project), answer_for=sparse_then_good)
+    _drive(factory, settings, gateway)
+    assert _state(client, project)["status"] == "SUCCEEDED"
+
+    writer_calls = [call for call in calls if call.title == "DramaSceneScript"]
+    assert len(writer_calls) == 2
+    assert writer_calls[0].context["narration_level"] == "low"
+    assert writer_calls[0].context["dialogue_ratio_percent"] == 60
+    assert "too little informative dialogue" in writer_calls[1].system
+    # Frozen snapshot was never rewritten to add unset keys.
+    styles = client.get(f"/api/v1/projects/{project}/styles").json()
+    assert "narration_level" not in styles[-1]["snapshot"]
+    assert "dialogue_ratio_percent" not in styles[-1]["snapshot"]
+
+
+def test_v5_explicit_none_zero_preserved_and_forbidden_narration_repairs(api):
+    # Explicit narration_level="none" and dialogue_ratio_percent=0 are preserved verbatim
+    # and DRAMA_NARRATION_FORBIDDEN repairs cleanly on retry.
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=1)
+    project = prepared["project"]
+    book = _storyboard_book(client, project, episode_count=1, target_seconds=60)
+    confirmed = client.post(
+        f"/api/v1/projects/{project}/director/storyboard-book/confirm",
+        json={
+            "plan_version": book["plan_version"],
+            "expected_sha256": book["plan_sha256"],
+            "style": {
+                "profile_id": "wong-kar-wai", "film_type": "live_action",
+                "narration_level": "none", "dialogue_ratio_percent": 0,
+            },
+        },
+        headers=LOCAL,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    client.post(f"/api/v1/projects/{project}/director/storyboard/generate", json={}, headers=LOCAL)
+
+    narrator_once = {"done": False}
+
+    def narrator_then_silent(call, answer):
+        if call.title == "DramaSceneScript" and not narrator_once["done"]:
+            narrator_once["done"] = True
+            return {
+                "location": "钟表铺",
+                "beats": [
+                    {"visible_action": "老周擦拭怀表。", "characters": ["老周"],
+                     "spoken_lines": [{"speaker": "旁白", "text": "深夜的钟表铺格外安静。"}]},
+                ],
+            }
+        return answer
+
+    gateway, calls = _recording(settings, _master(client, project), answer_for=narrator_then_silent)
+    _drive(factory, settings, gateway)
+    assert _state(client, project)["status"] == "SUCCEEDED"
+    writer_calls = [call for call in calls if call.title == "DramaSceneScript"]
+    assert len(writer_calls) == 2
+    assert writer_calls[0].context["narration_level"] == "none"
+    assert writer_calls[0].context["dialogue_ratio_percent"] == 0
+    assert "narration_level is 'none'" in writer_calls[1].system

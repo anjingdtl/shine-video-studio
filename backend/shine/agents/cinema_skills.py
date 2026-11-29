@@ -373,7 +373,7 @@ def derive_task_tags(
     if film_type in ALLOWED_FILM_TYPES:
         tags.add(film_type)
 
-    if style.get("narration_level") in (None, "none"):
+    if style.get("narration_level") == "none":
         tags.add("narration_off")
 
     role_defaults = {

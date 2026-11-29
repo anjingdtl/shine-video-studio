@@ -25,9 +25,12 @@ One fact, one verdict, one executor:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from shine.h3.narrator import is_narrator_speaker
 
 # --- Numbers the server owns ----------------------------------------------------
 
@@ -41,7 +44,7 @@ MIN_LINE_SECONDS = 1.2
 #: shot that also has to show the action: the writer splits it.
 MAX_LINE_SECONDS = 6.5
 #: All the lines of one beat together; a beat carries at most this much speech.
-MAX_BEAT_SPEECH_SECONDS = 7.5
+MAX_BEAT_SPEECH_SECONDS = 8.5
 #: The action a beat shows around its speech, and the pause between two lines.
 BEAT_ACTION_SECONDS = 2.0
 LINE_GAP_SECONDS = 0.4
@@ -56,6 +59,16 @@ TRANSITIONS = (
     "episode_open", "continuous_time", "same_day_later", "time_jump",
     "location_switch", "flashback_in", "flashback_out",
 )
+_BRIDGE_REQUIRED_TRANSITIONS = frozenset({
+    "continuous_time", "same_day_later", "time_jump",
+    "location_switch", "flashback_in", "flashback_out",
+})
+_ORIENTATION_TRANSITIONS = frozenset({
+    "episode_open", "time_jump", "location_switch", "flashback_in",
+})
+_CONFLICT_MODES = frozenset({"dialogue", "action", "hybrid"})
+MAX_LOW_NARRATION_RATIO = 0.35
+MIN_AVG_DIALOGUE_CHARS = 6.0
 
 #: Verbs of an inner state.  Nothing here can be photographed: a beat that uses
 #: one has not been dramatized, it has been summarised.  Emotions a performer
@@ -118,19 +131,27 @@ class DramaVerdict:
         return self.refusals[0]["code"] if self.refusals else None
 
 
+def _spoken_char_count(text: str) -> int:
+    return len(_SPOKEN_CHARACTERS.sub("", text or ""))
+
+
 def check_drama_scene(
     payload: dict[str, Any],
     *,
     cast: tuple[str, ...] | list[str] = (),
     locations: tuple[str, ...] | list[str] = (),
     transition: str | None = None,
+    narration_level: str = "low",
+    dialogue_ratio_percent: int | None = 60,
+    scene_budget_seconds: float | None = None,
+    scene_conflict_mode: str = "dialogue",
 ) -> DramaVerdict:
     """The zero-token verdict on one drama scene script.
 
-    Speech that cannot fit its window is a refusal: the model is asked to split
-    it, and nothing is shortened here.  An inner state, a character the story
-    never established or an unregistered place is reported, not refused: those
-    are judgement calls the storyboard and the material stage still check.
+    Speech that cannot fit its window, forbidden/excessive narration, sparse
+    dialogue under non-zero ratio, and missing transition bridges are refused by
+    name.  Inner states, unestablished cast, and weak openings are reported as
+    non-blocking warnings.
     """
     verdict = DramaVerdict()
     location = str(payload.get("location") or "").strip()
@@ -141,27 +162,59 @@ def check_drama_scene(
     beats = [beat for beat in payload.get("beats") or [] if isinstance(beat, dict)]
     if not beats:
         verdict.refusals.append({"code": "DRAMA_BEATS_MISSING"})
-    if transition == "continuous_time" and not str(payload.get("entry_bridge") or "").strip():
-        # A scene that continues the previous one must say how it picks it up.
-        verdict.refusals.append({"code": "DRAMA_ENTRY_BRIDGE_MISSING"})
+    if transition in _BRIDGE_REQUIRED_TRANSITIONS and not str(payload.get("entry_bridge") or "").strip():
+        # Any scene joining a previous scene (continuous or non-continuous jump)
+        # must state how it bridges or anchors the transition.
+        verdict.refusals.append({"code": "DRAMA_ENTRY_BRIDGE_MISSING", "transition": transition})
     known = set(cast)
+    effective_narration = narration_level if narration_level in {"none", "low", "high"} else "low"
+    effective_ratio = (
+        60 if dialogue_ratio_percent is None or isinstance(dialogue_ratio_percent, bool)
+        else int(dialogue_ratio_percent)
+    )
+    conflict_mode = scene_conflict_mode if scene_conflict_mode in _CONFLICT_MODES else "dialogue"
+
+    narration_lines_count = 0
+    narration_chars = 0
+    dialogue_char_lengths: list[int] = []
+    spoken_beats_count = 0
+    forbidden_narration_hits: list[dict[str, Any]] = []
+
     for beat_index, beat in enumerate(beats):
         if not str(beat.get("visible_action") or "").strip():
             verdict.refusals.append({"code": "DRAMA_ACTION_MISSING", "beat": beat_index})
+        beat_has_non_empty_line = False
         for line_index, line in enumerate(beat.get("spoken_lines") or []):
             if not isinstance(line, dict):
                 continue
+            speaker = str(line.get("speaker") or "").strip()
             text = str(line.get("text") or "")
             if not text.strip():
                 verdict.refusals.append({"code": "DRAMA_LINE_EMPTY", "beat": beat_index, "line": line_index})
                 continue
+            beat_has_non_empty_line = True
+            char_count = _spoken_char_count(text)
+            if is_narrator_speaker(speaker):
+                narration_lines_count += 1
+                narration_chars += char_count
+                if effective_narration == "none":
+                    forbidden_narration_hits.append({
+                        "code": "DRAMA_NARRATION_FORBIDDEN",
+                        "beat": beat_index,
+                        "line": line_index,
+                        "speaker": speaker,
+                    })
+            else:
+                dialogue_char_lengths.append(char_count)
             if spoken_seconds(text) > MAX_LINE_SECONDS + 1e-9:
                 verdict.refusals.append({
                     "code": "DRAMA_LINE_TOO_LONG", "beat": beat_index, "line": line_index,
-                    "characters": len(_SPOKEN_CHARACTERS.sub("", text)),
+                    "characters": char_count,
                     "seconds": round(spoken_seconds(text), 2),
                     "max_characters": int(MAX_LINE_SECONDS * SPEECH_CHARS_PER_SECOND),
                 })
+        if beat_has_non_empty_line:
+            spoken_beats_count += 1
         if beat_speech_seconds(beat) > MAX_BEAT_SPEECH_SECONDS + 1e-9:
             verdict.refusals.append({
                 "code": "DRAMA_BEAT_SPEECH_TOO_LONG", "beat": beat_index,
@@ -178,15 +231,17 @@ def check_drama_scene(
             if isinstance(name, str) and name.strip()
         }
         for name in beat.get("characters") or []:
-            if isinstance(name, str) and name.strip() and known and name.strip() not in known:
+            cleaned = name.strip() if isinstance(name, str) else ""
+            if cleaned and not is_narrator_speaker(cleaned) and known and cleaned not in known:
                 verdict.warnings.append({"code": "DRAMA_CHARACTER_UNESTABLISHED", "beat": beat_index,
-                                         "character": name.strip()})
+                                         "character": cleaned})
         # A known cast member explicitly named in visible_action must be listed
         # in beat.characters; omitting an on-screen bystander caused downstream
         # shots to render a two-person description with only one bound subject.
+        # Off-screen narrator names are exempt from beat.characters.
         action_text = str(beat.get("visible_action") or "")
         for member in known:
-            if len(member) < 2 or member in beat_chars:
+            if len(member) < 2 or is_narrator_speaker(member) or member in beat_chars:
                 continue
             if member in action_text:
                 verdict.refusals.append({
@@ -194,6 +249,68 @@ def check_drama_scene(
                     "beat": beat_index,
                     "character": member,
                 })
+
+    verdict.refusals.extend(forbidden_narration_hits)
+
+    total_spoken_chars = narration_chars + sum(dialogue_char_lengths)
+    if effective_narration == "low" and narration_lines_count > 0:
+        max_narration_lines = 1 if len(beats) <= 2 else 2
+        narration_ratio = (narration_chars / total_spoken_chars) if total_spoken_chars > 0 else 0.0
+        ratio_exceeded = effective_ratio != 0 and narration_ratio > MAX_LOW_NARRATION_RATIO + 1e-9
+        if narration_lines_count > max_narration_lines or ratio_exceeded:
+            verdict.refusals.append({
+                "code": "DRAMA_NARRATION_RATIO_EXCEEDED",
+                "narration_lines": narration_lines_count,
+                "max_narration_lines": max_narration_lines,
+                "narration_chars": narration_chars,
+                "total_spoken_chars": total_spoken_chars,
+                "narration_ratio_percent": round(narration_ratio * 100, 1),
+                "max_ratio_percent": int(MAX_LOW_NARRATION_RATIO * 100),
+            })
+
+    if effective_ratio != 0 and len(beats) >= 3:
+        avg_dialogue_chars = (
+            round(sum(dialogue_char_lengths) / len(dialogue_char_lengths), 1)
+            if dialogue_char_lengths else 0.0
+        )
+        if conflict_mode == "action":
+            min_spoken_beats = max(1, math.ceil(len(beats) * 0.25))
+            sparse = spoken_beats_count < min_spoken_beats
+            min_avg_chars = 0.0
+        else:
+            capped_ratio = min(max(effective_ratio, 0), 65)
+            min_spoken_beats = max(2, math.ceil(len(beats) * capped_ratio / 100.0))
+            min_avg_chars = MIN_AVG_DIALOGUE_CHARS
+            sparse = (spoken_beats_count < min_spoken_beats) or (avg_dialogue_chars < min_avg_chars)
+        if sparse:
+            verdict.refusals.append({
+                "code": "DRAMA_DIALOGUE_TOO_SPARSE",
+                "scene_conflict_mode": conflict_mode,
+                "beats_total": len(beats),
+                "spoken_beats": spoken_beats_count,
+                "min_spoken_beats": min_spoken_beats,
+                "dialogue_lines": len(dialogue_char_lengths),
+                "avg_dialogue_chars": avg_dialogue_chars,
+                "min_avg_dialogue_chars": min_avg_chars,
+                "target_ratio_percent": effective_ratio,
+                **(
+                    {"scene_budget_seconds": scene_budget_seconds}
+                    if scene_budget_seconds is not None else {}
+                ),
+            })
+
+    if beats and transition in _ORIENTATION_TRANSITIONS:
+        first_lines = [
+            line for line in (beats[0].get("spoken_lines") or [])
+            if isinstance(line, dict) and str(line.get("text") or "").strip()
+        ]
+        if not first_lines:
+            verdict.warnings.append({
+                "code": "DRAMA_ORIENTATION_WEAK",
+                "beat": 0,
+                "transition": transition,
+            })
+
     return verdict
 
 
@@ -371,8 +488,25 @@ def scene_verdict(payload: dict[str, Any], context: dict[str, Any]) -> DramaVerd
             if isinstance(name, str) and name.strip()]
     locations = [str(entry.get("name")) for entry in production.get("locations") or []
                  if isinstance(entry, dict) and entry.get("name")]
-    return check_drama_scene(payload, cast=cast, locations=locations,
-                             transition=(production.get("scene_slot") or {}).get("transition_from_prev"))
+    slot = production.get("scene_slot") or {}
+    raw_narration = context.get("narration_level")
+    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else "low"
+    raw_ratio = context.get("dialogue_ratio_percent")
+    dialogue_ratio = (
+        int(raw_ratio) if isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool) else 60
+    )
+    raw_mode = slot.get("scene_conflict_mode")
+    conflict_mode = raw_mode if raw_mode in _CONFLICT_MODES else "dialogue"
+    return check_drama_scene(
+        payload,
+        cast=cast,
+        locations=locations,
+        transition=slot.get("transition_from_prev"),
+        narration_level=narration_level,
+        dialogue_ratio_percent=dialogue_ratio,
+        scene_budget_seconds=production.get("scene_budget_seconds"),
+        scene_conflict_mode=conflict_mode,
+    )
 
 
 def architecture_verdict(payload: dict[str, Any], context: dict[str, Any]) -> list[dict[str, Any]]:

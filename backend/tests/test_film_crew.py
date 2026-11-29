@@ -906,3 +906,13 @@ def test_compiler_rejection_returns_rule_violation_with_official_locator(api):
     assert violation["rule_id"] == "H3_LABELS" and violation["origin"] == "OFFICIAL_H3"
     assert violation["source_path"].endswith("ref-en.txt") and violation["locator"]
     assert not client.get(f"/api/v1/projects/{project_id}/jobs").json()
+
+
+def test_effective_narrative_policy_defaults_and_explicit_overrides():
+    from shine.agents.film import _effective_narrative_policy
+
+    assert _effective_narrative_policy(None) == ("low", 60)
+    assert _effective_narrative_policy({}) == ("low", 60)
+    assert _effective_narrative_policy({"narration_level": "none", "dialogue_ratio_percent": 0}) == ("none", 0)
+    assert _effective_narrative_policy({"narration_level": "high", "dialogue_ratio_percent": 75}) == ("high", 75)
+    assert _effective_narrative_policy({"narration_level": "invalid", "dialogue_ratio_percent": True}) == ("low", 60)

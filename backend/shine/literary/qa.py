@@ -55,6 +55,76 @@ SEMANTIC_SYSTEM_PROMPT = (
     "severity 只能为 WARNING 或 LOCAL_REVIEW。只输出 JSON。"
 )
 
+BLIND_VIEWER_SYSTEM_PROMPT = (
+    "你是完全没看过原著小说的普通观众。只看这一集按顺序拼接的改编剧本（含对白与旁白），"
+    "站在首次观影的角度检查是否存在看不懂的断点。只允许输出最多 6 条 findings（没有疑点返回空数组），"
+    "code 只能从以下三项中选择：VIEWER_PREMISE_UNCLEAR（开场未交代清主角处境或目标）、"
+    "VIEWER_CAUSAL_JUMP（场间或拍间出现未桥接的因果或时空断层）、"
+    "VIEWER_DIALOGUE_FRAGMENTED（主角台词过碎导致关键冲突听不懂）。"
+    "message 用中文一句话说清哪一场/哪一拍让普通观众卡住；evidence 摘录对应句或节拍编号。"
+    "severity 只能为 WARNING 或 LOCAL_REVIEW。绝不重写正文、绝不提出新剧情、绝不阻塞生产。只输出 JSON。"
+)
+
+
+def blind_viewer_request(
+    episode_scenes: list[dict[str, Any]],
+    *,
+    max_chars: int = 8_000,
+) -> dict[str, Any] | None:
+    """Assemble an episode's adapted scene texts for blind-viewer L1 QA.
+
+    Intentionally excludes raw novel/source text so the reviewer judges purely
+    what a first-time viewer can hear and see across scenes.  Never blocks
+    production; returns ``None`` when no scene carries text.
+    """
+    if not episode_scenes or max_chars <= 0:
+        return None
+    from shine.literary.drama import drama_scene_text
+
+    assembled: list[dict[str, Any]] = []
+    used_chars = 0
+    for idx, scene in enumerate(episode_scenes):
+        if not isinstance(scene, dict):
+            continue
+        text = str(scene.get("text") or scene.get("drama_scene_text") or "").strip()
+        if not text and isinstance(scene.get("beats"), list):
+            text = drama_scene_text(
+                scene,
+                {"order": scene.get("order", idx + 1), "title": scene.get("title") or ""},
+            ).strip()
+        if not text:
+            continue
+        slot = scene.get("scene_slot") if isinstance(scene.get("scene_slot"), dict) else {}
+        transition = str(
+            scene.get("transition_from_prev")
+            or slot.get("transition_from_prev")
+            or ("episode_open" if idx == 0 else "")
+        ).strip()
+        remaining = max_chars - used_chars
+        if remaining <= 0:
+            break
+        if len(text) > remaining:
+            if remaining < 40:
+                break
+            text = text[: remaining - 1].rstrip() + "…"
+        entry: dict[str, Any] = {
+            "scene_index": idx + 1,
+            "transition_from_prev": transition or "unspecified",
+            "drama_scene_text": text,
+        }
+        section_id = scene.get("production_section_id") or slot.get("production_section_id")
+        if section_id:
+            entry["production_section_id"] = str(section_id)
+        assembled.append(entry)
+        used_chars += len(text)
+    if not assembled:
+        return None
+    return {
+        "scene_count": len(assembled),
+        "total_chars": used_chars,
+        "scenes": assembled,
+    }
+
 
 @dataclass
 class QaCheck:

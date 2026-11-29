@@ -136,22 +136,26 @@ def _storyboard_request(client, project_id, **overrides):
     return client.post(f"/api/v1/projects/{project_id}/storyboard/generate", json=payload)
 
 
-@pytest.mark.parametrize(("ratio", "speaker", "end_s", "failure"), [
-    (80, "Lin", 2, None),
-    (0, "Lin", 2, "DIALOGUE_NOT_IN_USER_SCRIPT"),
-    # P0-E: an unset narration_level derives to "none" for new tasks, so an
-    # invented narrator line is refused as not in the user's script.
-    (80, "Narrator", 2, "DIALOGUE_NOT_IN_USER_SCRIPT"),
+@pytest.mark.parametrize(("ratio", "narration_level", "speaker", "end_s", "failure"), [
+    (80, None, "Lin", 2, None),
+    (0, None, "Lin", 2, "DIALOGUE_NOT_IN_USER_SCRIPT"),
+    # V5: an unset narration_level defaults to "low" for new tasks, so an
+    # invented narrator line requires listing the narrator on ScriptBreakdown.
+    (80, None, "Narrator", 2, "NARRATOR_NOT_LISTED_IN_BEAT"),
+    # Explicit narration_level="none" strictly forbids invented narrator lines.
+    (80, "none", "Narrator", 2, "DIALOGUE_NOT_IN_USER_SCRIPT"),
     # A non-narrator speaker the beat does not contain is still refused by the
     # adapted-dialogue speaker check even when adaptation is allowed.
-    (80, "Stranger", 2, "ADAPTED_DIALOGUE_SPEAKER_NOT_IN_SOURCE_BEAT"),
-    (80, "Lin", 16, "ADAPTED_DIALOGUE_OUTSIDE_BEAT_WINDOW"),
+    (80, None, "Stranger", 2, "ADAPTED_DIALOGUE_SPEAKER_NOT_IN_SOURCE_BEAT"),
+    (80, None, "Lin", 16, "ADAPTED_DIALOGUE_OUTSIDE_BEAT_WINDOW"),
 ])
-def test_frozen_dialogue_ratio_controls_script_adaptation(studio, ratio, speaker, end_s, failure):
+def test_frozen_dialogue_ratio_controls_script_adaptation(studio, ratio, narration_level, speaker, end_s, failure):
     client, factory, *_ = studio
     project_id, original_style, registry = _studio_with_chain(client)
     base = f"/api/v1/projects/{project_id}"
     style = {**original_style["snapshot"], "dialogue_ratio_percent": ratio}
+    if narration_level is not None:
+        style["narration_level"] = narration_level
     saved = client.put(f"{base}/style/draft", json=style)
     assert saved.status_code == 200, saved.text
     frozen = client.post(f"{base}/style/freeze", json={"expected_style": style})
@@ -169,6 +173,7 @@ def test_frozen_dialogue_ratio_controls_script_adaptation(studio, ratio, speaker
         if schema["title"] == "ScriptBreakdown":
             context = json.JSONDecoder().raw_decode(messages[1].content)[0]
             assert context["dialogue_ratio_percent"] == ratio
+            assert context["narration_level"] == (narration_level or "low")
             assert context["project_spoken_language"] == "Chinese"
             assert ("Aim for dialogue in at least 80%" in messages[0].content) == bool(ratio)
             data["beats"][1]["dialogue"] = [added]

@@ -412,7 +412,7 @@ export default function StylePanel({
               min={0}
               max={100}
               step={1}
-              placeholder="沿用原剧本"
+              placeholder="默认 60%（高密度对白）"
               value={style.dialogue_ratio_percent ?? ''}
               disabled={busy || directorBusy}
               onChange={(event) => {
@@ -426,10 +426,13 @@ export default function StylePanel({
           </label>
         </div>
         <p className="style-preset-summary">
-          冻结后用于新生成的分镜。按含对白的分镜节拍计数，原台词优先保留。
-          大于 0 时，编剧可根据原文为出场人物补写短对白。留空或填 0 时只用原文台词。
-          {currentStyle && <> 当前冻结：{currentStyle.snapshot?.dialogue_ratio_percent
-            ? `${currentStyle.snapshot.dialogue_ratio_percent}%` : '仅原文台词'}。</>}
+          冻结后用于新生成的分镜。留空默认按 60%（高密度对白）推进；显式填 0 表示无对白（仅保留原文台词）。
+          大于 0 时，编剧会优先使用有信息量的口语对白推进冲突与人物立场。
+          {currentStyle && <> 当前冻结：{typeof currentStyle.snapshot?.dialogue_ratio_percent === 'number'
+            ? (currentStyle.snapshot.dialogue_ratio_percent === 0
+              ? '0%（仅原文台词）'
+              : `${currentStyle.snapshot.dialogue_ratio_percent}%`)
+            : '默认 60%（高密度对白）'}。</>}
         </p>
         <div className="director-style-controls">
           <label>选择模板

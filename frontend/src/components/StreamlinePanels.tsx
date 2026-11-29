@@ -73,9 +73,9 @@ const FILM_TYPES = [
 
 /** 旁白只出声音、不出画面；官方 H3 提示词会明确声明这一点。 */
 const NARRATION_LEVELS = [
-  { id: 'none', label: '无旁白' },
-  { id: 'low', label: '少旁白' },
-  { id: 'high', label: '多旁白' },
+  { id: 'low', label: '少旁白', hint: '关键转场短旁白（默认）' },
+  { id: 'none', label: '无旁白', hint: '纯画面对白无旁白' },
+  { id: 'high', label: '多旁白', hint: '强旁白解说' },
 ] as const;
 
 type NarrationLevelId = (typeof NARRATION_LEVELS)[number]['id'];
@@ -112,7 +112,7 @@ export function StoryboardBookPanel({
   const [filmType, setFilmType] = useState('live_action');
   const [episodeCount, setEpisodeCount] = useState(2);
   const [targetSeconds, setTargetSeconds] = useState(60);
-  const [narrationLevel, setNarrationLevel] = useState<NarrationLevelId>('none');
+  const [narrationLevel, setNarrationLevel] = useState<NarrationLevelId>('low');
   const [dimensions, setDimensions] = useState<Style>(() => ({ ...STYLE_PRESETS[0].values }));
   const [dimensionsTouched, setDimensionsTouched] = useState(false);
   const [customFields, setCustomFields] = useState<Set<StyleDimension>>(new Set());
@@ -447,10 +447,12 @@ export function StoryboardBookPanel({
         <span>旁白设定</span>
         {NARRATION_LEVELS.map((row) => <button key={row.id} type="button"
           className={narrationLevel === row.id ? 'active' : ''} aria-pressed={narrationLevel === row.id}
+          title={row.hint}
           onClick={() => setNarrationLevel(row.id)}>{row.label}</button>)}
       </div>
       <p className="run-hint">
-        旁白设定会随分镜书一起冻结进导演风格，决定是否允许画外旁白；旁白只出声、不出画面，不需要人物参考图。
+        少旁白：关键转场短旁白（默认）；无旁白：纯画面对白无旁白；多旁白：强旁白解说。
+        旁白只出声、不出画面，不需要人物参考图。
       </p>
     </div>
 
@@ -667,6 +669,10 @@ const REFUSAL_LABELS: Record<string, string> = {
   DRAMA_LINE_TOO_LONG: '有一句台词太长，按正常语速一个镜头说不完，需要拆句',
   DRAMA_BEAT_SPEECH_TOO_LONG: '一个动作拍的台词太多，一个镜头装不下',
   DRAMA_VISIBLE_CHARACTER_OMITTED: '改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物',
+  DRAMA_ENTRY_BRIDGE_MISSING: '非开场转场的戏没有写明开场衔接动作或时空落点',
+  DRAMA_NARRATION_FORBIDDEN: '当前设置为无旁白模式，但改编剧本里写了画外旁白',
+  DRAMA_NARRATION_RATIO_EXCEEDED: '少旁白模式下旁白条数或字数占比超标',
+  DRAMA_DIALOGUE_TOO_SPARSE: '本场对白过稀或单句过碎，不足以支撑角色交锋',
   STORY_ARCHITECTURE_SUPERSEDED: '集纲架构已过期（大纲或分集计划变了），需要重新生成分镜',
   // 场景导演 / 连续性引擎（V4）：
   BOARD_WITHOUT_SHOTS: '镜头板里没有任何镜头',

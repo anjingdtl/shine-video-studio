@@ -1479,12 +1479,15 @@ _REFUSAL_LABELS = {
     "DRAMA_LOCATION_MISSING": "改编剧本没有写明场景地点",
     "DRAMA_LOCATION_UNKNOWN": "改编剧本把这一场放在了没登记的地点",
     "DRAMA_BEATS_MISSING": "改编剧本没有任何戏剧动作拍",
-    "DRAMA_ENTRY_BRIDGE_MISSING": "承接上一场的戏没有写开场衔接动作",
+    "DRAMA_ENTRY_BRIDGE_MISSING": "非开场转场的戏没有写明开场衔接动作或时空落点",
     "DRAMA_ACTION_MISSING": "改编剧本里有动作拍没有可拍摄的动作",
     "DRAMA_LINE_EMPTY": "改编剧本里有空的台词",
     "DRAMA_LINE_TOO_LONG": "有一句台词太长，按正常语速一个镜头说不完，需要拆句",
     "DRAMA_BEAT_SPEECH_TOO_LONG": "一个动作拍的台词太多，一个镜头装不下，需要拆到别的动作拍",
     "DRAMA_VISIBLE_CHARACTER_OMITTED": "改编剧本的画面动作里写到了角色，但没有把该角色列入本拍出场人物",
+    "DRAMA_NARRATION_FORBIDDEN": "当前设置为无旁白模式，但改编剧本里写了画外旁白",
+    "DRAMA_NARRATION_RATIO_EXCEEDED": "少旁白模式下旁白条数或字数占比超标（需控制在 ≤ 2 句且 ≤ 全场说话总字数的 35%）",
+    "DRAMA_DIALOGUE_TOO_SPARSE": "本场对白过稀或单句过碎，不足以支撑角色交锋与剧情推进",
 }
 
 

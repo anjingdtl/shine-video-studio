@@ -39,6 +39,9 @@ it('旁白设定随分镜书一起提交并进入冻结风格，小说入口不�
 
   await screen.findByRole('option', { name: /电影专业 Skills 自动/ });
   expect(screen.queryByRole('group', { name: '对白设定' })).toBeNull();
+  // V5: new project defaults narration_level to 'low' (少旁白) with three-tier hints.
+  expect(screen.getByRole('button', { name: '少旁白' })).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByText(/关键转场短旁白（默认）/)).toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: '多旁白' }));
   await user.click(screen.getByRole('button', { name: /生成分镜书/ }));
   await screen.findByText(/计划总时长/);
@@ -50,6 +53,27 @@ it('旁白设定随分镜书一起提交并进入冻结风格，小说入口不�
     narration_level: 'high',
   });
   expect((confirms[0].style as Record<string, unknown>).dialogue_ratio_percent).toBeUndefined();
+  stub.restore();
+});
+
+it('未改动旁白设定的新项目确认分镜书时默认提交少旁白 low', async () => {
+  const confirms: Array<Record<string, unknown>> = [];
+  const stub = new StudioStub([
+    { method: 'GET', pattern: /\/director-styles$/, respond: () => jsonResponse([]) },
+    { method: 'GET', pattern: /\/episode-plans$/, respond: () => jsonResponse([]) },
+    { method: 'POST', pattern: /\/director\/storyboard-book$/, respond: () => jsonResponse(BOOK) },
+    { method: 'POST', pattern: /\/director\/storyboard-book\/confirm$/, respond: (_url, init) => {
+      confirms.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return jsonResponse({ plan_version: 1, style: { style_version_id: 'style-1' } });
+    } },
+  ]);
+  const user = userEvent.setup();
+  render(<StoryboardBookPanel projectId="proj-1" onMessage={vi.fn()} />);
+  await user.click(await screen.findByRole('button', { name: /生成分镜书/ }));
+  await screen.findByText(/计划总时长/);
+  await user.click(screen.getByRole('button', { name: /确认分镜书/ }));
+  await waitFor(() => expect(confirms).toHaveLength(1));
+  expect(confirms[0].style).toMatchObject({ narration_level: 'low' });
   stub.restore();
 });
 

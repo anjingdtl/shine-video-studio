@@ -81,13 +81,31 @@ def _narrator_proposal(text: str) -> ScriptBreakdown:
 
 
 def test_unauthorized_narration_is_refused_when_narration_none():
-    # P0-E: an unset narration_level derives to "none" for new storyboard tasks;
-    # an invented narrator line is an invention like any other and is named.
+    # Explicit narration_level="none" forbids invented narrator lines and names the line.
     with pytest.raises(ValueError) as excinfo:
         validate_output("scriptwriter", _narrator_proposal("夜幕降临了。"), _body(), [],
                         {"narration_level": "none"})
     assert str(excinfo.value) == "DIALOGUE_NOT_IN_USER_SCRIPT"
     assert excinfo.value.details["offending_line"] == "夜幕降临了。"
+
+
+def test_drama_scene_script_narrator_omits_narrator_from_beat_characters():
+    # On the V4/V5 drama_scene_script path, an off-screen narrator line in
+    # low/high mode passes ScriptBreakdown without listing 旁白 in beat.characters.
+    proposal = ScriptBreakdown.model_validate({
+        "beats": [{
+            "id": "B1", "description": "Anna tastes the cake.",
+            "characters": ["安娜"],
+            "dialogue": [{"speaker_id": "旁白", "text": "夜幕降临了。", "start_s": 1, "end_s": 2}],
+        }],
+    })
+    validate_output(
+        "scriptwriter",
+        proposal,
+        _body(),
+        [],
+        {"narration_level": "low", "production_context": {"creative_source": "drama_scene_script"}},
+    )
 
 
 def test_script_authored_narration_still_passes_when_none():

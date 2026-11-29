@@ -8,6 +8,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from '../App';
+import StylePanel from '../components/StylePanel';
 import { STYLE_DIMENSION_OPTIONS, STYLE_PRESETS } from '../styleCatalog';
 import { DIRECTOR_STYLE_CATALOG, FROZEN_STYLE, StudioStub, baseProject, baseRoutes, jsonResponse } from './studioStub';
 
@@ -229,5 +230,39 @@ describe('第 2 阶段风格归一化合并（三原则）', () => {
         },
       },
     });
+  });
+
+  it('StylePanel 对白比例展示默认 60%，并保留已冻结的 0% 或历史数值', async () => {
+    const baseProps = {
+      projectId: 'proj-1',
+      style: { ...TEMPLATE_BIBLE, dialogue_ratio_percent: null },
+      setStyle: vi.fn(),
+      serverDraft: { ...TEMPLATE_BIBLE, dialogue_ratio_percent: null },
+      styles: [],
+      busy: false,
+      onSave: vi.fn(),
+      onFreeze: vi.fn(),
+      onApplyStyleToAllShots: vi.fn(),
+      onRefreshFreeze: vi.fn(),
+      onDraftApplied: vi.fn(),
+      onNavigate: vi.fn(),
+      onMessage: vi.fn(),
+    };
+    const { rerender } = render(
+      <StylePanel
+        {...baseProps}
+        currentStyle={{ ...FROZEN_STYLE, id: 'sv-default', version: 1, snapshot: { ...TEMPLATE_BIBLE } }}
+      />,
+    );
+    expect(screen.getByPlaceholderText('默认 60%（高密度对白）')).toBeInTheDocument();
+    expect(screen.getByText(/当前冻结：默认 60%（高密度对白）/)).toBeInTheDocument();
+
+    rerender(
+      <StylePanel
+        {...baseProps}
+        currentStyle={{ ...FROZEN_STYLE, id: 'sv-zero', version: 2, snapshot: { ...TEMPLATE_BIBLE, dialogue_ratio_percent: 0 } }}
+      />,
+    );
+    expect(screen.getByText(/当前冻结：0%（仅原文台词）/)).toBeInTheDocument();
   });
 });

@@ -342,3 +342,55 @@ def test_the_storyboard_view_is_withheld_in_shadow_and_compact_in_on(api, monkey
     assert "德明左手有旧伤" in view["facts"]
     assert "主线全文" not in view["facts"], "mainline prose stays out of S4"
     assert view["fact_ids"]
+
+
+def test_blind_viewer_request_excludes_raw_novel_and_merges_advisory():
+    assert "VIEWER_PREMISE_UNCLEAR" in qa.BLIND_VIEWER_SYSTEM_PROMPT
+    assert "VIEWER_CAUSAL_JUMP" in qa.BLIND_VIEWER_SYSTEM_PROMPT
+    assert "VIEWER_DIALOGUE_FRAGMENTED" in qa.BLIND_VIEWER_SYSTEM_PROMPT
+    assert qa.blind_viewer_request([]) is None
+
+    req = qa.blind_viewer_request(
+        [
+            {
+                "production_section_id": "sec-01",
+                "transition_from_prev": "episode_open",
+                "text": "第1场 雨夜\n场景：钟表铺（夜晚）\n1. 老周修表。\n旁白：十年前的火灾烧毁了半条街。",
+                "raw_source": "绝不能放进盲观众请求的原著隐藏设定",
+            },
+            {
+                "production_section_id": "sec-02",
+                "transition_from_prev": "time_jump",
+                "text": "第2场 码头\n场景：码头（清晨）\n1. 客人登上货船。\n" + ("甲" * 200),
+            },
+        ],
+        max_chars=120,
+    )
+    assert req is not None
+    assert req["scene_count"] == 2
+    assert req["total_chars"] <= 120
+    assert "绝不能放进盲观众请求的原著隐藏设定" not in str(req)
+    assert req["scenes"][0]["transition_from_prev"] == "episode_open"
+    assert req["scenes"][1]["transition_from_prev"] == "time_jump"
+
+    base_report = qa.QaReport(level=qa.L0)
+    outcome = type(
+        "Outcome",
+        (),
+        {
+            "ok": True,
+            "parsed": {
+                "findings": [
+                    {
+                        "code": "VIEWER_CAUSAL_JUMP",
+                        "severity": "WARNING",
+                        "message": "第2场缺少从钟表铺到码头的动机衔接。",
+                        "evidence": "sec-02",
+                    }
+                ]
+            },
+        },
+    )()
+    merged = qa.merge_semantic_report(base_report, outcome)
+    assert merged.state == triage.WARNING
+    assert merged.checks[0].code == "VIEWER_CAUSAL_JUMP"
