@@ -80,6 +80,18 @@ _MOVE_WORDS = {
     "orbit": ("orbit", "arc", "circl"), "zoom": ("zoom",), "whip_pan": ("whip",),
 }
 _SIDE = {"left": -1, "center": 0, "right": 1}
+_DEPTH_RANK = {"fg": 0, "mg": 1, "bg": 2}
+_FRONT_FACINGS = frozenset({"facing_camera", "three_quarter_left", "three_quarter_right"})
+_CONFRONTATION_PROSE_RE = re.compile(
+    r"\b(?:confront\w*|stand[- ]?off|face[- ]to[- ]face|facing\s+off|face\s+off|"
+    r"face\s+each\s+other|oppos(?:e|ing)|rival\w*|adversar\w*|charg(?:e|es|ing)|"
+    r"clash\w*|collid\w*|duel\w*|parry\w*|block(?:s|ing)?|lock(?:s|ing|ed)?\s+blades?|"
+    r"blade[- ]to[- ]blade|melee|skirmish|square\s+off|deadlock|"
+    r"rush(?:es|ing)?\s+toward|gallop\w*\s+toward|surge\w*\s+forward|"
+    r"advanc\w*\s+toward|intercept\w*|lung\w*|interrogat\w*|quarrel\w*)\b"
+    r"|(?:对峙|对视|对望|对撞|冲锋|迎战|迎敌|交锋|厮杀|格挡|相抵|相击|逼近|质问|逼问|争执|剑拔弩张)",
+    flags=re.IGNORECASE,
+)
 #: The way a performer faces when they look away from the person the axis puts
 #: on their other side.
 _FACING_LEFT = frozenset({"facing_left", "three_quarter_left"})
@@ -158,6 +170,7 @@ def scene_beats(scene: dict[str, Any]) -> list[dict[str, Any]]:
                        "text": str(line.get("text") or "")}
                       for line in beat.get("spoken_lines") or []
                       if isinstance(line, dict) and str(line.get("text") or "").strip()],
+            "visible_action": str(beat.get("visible_action") or beat.get("description") or "").strip(),
         })
     return beats
 
@@ -265,6 +278,11 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
     the compiler and be skipped by the language check.
     """
     fields: list[tuple[str, str]] = []
+    scene_stage = board.get("scene_stage")
+    if isinstance(scene_stage, dict):
+        fields.append(("scene_stage.layout_summary", str(scene_stage.get("layout_summary") or "")))
+        if str(scene_stage.get("extras_ecology") or "").strip():
+            fields.append(("scene_stage.extras_ecology", str(scene_stage.get("extras_ecology") or "")))
     for index, shot in enumerate(board.get("shots") or []):
         root = f"shots[{index}]"
         camera = shot.get("camera") or {}
@@ -325,8 +343,11 @@ def review_scene_board(board: dict[str, Any], scene: dict[str, Any], context: di
         _judge_cast(verdict, view, shots[view.index])
         _judge_prose_cast(verdict, view, shots[view.index], token_map)
         _judge_camera(verdict, view, shots[view.index])
+        _judge_speaker_focus(verdict, view, shots[view.index], token_map)
+        _judge_confrontation_staging(verdict, view, shots[view.index], beats)
     _judge_coverage(verdict, views, beats)
     _judge_dialogue(verdict, views, beats)
+    _judge_reverse_angle_coverage(verdict, views, shots, beats, token_map)
     _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")))
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
     _judge_cross_shot_physical_state(verdict, views, shots, previous_shot=context.get("previous_shot"))
@@ -465,6 +486,246 @@ def _judge_prose_cast(
             "code": "SHOT_DIRECTION_CONTRADICTION",
             "shot_id": view.id,
             "detail": "inward_and_outward",
+        })
+
+
+def _resolve_tokens_in_text(text: str, token_map: dict[str, str]) -> str:
+    if not text or not token_map or "{{" not in text:
+        return text
+    return _CHAR_TOKEN_RE.sub(lambda m: token_map.get(m.group(0), m.group(0)), text)
+
+
+def _text_matches_character(text: str, character: str, token_map: dict[str, str]) -> bool:
+    """True if ``text`` names or resolves to ``character``."""
+    from shine.asset_identity import character_reference_matches
+
+    char = (character or "").strip()
+    if not char or not (text or "").strip():
+        return False
+    resolved = _resolve_tokens_in_text(text, token_map).strip()
+    if not resolved:
+        return False
+    if resolved.casefold() == char.casefold() or character_reference_matches(char, resolved):
+        return True
+    if char.isascii():
+        return re.search(rf"(?<!\w){re.escape(char.casefold())}(?!\w)", resolved.casefold()) is not None
+    return char in resolved
+
+
+def _placement_depth_rank(zone: Any) -> int:
+    raw = str(zone or "").strip().lower()
+    _, _, plane = raw.partition("_")
+    return _DEPTH_RANK.get(plane, 1)
+
+
+def _judge_speaker_focus(
+    verdict: BoardVerdict,
+    view: ShotView,
+    shot: dict[str, Any],
+    token_map: dict[str, str],
+) -> None:
+    """Axiom 1: in a single-speaker shot, never suppress the speaker behind a silent fg listener
+    or point ``camera.focus_subject`` at a non-speaker."""
+    speakers = list(dict.fromkeys(
+        name
+        for line in view.lines
+        for name in split_character_names(str(line.get("speaker_id") or ""))
+        if name and not is_narrator_speaker(name)
+    ))
+    if len(speakers) != 1:
+        return
+    speaker = speakers[0]
+    cam = shot.get("camera") or {}
+    focus_raw = str(cam.get("focus_subject") or "").strip()
+    if focus_raw and not _text_matches_character(focus_raw, speaker, token_map):
+        verdict.refusals.append({
+            "code": "SPEAKER_NOT_PRIMARY_FOCUS",
+            "shot_id": view.id,
+            "detail": "focus_subject_not_speaker",
+            "speaker": speaker,
+            "focus_subject": focus_raw[:80],
+        })
+        return
+
+    placements = [
+        p for p in ((shot.get("blocking") or {}).get("placements") or [])
+        if isinstance(p, dict) and str(p.get("character") or "").strip()
+    ]
+    if len(placements) < 2:
+        return
+    speaker_ranks = [
+        _placement_depth_rank(p.get("zone"))
+        for p in placements
+        if _text_matches_character(str(p.get("character") or ""), speaker, token_map)
+    ]
+    silent_placements = [
+        (str(p.get("character") or "").strip(), _placement_depth_rank(p.get("zone")))
+        for p in placements
+        if not _text_matches_character(str(p.get("character") or ""), speaker, token_map)
+    ]
+    if not speaker_ranks or not silent_placements:
+        return
+    min_speaker_rank = min(speaker_ranks)
+    closer_silent = [name for name, rank in silent_placements if rank < min_speaker_rank]
+    if closer_silent:
+        verdict.refusals.append({
+            "code": "SPEAKER_NOT_PRIMARY_FOCUS",
+            "shot_id": view.id,
+            "detail": "silent_listener_closer_than_speaker",
+            "speaker": speaker,
+            "closer_listeners": closer_silent,
+            "focus_subject": focus_raw[:80] if focus_raw else speaker,
+        })
+
+
+def _judge_confrontation_staging(
+    verdict: BoardVerdict,
+    view: ShotView,
+    shot: dict[str, Any],
+    beats: dict[str, Any],
+) -> None:
+    """Axiom 3: forbid false-depth confrontations where fg faces lens/three-quarter while opponent is in mg/bg."""
+    placements = [
+        p for p in ((shot.get("blocking") or {}).get("placements") or [])
+        if isinstance(p, dict) and str(p.get("character") or "").strip()
+    ]
+    if len(placements) < 2:
+        return
+    fg = [p for p in placements if _placement_depth_rank(p.get("zone")) == 0]
+    deeper = [p for p in placements if _placement_depth_rank(p.get("zone")) >= 1]
+    if not fg or not deeper:
+        return
+
+    cam = shot.get("camera") or {}
+    setup = str(cam.get("camera_setup") or "").strip().lower()
+    if setup == "ots_focus" or all(str(p.get("facing") or "").strip().lower() == "back_to_camera" for p in fg):
+        return
+
+    front_fg = [p for p in fg if str(p.get("facing") or "").strip().lower() in _FRONT_FACINGS]
+    if not front_fg and setup != "flank_axis_two_shot":
+        return
+
+    beat_prose = " ".join(
+        str((beats.get(bid) or {}).get("visible_action") or "")
+        for bid in view.beat_ids
+    )
+    shot_prose = " ".join((
+        _shot_visual_prose(shot),
+        str(shot.get("handoff_cue") or ""),
+        beat_prose,
+    ))
+    is_confrontation = setup in {"flank_axis_two_shot", "dynamic_orbit"} or bool(
+        _CONFRONTATION_PROSE_RE.search(shot_prose)
+    )
+    if not is_confrontation:
+        return
+
+    verdict.refusals.append({
+        "code": "STAGING_BACK_TO_OPPONENT",
+        "shot_id": view.id,
+        "fg_chars": [str(p.get("character") or "").strip() for p in (front_fg or fg)],
+        "bg_chars": [str(p.get("character") or "").strip() for p in deeper],
+    })
+
+
+def _shot_focuses_on(
+    shot: dict[str, Any],
+    view: ShotView,
+    target_char: str,
+    all_cast: list[str],
+    token_map: dict[str, str],
+) -> bool:
+    cam = shot.get("camera") or {}
+    focus_raw = str(cam.get("focus_subject") or "").strip()
+    if focus_raw:
+        if not _text_matches_character(focus_raw, target_char, token_map):
+            return False
+        return not any(
+            other != target_char and _text_matches_character(focus_raw, other, token_map)
+            for other in all_cast
+        )
+    placed = [
+        str(p.get("character") or "").strip()
+        for p in ((shot.get("blocking") or {}).get("placements") or [])
+        if isinstance(p, dict) and str(p.get("character") or "").strip()
+    ]
+    if len(placed) == 1:
+        return _text_matches_character(placed[0], target_char, token_map)
+    if not placed and len(view.cast) == 1:
+        return _text_matches_character(view.cast[0], target_char, token_map)
+    return False
+
+
+def _judge_reverse_angle_coverage(
+    verdict: BoardVerdict,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    beats: dict[str, Any],
+    token_map: dict[str, str],
+) -> None:
+    """Axiom 2: 4+ shot scenes with 2+ confronting/speaking leads cannot stay locked on 1 scene_angle
+    or leave a speaking rival with 0 focal shots."""
+    if len(views) < 4:
+        return
+
+    speaking_chars = list(dict.fromkeys(
+        name
+        for view in views
+        for line in view.lines
+        for name in split_character_names(str(line.get("speaker_id") or ""))
+        if name and not is_narrator_speaker(name)
+    ))
+    all_cast = list(dict.fromkeys(
+        [name for view in views for name in view.cast if not is_narrator_speaker(name)]
+        + [
+            name
+            for beat in beats.values()
+            for name in beat.get("characters") or []
+            if name and not is_narrator_speaker(name)
+        ]
+    ))
+    if len(all_cast) < 2:
+        return
+    multi_interaction = (
+        len(speaking_chars) >= 2
+        or any(
+            len([c for c in view.cast if not is_narrator_speaker(c)]) >= 2
+            or str(shots[view.index].get("transition_motivation") or "") in {"shot_reverse_shot", "eyeline_match"}
+            for view in views
+        )
+    )
+    if not multi_interaction:
+        return
+
+    explicit_angles: set[str] = set()
+    for view in views:
+        cam = shots[view.index].get("camera") or {}
+        for key in ("scene_angle", "scene_angle_end"):
+            val = str(cam.get(key) or "").strip().lower()
+            if val:
+                explicit_angles.add(val)
+
+    missing_focus: list[str] = []
+    if len(speaking_chars) >= 2:
+        missing_focus = [
+            sp for sp in speaking_chars
+            if not any(_shot_focuses_on(shots[v.index], v, sp, all_cast, token_map) for v in views)
+        ]
+
+    single_angle_stuck = bool(explicit_angles) and len(explicit_angles) == 1
+    if single_angle_stuck or missing_focus:
+        verdict.refusals.append({
+            "code": "MISSING_REVERSE_ANGLE_COVERAGE",
+            "shot_id": views[-1].id,
+            "angles": sorted(explicit_angles) if explicit_angles else ["unset"],
+            "missing_focus": missing_focus,
+            "detail": (
+                "single_scene_angle_and_missing_focus"
+                if (single_angle_stuck and missing_focus)
+                else "single_scene_angle_only"
+                if single_angle_stuck
+                else "speaking_opponent_without_focus_shot"
+            ),
         })
 
 
@@ -1011,15 +1272,23 @@ _BLADE_TRANSITION_LOWER_RE = re.compile(
     rf"(?:\b(?:dips?|lowers?|drops?|sheathes?)\b[^.;\n]{{0,32}}{_BLADE_SUBJECT_RE}|(?:压低|垂下|放下|收起)[^，。;\n]{{0,12}}{_BLADE_SUBJECT_RE}|压低剑尖)",
     flags=re.IGNORECASE,
 )
+_GROUND_WORDS = r"ground|earth|dirt|soil|dust|loess|sand|clay|turf|slope|mud|floor|stone|rock"
+_GROUND_NOUN_RE = rf"(?:{_GROUND_WORDS})"
 _BLADE_PLANTED_RE = re.compile(
-    rf"(?:{_BLADE_SUBJECT_RE}[^.;\n]{{0,48}}\b(?:planted|thrust|driven|stabbed|plunged|buried|wedged|stuck)\b[^.;\n]{{0,24}}\b(?:ground|earth|dirt|soil|dust|mud|floor)\b|"
-    rf"\b(?:plants?|thrusts?|drives?|stabs?|plunges?|buries?)\b[^.;\n]{{0,36}}{_BLADE_SUBJECT_RE}[^.;\n]{{0,28}}\b(?:into|in)\s+(?:the\s+)?(?:ground|earth|dirt|soil|dust|mud|floor)\b|"
-    rf"{_BLADE_SUBJECT_RE}[^.;\n]{{0,32}}\b(?:blade\s+down|tip\s+down|pointed\s+down)\b[^.;\n]{{0,24}}\b(?:ground|earth|dirt|soil|dust|mud|floor)\b|"
+    rf"(?:{_BLADE_SUBJECT_RE}[^.;\n]{{0,48}}\b(?:planted|thrust|driven|stabbed|plunged|buried|wedged|stuck)\b[^.;\n]{{0,24}}\b{_GROUND_NOUN_RE}\b|"
+    rf"\b(?:plants?|planting|thrusts?|thrusting|drives?|driving|stabs?|stabbing|plunges?|plunging|buries?|burying)\b[^.;\n]{{0,36}}{_BLADE_SUBJECT_RE}[^.;\n]{{0,28}}\b(?:into|in)\s+(?:the\s+)?{_GROUND_NOUN_RE}\b|"
+    rf"{_BLADE_SUBJECT_RE}[^.;\n]{{0,32}}\b(?:blade\s+down|tip\s+down|pointed\s+down)\b[^.;\n]{{0,24}}\b{_GROUND_NOUN_RE}\b|"
     r"(?:插进|插入|贯入|倒插|插在|扎入)[^，。;\n]{0,12}(?:地面|泥土|黄土|土里|土中|地下))",
     flags=re.IGNORECASE,
 )
+_PULL_VERB_RE = (
+    r"(?:pulls?|pulled|pulling|yanks?|yanked|yanking|wrenches?|wrenched|wrenching|"
+    r"draws?|drew|drawing|lifts?|lifted|lifting|heaves?|heaved|heaving|"
+    r"rips?|ripped|ripping|frees?|freed|freeing|tears?|tore|tearing|extracts?|extracted|extracting)"
+)
 _BLADE_PULL_FROM_GROUND_RE = re.compile(
-    rf"(?:\b(?:pulls?|yanks?|wrenches?|draws?|lifts?|heaves?|rips?|frees?)\b[^.;\n]{{0,44}}{_BLADE_SUBJECT_RE}?[^.;\n]{{0,28}}\b(?:out\s+of|from)\s+(?:the\s+)?(?:ground|earth|dirt|soil|dust|mud|floor)\b|"
+    rf"(?:\b{_PULL_VERB_RE}\b[^.;\n]{{0,44}}{_BLADE_SUBJECT_RE}?[^.;\n]{{0,28}}\b(?:out\s+of|from)\s+(?:the\s+)?(?:(?:packed|yellow|dry|churned)\s+)?{_GROUND_NOUN_RE}\b|"
+    rf"\b{_PULL_VERB_RE}\b[^.;\n]{{0,36}}{_BLADE_SUBJECT_RE}[^.;\n]{{0,20}}\bfree\b|"
     r"(?:拔出|抽出|起出)[^，。;\n]{0,12}(?:地面|泥土|黄土|土里|土中|地下)|从(?:地上|地面|泥土|黄土|土里|土中)拔出)",
     flags=re.IGNORECASE,
 )
@@ -1200,6 +1469,29 @@ def _judge_continuation_openings(
         )
 
 
+_PROP_PLACED_RE = re.compile(
+    rf"(?:\b(?:places?|sets?|lays?|rests?|puts?|leaves?)\b[^.;\n]{{0,36}}\b(?:on|onto|upon|across)\s+(?:the\s+)?"
+    rf"(?:table|counter|desk|velvet|tray|{_GROUND_WORDS})\b|"
+    rf"\b(?:planted|placed|resting|laid|set)\b[^.;\n]{{0,24}}\b(?:on|onto|upon|in|into)\s+(?:the\s+)?"
+    rf"(?:table|counter|desk|velvet|tray|{_GROUND_WORDS})\b|"
+    r"(?:放在|搁在|置于|摆在)[^，。;\n]{0,12}(?:柜台|桌|绒布|地面))",
+    flags=re.IGNORECASE,
+)
+_PROP_PICKUP_RE = re.compile(
+    rf"(?:\b(?:pulls?|pulled|pulling|yanks?|yanked|wrenches?|wrenched|wrenching|draws?|drew|lifts?|lifted|"
+    rf"picks?\s+up|takes?|grabs?|snatches?|retrieves?|raises?)\b"
+    rf"[^.;\n]{{0,40}}(?:\b(?:out\s+of|from|off)\s+(?:the\s+)?(?:(?:packed|yellow|dry|churned)\s+)?(?:{_GROUND_WORDS}|table|"
+    r"counter|desk|velvet|tray)\b|\b(?:watch|key|letter|blade|sword|modao|dagger|lantern|cup|prop)\b)|"
+    r"(?:拿起|拾起|抓起|拿回|取回|拔出|抽出))",
+    flags=re.IGNORECASE,
+)
+_PROP_DRAW_RE = re.compile(
+    r"(?:\b(?:draws?|unsheathes?|withdraws?|pulls?\s+out|takes?\s+out|produces?|reveals?)\b|"
+    r"(?:拔出|抽出|掏出|取出|拿出))",
+    flags=re.IGNORECASE,
+)
+
+
 def _closing_weapon_state(shot: dict[str, Any] | None) -> str | None:
     """Classify a shot's closing weapon state into ``planted | raised | None``."""
     if not isinstance(shot, dict):
@@ -1223,6 +1515,77 @@ def _closing_weapon_state(shot: dict[str, Any] | None) -> str | None:
     if _closing_blade_pole(shot) == "raised":
         return "raised"
     return None
+
+
+def _closing_prop_state_map(shot: dict[str, Any] | None) -> dict[str, str]:
+    """Single source for closing prop state per character, preferring structured ``prop_state``."""
+    if not isinstance(shot, dict):
+        return {}
+    placements = [
+        p for p in ((shot.get("blocking") or {}).get("placements") or [])
+        if isinstance(p, dict) and str(p.get("character") or "").strip()
+    ]
+    timeline = sorted(
+        (w for w in (shot.get("timeline") or []) if isinstance(w, dict)),
+        key=lambda w: float(w.get("start_s") or 0.0),
+    )
+    exit_text = str(shot.get("exit_state") or "")
+    out: dict[str, str] = {}
+    for p in placements:
+        raw_state = str(p.get("prop_state") or "").strip().lower()
+        if not raw_state:
+            continue
+        char = str(p.get("character") or "").strip()
+        if raw_state == "planted_or_placed":
+            st = "planted_or_placed"
+            for w in timeline:
+                act = str(w.get("action") or "")
+                if _BLADE_PULL_FROM_GROUND_RE.search(act) or _PROP_PICKUP_RE.search(act):
+                    st = "held"
+                if _BLADE_PLANTED_RE.search(act) or _PROP_PLACED_RE.search(act):
+                    st = "planted_or_placed"
+            if (_BLADE_PULL_FROM_GROUND_RE.search(exit_text) or _PROP_PICKUP_RE.search(exit_text)) and not (
+                _BLADE_PLANTED_RE.search(exit_text) or _PROP_PLACED_RE.search(exit_text)
+            ):
+                st = "held"
+            elif _BLADE_PLANTED_RE.search(exit_text) or _PROP_PLACED_RE.search(exit_text):
+                st = "planted_or_placed"
+            out[char] = st
+        elif raw_state in {"held", "drawn"}:
+            st = "held"
+            for w in timeline:
+                act = str(w.get("action") or "")
+                if _BLADE_PLANTED_RE.search(act) or _PROP_PLACED_RE.search(act):
+                    st = "planted_or_placed"
+                if _BLADE_PULL_FROM_GROUND_RE.search(act) or _PROP_PICKUP_RE.search(act):
+                    st = "held"
+            if (_BLADE_PLANTED_RE.search(exit_text) or _PROP_PLACED_RE.search(exit_text)) and not (
+                _BLADE_PULL_FROM_GROUND_RE.search(exit_text) or _PROP_PICKUP_RE.search(exit_text)
+            ):
+                st = "planted_or_placed"
+            out[char] = st
+        elif raw_state == "concealed":
+            st = "concealed"
+            for w in timeline:
+                act = str(w.get("action") or "")
+                if _PROP_DRAW_RE.search(act):
+                    st = "held"
+                if _BLADE_PLANTED_RE.search(act) or _PROP_PLACED_RE.search(act):
+                    st = "planted_or_placed"
+            out[char] = st
+
+    if out:
+        return out
+
+    # Smooth fallback to text regex when structured prop_state is absent.
+    weapon_state = _closing_weapon_state(shot)
+    if weapon_state == "planted":
+        return {"__shot__": "planted_or_placed"}
+    if weapon_state == "raised":
+        return {"__shot__": "held"}
+    if _PROP_PLACED_RE.search(exit_text) and not _PROP_PICKUP_RE.search(exit_text):
+        return {"__shot__": "planted_or_placed"}
+    return {}
 
 
 def _mount_state_from_text(text: str) -> str | None:
@@ -1280,11 +1643,16 @@ def _judge_cross_shot_physical_state(
 ) -> None:
     """Enforce causal cross-shot physical state across BOTH cuts and last_frame joins.
 
-    Skips ``time_or_space_jump`` and explicit location changes.  Refuses only
-    unambiguous physical impossibilities:
-    1. Weapon planted blade-down in ground -> opens blade-up/raised without pulling it out;
-    2. Weapon already raised (not planted) -> first action pulls it out of the ground;
-    3. Same character flips unambiguously between ``on_foot`` and ``mounted`` with no mount/dismount beat.
+    Skips ``time_or_space_jump`` and explicit location changes.  Prefers
+    structured ``blocking.placements[].prop_state`` and smoothly falls back to
+    prose regex when ``prop_state`` is absent, unifying prop/weapon continuity
+    under one rule:
+    1. Prop ``planted_or_placed`` at shot N close -> cannot jump to ``held``/``drawn``
+       or raised blade at shot N+1 without a visible pull-out / pick-up action;
+    2. Prop ``concealed`` at shot N close -> cannot jump to ``held`` at shot N+1
+       without a visible draw / reveal action;
+    3. Weapon already ``held``/raised (not planted) -> first action pulls it out of the ground;
+    4. Same character flips unambiguously between ``on_foot`` and ``mounted`` with no mount/dismount beat.
     """
     for view in views:
         cur = shots[view.index]
@@ -1298,8 +1666,8 @@ def _judge_cross_shot_physical_state(
         if prev_loc and cur_loc and prev_loc != cur_loc:
             continue
 
-        # 1. Cross-shot 3-state weapon orientation check (planted vs raised vs pull-from-ground).
-        prev_weapon = _closing_weapon_state(prev)
+        # 1. Unified cross-shot prop state continuity (structured prop_state first, regex fallback).
+        prev_states = _closing_prop_state_map(prev)
         entry_text = str(cur.get("entry_state") or "")
         blocking_text = _blocking_posture_text(cur)
         timeline = sorted(
@@ -1307,36 +1675,130 @@ def _judge_cross_shot_physical_state(
             key=lambda w: float(w.get("start_s") or 0.0),
         )
         first_action = str(timeline[0].get("action") or "") if timeline else ""
-        if prev_weapon == "planted":
-            cur_opens_planted = bool(
-                _BLADE_PLANTED_RE.search(entry_text)
-                or _BLADE_PLANTED_RE.search(blocking_text)
-                or _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
-                or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
-            )
-            entry_pole, blocking_pole = _opening_blade_pole(cur)
-            if not cur_opens_planted and (entry_pole == "raised" or blocking_pole == "raised"):
-                verdict.refusals.append({
-                    "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
-                    "shot_id": view.id,
-                    "detail": "planted_to_raised_without_pull",
-                    "previous_state": "planted_in_ground",
-                    "opening_state": "raised_blade_up",
-                })
-        elif prev_weapon == "raised":
-            cur_plants_first = bool(
-                _BLADE_PLANTED_RE.search(entry_text)
-                or _BLADE_PLANTED_RE.search(blocking_text)
-                or _BLADE_PLANTED_RE.search(first_action)
-            )
-            if not cur_plants_first and _BLADE_PULL_FROM_GROUND_RE.search(first_action):
-                verdict.refusals.append({
-                    "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
-                    "shot_id": view.id,
-                    "detail": "pull_from_ground_when_not_planted",
-                    "previous_state": "raised_blade_up",
-                    "opening_state": "pull_from_ground",
-                })
+        cur_placements = [
+            p for p in ((cur.get("blocking") or {}).get("placements") or [])
+            if isinstance(p, dict) and str(p.get("character") or "").strip()
+        ]
+        cur_structured = {
+            str(p.get("character") or "").strip(): str(p.get("prop_state") or "").strip().lower()
+            for p in cur_placements
+            if str(p.get("prop_state") or "").strip()
+        }
+        entry_pole, blocking_pole = _opening_blade_pole(cur)
+        has_pull_or_pickup = bool(
+            _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
+            or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
+            or _PROP_PICKUP_RE.search(entry_text)
+            or _PROP_PICKUP_RE.search(first_action)
+        )
+        has_draw = bool(
+            has_pull_or_pickup
+            or _PROP_DRAW_RE.search(entry_text)
+            or _PROP_DRAW_RE.search(first_action)
+        )
+        cur_opens_planted_text = bool(
+            _BLADE_PLANTED_RE.search(entry_text)
+            or _BLADE_PLANTED_RE.search(blocking_text)
+            or _PROP_PLACED_RE.search(entry_text)
+            or _PROP_PLACED_RE.search(blocking_text)
+            or _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
+            or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
+        )
+
+        # Pair previous closing prop state with current opening prop state.
+        # Per-character matching avoids cross-contaminating two characters' different weapons;
+        # ``__shot__`` applies when previous shot used regex fallback or shared single-shot prop.
+        pairs: list[tuple[str | None, str, str | None]] = []
+        if cur_structured:
+            for char_name, cur_st in cur_structured.items():
+                if char_name in prev_states:
+                    pairs.append((char_name, prev_states[char_name], cur_st))
+                elif "__shot__" in prev_states:
+                    pairs.append((char_name, prev_states["__shot__"], cur_st))
+                elif prev_states and (_props(prev) & _props(cur)):
+                    # Shared prop passed across characters (e.g. watch left on table by A, picked up by B).
+                    shared_prev = next(
+                        (st for st in prev_states.values() if st == "planted_or_placed"),
+                        next(iter(prev_states.values())),
+                    )
+                    pairs.append((char_name, shared_prev, cur_st))
+        elif prev_states:
+            # Current shot has no structured prop_state -> check against shot-level fallback.
+            for p_char, p_st in prev_states.items():
+                if p_char == "__shot__" or any(
+                    str(pl.get("character") or "").strip() == p_char for pl in cur_placements
+                ) or len(prev_states) == 1:
+                    pairs.append((None if p_char == "__shot__" else p_char, p_st, None))
+
+        prop_conflict_emitted = False
+        for char_name, prev_st, cur_st in pairs:
+            if prop_conflict_emitted:
+                break
+            if prev_st == "planted_or_placed":
+                if cur_st == "held":
+                    verdict.refusals.append({
+                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                        "shot_id": view.id,
+                        **({"character": char_name} if char_name else {}),
+                        "detail": (
+                            "planted_to_raised_without_pull"
+                            if (entry_pole == "raised" or blocking_pole == "raised")
+                            else "planted_to_held_without_pull"
+                        ),
+                        "previous_state": "planted_or_placed",
+                        "opening_state": "held",
+                    })
+                    prop_conflict_emitted = True
+                elif cur_st == "drawn":
+                    if (entry_pole == "raised" or blocking_pole == "raised") or not has_pull_or_pickup:
+                        verdict.refusals.append({
+                            "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                            "shot_id": view.id,
+                            **({"character": char_name} if char_name else {}),
+                            "detail": "planted_to_drawn_without_pull",
+                            "previous_state": "planted_or_placed",
+                            "opening_state": "drawn",
+                        })
+                        prop_conflict_emitted = True
+                elif cur_st is None:
+                    if not cur_opens_planted_text and (entry_pole == "raised" or blocking_pole == "raised"):
+                        verdict.refusals.append({
+                            "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                            "shot_id": view.id,
+                            **({"character": char_name} if char_name else {}),
+                            "detail": "planted_to_raised_without_pull",
+                            "previous_state": "planted_in_ground",
+                            "opening_state": "raised_blade_up",
+                        })
+                        prop_conflict_emitted = True
+            elif prev_st == "concealed":
+                if cur_st == "held" and not has_draw:
+                    verdict.refusals.append({
+                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                        "shot_id": view.id,
+                        **({"character": char_name} if char_name else {}),
+                        "detail": "concealed_to_held_without_draw",
+                        "previous_state": "concealed",
+                        "opening_state": "held",
+                    })
+                    prop_conflict_emitted = True
+            elif prev_st == "held":
+                cur_plants_first = bool(
+                    cur_st == "planted_or_placed"
+                    or _BLADE_PLANTED_RE.search(entry_text)
+                    or _BLADE_PLANTED_RE.search(blocking_text)
+                    or _BLADE_PLANTED_RE.search(first_action)
+                )
+                if not cur_plants_first and _BLADE_PULL_FROM_GROUND_RE.search(first_action):
+                    verdict.refusals.append({
+                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                        "shot_id": view.id,
+                        **({"character": char_name} if char_name else {}),
+                        "detail": "pull_from_ground_when_not_planted",
+                        "previous_state": "raised_blade_up",
+                        "opening_state": "pull_from_ground",
+                    })
+                    prop_conflict_emitted = True
 
         # 2. Cross-shot per-character mount/foot consistency check.
         if not _shot_has_mount_transition(prev) and not _shot_has_mount_transition(cur):
@@ -1383,6 +1845,9 @@ REFUSAL_LABELS = {
     "CAMERA_MOVE_WITHOUT_MOTIVE": "运镜没有说明理由",
     "CAMERA_PROSE_MISMATCH": "运镜的文字描述和声明的机位运动对不上",
     "CAMERA_MOVE_IN_CUT_SEGMENT": "带镜内切的镜头里用了过大的运镜",
+    "SPEAKER_NOT_PRIMARY_FOCUS": "单方说话的镜头里沉默角色占了更近前景，或摄影机主焦点没对准说话人，容易导致口型串脸",
+    "MISSING_REVERSE_ANGLE_COVERAGE": "多人对峙或交替对话的场景全程停在单一机位视角，或主要对手全程没有焦点反打镜头",
+    "STAGING_BACK_TO_OPPONENT": "双人正面交锋或对峙镜头把前景角色摆成背对中后景对手看镜头，违背面对面空间关系",
     "AXIS_ORDER_FLIPPED": "人物的左右站位跨过了 180° 轴线",
     "AXIS_FACING_REVERSED": "人物的视线背离了对话对象，轴线错位",
     "AXIS_CHANGED_WITHOUT_BREAK": "人物站位在没有转场理由的地方变了",
@@ -1466,6 +1931,23 @@ _REPAIRS = {
                              "for static.",
     "CAMERA_MOVE_IN_CUT_SEGMENT": "The previous answer used a {move} in a shot that has an internal cut "
                                   "({where}). Such a shot keeps the camera static or small.",
+    "SPEAKER_NOT_PRIMARY_FOCUS": "The previous answer failed speaker visual focus ({where}: speaker={speaker}, "
+                                 "focus={focus_subject}). In a shot where only one character speaks, NEVER place "
+                                 "a silent listener in a closer depth plane (fg) than the speaker (mg/bg), and set "
+                                 "camera.focus_subject to {speaker} (or cut to single_focus/reverse_focus framing "
+                                 "only {speaker}).",
+    "MISSING_REVERSE_ANGLE_COVERAGE": "The previous answer stayed locked on a single camera angle or left a speaking "
+                                      "opponent without any focal shot ({where}: angles={angles}, "
+                                      "missing_focus={missing_focus}). In a 4+ shot scene with 2+ confronting or "
+                                      "speaking characters, alternate camera.scene_angle across shots (use reverse/"
+                                      "left/right, never 100% front) and give every speaking character at least one "
+                                      "single_focus or reverse_focus shot.",
+    "STAGING_BACK_TO_OPPONENT": "The previous answer staged a false depth confrontation with a foreground performer "
+                                "facing the camera/three-quarter while their opponent is behind them in "
+                                "midground/background ({where}: fg={fg_chars}, back={bg_chars}). Unless using "
+                                "ots_focus with the foreground performer back_to_camera, place confronting "
+                                "opponents on the same depth plane face-to-face (camera_setup=flank_axis_two_shot) "
+                                "or use camera_setup=dynamic_orbit.",
     "AXIS_ORDER_FLIPPED": "The previous answer swapped the sides of two performers ({where}): {left} stands left "
                           "of {right} in this scene. Keep the same left-right order in every shot of the "
                           "arrangement.",
@@ -1481,10 +1963,12 @@ _REPAIRS = {
                                      "must start directly from the previous shot's closing posture and held "
                                      "props without anticipating timeline[0]'s transition or resetting it.",
     "CROSS_SHOT_PROP_STATE_CONFLICT": "The previous answer broke cross-shot weapon/prop physical continuity "
-                                      "({where}: previous={previous_state}, opening={opening_state}). If a blade "
-                                      "was planted in the ground at the end of the previous shot, the next shot "
-                                      "must open with it still planted until visibly pulled out; conversely, never "
-                                      "pull an already-raised blade out of the ground.",
+                                      "({where}: previous={previous_state}, opening={opening_state}). Keep "
+                                      "blocking.placements[].prop_state causal across shots: if a prop or blade "
+                                      "was planted_or_placed at the end of the previous shot, the next shot must "
+                                      "open with prop_state=planted_or_placed until visibly pulled out or picked up "
+                                      "(never jump directly to held, and never pull an already-raised blade out of "
+                                      "the ground).",
     "CROSS_SHOT_MOUNT_CONFLICT": "The previous answer teleported {character} between on-foot and mounted states "
                                  "({where}: previous={previous_state}, opening={opening_state}). Keep mount/foot "
                                  "state consistent across consecutive shots unless an explicit mount or dismount "

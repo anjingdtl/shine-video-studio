@@ -9171,7 +9171,7 @@
   ],
   "digests": {
     "api_contract": "d95dff718250d157fd32bf40b93182b10e6854bb6eea3f3038beda2ca16bf355",
-    "api_schema": "ca5c746080a1954cf5047fb66b58df454d0355c4aa31d3e556fc6e0f4b097273",
+    "api_schema": "5e199d460af3400029c04888cc1eb61658fb481e63d780842a7b7123bfb4480a",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [

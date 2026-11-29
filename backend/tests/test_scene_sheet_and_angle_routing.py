@@ -478,7 +478,7 @@ def test_compiler_270_dual_angle_anchoring_and_260_byte_identical_replay(tmp_pat
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
     )
-    assert compiled_270.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.9.0"
+    assert compiled_270.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.10.0"
     defs = compiled_270.sections["subject_definitions"]
     ret = compiled_270.sections["retention_analysis"]
     desc = compiled_270.sections["detailed_description"]

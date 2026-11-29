@@ -248,7 +248,27 @@ _FIELD_ALIASES: dict[str, dict[str, str]] = {
     "DirectedCamera": {"angle_start": "scene_angle", "start_angle": "scene_angle",
                        "angle_end": "scene_angle_end", "end_angle": "scene_angle_end",
                        "height": "camera_height", "elevation": "camera_height",
-                       "parallax": "foreground_parallax"},
+                       "parallax": "foreground_parallax",
+                       "setup": "camera_setup", "camera_type": "camera_setup",
+                       "framing_setup": "camera_setup", "shot_setup": "camera_setup",
+                       "framing_type": "camera_setup",
+                       "focus": "focus_subject", "primary_subject": "focus_subject",
+                       "main_subject": "focus_subject", "target_subject": "focus_subject",
+                       "subject": "focus_subject"},
+    "CharacterPlacement": {"gaze": "gaze_target", "eyeline": "gaze_target",
+                           "looking_at": "gaze_target", "look_target": "gaze_target",
+                           "looks_at": "gaze_target",
+                           "weapon_state": "prop_state", "object_state": "prop_state",
+                           "props_state": "prop_state", "item_state": "prop_state"},
+    "SceneShotBoard": {"stage": "scene_stage", "world_stage": "scene_stage",
+                       "stage_layout": "scene_stage"},
+    "SceneStage": {"layout": "layout_summary", "summary": "layout_summary",
+                   "stage_layout": "layout_summary",
+                   "ecology": "extras_ecology", "extras": "extras_ecology",
+                   "crowd_ecology": "extras_ecology"},
+    "StageActorAnchor": {"name": "character", "zone": "world_zone",
+                         "position": "world_zone", "facing": "faces_target",
+                         "faces": "faces_target", "orientation": "faces_target"},
 }
 
 
@@ -456,8 +476,141 @@ _CAMERA_HEIGHT_SYNONYMS: dict[str, str] = {
 }
 
 
+_CAMERA_SETUPS = frozenset({
+    "establishing_wide",
+    "flank_axis_two_shot",
+    "single_focus",
+    "reverse_focus",
+    "ots_focus",
+    "dynamic_orbit",
+    "insert_detail",
+})
+_CAMERA_SETUP_SYNONYMS: dict[str, str] = {
+    "establishing": "establishing_wide",
+    "wide_establishing": "establishing_wide",
+    "master_wide": "establishing_wide",
+    "master_shot": "establishing_wide",
+    "wide_shot": "establishing_wide",
+    "wide": "establishing_wide",
+    "ews": "establishing_wide",
+    "establishing_shot": "establishing_wide",
+    "two_army_wide": "establishing_wide",
+    "full_wide": "establishing_wide",
+    "aerial_wide": "establishing_wide",
+    "two_shot": "flank_axis_two_shot",
+    "flank": "flank_axis_two_shot",
+    "flank_two_shot": "flank_axis_two_shot",
+    "flank_axis": "flank_axis_two_shot",
+    "side_two_shot": "flank_axis_two_shot",
+    "profile_two_shot": "flank_axis_two_shot",
+    "side_by_side": "flank_axis_two_shot",
+    "confrontation_two_shot": "flank_axis_two_shot",
+    "clash_two_shot": "flank_axis_two_shot",
+    "face_to_face": "flank_axis_two_shot",
+    "two_person": "flank_axis_two_shot",
+    "medium_two_shot": "flank_axis_two_shot",
+    "single": "single_focus",
+    "close_up": "single_focus",
+    "closeup": "single_focus",
+    "cu": "single_focus",
+    "mcu": "single_focus",
+    "medium_close_up": "single_focus",
+    "medium_close": "single_focus",
+    "single_shot": "single_focus",
+    "single_cu": "single_focus",
+    "single_mcu": "single_focus",
+    "portrait": "single_focus",
+    "focus_single": "single_focus",
+    "lead_focus": "single_focus",
+    "solo": "single_focus",
+    "solo_focus": "single_focus",
+    "front_focus": "single_focus",
+    "reverse": "reverse_focus",
+    "reverse_shot": "reverse_focus",
+    "counter": "reverse_focus",
+    "counter_shot": "reverse_focus",
+    "reverse_angle": "reverse_focus",
+    "reverse_cu": "reverse_focus",
+    "reverse_single": "reverse_focus",
+    "shot_reverse_shot": "reverse_focus",
+    "srs": "reverse_focus",
+    "reaction_reverse": "reverse_focus",
+    "opponent_focus": "reverse_focus",
+    "ots": "ots_focus",
+    "over_the_shoulder": "ots_focus",
+    "over_shoulder": "ots_focus",
+    "over_the_shoulder_shot": "ots_focus",
+    "ots_reverse": "ots_focus",
+    "shoulder_frame": "ots_focus",
+    "orbit": "dynamic_orbit",
+    "orbit_shot": "dynamic_orbit",
+    "arc": "dynamic_orbit",
+    "arc_shot": "dynamic_orbit",
+    "circling": "dynamic_orbit",
+    "360_orbit": "dynamic_orbit",
+    "dynamic_arc": "dynamic_orbit",
+    "orbiting_clash": "dynamic_orbit",
+    "orbiting": "dynamic_orbit",
+    "insert": "insert_detail",
+    "detail": "insert_detail",
+    "insert_shot": "insert_detail",
+    "detail_shot": "insert_detail",
+    "ecu": "insert_detail",
+    "cutaway": "insert_detail",
+    "prop_insert": "insert_detail",
+    "prop_detail": "insert_detail",
+    "hand_detail": "insert_detail",
+}
+_PROP_STATES = frozenset({"held", "drawn", "planted_or_placed", "concealed"})
+_PROP_STATE_SYNONYMS: dict[str, str] = {
+    "holding": "held",
+    "gripped": "held",
+    "in_hand": "held",
+    "in_hands": "held",
+    "carried": "held",
+    "carrying": "held",
+    "shouldered": "held",
+    "raised": "held",
+    "wielded": "held",
+    "wielding": "held",
+    "grasped": "held",
+    "unsheathed": "drawn",
+    "pulled": "drawn",
+    "pulled_out": "drawn",
+    "drawn_out": "drawn",
+    "readied": "drawn",
+    "unwrapped": "drawn",
+    "uncovered": "drawn",
+    "lifted_free": "drawn",
+    "planted": "planted_or_placed",
+    "buried": "planted_or_placed",
+    "driven_in": "planted_or_placed",
+    "stuck": "planted_or_placed",
+    "stuck_in_ground": "planted_or_placed",
+    "planted_in_ground": "planted_or_placed",
+    "in_ground": "planted_or_placed",
+    "placed": "planted_or_placed",
+    "on_table": "planted_or_placed",
+    "on_counter": "planted_or_placed",
+    "resting_on_table": "planted_or_placed",
+    "resting_on_counter": "planted_or_placed",
+    "laid_down": "planted_or_placed",
+    "set_down": "planted_or_placed",
+    "resting": "planted_or_placed",
+    "grounded": "planted_or_placed",
+    "hidden": "concealed",
+    "sheathed": "concealed",
+    "holstered": "concealed",
+    "pocketed": "concealed",
+    "in_pocket": "concealed",
+    "tucked": "concealed",
+    "away": "concealed",
+    "stowed": "concealed",
+}
+
+
 def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, path: str) -> None:
-    """Losslessly normalize DirectedCamera optional enum typos (scene_angle / camera_height)."""
+    """Losslessly normalize DirectedCamera optional enum typos (scene_angle / camera_height / camera_setup)."""
     for alias_key, canonical_key in _FIELD_ALIASES.get("DirectedCamera", {}).items():
         if alias_key in working and canonical_key not in working:
             working[canonical_key] = working.pop(alias_key)
@@ -500,8 +653,99 @@ def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, pat
                 working["camera_height"] = None
                 notes.append(f"{path}.camera_height:unknown_value_dropped({raw_height})")
 
+    raw_setup = working.get("camera_setup")
+    if raw_setup is not None:
+        if str(raw_setup).strip() == "":
+            working["camera_setup"] = None
+        else:
+            tok_s = _slug_token(raw_setup)
+            if tok_s in _CAMERA_SETUPS:
+                if raw_setup != tok_s:
+                    working["camera_setup"] = tok_s
+                    notes.append(f"{path}.camera_setup:normalized_to_{tok_s}")
+            elif tok_s in _CAMERA_SETUP_SYNONYMS:
+                mapped_s = _CAMERA_SETUP_SYNONYMS[tok_s]
+                working["camera_setup"] = mapped_s
+                notes.append(f"{path}.camera_setup:synonym_folded_{tok_s}_to_{mapped_s}")
+            else:
+                working["camera_setup"] = None
+                notes.append(f"{path}.camera_setup:unknown_value_dropped({raw_setup})")
+
     if "foreground_parallax" in working and working["foreground_parallax"] is None:
         working["foreground_parallax"] = ""
+    if "focus_subject" in working and working["focus_subject"] is None:
+        working["focus_subject"] = ""
+
+
+def _normalize_character_placement(working: dict[str, Any], notes: list[str], *, path: str) -> None:
+    """Losslessly normalize CharacterPlacement optional enums and aliases (gaze_target / prop_state)."""
+    for alias_key, canonical_key in _FIELD_ALIASES.get("CharacterPlacement", {}).items():
+        if alias_key in working and canonical_key not in working:
+            working[canonical_key] = working.pop(alias_key)
+            notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+
+    raw_state = working.get("prop_state")
+    if raw_state is not None:
+        if str(raw_state).strip() == "":
+            working["prop_state"] = None
+        else:
+            tok = _slug_token(raw_state)
+            if tok in _PROP_STATES:
+                if raw_state != tok:
+                    working["prop_state"] = tok
+                    notes.append(f"{path}.prop_state:normalized_to_{tok}")
+            elif tok in _PROP_STATE_SYNONYMS:
+                mapped = _PROP_STATE_SYNONYMS[tok]
+                working["prop_state"] = mapped
+                notes.append(f"{path}.prop_state:synonym_folded_{tok}_to_{mapped}")
+            else:
+                working["prop_state"] = None
+                notes.append(f"{path}.prop_state:unknown_value_dropped({raw_state})")
+
+    for opt_text in ("posture", "gaze_target"):
+        if opt_text in working and working[opt_text] is None:
+            working[opt_text] = ""
+
+
+def _clamp_stage_text(value: Any, limit: int) -> tuple[str, bool]:
+    text = " ".join(str(value or "").split()).strip()
+    if len(text) <= limit:
+        return text, False
+    cut = text[:limit].rstrip()
+    if " " in cut and len(cut.rsplit(" ", 1)[0]) >= limit // 2:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut[:limit], True
+
+
+def _normalize_scene_stage(working: dict[str, Any], notes: list[str], *, path: str) -> None:
+    for alias_key, canonical_key in _FIELD_ALIASES.get("SceneStage", {}).items():
+        if alias_key in working and canonical_key not in working:
+            working[canonical_key] = working.pop(alias_key)
+            notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+    if "extras_ecology" in working and working["extras_ecology"] is None:
+        working["extras_ecology"] = ""
+    for field_name, limit in (("layout_summary", 500), ("extras_ecology", 500)):
+        if isinstance(working.get(field_name), str):
+            clamped, changed = _clamp_stage_text(working[field_name], limit)
+            if changed:
+                working[field_name] = clamped
+                notes.append(f"{path}.{field_name}:clamped_to_{limit}")
+
+
+def _normalize_stage_actor(working: dict[str, Any], notes: list[str], *, path: str) -> None:
+    for alias_key, canonical_key in _FIELD_ALIASES.get("StageActorAnchor", {}).items():
+        if alias_key in working and canonical_key not in working:
+            working[canonical_key] = working.pop(alias_key)
+            notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+    for opt_text in ("faces_target", "stance"):
+        if opt_text in working and working[opt_text] is None:
+            working[opt_text] = ""
+    for field_name, limit in (("character", 80), ("world_zone", 120), ("faces_target", 160), ("stance", 160)):
+        if isinstance(working.get(field_name), str):
+            clamped, changed = _clamp_stage_text(working[field_name], limit)
+            if changed:
+                working[field_name] = clamped
+                notes.append(f"{path}.{field_name}:clamped_to_{limit}")
 
 
 def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
@@ -524,6 +768,12 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
         _normalize_drama_beat(working, notes, path=path)
     elif model.__name__ == "DirectedCamera":
         _normalize_directed_camera(working, notes, path=path)
+    elif model.__name__ == "CharacterPlacement":
+        _normalize_character_placement(working, notes, path=path)
+    elif model.__name__ == "SceneStage":
+        _normalize_scene_stage(working, notes, path=path)
+    elif model.__name__ == "StageActorAnchor":
+        _normalize_stage_actor(working, notes, path=path)
     if model.__name__ == "DirectedShot":
         beat_ids = working.get("beat_ids")
         cuts = working.get("internal_cuts")

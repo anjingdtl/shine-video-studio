@@ -44,6 +44,31 @@ BOARD_TOOL = "scene_board"
 AXIS_SENTENCE = "The camera stays on the same side of the performers, keeping screen direction consistent."
 
 
+class StageActorAnchor(APIModel):
+    """One performer's persistent world anchor across the whole scene."""
+
+    character: str = Field(min_length=1, max_length=80)
+    world_zone: str = Field(min_length=1, max_length=120)
+    faces_target: str = Field(default="", max_length=160)
+    stance: str = Field(default="", max_length=160)
+
+
+class SceneStage(APIModel):
+    """One lightweight scene-wide physical world ledger independent of the camera."""
+
+    layout_summary: str = Field(
+        min_length=1,
+        max_length=500,
+        description="One English sentence fixing the physical world geography and directional landmarks.",
+    )
+    actors: list[StageActorAnchor] = Field(default_factory=list, max_length=12)
+    extras_ecology: str = Field(
+        default="",
+        max_length=500,
+        description="English summary of where background crowds, formations, mounts, or weather live in this world.",
+    )
+
+
 class DirectedCamera(APIModel):
     """What the camera does in one render segment, and why."""
 
@@ -67,6 +92,23 @@ class DirectedCamera(APIModel):
         description="English prose the renderer reads. It must name the move: 'The camera holds still.' for "
                     "static, otherwise the move with its amplitude and speed.")
     lighting: str = Field(default="", max_length=600)
+    camera_setup: Literal[
+        "establishing_wide",
+        "flank_axis_two_shot",
+        "single_focus",
+        "reverse_focus",
+        "ots_focus",
+        "dynamic_orbit",
+        "insert_detail",
+    ] | None = Field(
+        default=None,
+        description="Camera-first vantage around the fixed world stage serving this shot's dramatic focus.",
+    )
+    focus_subject: str = Field(
+        default="",
+        max_length=80,
+        description="Primary dramatic subject (character token/name, prop, or ensemble) served by this setup.",
+    )
     scene_angle: Literal["front", "left", "right", "reverse"] | None = Field(
         default=None,
         description="Opening camera direction against the 4-view scene sheet (front/left/right/reverse).")
@@ -146,6 +188,11 @@ class SceneShotBoard(APIModel):
     """A whole scene as render segments, plus the frozen style in the prompt's language."""
 
     schema_version: Literal["1.0"] = "1.0"
+    scene_stage: SceneStage | None = Field(
+        default=None,
+        description="One lightweight physical world ledger for the whole scene: fixed spatial zones, actor world "
+                    "orientations toward counterparts (never the camera), and background crowd/ecology.",
+    )
     shots: list[DirectedShot] = Field(min_length=1, max_length=60)
     prompt_style: StyleBible | None = Field(
         default=None,
@@ -343,6 +390,29 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "cut off mid-sentence, keep spoken dialogue comfortably under 75% of duration_s whenever possible "
         "(never pack wall-to-wall speech without pauses), and never make a shot shorter than its lines need. "
         f"{narration} "
+        "UNIFIED WORLD-STAGE & CAMERA-FIRST DIRECTING (3 CORE RULES): "
+        "(1) ESTABLISH scene_stage FIRST: set top-level scene_stage once in English — layout_summary (1 sentence "
+        "fixing the room/battlefield geometry), actors[] (each performer's world_zone, default faces_target toward "
+        "their dramatic counterpart/objective and NEVER toward the camera, and stance), plus extras_ecology "
+        "(where crowds, formations, mounts, or weather live in the world). "
+        "(2) CAMERA MOVES AROUND THE FIXED WORLD TO SERVE FOCUS: for every shot choose camera.camera_setup from "
+        "{establishing_wide, flank_axis_two_shot, single_focus, reverse_focus, ots_focus, dynamic_orbit, "
+        "insert_detail} and set camera.focus_subject to the shot's primary target (e.g. {{C1}}, {{C2}}, or core prop). "
+        "SPEAKER FOCUS AXIOM: when only one character speaks in a shot, NEVER put a silent listener in foreground (fg) "
+        "ahead of a midground/background (mg/bg) speaker — cut to single_focus or reverse_focus framing ONLY the "
+        "speaker (camera.focus_subject = speaker). "
+        "TRUE REVERSE-ANGLE COVERAGE: in any 4+ shot confrontation or multi-speaker exchange, NEVER keep 100% of "
+        "shots on scene_angle='front'; alternate scene_angle across front/reverse/left/right (using reverse_focus + "
+        "scene_angle='reverse' for the opposing side) and give EVERY speaking character dedicated focal coverage. "
+        "FACE-TO-FACE STAGING AXIOM: in two-person standoffs, charges, or blade clashes, NEVER stage a false depth "
+        "split (fg character facing camera/three-quarter while opponent is behind in mg/bg) unless using ots_focus "
+        "with fg back_to_camera — put confronting leads on the SAME depth plane (left_mg + right_mg or left_fg + "
+        "right_fg) with camera_setup='flank_axis_two_shot' or circle the clash with camera_setup='dynamic_orbit'. "
+        "NEVER label two consecutive identical static two-shots at the same scale and left/right positions as "
+        "shot_reverse_shot. "
+        "(3) EXPLICIT GAZE & PROP STATE: in every blocking.placements[] entry write gaze_target (who/what the "
+        "performer looks at in the story world, e.g. {{C2}} or off-frame toward {{C2}} — NEVER the camera) and "
+        "prop_state ('held' | 'drawn' | 'planted_or_placed' | 'concealed'). "
         "Boundaries: for every shot state transition_motivation, the dramatic reason it joins the shot before "
         "it: continuous_action or emotional_hold (the take continues via seamless last_frame handoff), "
         "match_on_action, shot_reverse_shot or eyeline_match (a cut that keeps the axis), establishing_reset "
@@ -357,12 +427,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "enters from off-frame into a tight close shot, nor when the shot suddenly introduces a new prop absent "
         "from the previous frame or flips an object/posture/lighting state (never re-brighten light that already "
         "extinguished in the previous shot); cut cleanly with establishing_reset, match_on_action, or "
-        "eyeline_match instead. TRUE SHOT-REVERSE-SHOT: in a two-character confrontation, do NOT keep 70-80% of "
-        "shots as identical two-shots — alternate medium two-shots with single close-ups / medium close-ups "
-        "(1 character in blocking.placements) during pressure/turn_pause/erupt beats, alternating scene_angle "
-        "between front and reverse cleanly for opposing sides, then cut back to a wider two-shot for spatial "
-        "payoff. NEVER label two consecutive identical static two-shots at the same scale "
-        "and same left/right positions as shot_reverse_shot (that creates a jump-cut teleport). "
+        "eyeline_match instead. "
         "MANDATORY CROSS-SHOT PHYSICAL STATE LEDGER (applies to BOTH cuts and last_frame joins within the same "
         "scene unless transition_motivation is time_or_space_jump): "
         "(a) MOUNT/FOOT CONTINUITY: keep each character's on-foot vs mounted-on-horseback/vehicle state fixed "
@@ -370,10 +435,10 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "without explicitly staging the mounting/dismounting action; "
         "(b) BLOCKING ZONE CONTINUITY: once a character is positioned in open foreground/vanguard space, never "
         "reset them back into pushing through a crowd or formation in a later shot; "
-        "(c) WEAPON/CORE-PROP ORIENTATION CONTINUITY: track weapon state causally across shots "
-        "(held blade-up/shouldered vs planted blade-down into the ground vs lowered/sheathed) — if shot N ends "
-        "with a blade thrust/planted into the ground, shot N+1 MUST open with it still planted until a visible "
-        "pull-out action lifts it, and NEVER pull an already-raised/shouldered blade out of the ground; "
+        "(c) WEAPON/CORE-PROP ORIENTATION & prop_state CONTINUITY: track prop_state causally across shots "
+        "(held vs drawn vs planted_or_placed vs concealed) — if shot N ends planted blade-down / placed on a "
+        "surface, shot N+1 MUST open with prop_state='planted_or_placed' until a visible pull-out/pick-up action "
+        "returns it to held/drawn, and NEVER pull an already-raised/shouldered blade out of the ground; "
         "(d) PERSISTENT BACKGROUND ENSEMBLE: once armies, guards, or a crowd are established in the scene, "
         "every subsequent medium, wide, or pull-back shot MUST explicitly describe them still present in "
         "environment.depth and exit_state so the closing wide shot never empties the set into a lone figure; "
@@ -518,8 +583,9 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         f"{tail_grouping}"
         "so ALL shots covering EVERY beat B1..Bn fit comfortably in one response. "
         "Inside each shots entry, camera contains ONLY {composition, shot_size, angle, lens, move, motive, "
-        "movement, lighting, scene_angle, scene_angle_end, camera_height, foreground_parallax}; always close "
-        "camera's } before writing blocking/environment/timeline/"
+        "movement, lighting, camera_setup, focus_subject, scene_angle, scene_angle_end, camera_height, "
+        "foreground_parallax}; blocking.placements[] uses {character, zone, facing, posture, props, gaze_target, "
+        "prop_state}; always close camera's } before writing blocking/environment/timeline/"
         "entry_state/exit_state/transition_motivation/handoff_cue/ambience/music, close each shot's } cleanly "
         "before starting the next element in shots[] (never nest s5/s6 inside an earlier shot), and always close "
         "shots' ] before writing top-level prompt_style/prompt_story_facts (never nest prompt_style inside a shot). "
@@ -556,7 +622,8 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
                          "movement": str(camera.get("movement") or ""), "axis_rule": AXIS_SENTENCE}
         for key in (
             "shot_size", "angle", "lens", "lighting",
-            "move", "scene_angle", "scene_angle_end", "camera_height", "foreground_parallax",
+            "move", "camera_setup", "focus_subject",
+            "scene_angle", "scene_angle_end", "camera_height", "foreground_parallax",
         ):
             if str(camera.get(key) or "").strip():
                 camera_fields[key] = str(camera[key]).strip()

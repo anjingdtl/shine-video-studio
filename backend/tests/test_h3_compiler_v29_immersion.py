@@ -24,6 +24,7 @@ from shine.h3.compiler import (
     LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
     LEGACY_HANDOFF_V23_COMPILER_VERSION,
+    LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
     H3PromptCompiler,
@@ -465,7 +466,7 @@ def replay_cases() -> dict[str, dict]:
     return cases
 
 
-#: Every released version whose bytes 2.9.0 must leave untouched.
+#: Every released version whose bytes 2.10.0 must leave untouched.
 REPLAY_VERSIONS = (
     LEGACY_HANDOFF_V23_COMPILER_VERSION,
     LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
@@ -473,11 +474,12 @@ REPLAY_VERSIONS = (
     LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
 )
 
 #: Prompt SHA-256 of each replay case under each released version, captured with the
-#: compiler as it was published (before any 2.9.0 work).  A stored request pins its
-#: version; recompiling it must reproduce exactly these bytes.
+#: compiler as it was published.  A stored request pins its version; recompiling
+#: it must reproduce exactly these bytes.
 REPLAY_BASELINE: dict[str, dict[str, str]] = {
     "silent_vanguard_slam": {
         "shine-h3-compiler/2.3.0": "330f686e5340146bd7fbd46200b71ebb3fc8f93bef54cb836c5096197a1446fa",
@@ -485,7 +487,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "a9221d912af092beeefd209a79b193d0ff4ca407337838dcb8317062626d6369",
         "shine-h3-compiler/2.6.0": "34ce311386b452b420fa2388f32a3ef7ae9b46e03266c2edbf682486894e6241",
         "shine-h3-compiler/2.7.0": "34ce311386b452b420fa2388f32a3ef7ae9b46e03266c2edbf682486894e6241",
-        "shine-h3-compiler/2.8.0": "bd9f0f59f6b6a6e36cbe0c3c3a5e4704422318fbb3874fd32cef19954b2dedcb"
+        "shine-h3-compiler/2.8.0": "bd9f0f59f6b6a6e36cbe0c3c3a5e4704422318fbb3874fd32cef19954b2dedcb",
+        "shine-h3-compiler/2.9.0": "439b0fb6115fa10f193ea9df2c4d2d4f92991ef3a928f020f7e0a9b3b328a0bd",
     },
     "silent_pullback_last_frame": {
         "shine-h3-compiler/2.3.0": "cc31fb6dbf1c40f6c364b0df6c29b4c94a7d654afa9a2581c1539cc3c68195ee",
@@ -493,7 +496,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "4e1c5ca30628f64ba08646d27b4d9de3f3e043db6ce158f6e72afaf712910bd6",
         "shine-h3-compiler/2.6.0": "dc08baffdea4d49c962d9b0979fbdc1da5158ae33e505d6eb693bc431c0b6494",
         "shine-h3-compiler/2.7.0": "dc08baffdea4d49c962d9b0979fbdc1da5158ae33e505d6eb693bc431c0b6494",
-        "shine-h3-compiler/2.8.0": "a2cee8e2f60931c23c9f33d3f273ac26796324fa5efa73685e227db555626667"
+        "shine-h3-compiler/2.8.0": "a2cee8e2f60931c23c9f33d3f273ac26796324fa5efa73685e227db555626667",
+        "shine-h3-compiler/2.9.0": "cda4cd52ce2a2e88380d36e19beffb9f37cd8ee16ff2c47d08ed04603679c03e",
     },
     "dialogue_oath_music_low": {
         "shine-h3-compiler/2.3.0": "8978e7b90c24890a74b14dbd9a3eb92d3d9c954c0cedfcf9e902b0406163536b",
@@ -501,7 +505,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "5e5a6ee85b4b655bcb9b71ac9a3f5aee308355c8de947b58d2041a7e9f6cfe2a",
         "shine-h3-compiler/2.6.0": "a297b27744710331cbe91c187665e9d5ce88b92e6de73aa1f6c31f816727fe47",
         "shine-h3-compiler/2.7.0": "a297b27744710331cbe91c187665e9d5ce88b92e6de73aa1f6c31f816727fe47",
-        "shine-h3-compiler/2.8.0": "f2d0f4a7bdd0040e63d3eb6b297e21265e3661cabf04bc29113a59e84156fda2"
+        "shine-h3-compiler/2.8.0": "f2d0f4a7bdd0040e63d3eb6b297e21265e3661cabf04bc29113a59e84156fda2",
+        "shine-h3-compiler/2.9.0": "2c1a63ad20f100e2426f21cef48cdb2328a7b90f5677b8f2d2aa97129912d467",
     },
     "dialogue_last_frame_internal_cut": {
         "shine-h3-compiler/2.3.0": "af87055c50c17f23ab17b6fd707ee1400be673bea8fd24ef4e487a9a304ed60c",
@@ -509,7 +514,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "b24a4a57e1d7f2bf40815e97a1ba6b0eea0072a9a40c83e3f39d2955a4bd0876",
         "shine-h3-compiler/2.6.0": "a46078a6aefbdc51f15e4358b040320b9c0dfd9f08b8d227df2ddae1423c52d5",
         "shine-h3-compiler/2.7.0": "b718e0217ee1510773957d1e58ffabd04afe8965dd9280b54dbbb10bcdfa5faa",
-        "shine-h3-compiler/2.8.0": "55a151266d28ce3eac7a0f04f28a2e8bed72bcf46c4c05dcab7ab8ce5fdfff5f"
+        "shine-h3-compiler/2.8.0": "55a151266d28ce3eac7a0f04f28a2e8bed72bcf46c4c05dcab7ab8ce5fdfff5f",
+        "shine-h3-compiler/2.9.0": "4d97335a77954bf9245ee9ccbf2787bf64d9120af13688a0fbfe7f76f18a687a",
     },
     "silent_crane_establishing_cut": {
         "shine-h3-compiler/2.3.0": "58567b088b0531755cc46aa2eb153fb53475cbe792f30cb3f1cd9bc16fc6abf7",
@@ -517,7 +523,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "1adc1b3bd0d9efd30bc2bcf8ece6808e4f32dddfad91f813e0990f9caf5aa960",
         "shine-h3-compiler/2.6.0": "e192f6ee649892408235824225e7b22f968d00492bb2e6becb81badfdadc122d",
         "shine-h3-compiler/2.7.0": "8f9fa4c3876a9bcef0e1491a2e9f609cf2c10efd65015f4a28407c1b5317ee94",
-        "shine-h3-compiler/2.8.0": "5c695b91a499366aeca823bd91b597cb486a5cd34628e73056d41e50b26e2386"
+        "shine-h3-compiler/2.8.0": "5c695b91a499366aeca823bd91b597cb486a5cd34628e73056d41e50b26e2386",
+        "shine-h3-compiler/2.9.0": "e75d9c8d95b142e5a8479943c85cc62e17b3844e657a11f993b9dc60814ea1a5",
     },
     "narrated_keyframe": {
         "shine-h3-compiler/2.3.0": "a24697939a454f5200039c4d4cfbbc1653165b1faa120fc2ad71dcaad14ac347",
@@ -525,7 +532,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "a24697939a454f5200039c4d4cfbbc1653165b1faa120fc2ad71dcaad14ac347",
         "shine-h3-compiler/2.6.0": "a24697939a454f5200039c4d4cfbbc1653165b1faa120fc2ad71dcaad14ac347",
         "shine-h3-compiler/2.7.0": "a24697939a454f5200039c4d4cfbbc1653165b1faa120fc2ad71dcaad14ac347",
-        "shine-h3-compiler/2.8.0": "bbf6ab80f3562405f17f8939156cc0f350e347677f653f2a4ffbb90cc2b8a005"
+        "shine-h3-compiler/2.8.0": "bbf6ab80f3562405f17f8939156cc0f350e347677f653f2a4ffbb90cc2b8a005",
+        "shine-h3-compiler/2.9.0": "bbf6ab80f3562405f17f8939156cc0f350e347677f653f2a4ffbb90cc2b8a005",
     },
     "audio_reference_continuity": {
         "shine-h3-compiler/2.3.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171",
@@ -533,7 +541,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171",
         "shine-h3-compiler/2.6.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171",
         "shine-h3-compiler/2.7.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171",
-        "shine-h3-compiler/2.8.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171"
+        "shine-h3-compiler/2.8.0": "d35e8f3c39506d41daa3c22fec4aa936ac94f6f1ece2376cc34ea9436619b171",
+        "shine-h3-compiler/2.9.0": "426c9132fc43315156bd3bfccdb84c146d2a76e54a5c2f0f551c5ec5e18b7a03",
     },
     "chinese_facts_scoped_dialogue": {
         "shine-h3-compiler/2.3.0": "795c23067e411a3c72a7dd1c30a5b67d5dd0892e3ebd79965c43e6935d084597",
@@ -541,7 +550,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "795c23067e411a3c72a7dd1c30a5b67d5dd0892e3ebd79965c43e6935d084597",
         "shine-h3-compiler/2.6.0": "795c23067e411a3c72a7dd1c30a5b67d5dd0892e3ebd79965c43e6935d084597",
         "shine-h3-compiler/2.7.0": "795c23067e411a3c72a7dd1c30a5b67d5dd0892e3ebd79965c43e6935d084597",
-        "shine-h3-compiler/2.8.0": "234eb29252f53dcb57d213d2b714dcb22754b199da69bc8e6b196a174fc56131"
+        "shine-h3-compiler/2.8.0": "234eb29252f53dcb57d213d2b714dcb22754b199da69bc8e6b196a174fc56131",
+        "shine-h3-compiler/2.9.0": "f8b85d2c09dcb9f750da4daffc8b91744c55cd177a47e84859b8ee6aac102f0c",
     },
     "silent_no_sound_no_timeline": {
         "shine-h3-compiler/2.3.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096",
@@ -549,7 +559,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096",
         "shine-h3-compiler/2.6.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096",
         "shine-h3-compiler/2.7.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096",
-        "shine-h3-compiler/2.8.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096"
+        "shine-h3-compiler/2.8.0": "778ba177e64c8b3728415dc12f3ede2900ffbb48c11fef5d7c003da4e4e62096",
+        "shine-h3-compiler/2.9.0": "91170fc198e3d47e387ff2bd0b4e655b0a20dc0ba71464b1240f195620f52465",
     },
     "silent_style_priming": {
         "shine-h3-compiler/2.3.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a",
@@ -557,7 +568,8 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a",
         "shine-h3-compiler/2.6.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a",
         "shine-h3-compiler/2.7.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a",
-        "shine-h3-compiler/2.8.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a"
+        "shine-h3-compiler/2.8.0": "e0ebba7cb9b5e5f3ad72c21853dc111e8f50e3ca7fe0b504d9853d73c76ff71a",
+        "shine-h3-compiler/2.9.0": "229108a5a81e483a07bebdc4267cf119f8412c8f9cd0c5552414326eafb12c26",
     },
     "silent_chinese_style": {
         "shine-h3-compiler/2.3.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c",
@@ -565,8 +577,9 @@ REPLAY_BASELINE: dict[str, dict[str, str]] = {
         "shine-h3-compiler/2.5.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c",
         "shine-h3-compiler/2.6.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c",
         "shine-h3-compiler/2.7.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c",
-        "shine-h3-compiler/2.8.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c"
-    }
+        "shine-h3-compiler/2.8.0": "8831c382ea9a93d9d63eca0658e89c014382798a6239aa5d646692fbc3c2e08c",
+        "shine-h3-compiler/2.9.0": "7b9008d4e2a6ff4555539f7ce5b492c9ce9940757e5a168f3ac3ea56bc25b12a",
+    },
 }
 
 
@@ -630,7 +643,8 @@ def test_every_released_version_keeps_its_exact_prompt_bytes():
     assert REPLAY_BASELINE, "the replay baseline was never captured"
     assert set(REPLAY_BASELINE) == set(replay_cases())
     assert LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION == "shine-h3-compiler/2.8.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.9.0"
+    assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION == "shine-h3-compiler/2.9.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.10.0"
     for name, case in replay_cases().items():
         for version in REPLAY_VERSIONS:
             compiled = _compile(case, version)
@@ -643,6 +657,8 @@ def test_every_released_version_keeps_its_exact_prompt_bytes():
 def test_the_window_keys_a_290_request_adds_are_invisible_to_an_older_compiler():
     spec, manifest, style = _with_window_sound()
     for version in REPLAY_VERSIONS:
+        if version == LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION:
+            continue
         older = H3PromptCompiler().compile(
             spec=spec, style=style, manifest=manifest, project_language="Chinese",
             mode_hint=GenerationMode.REF2VA, compiler_version=version,
@@ -684,9 +700,10 @@ def test_a_window_with_the_new_keys_serialises_them_after_the_old_five_and_round
 
 def test_a_dialogue_free_shot_asks_for_a_full_diegetic_soundscape_and_states_its_voice_contract_once():
     case = replay_cases()["silent_vanguard_slam"]
+    v29 = _compile(case, LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION)
     current = _compile(case, COMPILER_VERSION)
     released = _compile(case, LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION)
-    description = current.sections["detailed_description"]
+    description = v29.sections["detailed_description"]
     soundscape = current.sections["overall_soundscape"]
 
     assert soundscape.startswith(f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: vivid physical Foley, impact acoustics, "
@@ -701,9 +718,12 @@ def test_a_dialogue_free_shot_asks_for_a_full_diegetic_soundscape_and_states_its
                     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION).prompt.count("non-vocal") == 4
     for suppressive in ("wordless", "without dialogue", "silent context", "stays non-vocal"):
         assert suppressive in released.prompt and suppressive not in current.prompt, suppressive
-    assert "Performance and sound:" not in description
-    assert "Performers act with closed mouths, expressing reactions through gaze, gestures and movement" in description
-    # Everything that is not the soundscape or the style clause is the released text.
+    assert "Performance and sound:" not in current.sections["detailed_description"]
+    assert (
+        "Performers act with closed mouths, expressing reactions through gaze, gestures and movement"
+        in current.sections["detailed_description"]
+    )
+    # Everything that is not the soundscape or the style clause in 2.9.0 is the 2.8.0 text.
     assert description.replace(
         "Performers act with closed mouths, expressing reactions through gaze, gestures and movement; every "
         "physical action lands with its full weight and speed, and the world around the performers keeps moving "
@@ -777,11 +797,15 @@ def _window_prose(description: str) -> list[str]:
 
 def test_a_window_without_world_reaction_or_sfx_reads_exactly_as_released():
     for name, case in replay_cases().items():
+        v29 = _shot_text(_compile(case, LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION))
         current = _shot_text(_compile(case, COMPILER_VERSION))
         released = _shot_text(_compile(case, LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION))
         if case["spec"].timeline:
+            assert _window_prose(v29), name
             assert _window_prose(current), name
-        assert _window_prose(current) == _window_prose(released), name
+        assert _window_prose(v29) == _window_prose(released), name
+        if name != "dialogue_last_frame_internal_cut":
+            assert _window_prose(current) == _window_prose(released), name
 
 
 def test_vocal_cues_in_window_sound_and_world_reaction_never_reach_the_prompt():
@@ -968,16 +992,26 @@ def test_released_versions_still_expand_their_music_cue():
 
 def test_the_last_frame_opening_is_one_dense_anchor_that_keeps_what_matters():
     case = replay_cases()["silent_pullback_last_frame"]
+    compiled_v29 = _compile(case, LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION)
     compiled_current = _compile(case, COMPILER_VERSION)
     compiled_released = _compile(case, LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION)
+    v29_desc = compiled_v29.sections["detailed_description"]
     current = compiled_current.sections["detailed_description"]
     released = compiled_released.sections["detailed_description"]
-    sentence = "At 0.0s, " + current.split("At 0.0s, ")[1].split(". In frame:")[0]
-    assert sentence == (
+    sentence = "At 0.0s, " + v29_desc.split("At 0.0s, ")[1].split(". In frame:")[0]
+    expected_anchor = (
         "At 0.0s, continue directly from <Picture 2> (the preceding shot's final frame): the same color grading, "
         "exposure, framing, posture, gaze and held props, with each performer on the same side of fixed set "
         "landmarks; time moves strictly forward with no rewind, replayed motion, reset lighting or prop appearing "
         "without a visible continuous motion"
+    )
+    assert sentence == expected_anchor
+    # 2.10.0 keeps the exact same dense 0.0s anchor followed by camera-first framing before In frame:.
+    assert expected_anchor in current
+    assert (
+        current.index(expected_anchor)
+        < current.index("Low-angle medium shot opening on the planted blade")
+        < current.index("In frame:")
     )
     released_sentence = "At 0.0s, " + released.split("At 0.0s, ")[1].split(". In frame:")[0]
     assert len(sentence.split()) < 60 < len(released_sentence.split())
@@ -985,11 +1019,11 @@ def test_the_last_frame_opening_is_one_dense_anchor_that_keeps_what_matters():
                    "same side of fixed set landmarks", "strictly forward", "rewind", "replayed motion",
                    "reset lighting", "prop appearing without a visible continuous motion"):
         assert anchor in sentence, anchor
-    # The reference sections keep their wording, and so does everything after the opening sentence;
-    # the style clause and the performance sentence change for their own reasons.
+    # The reference sections keep their wording, and so does everything after the opening sentence in 2.9.0.
     for section in ("subject_definitions", "summary", "retention_analysis"):
+        assert compiled_v29.sections[section] == compiled_released.sections[section], section
         assert compiled_current.sections[section] == compiled_released.sections[section], section
-    assert current.split(". In frame:")[1] == released.split(". In frame:")[1]
+    assert v29_desc.split(". In frame:")[1] == released.split(". In frame:")[1]
 
 
 def test_a_shot_naming_its_predecessor_by_id_gets_the_same_dense_anchor():

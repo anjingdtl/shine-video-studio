@@ -448,18 +448,30 @@ def acting_director_system_prompt() -> str:
         "push-in through pre_speech -> settle and hold steady on eyes during delivery -> gentle breathing hold "
         "or slow pull-back on aftermath). Leave camera_beat empty on static shots; never mention off-cast tokens.\n"
         "9. PHYSICAL STATE & CLEAN SPEECH COMPLETION: Never contradict entry_state/exit_state weapon orientation "
-        "(blade-up vs planted blade-down), mount/foot posture, or background armies/crowd presence; when a shot "
+        "(blade-up vs planted blade-down), mount/foot posture, or background armies/crowd presence; preserve every "
+        "discrete prop-state transition between entry_state and exit_state (such as pulling a planted blade out of "
+        "the earth or picking up a placed object) rather than replacing it with motionless gaze; when a shot "
         "has dialogue, finish speaking cleanly before the final aftermath window with lips closed in the closing "
         "breath so speech is never truncated at the cut.\n"
         "10. WORLD REACTION & ACTION FOLEY (compiler 2.9.0): For every window whose action, weather, animals or a "
         "background ensemble can be seen or heard, write world_reaction (<= 14 words, pure English, only "
         "allowed_tokens) and sfx (<= 12 words, pure English). world_reaction is how the wider set answers this "
         "window's action in the same seconds: formations locking shields or surging, horses stamping, rearing or "
-        "galloping, banners snapping, dust and smoke rolling, firelight flaring. sfx is the physical sound of this "
+        "galloping, banners snapping, dust and smoke rolling, firelight flares. sfx is the physical sound of this "
         "window's own action and setting: impacts, steel, leather, hooves, wind, drums, rain. sfx is strictly "
         "non-vocal: never speech, narration, voice-over, singing, shouting, cries or spoken words (breath is "
         "fine). Anchor each sound to the action of its own window and never move it to another window. Leave both "
-        "empty when nothing physical moves or sounds, and keep them short so the whole patch stays compact."
+        "empty when nothing physical moves or sounds, and keep them short so the whole patch stays compact.\n"
+        "11. CAMERA-ADAPTIVE PERFORMANCE DENSITY (compiler 2.10.0): Honor each shot's camera_setup, focus_subject, "
+        "gaze_targets, and scene_stage orientation:\n"
+        "   - For single_focus / reverse_focus / ots_focus (tight focal shots): unleash the full 1s pre-speech "
+        "anatomical facial muscle ladder (brows, eyelids, nostrils, jaw, swallow) and expressive 4D vocal delivery, "
+        "keeping gaze locked strictly onto gaze_targets (off-frame toward the dramatic counterpart, "
+        "NEVER at the lens).\n"
+        "   - For flank_axis_two_shot / dynamic_orbit / establishing_wide (two-person flank clash, orbit, or wide): "
+        "NEVER twist a side-profile or confronting performer's head toward the camera just to show both eyes! "
+        "Focus on face-to-face physical opposition, side-profile jaw clench, neck/shoulder strain, eyelines locked "
+        "onto gaze_targets, sweeping orbit/track camera_beat across both leads, plus synced world_reaction and sfx."
     )
 
 
@@ -480,23 +492,65 @@ def _allowed_tokens_for_shot(shot: dict[str, Any], token_map: dict[str, str]) ->
     return {tok: name for tok, name in token_map.items() if name in visible}
 
 
+def _compact_scene_stage(scene_stage: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(scene_stage, dict) or not scene_stage:
+        return None
+    summary: dict[str, Any] = {}
+    if str(scene_stage.get("layout_summary") or "").strip():
+        summary["layout_summary"] = str(scene_stage["layout_summary"]).strip()[:240]
+    actors = []
+    for a in (scene_stage.get("actors") or []):
+        if not isinstance(a, dict) or not str(a.get("character") or "").strip():
+            continue
+        faces_target = str(a.get("faces_target") or "").strip()
+        actors.append({
+            "character": str(a.get("character") or "").strip(),
+            "world_zone": str(a.get("world_zone") or "").strip(),
+            **({"faces_target": faces_target} if faces_target else {}),
+        })
+    if actors:
+        summary["actors"] = actors
+    if str(scene_stage.get("extras_ecology") or "").strip():
+        summary["extras_ecology"] = str(scene_stage["extras_ecology"]).strip()[:240]
+    return summary or None
+
+
 def build_acting_group_payload(
     group_shots: list[tuple[dict[str, Any], PreSpeechPlan, list[str]]],
     *,
     token_map: dict[str, str],
     carry_over_state: str = "",
     retry_feedback: str = "",
+    scene_stage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for shot, plan, energies in group_shots:
         camera = shot.get("camera") or {}
         allowed = _allowed_tokens_for_shot(shot, token_map)
+        placements = [
+            pl for pl in ((shot.get("blocking") or {}).get("placements") or [])
+            if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+        ]
+        gaze_targets = {
+            str(pl["character"]).strip(): str(pl.get("gaze_target") or "").strip()
+            for pl in placements
+            if str(pl.get("gaze_target") or "").strip()
+        }
+        prop_states = {
+            str(pl["character"]).strip(): str(pl.get("prop_state") or "").strip()
+            for pl in placements
+            if str(pl.get("prop_state") or "").strip()
+        }
         rows.append({
             "shot_id": str(shot.get("id") or "S1"),
             "duration_s": float(shot.get("duration_s") or shot.get("duration_target_s") or 6.0),
             "shot_size": str(camera.get("shot_size") or ""),
+            "camera_setup": str(camera.get("camera_setup") or ""),
+            "focus_subject": str(camera.get("focus_subject") or ""),
             "camera_move": str(camera.get("move") or "static"),
             "camera_movement": str(camera.get("movement") or "")[:160],
+            "gaze_targets": gaze_targets,
+            **({"prop_states": prop_states} if prop_states else {}),
             "visual_summary": str(shot.get("visual_description") or shot.get("story_beat") or "")[:300],
             "entry_state": str(shot.get("entry_state") or "")[:200],
             "exit_state": str(shot.get("exit_state") or "")[:200],
@@ -520,7 +574,9 @@ def build_acting_group_payload(
                 for idx, line in enumerate(plan.adjusted_dialogue)
             ],
         })
+    compact_stage = _compact_scene_stage(scene_stage)
     payload: dict[str, Any] = {
+        **({"scene_stage": compact_stage} if compact_stage is not None else {}),
         "previous_group_carry_over_state": carry_over_state,
         "shots": rows,
     }
@@ -861,6 +917,7 @@ def polish_scene_board_acting(
         context.get("character_tokens"),
         board.get("character_tokens"),
     )
+    scene_stage = board.get("scene_stage") if isinstance(board.get("scene_stage"), dict) else None
     groups = group_performance_segments(shots, scene, max_group_size=max_group_size)
     system_prompt = acting_director_system_prompt()
     warnings: list[dict[str, Any]] = []
@@ -882,6 +939,7 @@ def polish_scene_board_acting(
             [(s, p, e) for _i, s, p, e in group_entries],
             token_map=token_map,
             carry_over_state=carry_over,
+            scene_stage=scene_stage,
         )
 
         raw_answer: Any = None
@@ -921,6 +979,7 @@ def polish_scene_board_acting(
                     token_map=token_map,
                     carry_over_state=carry_over,
                     retry_feedback=feedback,
+                    scene_stage=scene_stage,
                 )
                 retry_issue = issue or "unknown_error"
                 try:

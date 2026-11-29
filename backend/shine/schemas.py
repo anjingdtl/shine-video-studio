@@ -304,6 +304,26 @@ class CharacterPlacement(APIModel):
     facing: Facing
     posture: str = Field(default="", max_length=200)
     props: list[str] = Field(default_factory=list, max_length=6)
+    gaze_target: str = Field(
+        default="",
+        max_length=120,
+        description="Who or what the performer looks at in the story world (never the camera lens).",
+    )
+    prop_state: Literal["held", "drawn", "planted_or_placed", "concealed"] | None = Field(
+        default=None,
+        description="Physical state of the performer's core prop at 0.0s.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_world_fields(self, handler):
+        # Keep historical ShotSpec bytes and hashes byte-identical when new fields are unset.
+        data = handler(self)
+        if isinstance(data, dict):
+            if not (data.get("gaze_target") or "").strip():
+                data.pop("gaze_target", None)
+            if data.get("prop_state") is None:
+                data.pop("prop_state", None)
+        return data
 
 
 class ShotBlocking(APIModel):

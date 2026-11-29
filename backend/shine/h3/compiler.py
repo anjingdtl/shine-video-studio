@@ -139,7 +139,18 @@ LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION = "shine-h3-compiler/2.8.0"
 # one dense anchor.  The soundscape head sentence is the contract the post-render
 # audio boundary reads: a 2.9.0 dialogue-free render keeps H3's own track.  All
 # <=2.8.0 historical versions stay byte-identical for exact provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.9.0"
+LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION = "shine-h3-compiler/2.9.0"
+# 2.10.0 (plan 20261129, world stage + camera-first directing): (1) flips
+# opening word order to camera-first (deterministic ``camera_setup`` vantage +
+# camera prose before ``In frame:`` actor world positions and ``gaze_target``),
+# eliminating lens-baiting ``turned three-quarter toward screen-right`` and
+# shielding internal ``camera_setup`` / ``focus_subject`` keys; (2) renders props
+# by structured ``prop_state`` (``planted_or_placed`` opens gripping the already-
+# planted/placed prop from 0.0s instead of ``holding``; ``concealed`` omits
+# 0.0s held prop); (3) adds concise closed-mouth silent-listener isolation beside
+# single-speaker lines in multi-subject shots.  All <=2.9.0 historical versions
+# stay byte-identical for exact provenance replay.
+COMPILER_VERSION = "shine-h3-compiler/2.10.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -157,6 +168,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+    LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -225,6 +237,13 @@ LEGACY_270_VERSIONS = (
 LEGACY_280_VERSIONS = (
     *LEGACY_270_VERSIONS,
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
+)
+#: Versions that keep the 2.9.0 behaviour (actor-first ``In frame:`` before camera,
+#: ``turned three-quarter toward screen-right``, unconditional ``holding`` for props,
+#: no closed-mouth silent-listener clause beside single-speaker lines).
+LEGACY_290_VERSIONS = (
+    *LEGACY_280_VERSIONS,
+    LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -316,6 +335,10 @@ class _Context:
     #: woven into each timeline window, self-generated music off, dense last_frame
     #: opening sentence.
     immersion_foley_v29: bool = False
+    #: 2.10.0+: camera-first word order, deterministic camera_setup vantage,
+    #: gaze_target anchoring without lens-baiting three-quarter wording, prop_state
+    #: handling, and closed-mouth silent-listener isolation on dialogue lines.
+    camera_world_v210: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -671,14 +694,25 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
     if ctx.acting_v25:
         modifier = _delivery_modifier(line)
         if modifier:
-            return (
+            sentence = (
                 f"At {_format_timestamp(line.start_s)}, {subject} ({speaker}), {modifier}, speaks: "
                 f"<d>[{language}] {spoken_line}</d>"
             )
-    return (
-        f"At {_format_timestamp(line.start_s)}, {subject} ({speaker}) says: "
-        f"<d>[{language}] {spoken_line}</d>"
-    )
+        else:
+            sentence = (
+                f"At {_format_timestamp(line.start_s)}, {subject} ({speaker}) says: "
+                f"<d>[{language}] {spoken_line}</d>"
+            )
+    else:
+        sentence = (
+            f"At {_format_timestamp(line.start_s)}, {subject} ({speaker}) says: "
+            f"<d>[{language}] {spoken_line}</d>"
+        )
+    if ctx.camera_world_v210:
+        bound_subjects = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+        if len(bound_subjects) >= 2 and len(labels) == 1:
+            sentence += f" while the silent performer keeps mouth firmly closed and gaze fixed on {labels[0]}"
+    return sentence
 
 
 def _camera_sentence(spec: ShotSpec) -> str:
@@ -699,6 +733,10 @@ _CAMERA_INTERNAL_KEYS = frozenset({
     "camera_height",
     "foreground_parallax",
 })
+_CAMERA_INTERNAL_KEYS_V210 = _CAMERA_INTERNAL_KEYS | frozenset({
+    "camera_setup",
+    "focus_subject",
+})
 _CAMERA_HEIGHT_PROSE: dict[str, tuple[str, tuple[str, ...]]] = {
     "eye_level": ("The camera sits at eye level", ("eye level", "eye-level")),
     "low_angle": ("The camera shoots from a low angle looking upward", ("low angle", "low-angle")),
@@ -708,21 +746,205 @@ _CAMERA_HEIGHT_PROSE: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _camera_narrative(spec: ShotSpec, *, scene_angle_v27: bool = False) -> str:
-    """Natural camera prose for 1.4.0+ (plan P0-D.4 / R3; 2.7.0 height & parallax).
+def _resolve_world_target_text(text: str, ctx: _Context | None) -> str:
+    """Resolve ``{{Ck}}`` tokens or character names in gaze/focus fields without emitting unresolved labels or CJK."""
+    raw = str(text or "").strip().rstrip(".")
+    if not raw:
+        return ""
+    if ctx is None:
+        return "" if re.search(r"[\u3400-\u9fff]", raw) else raw
+    tokens = ctx.spec.character_tokens or {}
+    has_off_frame = "off-frame" in raw.lower() or "off frame" in raw.lower()
+    fallback_off = "the opposing counterpart" if has_off_frame else "the opposing counterpart off-frame"
+    if "{{" in raw:
+        def _replace_tok(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            char_name = tokens.get(tok)
+            if char_name:
+                lbl = _label_for_character(char_name, ctx)
+                if lbl:
+                    return lbl
+                return fallback_off
+            return "the target off-frame"
+
+        raw = CHARACTER_TOKEN_PATTERN.sub(_replace_tok, raw)
+    known_chars = list(dict.fromkeys([
+        *(c for c in (ctx.spec.characters or []) if isinstance(c, str) and c.strip()),
+        *(str(v).strip() for v in tokens.values() if str(v).strip()),
+        *(
+            str(item.entity_id or item.role or "").strip()
+            for item in ctx.manifest
+            if item.use_as == ReferenceUse.SUBJECT and str(item.entity_id or item.role or "").strip()
+        ),
+    ]))
+    for char_name in sorted(known_chars, key=len, reverse=True):
+        lbl = _label_for_character(char_name, ctx)
+        replacement = lbl or fallback_off
+        if char_name == raw:
+            raw = replacement
+            break
+        if char_name in raw:
+            if char_name.isascii():
+                raw = re.sub(rf"(?<!\w){re.escape(char_name)}(?!\w)", replacement, raw)
+            else:
+                raw = raw.replace(char_name, replacement)
+    if re.search(r"[\u3400-\u9fff]", raw):
+        return fallback_off
+    return raw.strip()
+
+
+def _blocking_placements(blocking: Any) -> list[Any]:
+    if blocking is None:
+        return []
+    if isinstance(blocking, dict):
+        return list(blocking.get("placements") or [])
+    return list(getattr(blocking, "placements", None) or [])
+
+
+def _placement_attr(pl: Any, name: str, default: Any = "") -> Any:
+    if isinstance(pl, dict):
+        val = pl.get(name, default)
+    else:
+        val = getattr(pl, name, default)
+    return default if val is None else val
+
+
+def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
+    """Deterministic camera-first vantage sentence for 2.10.0 from ``camera_setup``."""
+    camera = spec.camera or {}
+    setup = str(camera.get("camera_setup") or "").strip().lower()
+    if not setup:
+        return ""
+    subjects = (
+        [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+        if ctx is not None
+        else []
+    )
+    focus_raw = str(camera.get("focus_subject") or "").strip()
+    placements = _blocking_placements(spec.blocking)
+
+    if setup == "flank_axis_two_shot":
+        if len(subjects) >= 2:
+            left_lbl, right_lbl = subjects[0], subjects[1]
+            if len(placements) >= 2 and ctx is not None:
+                placed_with_side: list[tuple[int, str]] = []
+                for pl in placements:
+                    char_name = str(_placement_attr(pl, "character", "") or "")
+                    lbl = _label_for_character(char_name, ctx)
+                    if lbl:
+                        raw_zone = _placement_attr(pl, "zone", "")
+                        zone_str = raw_zone.value if hasattr(raw_zone, "value") else str(raw_zone)
+                        side_part = zone_str.partition("_")[0]
+                        rank = {"left": -1, "center": 0, "right": 1}.get(side_part, 0)
+                        placed_with_side.append((rank, lbl))
+                if len(placed_with_side) >= 2:
+                    placed_with_side.sort(key=lambda pair: pair[0])
+                    if placed_with_side[0][1] != placed_with_side[-1][1]:
+                        left_lbl, right_lbl = placed_with_side[0][1], placed_with_side[-1][1]
+            return (
+                f"Camera positioned on the flank of the confrontation axis, framing {left_lbl} (left) "
+                f"and {right_lbl} (right) on the same depth plane directly face-to-face"
+            )
+        return (
+            "Camera positioned on the flank of the confrontation axis, framing the two performers "
+            "on the same depth plane directly face-to-face"
+        )
+
+    if setup in {"single_focus", "reverse_focus"}:
+        focal_resolved = _resolve_world_target_text(focus_raw, ctx)
+        match_lbl = re.search(r"<Subject \d+>", focal_resolved or "")
+        focal_lbl = match_lbl.group(0) if match_lbl else (subjects[0] if subjects else "the focal performer")
+        gaze_raw = ""
+        for pl in placements:
+            char_name = str(_placement_attr(pl, "character", "") or "")
+            pl_lbl = _label_for_character(char_name, ctx) if ctx is not None else None
+            cand_gaze = str(_placement_attr(pl, "gaze_target", "") or "").strip()
+            if (pl_lbl == focal_lbl or not gaze_raw) and cand_gaze:
+                gaze_raw = cand_gaze
+                if pl_lbl == focal_lbl:
+                    break
+        gaze_resolved = _resolve_world_target_text(gaze_raw, ctx) if gaze_raw else ""
+        if not gaze_resolved:
+            look_clause = "off-frame toward the opposing counterpart"
+        elif gaze_resolved.lower().startswith(("off-frame", "off frame")):
+            look_clause = gaze_resolved
+        elif "off-frame" in gaze_resolved.lower():
+            cleaned_target = re.sub(r"\s*off-frame\b", "", gaze_resolved, flags=re.IGNORECASE).strip()
+            look_clause = f"off-frame toward {cleaned_target or 'the opposing counterpart'}"
+        elif re.fullmatch(r"<Subject \d+>", gaze_resolved):
+            look_clause = f"toward {gaze_resolved}"
+        else:
+            look_clause = f"off-frame toward {gaze_resolved}"
+        return (
+            f"Camera cuts to a tight angle on {focal_lbl}, capturing them as they look "
+            f"{look_clause} without turning to the lens"
+        )
+
+    if setup == "dynamic_orbit":
+        if len(subjects) >= 2:
+            return (
+                f"Camera orbits dynamically around the center of the clash between {subjects[0]} "
+                f"and {subjects[1]} while both remain locked face-to-face"
+            )
+        focal = subjects[0] if subjects else "the clash"
+        return (
+            f"Camera orbits dynamically around {focal} while gaze remains locked on the "
+            "opposing counterpart without turning to the lens"
+        )
+
+    if setup == "ots_focus":
+        focal_target = (
+            _resolve_world_target_text(focus_raw, ctx)
+            if focus_raw
+            else (subjects[-1] if len(subjects) >= 2 else (subjects[0] if subjects else "the focal speaker"))
+        )
+        return (
+            f"Camera frames an over-the-shoulder angle focused on {focal_target} while performers "
+            "maintain eyelines toward each other"
+        )
+
+    if setup == "establishing_wide":
+        return (
+            "Camera takes a wide establishing vantage across the set, grounding spatial positions and "
+            "scale while performers orient toward their counterparts"
+        )
+
+    if setup == "insert_detail":
+        detail_target = _resolve_world_target_text(focus_raw, ctx) if focus_raw else "the key story object"
+        return (
+            f"Camera isolates a tight detail framing on {detail_target}, keeping hands and object motion "
+            "physically grounded"
+        )
+
+    return ""
+
+
+def _camera_narrative(
+    spec: ShotSpec,
+    *,
+    scene_angle_v27: bool = False,
+    camera_world_v210: bool = False,
+    ctx: _Context | None = None,
+) -> str:
+    """Natural camera prose for 1.4.0+ (plan P0-D.4 / R3; 2.7.0 height & parallax; 2.10.0 setup).
 
     The cinematographer's fields are already English prose; the compiler weaves
     them into flowing sentences instead of the mechanical ``Camera: key: value``
     enumeration.  A static camera is stated as holding still rather than left
     ambiguous, and movement is described with its type/amplitude/speed as written.
     Internal enum keys (``move``, ``scene_angle``, ``scene_angle_end``,
-    ``camera_height``) are never emitted verbatim into the prompt.
+    ``camera_height``, ``camera_setup``, ``focus_subject``) are never emitted
+    verbatim into the prompt.
     """
     camera = spec.camera or {}
     if not camera:
         return ""
     order = ("composition", "shot_size", "movement", "angle", "axis_rule", "lens", "lighting")
     prose: list[str] = []
+    if camera_world_v210:
+        setup_sentence = _camera_setup_sentence(spec, ctx)
+        if setup_sentence:
+            prose.append(setup_sentence)
     for key in order:
         value = str(camera.get(key) or "").strip().rstrip(".")
         if value:
@@ -741,8 +963,9 @@ def _camera_narrative(spec: ShotSpec, *, scene_angle_v27: bool = False) -> str:
                 prose.append(fg_parallax[0].upper() + fg_parallax[1:])
             else:
                 prose.append(f"Foreground parallax moves past {fg_parallax}")
+    ignored = _CAMERA_INTERNAL_KEYS_V210 if camera_world_v210 else _CAMERA_INTERNAL_KEYS
     for key, value in camera.items():
-        if key in order or key == "director_style" or key in _CAMERA_INTERNAL_KEYS:
+        if key in order or key == "director_style" or key in ignored:
             continue
         text = str(value or "").strip().rstrip(".")
         if text:
@@ -1001,35 +1224,79 @@ _FACING_PHRASE = {
     Facing.THREE_QUARTER_RIGHT: "turned three-quarter toward screen-right",
     Facing.BACK_TO_CAMERA: "back to the camera",
 }
+_FACING_PHRASE_V210 = {
+    Facing.FACING_CAMERA: "oriented forward",
+    Facing.FACING_LEFT: "facing screen-left",
+    Facing.FACING_RIGHT: "facing screen-right",
+    Facing.THREE_QUARTER_LEFT: "angled toward screen-left",
+    Facing.THREE_QUARTER_RIGHT: "angled toward screen-right",
+    Facing.BACK_TO_CAMERA: "back to the camera",
+}
+_POSTURE_PLANTED_OR_PLACED_RE = re.compile(
+    r"(?:\b(?:planted|buried|jammed|wedged|driven|stuck)\b[^.;\n]{0,24}\b(?:ground|earth|dirt|soil|dust|mud|floor)\b|"
+    r"\b(?:already[- ]planted|already[- ]placed)\b|"
+    r"\b(?:planted|placed|resting|laid|set)\s+(?:on|upon|into|in)\s+(?:the\s+)?"
+    r"(?:table|counter|desk|velvet|tray|ground|earth|floor)\b)",
+    flags=re.IGNORECASE,
+)
 _DEPTH_PLANE = {"fg": "foreground", "mg": "midground", "bg": "background"}
 
 
-def _zone_phrase(zone: FrameZone) -> str:
-    side, _, plane = zone.value.partition("_")
+def _zone_phrase(zone: FrameZone | str) -> str:
+    raw = zone.value if hasattr(zone, "value") else str(zone)
+    side, _, plane = raw.partition("_")
     return f"{side} {_DEPTH_PLANE.get(plane, plane)}"
 
 
 def _placement_sentence(ctx: _Context) -> str:
     """Where every placed performer stands, anchored in the shot's first action sentence."""
-    blocking = ctx.spec.blocking
-    if blocking is None:
+    raw_placements = _blocking_placements(ctx.spec.blocking)
+    if not raw_placements:
         return ""
     placements: list[str] = []
-    for placement in blocking.placements:
-        label = _label_for_character(placement.character, ctx)
+    facing_map = _FACING_PHRASE_V210 if ctx.camera_world_v210 else _FACING_PHRASE
+    for placement in raw_placements:
+        char_name = str(_placement_attr(placement, "character", "") or "")
+        label = _label_for_character(char_name, ctx)
         if not label:
             continue
-        phrase = f"{label} is in the {_zone_phrase(placement.zone)}, {_FACING_PHRASE[placement.facing]}"
-        if placement.posture.strip():
-            posture_text = placement.posture.strip().rstrip(".")
+        raw_zone = _placement_attr(placement, "zone", "")
+        raw_facing = _placement_attr(placement, "facing", "")
+        facing_enum = raw_facing if isinstance(raw_facing, Facing) else Facing(str(raw_facing))
+        phrase = f"{label} is in the {_zone_phrase(raw_zone)}, {facing_map[facing_enum]}"
+        posture_text = ""
+        raw_posture = str(_placement_attr(placement, "posture", "") or "")
+        if raw_posture.strip():
+            posture_text = raw_posture.strip().rstrip(".")
             if ctx.continuity_clean_v26:
                 posture_text = _resolve_character_tokens(posture_text, ctx)
             phrase += f", {posture_text}"
-        if placement.props:
-            prop_items = [prop.strip().rstrip(".") for prop in placement.props]
+        if ctx.camera_world_v210:
+            raw_gaze = str(_placement_attr(placement, "gaze_target", "") or "").strip()
+            if raw_gaze:
+                gaze_resolved = _resolve_world_target_text(raw_gaze, ctx).rstrip(".")
+                if gaze_resolved:
+                    phrase += f", gaze fixed on {gaze_resolved}"
+        raw_props = list(_placement_attr(placement, "props", ()) or ())
+        if raw_props:
+            prop_items = [str(prop).strip().rstrip(".") for prop in raw_props]
             if ctx.continuity_clean_v26:
                 prop_items = [_resolve_character_tokens(prop, ctx) for prop in prop_items]
-            phrase += ", holding " + ", ".join(prop_items)
+            if ctx.camera_world_v210:
+                prop_state = _placement_attr(placement, "prop_state", None)
+                is_planted = prop_state == "planted_or_placed" or (
+                    prop_state is None and bool(_POSTURE_PLANTED_OR_PLACED_RE.search(posture_text))
+                )
+                if prop_state == "concealed":
+                    pass
+                elif is_planted:
+                    phrase += f", with hands gripping the already-planted/placed {', '.join(prop_items)} from 0.0s"
+                elif prop_state == "drawn":
+                    phrase += f", gripping the drawn {', '.join(prop_items)}"
+                else:
+                    phrase += ", holding " + ", ".join(prop_items)
+            else:
+                phrase += ", holding " + ", ".join(prop_items)
         placements.append(phrase)
     if not placements:
         return ""
@@ -1253,11 +1520,10 @@ def _scoped_story_facts(ctx: _Context, zh_facts: list[str], en_facts: list[str])
             for candidate in (ref.entity_id, ref.role):
                 if isinstance(candidate, str) and candidate.strip():
                     shot_props.add(candidate.strip())
-    if ctx.spec.blocking:
-        for pl in ctx.spec.blocking.placements:
-            for prop in pl.props:
-                if isinstance(prop, str) and prop.strip():
-                    shot_props.add(prop.strip())
+    for pl in _blocking_placements(ctx.spec.blocking):
+        for prop in _placement_attr(pl, "props", ()) or ():
+            if isinstance(prop, str) and prop.strip():
+                shot_props.add(prop.strip())
     story_norm = re.sub(r"[\s_-]+", " ", (ctx.spec.story_beat or "").lower())
     props_norm = {re.sub(r"[\s_-]+", " ", p.lower()).strip() for p in shot_props if p.strip()}
 
@@ -1389,12 +1655,28 @@ def _shot_text_thin(ctx: _Context) -> str:
     if top_last_frame_continuity:
         blocks[0].extend(_continuity_sentences(ctx))
     include_story_beat = not (ctx.continuity_clean_v26 and bool(spec.timeline))
-    for sentence in (
-        _placement_sentence(ctx),
-        f"It opens on {_clause(_resolve_character_tokens(spec.entry_state, ctx))}" if spec.entry_state.strip() else "",
-        _resolve_character_tokens(spec.story_beat.strip(), ctx) if include_story_beat else "",
-        _resolve_character_tokens(_camera_narrative(spec, scene_angle_v27=ctx.scene_angle_v27), ctx),
-    ):
+    camera_prose = _resolve_character_tokens(
+        _camera_narrative(
+            spec,
+            scene_angle_v27=ctx.scene_angle_v27,
+            camera_world_v210=ctx.camera_world_v210,
+            ctx=ctx,
+        ),
+        ctx,
+    )
+    placement_prose = _placement_sentence(ctx)
+    entry_prose = (
+        f"It opens on {_clause(_resolve_character_tokens(spec.entry_state, ctx))}"
+        if spec.entry_state.strip()
+        else ""
+    )
+    beat_prose = _resolve_character_tokens(spec.story_beat.strip(), ctx) if include_story_beat else ""
+    ordered_opening = (
+        (camera_prose, placement_prose, entry_prose, beat_prose)
+        if ctx.camera_world_v210
+        else (placement_prose, entry_prose, beat_prose, camera_prose)
+    )
+    for sentence in ordered_opening:
         if sentence:
             blocks[0].append(sentence)
     environment = spec.sound.get("environment")
@@ -2098,6 +2380,7 @@ class H3PromptCompiler:
         scene_angle_v27 = compiler_version not in LEGACY_260_VERSIONS
         narrative_continuity_v28 = compiler_version not in LEGACY_270_VERSIONS
         immersion_foley_v29 = compiler_version not in LEGACY_280_VERSIONS
+        camera_world_v210 = compiler_version not in LEGACY_290_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -2134,6 +2417,7 @@ class H3PromptCompiler:
             scene_angle_v27=scene_angle_v27,
             narrative_continuity_v28=narrative_continuity_v28,
             immersion_foley_v29=immersion_foley_v29,
+            camera_world_v210=camera_world_v210,
         )
         if language_fallback:
             ctx.warnings.append(
