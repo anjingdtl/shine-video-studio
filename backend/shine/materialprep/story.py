@@ -1566,6 +1566,11 @@ def verified_production_context(db, project_id, source_text, supplied, *, requir
                 "scene_count": len(ep_sections),
                 "prior_shot_count": prior_shots,
             }
+            if idx > 0:
+                prev_slot = scene_slot(payload, ep_sections[idx - 1])
+                expected_exit = str((prev_slot or {}).get("expected_exit_state") or "").strip()
+                if expected_exit:
+                    context["previous_scene_expected_exit_state"] = expected_exit
         # The scene before this one in the same episode, as its own script left
         # it: read from the ledger, and only ever inside one episode.
         previous = db.get(AgentArtifact, supplied.get("previous_scene_artifact_id")) \

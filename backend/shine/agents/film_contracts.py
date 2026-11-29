@@ -251,6 +251,11 @@ class SceneSlot(APIModel):
     scene_conflict_mode: Literal["dialogue", "action", "hybrid"] = "dialogue"
     causal_link_from_prev: str = Field(default="", max_length=200)
     viewer_must_know: list[str] = Field(default_factory=list, max_length=3)
+    expected_exit_state: str = Field(
+        default="",
+        max_length=200,
+        description="本场结束时人物区位、门窗/核心道具及局势状态的预期锚点，作为下一场并发生成的只读入场契约。",
+    )
 
 
 class SeriesArchitecture(APIModel):
@@ -280,6 +285,8 @@ class SpokenLine(APIModel):
 
 
 BeatEnergy = Literal["calm", "probe", "pressure", "turn_pause", "erupt", "aftermath"]
+StagingIsolation = Literal["shared_space", "concealed_observer", "separate_subzone"]
+RevealVisibility = Literal["none", "public", "audience_only"]
 
 
 class DramaBeat(APIModel):
@@ -296,6 +303,19 @@ class DramaBeat(APIModel):
         default=None,
         description="Optional dramatic energy tier along the scene arc: calm, probe, pressure, "
                     "turn_pause, erupt, or aftermath.",
+    )
+    staging_isolation: StagingIsolation = Field(
+        default="shared_space",
+        description="Spatial/sightline isolation tier: shared_space, concealed_observer, or separate_subzone.",
+    )
+    reveal_visibility: RevealVisibility = Field(
+        default="none",
+        description="Who witnesses a reveal in this beat: none, public, or audience_only.",
+    )
+    prop_anchors: dict[str, str] = Field(
+        default_factory=dict,
+        max_length=6,
+        description="Concrete physical resting spots of key props in this beat.",
     )
 
     @model_serializer(mode="wrap")
@@ -321,6 +341,43 @@ class DramaSceneScript(APIModel):
     entry_bridge: str = Field(default="", max_length=300)
     exit_state: str = Field(default="", max_length=300)
     beats: list[DramaBeat] = Field(min_length=1, max_length=40)
+
+
+class BeatAnnotationItem(APIModel):
+    """Script-supervisor playability/staging/prop annotation for one beat."""
+
+    beat_index: int = Field(ge=0, le=39)
+    staging_isolation: StagingIsolation | None = None
+    reveal_visibility: RevealVisibility | None = None
+    prop_anchors: dict[str, str] | None = Field(default=None, max_length=6)
+
+
+class BeatAnnotationPatch(APIModel):
+    """Lightweight Step 1B patch produced by Script Supervisor over a writer draft."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    annotations: list[BeatAnnotationItem] = Field(default_factory=list, max_length=40)
+
+
+class DramaBeatWindowPatch(APIModel):
+    """Replaces ONLY the flagged contiguous beat slice [start_index..end_index] inclusive."""
+
+    start_index: int = Field(ge=0, le=39)
+    end_index: int = Field(ge=0, le=39)
+    replacement_beats: list[DramaBeat] = Field(min_length=1, max_length=12)
+
+    @model_validator(mode="after")
+    def ordered_window(self):
+        if self.end_index < self.start_index:
+            raise ValueError("REPAIR_WINDOW_INVALID")
+        return self
+
+
+class DramaLocalRepairPatch(APIModel):
+    """Targeted local repair over offending beat window(s) only; untouched beats stay byte-identical."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    patches: list[DramaBeatWindowPatch] = Field(min_length=1, max_length=6)
 
 
 class StyleInputComparison(StyleInputCheck):

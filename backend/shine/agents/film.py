@@ -842,7 +842,14 @@ def _plan_beat_ids(role: str, inputs: list[AgentArtifact]) -> list[str] | None:
 logger = logging.getLogger(__name__)
 
 
-def _storyboard_memory_view(db, project_id: str, *, role: str) -> dict | None:
+def _storyboard_memory_view(
+    db,
+    project_id: str,
+    *,
+    role: str,
+    production_context: dict | None = None,
+    tool: str | None = None,
+) -> dict | None:
     """The bounded fact view one storyboard role may receive.
 
     Only in ``on``: ``shadow`` records facts but must not change a paid request.
@@ -853,6 +860,27 @@ def _storyboard_memory_view(db, project_id: str, *, role: str) -> dict | None:
     try:
         if not flags.affects_request("memory", db, project_id):
             return None
+        if tool == "drama_scene" and isinstance(production_context, dict):
+            char_names = [
+                str(ch.get("name") or ch.get("entity_id") or "").strip()
+                for ch in (production_context.get("characters") or [])
+                if isinstance(ch, dict) and str(ch.get("name") or ch.get("entity_id") or "").strip()
+            ]
+            slot = (
+                production_context.get("scene_slot")
+                if isinstance(production_context.get("scene_slot"), dict)
+                else {}
+            )
+            location = str(slot.get("location") or "").strip() or None
+            return memory.active_scene_facts(
+                db,
+                project_id,
+                characters=char_names,
+                location=location,
+                max_facts=10,
+                token_budget=900,
+                include_candidates=True,
+            )
         return memory.storyboard_view(
             db, project_id, token_budget=900 if role == "scriptwriter" else 600)
     except Exception:  # noqa: BLE001 - guidance never blocks the crew
@@ -1282,7 +1310,13 @@ class FilmAgentDispatcher:
             # caller is one unit of the source.
             context["production_context"] = verified_context(db, project_id, body)
         if role in {"scriptwriter", "director"}:
-            memory_view = _storyboard_memory_view(db, project_id, role=role)
+            memory_view = _storyboard_memory_view(
+                db,
+                project_id,
+                role=role,
+                production_context=context.get("production_context"),
+                tool=body.tool,
+            )
             if memory_view is not None:
                 context["memory"] = memory_view
         refusal: dict | None = None
@@ -1694,8 +1728,47 @@ class FilmAgentDispatcher:
                         if off_frame_notes:
                             proposal = scene_director.SceneShotBoard.model_validate(board_dict)
                             salvage_notes = [*salvage_notes, *off_frame_notes]
-            if salvage_notes:
-                task.trace = {**task.trace, "salvage_notes": salvage_notes}
+            supervisor_meta: dict[str, Any] | None = None
+            if isinstance(proposal, DramaSceneScript) and not body.offline_preview:
+                from shine.literary import drama as drama_mod
+
+                def _call_supervisor(sys_prompt: str, user_payload: dict, schema: dict):
+                    res = self.gateway.complete_for_role(
+                        db,
+                        role,
+                        system=sys_prompt,
+                        user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
+                        schema=schema,
+                        budget={"completion_cap": 1536},
+                    )
+                    return res.parsed if res.parsed is not None else res.raw_text
+
+                def _call_local_repair(sys_prompt: str, user_payload: dict, schema: dict):
+                    res = self.gateway.complete_for_role(
+                        db,
+                        role,
+                        system=sys_prompt,
+                        user=json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
+                        schema=schema,
+                        budget={"completion_cap": 3072},
+                    )
+                    return res.parsed if res.parsed is not None else res.raw_text
+
+                working_payload, _sup_verdict, supervisor_meta = drama_mod.run_drama_supervisor_and_local_repair(
+                    proposal.model_dump(mode="json"),
+                    context,
+                    call_supervisor=_call_supervisor,
+                    call_local_repair=_call_local_repair,
+                )
+                proposal = DramaSceneScript.model_validate(working_payload)
+                if supervisor_meta.get("salvage_notes"):
+                    salvage_notes = [*salvage_notes, *supervisor_meta["salvage_notes"]]
+            if salvage_notes or supervisor_meta is not None:
+                task.trace = {
+                    **task.trace,
+                    **({"salvage_notes": salvage_notes} if salvage_notes else {}),
+                    **({"drama_supervisor": supervisor_meta} if supervisor_meta is not None else {}),
+                }
                 db.commit()
             proposal = canonicalize_script_character_asset_ids(proposal, context["assets"])
             validate_output(role, proposal, body, inputs, context)
@@ -1814,6 +1887,47 @@ class FilmAgentDispatcher:
                 input_revision_ids=body.input_revision_ids,
             )
             db.add(artifact)
+            if isinstance(proposal, DramaSceneScript):
+                try:
+                    from shine.literary import drama as drama_mod
+                    from shine.literary import flags, memory
+
+                    if flags.enabled("memory", db, project_id):
+                        obs = drama_mod.extract_drama_scene_observations(payload, context)
+                        if obs:
+                            production = context.get("production_context") or {}
+                            sec_id = str(production.get("production_section_id") or "") or None
+                            doc_sha = production.get("document_sha256")
+                            ingest = memory.record_observations(
+                                db,
+                                project_id=project_id,
+                                observations=obs,
+                                origin="ai_proposal",
+                                authority="candidate",
+                                unit_id=sec_id,
+                                source_task_id=task.id,
+                                document_sha256=doc_sha,
+                            )
+                            snap = memory.snapshot(
+                                db,
+                                project_id,
+                                upstream={
+                                    "task_id": task.id,
+                                    "section_id": sec_id,
+                                    "artifact_id": artifact.id,
+                                },
+                            )
+                            task.trace = {
+                                **task.trace,
+                                "memory_writeback": {
+                                    "saved": len(ingest.facts),
+                                    "skipped": ingest.skipped,
+                                    "snapshot_id": snap.id,
+                                    "snapshot_sha256": snap.sha256,
+                                },
+                            }
+                except Exception:  # noqa: BLE001 - memory write-back never fails the scene
+                    logger.exception("drama_scene_memory_writeback_failed task=%s", task.id)
             task.status = "SUCCEEDED"
             task.trace = {
                 **task.trace,

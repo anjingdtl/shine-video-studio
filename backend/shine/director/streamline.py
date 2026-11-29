@@ -1047,7 +1047,7 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
     from types import SimpleNamespace
 
     from shine.api_film import ApplyCamera, StoryboardRequest, apply_camera, generate_storyboard
-    from shine.materialprep import text_consent
+    from shine.materialprep import story, text_consent
     from shine.materialprep.story import _finish_step
     from shine.models import Project
 
@@ -1098,12 +1098,22 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
         # reconciliation.
         retrying = state.get("failed_unit_index") == cursor
         pending = state.get("pending_landing") or {}
-        # A landing gate refused the finished chain: the retry re-lands the very
-        # same five artifacts and makes no model call.  Re-running the chain for
-        # a gate refusal would buy five answers for a decision the model already
-        # made correctly.
         landing_retry = bool(retrying and pending.get("unit_index") == cursor
                              and isinstance(pending.get("result"), dict))
+        if dramatize and not retrying and not landing_retry:
+            arch = story.current_architecture(db, project_id, outline.sha256, state["plan_sha256"])
+            if arch is not None:
+                prefetch_concurrent_episode_drama_scenes(
+                    factory,
+                    settings,
+                    gateway,
+                    project_id=project_id,
+                    state=state,
+                    episode_id=unit["episode_id"],
+                    architecture=arch,
+                    outline=outline,
+                    document=document,
+                )
         authorize = None
         lesson: dict | None = None
         if retrying and state.get("failed_task_id"):
@@ -1436,6 +1446,167 @@ def _previous_scene_artifact(state: dict, unit: dict) -> str | None:
     return (((result.get("storyboard") or {}).get("steps") or {}).get("drama_scene") or {}).get("artifact_id")
 
 
+def prefetch_concurrent_episode_drama_scenes(
+    factory,
+    settings,
+    gateway,
+    *,
+    project_id: str,
+    state: dict,
+    episode_id: str,
+    architecture: AgentArtifact,
+    outline: AgentArtifact,
+    document: ProjectDocument,
+    max_workers: int = 4,
+) -> dict[str, Any]:
+    """Draft non-continuous scenes in one episode concurrently using expected_exit_state contracts.
+
+    Continuous scenes wait for their real predecessor; local GPU scriptwriter routes
+    remain strictly serial to honor the single active GPU lease invariant.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from shine.agents.film import FilmAgentDispatcher
+    from shine.agents.film_contracts import FilmRunRequest
+    from shine.literary import drama
+    from shine.materialprep import story
+    from shine.media.output_layout import output_root_for_request
+    from shine.models import Project
+    from shine.security import is_loopback_url
+
+    ep_units = [
+        u for u in (state.get("units") or [])
+        if u.get("episode_id") == episode_id and not u.get("script_artifact_id")
+    ]
+    if len(ep_units) < 2:
+        return {"dispatched": 0, "skipped": "too_few_units"}
+    ep_units.sort(key=lambda u: (u.get("section_order") or 0))
+    unit_by_sid = {str(u["production_section_id"]): u for u in ep_units}
+    waves = drama.plan_episode_drama_batches(
+        (architecture.payload_json or {}).get("scene_slots") or [],
+        [str(u["production_section_id"]) for u in ep_units],
+    )
+    if not waves:
+        return {"dispatched": 0, "skipped": "empty_waves"}
+
+    with factory() as db:
+        project = db.get(Project, project_id)
+        if project is None:
+            return {"dispatched": 0, "skipped": "project_missing"}
+        profile = gateway.profile_for_role(db, "scriptwriter")
+        is_local_gpu = profile.kind == "ollama" or (
+            profile.kind != "mock" and is_loopback_url(profile.base_url)
+        )
+        if is_local_gpu:
+            return {"dispatched": 0, "skipped": "local_gpu_exclusive"}
+        style_version_id = project.frozen_style_version_id
+
+        def _exists(sid: str) -> bool:
+            u = unit_by_sid[sid]
+            return story.drama_scene_for(
+                db,
+                project_id,
+                outline_sha256=outline.sha256,
+                architecture_sha256=architecture.sha256,
+                production_section_id=sid,
+                source_offsets=u,
+                style_version_id=style_version_id,
+            ) is not None
+
+        target_wave: list[str] = []
+        for wave in waves:
+            missing = [sid for sid in wave if not _exists(sid)]
+            if missing:
+                if len(missing) >= 2:
+                    target_wave = missing
+                break
+        if len(target_wave) < 2:
+            return {"dispatched": 0, "skipped": "no_concurrent_wave"}
+
+    slots_by_id = {
+        str(s.get("production_section_id")): s
+        for s in ((architecture.payload_json or {}).get("scene_slots") or [])
+        if isinstance(s, dict) and s.get("production_section_id")
+    }
+    # Only non-continuous scenes (or wave head scene 0) are eligible for concurrent dispatch.
+    ready_sids = [
+        sid for sid in target_wave
+        if sid == ep_units[0]["production_section_id"]
+        or (slots_by_id.get(sid) or {}).get("transition_from_prev") != "continuous_time"
+    ]
+    if len(ready_sids) < 2:
+        return {"dispatched": 0, "skipped": "insufficient_non_continuous"}
+
+    locked_facts = list(state.get("locked_facts") or [])
+    request_like = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=settings)))
+
+    def _run_one(sid: str) -> tuple[str, str | None, str | None]:
+        u = unit_by_sid[sid]
+        raw_text = u.get("creative_text") or document.text[u["start_offset"]:u["end_offset"]]
+        try:
+            with factory() as worker_db:
+                base_ctx = {
+                    "outline_artifact_id": outline.id,
+                    "outline_sha256": outline.sha256,
+                    "plan_sha256": state["plan_sha256"],
+                    "production_section_id": sid,
+                    "source_offsets": u,
+                    "architecture_artifact_id": architecture.id,
+                    "architecture_sha256": architecture.sha256,
+                    "story_line": (outline.payload_json or {}).get("story_line", []),
+                    "timeline": (outline.payload_json or {}).get("timeline", []),
+                    "characters": (outline.payload_json or {}).get("characters", []),
+                }
+                prod_ctx = story.verified_production_context(
+                    worker_db,
+                    project_id,
+                    raw_text,
+                    base_ctx,
+                    require_architecture=True,
+                )
+                step_sha = digest({
+                    "step": "drama_scene",
+                    "production_context": prod_ctx,
+                    "locked_story_facts": locked_facts,
+                })
+                dispatcher = FilmAgentDispatcher(
+                    gateway,
+                    settings.data_dir,
+                    asset_root=output_root_for_request(request_like, worker_db),
+                )
+                artifact = dispatcher.run(
+                    worker_db,
+                    project_id,
+                    "scriptwriter",
+                    FilmRunRequest(
+                        brief=raw_text,
+                        locked_story_facts=locked_facts,
+                        tool="drama_scene",
+                        allow_remote_text=True,
+                        production_context=prod_ctx,
+                        consent_document_id=document.id,
+                        consent_document_sha256=document.sha256,
+                    ),
+                    storyboard_request_sha256=step_sha,
+                )
+                return sid, artifact.id, None
+        except Exception as exc:  # noqa: BLE001 - isolate per-scene failure
+            return sid, None, str(exc)
+
+    completed: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(ready_sids))) as pool:
+        futures = [pool.submit(_run_one, sid) for sid in ready_sids]
+        for fut in futures:
+            sid, art_id, err = fut.result()
+            if art_id:
+                completed[sid] = art_id
+            elif err:
+                errors[sid] = err
+    return {"dispatched": len(ready_sids), "completed": completed, "errors": errors}
+
+
 CREW_ROLE_LABELS = {
     "series_architecture": "集纲架构", "drama_scene": "戏剧改编", "scene_board": "场景导演",
     "scriptwriter": "编剧", "director": "导演", "cinematographer": "摄影",
@@ -1487,6 +1658,12 @@ _REFUSAL_LABELS = {
     "DRAMA_NARRATION_FORBIDDEN": "当前设置为无旁白模式，但改编剧本里写了画外旁白",
     "DRAMA_NARRATION_RATIO_EXCEEDED": "少旁白模式下旁白条数或字数占比超标（需控制在 ≤ 2 句且 ≤ 全场说话总字数的 35%）",
     "DRAMA_DIALOGUE_TOO_SPARSE": "本场对白过稀或单句过碎，不足以支撑角色交锋与剧情推进",
+    "DRAMA_UNFILMABLE_ON_SCREEN_TEXT": "画面动作里写了难以直出的大段题字、书页字或字幕，需要改为可拍动作或画外旁白",
+    "DRAMA_STATIC_PINGPONG": "连续多拍同角色原地短句站桩对白且无动作推进，需要合并交锋拍或补足调度",
+    "DRAMA_STAGING_ISOLATION_CONFLICT": (
+        "私密隔离或仅观众可见的戏拍把未涉事目标写成了当面同框直视，需要修正站位遮挡或隔离"
+    ),
+    "DRAMA_PUBLIC_REVEAL_NO_REACTION": "公开揭示异常或真相后缺少目击者的可见生理或动作反应拍",
 }
 
 

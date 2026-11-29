@@ -55,12 +55,24 @@ SEMANTIC_SYSTEM_PROMPT = (
     "severity 只能为 WARNING 或 LOCAL_REVIEW。只输出 JSON。"
 )
 
+BLIND_VIEWER_FINDING_CODES = (
+    "VIEWER_PREMISE_UNCLEAR",
+    "VIEWER_CAUSAL_JUMP",
+    "VIEWER_DIALOGUE_FRAGMENTED",
+    "HOOK_SPOILER_OR_ABSTRACT",
+    "STAGING_PRIVACY_VIOLATION",
+    "DIALOGUE_STATIC_PINGPONG",
+)
+
 BLIND_VIEWER_SYSTEM_PROMPT = (
     "你是完全没看过原著小说的普通观众。只看这一集按顺序拼接的改编剧本（含对白与旁白），"
     "站在首次观影的角度检查是否存在看不懂的断点。只允许输出最多 6 条 findings（没有疑点返回空数组），"
-    "code 只能从以下三项中选择：VIEWER_PREMISE_UNCLEAR（开场未交代清主角处境或目标）、"
+    "code 只能从以下六项中选择：VIEWER_PREMISE_UNCLEAR（开场未交代清主角处境或目标）、"
     "VIEWER_CAUSAL_JUMP（场间或拍间出现未桥接的因果或时空断层）、"
-    "VIEWER_DIALOGUE_FRAGMENTED（主角台词过碎导致关键冲突听不懂）。"
+    "VIEWER_DIALOGUE_FRAGMENTED（主角台词过碎导致关键冲突听不懂）、"
+    "HOOK_SPOILER_OR_ABSTRACT（开场前 5 秒为抽象意象或结局剧透，未切入具体物理空间中的当下危机）、"
+    "STAGING_PRIVACY_VIOLATION（密谋或隐藏异象被目标当面直视却无合理反应或隔离）、"
+    "DIALOGUE_STATIC_PINGPONG（连续多拍原地站桩短句对白、缺乏肢体调度与局势推进）。"
     "message 用中文一句话说清哪一场/哪一拍让普通观众卡住；evidence 摘录对应句或节拍编号。"
     "severity 只能为 WARNING 或 LOCAL_REVIEW。绝不重写正文、绝不提出新剧情、绝不阻塞生产。只输出 JSON。"
 )

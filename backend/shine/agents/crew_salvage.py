@@ -322,6 +322,8 @@ _DRAMA_BEAT_TYPES = frozenset({
     "establishing", "action", "dialogue_exchange", "reaction", "reveal", "transition_out",
 })
 _DRAMA_BEAT_ENERGIES = frozenset({"calm", "probe", "pressure", "turn_pause", "erupt", "aftermath"})
+_DRAMA_STAGING_ISOLATIONS = frozenset({"shared_space", "concealed_observer", "separate_subzone"})
+_DRAMA_REVEAL_VISIBILITIES = frozenset({"none", "public", "audience_only"})
 _DRAMA_BEAT_TYPE_SYNONYMS: dict[str, str] = {
     "establish": "establishing",
     "opening": "establishing",
@@ -381,6 +383,57 @@ def _normalize_drama_beat(working: dict[str, Any], notes: list[str], *, path: st
                 mapped = "dialogue_exchange" if has_lines else "action"
             working["beat_type"] = mapped
             notes.append(f"{path}.beat_type:folded_{raw_type}_to_{mapped}")
+
+    _normalize_beat_annotations(working, notes, path=path, default_when_invalid=True)
+
+
+def _normalize_beat_annotations(
+    working: dict[str, Any],
+    notes: list[str],
+    *,
+    path: str,
+    default_when_invalid: bool,
+) -> None:
+    """Losslessly normalize V5.1 staging_isolation, reveal_visibility, and prop_anchors."""
+    raw_iso = working.get("staging_isolation")
+    if raw_iso is not None:
+        tok_iso = _slug_token(raw_iso)
+        if tok_iso in _DRAMA_STAGING_ISOLATIONS:
+            if raw_iso != tok_iso:
+                working["staging_isolation"] = tok_iso
+                notes.append(f"{path}.staging_isolation:normalized_to_{tok_iso}")
+        else:
+            working["staging_isolation"] = "shared_space" if default_when_invalid else None
+            notes.append(f"{path}.staging_isolation:unknown_value_dropped({raw_iso})")
+
+    raw_rev = working.get("reveal_visibility")
+    if raw_rev is not None:
+        tok_rev = _slug_token(raw_rev)
+        if tok_rev in _DRAMA_REVEAL_VISIBILITIES:
+            if raw_rev != tok_rev:
+                working["reveal_visibility"] = tok_rev
+                notes.append(f"{path}.reveal_visibility:normalized_to_{tok_rev}")
+        else:
+            working["reveal_visibility"] = "none" if default_when_invalid else None
+            notes.append(f"{path}.reveal_visibility:unknown_value_dropped({raw_rev})")
+
+    raw_props = working.get("prop_anchors")
+    if raw_props is not None:
+        if isinstance(raw_props, dict):
+            cleaned_props: dict[str, str] = {}
+            for k, v in raw_props.items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if ks and vs:
+                    cleaned_props[ks] = vs
+                if len(cleaned_props) >= 6:
+                    break
+            if cleaned_props != raw_props:
+                working["prop_anchors"] = cleaned_props
+                notes.append(f"{path}.prop_anchors:cleaned")
+        else:
+            working["prop_anchors"] = {} if default_when_invalid else None
+            notes.append(f"{path}.prop_anchors:non_dict_dropped")
 
 
 _SCENE_ANGLES = frozenset({"front", "left", "right", "reverse"})
@@ -1054,6 +1107,8 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
     working = dict(data)
     if model.__name__ == "DramaBeat":
         _normalize_drama_beat(working, notes, path=path)
+    elif model.__name__ == "BeatAnnotationItem":
+        _normalize_beat_annotations(working, notes, path=path, default_when_invalid=False)
     elif model.__name__ == "DirectedCamera":
         _normalize_directed_camera(working, notes, path=path)
     elif model.__name__ == "CharacterPlacement":

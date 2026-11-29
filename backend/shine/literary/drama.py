@@ -25,8 +25,10 @@ One fact, one verdict, one executor:
 
 from __future__ import annotations
 
+import copy
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -79,6 +81,57 @@ _INNER_STATE = re.compile(
     r"知道|感到|觉得|认为|以为|思绪|念头"
 )
 _SPOKEN_CHARACTERS = re.compile(r"\s")
+
+#: V5.1 L0 deterministic checks: unfilmable on-screen text/calligraphy, static
+#: talking-head pingpong, staging privacy/sightline conflicts, and unacknowledged
+#: public reveals.
+_UNFILMABLE_ON_SCREEN_TEXT = re.compile(
+    r"浮现[^\n。！？；]{0,16}字|毛笔字|书法大字|行书大字|楷书大字|金字大书|血字浮现|文字浮现|"
+    r"书页上写着|页面上写着|纸上写着|画面上写着|空中浮现[^\n。！？；]{0,12}(?:字|文字|题词|诗句)|"
+    r"屏幕[^\n。！？；]{0,12}字幕|打(?:出|上)[^\n。！？；]{0,8}字幕|画面[^\n。！？；]{0,8}字幕|"
+    r"片名|题字|字幕打出|大字打出|满屏[^\n。！？；]{0,8}字"
+)
+_DYNAMIC_BLOCKING_OR_PROP_CHANGE = re.compile(
+    r"走进|走出|走向|走近|走过|走来|走去|走开|走回|走下|走上|迈|跨|冲|跑|奔|退|后退|上前|逼近|靠近|"
+    r"转身离|离开|起身|站起|坐下|跪|蹲下|扑|推|拉|踹|关|锁|掀|拿|取|递|抛|扔|丢|接|抓|夺|抢|拔|抽|"
+    r"收|举|挥|按|拍|摔|砸|倒|点|吹|掏|塞|翻|撕|烧|泼|捡|拾|打开|合上|放下|端|提|背|扶|推门|敲门|"
+    r"进门|出门|入内|绕"
+)
+_OPEN_SIGHTLINE_BREACH = re.compile(
+    r"敞开(?:的)?(?:大)?窗(?:口|户)?(?:前|旁|外)?[^\n。！？；]{0,12}(?:密谋|低语|商议|交谈|对视|直视)|"
+    r"当着[^\n。！？；]{1,8}(?:的面|面前)|"
+    r"在[^\n。！？；]{1,8}(?:眼前|面前|注视下|眼皮底下)(?:密谋|低语|商议|交谈|密谈|露出|亮出|现出|伸出|展开)"
+)
+_AUDIENCE_ONLY_EXPOSURE = re.compile(
+    r"当面|面对面|四目相对|正面(?:对视|直视|面对|目睹|看见)|"
+    r"当着[^\n。！？；]{1,8}(?:的面|面前)|举到[^\n。！？；]{1,10}(?:眼前|面前)|"
+    r"伸到[^\n。！？；]{1,10}(?:眼前|面前)|亮出[^\n。！？；]{0,12}递给|"
+    r"递给[^\n。！？；]{1,8}(?:看|瞧)|递到[^\n。！？；]{1,10}(?:眼前|面前)"
+)
+_CONCEALMENT_CUE = re.compile(
+    r"背对|背过身|转身背|藏在袖|袖中|袖下|桌下|遮挡|屏风后|未(?:看见|察觉|发觉)|没(?:看见|察觉|发觉)|毫无察觉"
+)
+_DIRECT_WITNESS_VERB = re.compile(r"直视|目睹|看清|盯住")
+_WITNESS_REACTION_CUE = re.compile(
+    r"一震|猛地|骤然|脸色(?:大变|骤变|一变|惨白|发白|煞白)|瞳孔(?:骤缩|一缩|微缩|放大)|"
+    r"倒抽|倒吸|僵住|愣住|怔住|呆住|屏住呼吸|呼吸一滞|手一抖|手抖|抖落|颤抖|"
+    r"失手|打翻|摔落|掉落|脱手|后退|踉跄|跌坐|惊呼|惊叫|骇然|惊愕|惊恐|惊慌|"
+    r"大惊|错愕|瞪大(?:双)?眼|睁大(?:双)?眼|眼神骤紧|眉头紧锁|捂住(?:嘴|口)|抽身|缩回手|猛然抬头|浑身一僵"
+)
+_CONCEALED_FRONT_CONFLICT = re.compile(r"当面|面对面|四目相对|正面(?:对视|直视)")
+
+_BEAT_SCOPED_REFUSAL_CODES = frozenset({
+    "DRAMA_UNFILMABLE_ON_SCREEN_TEXT",
+    "DRAMA_STATIC_PINGPONG",
+    "DRAMA_STAGING_ISOLATION_CONFLICT",
+    "DRAMA_PUBLIC_REVEAL_NO_REACTION",
+    "DRAMA_LINE_TOO_LONG",
+    "DRAMA_BEAT_SPEECH_TOO_LONG",
+    "DRAMA_VISIBLE_CHARACTER_OMITTED",
+    "DRAMA_ACTION_MISSING",
+    "DRAMA_LINE_EMPTY",
+    "DRAMA_NARRATION_FORBIDDEN",
+})
 
 
 def spoken_seconds(text: str) -> float:
@@ -179,11 +232,38 @@ def check_drama_scene(
     dialogue_char_lengths: list[int] = []
     spoken_beats_count = 0
     forbidden_narration_hits: list[dict[str, Any]] = []
+    pingpong_run_beats: list[int] = []
+    pingpong_run_chars: set[str] | None = None
+    pingpong_run_isolation: str | None = None
+
+    def _flush_pingpong_run() -> None:
+        nonlocal pingpong_run_beats, pingpong_run_chars, pingpong_run_isolation
+        if len(pingpong_run_beats) >= 3 and pingpong_run_chars:
+            verdict.refusals.append({
+                "code": "DRAMA_STATIC_PINGPONG",
+                "beat": pingpong_run_beats[0],
+                "beats": list(pingpong_run_beats),
+                "characters": sorted(pingpong_run_chars),
+                "run_length": len(pingpong_run_beats),
+            })
+        pingpong_run_beats = []
+        pingpong_run_chars = None
+        pingpong_run_isolation = None
 
     for beat_index, beat in enumerate(beats):
-        if not str(beat.get("visible_action") or "").strip():
+        action_text = str(beat.get("visible_action") or "").strip()
+        if not action_text:
             verdict.refusals.append({"code": "DRAMA_ACTION_MISSING", "beat": beat_index})
+        else:
+            on_screen_text = _UNFILMABLE_ON_SCREEN_TEXT.search(action_text)
+            if on_screen_text:
+                verdict.refusals.append({
+                    "code": "DRAMA_UNFILMABLE_ON_SCREEN_TEXT",
+                    "beat": beat_index,
+                    "matched": on_screen_text.group(0),
+                })
         beat_has_non_empty_line = False
+        non_empty_lines: list[tuple[str, int]] = []
         for line_index, line in enumerate(beat.get("spoken_lines") or []):
             if not isinstance(line, dict):
                 continue
@@ -194,6 +274,7 @@ def check_drama_scene(
                 continue
             beat_has_non_empty_line = True
             char_count = _spoken_char_count(text)
+            non_empty_lines.append((speaker, char_count))
             if is_narrator_speaker(speaker):
                 narration_lines_count += 1
                 narration_chars += char_count
@@ -220,7 +301,7 @@ def check_drama_scene(
                 "code": "DRAMA_BEAT_SPEECH_TOO_LONG", "beat": beat_index,
                 "seconds": round(beat_speech_seconds(beat), 2),
             })
-        inner = _INNER_STATE.search(str(beat.get("visible_action") or ""))
+        inner = _INNER_STATE.search(action_text)
         if inner:
             verdict.warnings.append({
                 "code": "DRAMA_INNER_STATE_REPORTED", "beat": beat_index, "word": inner.group(0),
@@ -230,26 +311,114 @@ def check_drama_scene(
             for name in beat.get("characters") or []
             if isinstance(name, str) and name.strip()
         }
+        non_narrator_beat_chars = {name for name in beat_chars if not is_narrator_speaker(name)}
         for name in beat.get("characters") or []:
             cleaned = name.strip() if isinstance(name, str) else ""
             if cleaned and not is_narrator_speaker(cleaned) and known and cleaned not in known:
                 verdict.warnings.append({"code": "DRAMA_CHARACTER_UNESTABLISHED", "beat": beat_index,
                                          "character": cleaned})
+        isolation = str(beat.get("staging_isolation") or "shared_space")
+        reveal_vis = str(beat.get("reveal_visibility") or "none")
+
+        # Static short-dialogue pingpong detection (consecutive >=3 beats).
+        if (
+            len(non_empty_lines) == 1
+            and not is_narrator_speaker(non_empty_lines[0][0])
+            and non_empty_lines[0][1] <= 10
+            and action_text
+            and _DYNAMIC_BLOCKING_OR_PROP_CHANGE.search(action_text) is None
+        ):
+            participants = non_narrator_beat_chars or (
+                {non_empty_lines[0][0]} if non_empty_lines[0][0] else set()
+            )
+            if participants and participants == pingpong_run_chars and isolation == pingpong_run_isolation:
+                pingpong_run_beats.append(beat_index)
+            elif participants:
+                _flush_pingpong_run()
+                pingpong_run_beats = [beat_index]
+                pingpong_run_chars = participants
+                pingpong_run_isolation = isolation
+            else:
+                _flush_pingpong_run()
+        else:
+            _flush_pingpong_run()
+
+        # Staging isolation & audience-only reveal sightline checks.
+        isolation_conflict_reason: str | None = None
+        isolation_outsider: str | None = None
+        if isolation == "separate_subzone":
+            if _OPEN_SIGHTLINE_BREACH.search(action_text):
+                isolation_conflict_reason = "separate_subzone_sightline_breach"
+            else:
+                for member in known:
+                    if len(member) < 2 or is_narrator_speaker(member) or member in beat_chars:
+                        continue
+                    if member in action_text:
+                        isolation_conflict_reason = f"outsider_in_separate_subzone:{member}"
+                        isolation_outsider = member
+                        break
+        elif isolation == "concealed_observer":
+            if _CONCEALED_FRONT_CONFLICT.search(action_text) and _CONCEALMENT_CUE.search(action_text) is None:
+                isolation_conflict_reason = "concealed_observer_frontal_exposure"
+        if isolation_conflict_reason is None and reveal_vis == "audience_only":
+            if _AUDIENCE_ONLY_EXPOSURE.search(action_text):
+                isolation_conflict_reason = "audience_only_exposed_to_witness"
+            elif (
+                len(non_narrator_beat_chars) >= 2
+                and _DIRECT_WITNESS_VERB.search(action_text)
+                and _CONCEALMENT_CUE.search(action_text) is None
+            ):
+                isolation_conflict_reason = "audience_only_direct_witness"
+        if isolation_conflict_reason is not None:
+            verdict.refusals.append({
+                "code": "DRAMA_STAGING_ISOLATION_CONFLICT",
+                "beat": beat_index,
+                "staging_isolation": isolation,
+                "reveal_visibility": reveal_vis,
+                "reason": isolation_conflict_reason,
+                **({"outsider": isolation_outsider} if isolation_outsider else {}),
+            })
+
+        # Public reveal with >=2 on-screen characters must elicit a visible reaction
+        # within the reveal beat itself or the immediately following beat.
+        if (
+            beat.get("beat_type") == "reveal"
+            and reveal_vis == "public"
+            and len(non_narrator_beat_chars) >= 2
+        ):
+            next_beat = beats[beat_index + 1] if beat_index + 1 < len(beats) else None
+            next_action = str(next_beat.get("visible_action") or "") if isinstance(next_beat, dict) else ""
+            has_reaction = bool(
+                _WITNESS_REACTION_CUE.search(action_text)
+                or (isinstance(next_beat, dict) and next_beat.get("beat_type") == "reaction")
+                or (next_action and _WITNESS_REACTION_CUE.search(next_action))
+            )
+            if not has_reaction:
+                verdict.refusals.append({
+                    "code": "DRAMA_PUBLIC_REVEAL_NO_REACTION",
+                    "beat": beat_index,
+                    "characters": sorted(non_narrator_beat_chars),
+                    **({"next_beat": beat_index + 1} if beat_index + 1 < len(beats) else {}),
+                })
+
         # A known cast member explicitly named in visible_action must be listed
         # in beat.characters; omitting an on-screen bystander caused downstream
         # shots to render a two-person description with only one bound subject.
         # Off-screen narrator names are exempt from beat.characters.
-        action_text = str(beat.get("visible_action") or "")
-        for member in known:
-            if len(member) < 2 or is_narrator_speaker(member) or member in beat_chars:
-                continue
-            if member in action_text:
-                verdict.refusals.append({
-                    "code": "DRAMA_VISIBLE_CHARACTER_OMITTED",
-                    "beat": beat_index,
-                    "character": member,
-                })
+        # (Under separate_subzone an uninvolved outsider is already flagged above
+        # as DRAMA_STAGING_ISOLATION_CONFLICT.)
+        if isolation != "separate_subzone":
+            for member in known:
+                if len(member) < 2 or is_narrator_speaker(member) or member in beat_chars:
+                    continue
+                if member in action_text:
+                    verdict.refusals.append({
+                        "code": "DRAMA_VISIBLE_CHARACTER_OMITTED",
+                        "beat": beat_index,
+                        "character": member,
+                    })
 
+    _flush_pingpong_run()
     verdict.refusals.extend(forbidden_narration_hits)
 
     total_spoken_chars = narration_chars + sum(dialogue_char_lengths)
@@ -547,3 +716,372 @@ def drama_server_fields(payload: dict[str, Any], context: dict[str, Any]) -> dic
         "warnings": warnings,
         "text": drama_scene_text(payload, production.get("section")),
     }
+
+
+# --- V5.1 Decoupled Step 1B (Script Supervisor), Local Repair, Concurrency & Memory ---
+
+
+def build_drama_narrative_spine(context: dict[str, Any]) -> dict[str, Any]:
+    """Compact read-only narrative spine shared with Step 1B supervisor & local repair."""
+    production = context.get("production_context") or {}
+    ep_bp = production.get("episode_blueprint") if isinstance(production.get("episode_blueprint"), dict) else {}
+    slot = production.get("scene_slot") if isinstance(production.get("scene_slot"), dict) else {}
+    prev_scene = production.get("previous_scene") if isinstance(production.get("previous_scene"), dict) else {}
+    prev_exit = (
+        str(prev_scene.get("exit_state") or "").strip()
+        or str(production.get("previous_scene_expected_exit_state") or "").strip()
+    )
+    cast = [
+        str(ch.get("name") or ch.get("entity_id") or "").strip()
+        for ch in (production.get("characters") or [])
+        if isinstance(ch, dict) and str(ch.get("name") or ch.get("entity_id") or "").strip()
+    ][:12]
+    memory = context.get("memory") if isinstance(context.get("memory"), dict) else {}
+    return {
+        "episode_blueprint": {
+            "opening_hook": ep_bp.get("opening_hook") or "",
+            "climax_beat": ep_bp.get("climax_beat") or "",
+            "cliffhanger": ep_bp.get("cliffhanger") or "",
+        },
+        "scene_slot": {
+            "production_section_id": slot.get("production_section_id") or "",
+            "location": slot.get("location") or "",
+            "dramatic_goal": slot.get("dramatic_goal") or "",
+            "transition_from_prev": slot.get("transition_from_prev") or "",
+            "viewer_must_know": list(slot.get("viewer_must_know") or []),
+            "expected_exit_state": slot.get("expected_exit_state") or "",
+        },
+        "previous_scene_exit_state": prev_exit,
+        "cast": cast,
+        "active_memory_facts": str(memory.get("facts") or ""),
+    }
+
+
+def apply_beat_annotation_patch(
+    payload: dict[str, Any],
+    patch: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    """Merge Step 1B Script Supervisor annotations onto a writer draft without rewriting prose."""
+    from shine.agents.crew_salvage import parse_with_salvage
+    from shine.agents.film_contracts import BeatAnnotationPatch
+
+    if isinstance(patch, BeatAnnotationPatch):
+        parsed, notes = patch, []
+    else:
+        parsed, notes = parse_with_salvage(patch, BeatAnnotationPatch)
+    working = copy.deepcopy(payload)
+    beats = working.get("beats") or []
+    for item in parsed.annotations:
+        if not (0 <= item.beat_index < len(beats)) or not isinstance(beats[item.beat_index], dict):
+            continue
+        beat = beats[item.beat_index]
+        if item.staging_isolation is not None:
+            beat["staging_isolation"] = item.staging_isolation
+        if item.reveal_visibility is not None:
+            beat["reveal_visibility"] = item.reveal_visibility
+        if item.prop_anchors is not None:
+            beat["prop_anchors"] = dict(item.prop_anchors)
+    return working, notes
+
+
+def flagged_repair_windows(
+    verdict: DramaVerdict,
+    beat_count: int,
+) -> list[tuple[int, int, list[dict[str, Any]]]] | None:
+    """Return merged [start, end] beat windows when every refusal is beat-scoped and partial."""
+    if not verdict.refusals or beat_count <= 1:
+        return None
+    spans: list[tuple[int, int, dict[str, Any]]] = []
+    for refusal in verdict.refusals:
+        code = str(refusal.get("code") or "")
+        if code not in _BEAT_SCOPED_REFUSAL_CODES:
+            return None
+        raw_beats = refusal.get("beats")
+        if isinstance(raw_beats, list) and raw_beats:
+            indices = [int(i) for i in raw_beats if isinstance(i, int) and 0 <= i < beat_count]
+        elif isinstance(refusal.get("beat"), int) and 0 <= refusal["beat"] < beat_count:
+            indices = [int(refusal["beat"])]
+        else:
+            return None
+        if not indices:
+            return None
+        spans.append((min(indices), max(indices), refusal))
+    if not spans:
+        return None
+    spans.sort(key=lambda item: (item[0], item[1]))
+    merged: list[tuple[int, int, list[dict[str, Any]]]] = []
+    cur_s, cur_e, first_ref = spans[0]
+    cur_refs = [first_ref]
+    for s, e, ref in spans[1:]:
+        if s <= cur_e + 1:
+            cur_e = max(cur_e, e)
+            cur_refs.append(ref)
+        else:
+            merged.append((cur_s, cur_e, cur_refs))
+            cur_s, cur_e, cur_refs = s, e, [ref]
+    merged.append((cur_s, cur_e, cur_refs))
+    covered = sum(e - s + 1 for s, e, _ in merged)
+    if covered >= beat_count:
+        return None
+    return merged
+
+
+def build_local_repair_payload(
+    payload: dict[str, Any],
+    windows: list[tuple[int, int, list[dict[str, Any]]]],
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    """Build targeted repair context containing only offending beat slices +-1 context beat."""
+    beats = payload.get("beats") or []
+    window_items = []
+    for start, end, refusals in windows:
+        window_items.append({
+            "start_index": start,
+            "end_index": end,
+            "before_context": copy.deepcopy(beats[start - 1]) if start > 0 else None,
+            "target_beats": copy.deepcopy(beats[start : end + 1]),
+            "after_context": copy.deepcopy(beats[end + 1]) if end + 1 < len(beats) else None,
+            "refusals": refusals,
+        })
+    return {
+        "location": payload.get("location") or "",
+        "time_of_day": payload.get("time_of_day") or "unspecified",
+        "narrative_spine": build_drama_narrative_spine(context),
+        "windows": window_items,
+    }
+
+
+def apply_local_repair_patch(
+    payload: dict[str, Any],
+    patch: Any,
+    allowed_windows: list[tuple[int, int, list[dict[str, Any]]]],
+) -> dict[str, Any]:
+    """Apply DramaLocalRepairPatch strictly inside allowed_windows; untouched beats stay byte-identical."""
+    from shine.agents.crew_salvage import parse_with_salvage
+    from shine.agents.film_contracts import DramaLocalRepairPatch
+
+    if isinstance(patch, DramaLocalRepairPatch):
+        parsed = patch
+    else:
+        parsed, _ = parse_with_salvage(patch, DramaLocalRepairPatch)
+    allowed_set = {(s, e) for s, e, _ in allowed_windows}
+    seen: set[tuple[int, int]] = set()
+    ordered = sorted(parsed.patches, key=lambda item: (item.start_index, item.end_index))
+    prev_end = -1
+    for item in ordered:
+        key = (item.start_index, item.end_index)
+        if key not in allowed_set or key in seen or item.start_index <= prev_end:
+            raise ValueError("LOCAL_REPAIR_OUT_OF_SCOPE")
+        seen.add(key)
+        prev_end = item.end_index
+    working = copy.deepcopy(payload)
+    beats = list(working.get("beats") or [])
+    for item in sorted(parsed.patches, key=lambda p: p.start_index, reverse=True):
+        replacements = [b.model_dump(mode="json") for b in item.replacement_beats]
+        beats[item.start_index : item.end_index + 1] = replacements
+    working["beats"] = beats
+    return working
+
+
+def run_drama_supervisor_and_local_repair(
+    payload: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    call_supervisor: Callable[[str, dict[str, Any], dict[str, Any]], Any] | None = None,
+    call_local_repair: Callable[[str, dict[str, Any], dict[str, Any]], Any] | None = None,
+) -> tuple[dict[str, Any], DramaVerdict, dict[str, Any]]:
+    """Step 1B Script Supervisor patch + L0 verdict + targeted beat-window repair.
+
+    Supervisor errors never block a writer draft; local repair only adopts a patch
+    when every repaired window stays in scope and the re-checked verdict passes.
+    """
+    from shine.agents.crew_prompts import (
+        drama_local_repair_prompt,
+        script_supervisor_annotation_prompt,
+    )
+    from shine.agents.film_contracts import BeatAnnotationPatch, DramaLocalRepairPatch
+
+    working = copy.deepcopy(payload)
+    meta: dict[str, Any] = {
+        "supervisor_status": "skipped",
+        "local_repair_status": "not_needed",
+        "salvage_notes": [],
+    }
+    if call_supervisor is not None:
+        supervisor_payload = {
+            "narrative_spine": build_drama_narrative_spine(context),
+            "draft": {
+                "location": working.get("location") or "",
+                "time_of_day": working.get("time_of_day") or "unspecified",
+                "beats": [
+                    {
+                        "beat_index": idx,
+                        "beat_type": beat.get("beat_type") or "action",
+                        "visible_action": beat.get("visible_action") or "",
+                        "characters": list(beat.get("characters") or []),
+                        "spoken_lines": list(beat.get("spoken_lines") or []),
+                    }
+                    for idx, beat in enumerate(working.get("beats") or [])
+                    if isinstance(beat, dict)
+                ],
+            },
+        }
+        try:
+            raw_patch = call_supervisor(
+                script_supervisor_annotation_prompt(),
+                supervisor_payload,
+                BeatAnnotationPatch.model_json_schema(),
+            )
+            working, sup_notes = apply_beat_annotation_patch(working, raw_patch)
+            meta["supervisor_status"] = "applied"
+            if sup_notes:
+                meta["salvage_notes"].extend(sup_notes)
+        except Exception as exc:  # noqa: BLE001 - non-blocking Step 1B fallback
+            meta["supervisor_status"] = "fallback"
+            meta["supervisor_error"] = str(exc)[:160]
+
+    verdict = scene_verdict(working, context)
+    if verdict.accepted or call_local_repair is None:
+        return working, verdict, meta
+
+    windows = flagged_repair_windows(verdict, len(working.get("beats") or []))
+    if not windows:
+        meta["local_repair_status"] = "ineligible"
+        return working, verdict, meta
+
+    meta["repair_windows"] = [{"start": s, "end": e} for s, e, _ in windows]
+    repair_payload = build_local_repair_payload(working, windows, context)
+    try:
+        raw_repair = call_local_repair(
+            drama_local_repair_prompt(),
+            repair_payload,
+            DramaLocalRepairPatch.model_json_schema(),
+        )
+        candidate = apply_local_repair_patch(working, raw_repair, windows)
+        rechecked = scene_verdict(candidate, context)
+        if rechecked.accepted:
+            meta["local_repair_status"] = "repaired"
+            return candidate, rechecked, meta
+        meta["local_repair_status"] = "fallback"
+        meta["local_repair_refusal"] = rechecked.first_code()
+    except Exception as exc:  # noqa: BLE001 - fall back to authoritative L0 refusal
+        meta["local_repair_status"] = "fallback"
+        meta["local_repair_error"] = str(exc)[:160]
+    return working, verdict, meta
+
+
+def plan_episode_drama_batches(
+    scene_slots: list[dict[str, Any]],
+    episode_section_ids: list[str],
+) -> list[list[str]]:
+    """Partition an episode's scenes into concurrent waves using expected_exit_state boundaries.
+
+    Scene 0 starts Wave 0. Scene k >= 1 joins Wave 0 iff its transition is not
+    ``continuous_time`` AND scene k-1 carries a non-empty ``expected_exit_state``;
+    otherwise it waits in a serial wave after scene k-1.
+    """
+    if not episode_section_ids:
+        return []
+    slots_by_id = {
+        str(slot.get("production_section_id")): slot
+        for slot in scene_slots
+        if isinstance(slot, dict) and slot.get("production_section_id")
+    }
+    waves: list[list[str]] = [[episode_section_ids[0]]]
+    prev_wave = 0
+    for idx in range(1, len(episode_section_ids)):
+        sid = episode_section_ids[idx]
+        prev_sid = episode_section_ids[idx - 1]
+        cur_slot = slots_by_id.get(sid) or {}
+        prev_slot = slots_by_id.get(prev_sid) or {}
+        can_join_wave0 = (
+            cur_slot.get("transition_from_prev") != "continuous_time"
+            and bool(str(prev_slot.get("expected_exit_state") or "").strip())
+        )
+        target_wave = 0 if can_join_wave0 else prev_wave + 1
+        while len(waves) <= target_wave:
+            waves.append([])
+        waves[target_wave].append(sid)
+        prev_wave = target_wave
+    return [wave for wave in waves if wave]
+
+
+def extract_drama_scene_observations(
+    payload: dict[str, Any],
+    context: dict[str, Any],
+) -> list[Any]:
+    """Deterministically extract up to 8 candidate StoryMemory observations from a finalized scene."""
+    from shine.literary.memory import Observation
+
+    location = str(payload.get("location") or "").strip()
+    observations: list[Observation] = []
+    seen: set[tuple[str, str]] = set()
+    scene_chars: list[str] = []
+
+    def _add(obs: Observation) -> None:
+        if len(observations) >= 8:
+            return
+        key = (obs.kind, obs.statement)
+        if key in seen or not obs.statement.strip():
+            return
+        seen.add(key)
+        observations.append(obs)
+
+    for beat in payload.get("beats") or []:
+        if not isinstance(beat, dict):
+            continue
+        beat_chars = [
+            str(c).strip()
+            for c in (beat.get("characters") or [])
+            if isinstance(c, str) and c.strip() and not is_narrator_speaker(c.strip())
+        ]
+        for c in beat_chars:
+            if c not in scene_chars:
+                scene_chars.append(c)
+        action = str(beat.get("visible_action") or "").strip()
+        prop_anchors = beat.get("prop_anchors") if isinstance(beat.get("prop_anchors"), dict) else {}
+        for prop, spot in prop_anchors.items():
+            prop_name = str(prop).strip()
+            spot_name = str(spot).strip()
+            if not prop_name or not spot_name:
+                continue
+            subjects = list(dict.fromkeys([s for s in [prop_name, location, *beat_chars[:2]] if s]))[:8]
+            _add(Observation(
+                kind="clue",
+                subjects=subjects,
+                statement=f"道具锚点：{prop_name}位于{spot_name}" + (f"（{location}）" if location else ""),
+                visibility={"scope": "audience_known"},
+                dimensions=["clue"],
+            ))
+        isolation = str(beat.get("staging_isolation") or "shared_space")
+        reveal_vis = str(beat.get("reveal_visibility") or "none")
+        if isolation == "separate_subzone" or reveal_vis == "audience_only":
+            subjects = (beat_chars[:4] or ([location] if location else []))[:8]
+            _add(Observation(
+                kind="foreshadow",
+                subjects=subjects,
+                statement=f"知情边界：{action[:120]}",
+                visibility={"scope": "characters_known", "holders": beat_chars[:6]},
+                dimensions=["foreshadow"],
+            ))
+        if beat.get("beat_type") == "reveal" and reveal_vis == "public":
+            subjects = (beat_chars[:4] or ([location] if location else []))[:8]
+            _add(Observation(
+                kind="clue",
+                subjects=subjects,
+                statement=f"公开揭示：{action[:120]}",
+                visibility={"scope": "audience_known"},
+                dimensions=["clue", "mainline"],
+            ))
+
+    exit_state = str(payload.get("exit_state") or "").strip()
+    if exit_state:
+        subjects = list(dict.fromkeys([s for s in [location, *scene_chars[:4]] if s]))[:8]
+        _add(Observation(
+            kind="clue",
+            subjects=subjects,
+            statement=(f"场末状态（{location}）：" if location else "场末状态：") + exit_state[:160],
+            visibility={"scope": "audience_known"},
+            dimensions=["clue"],
+        ))
+    return observations

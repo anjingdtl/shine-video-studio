@@ -330,6 +330,7 @@ def retrieve(
     scene_fact_ids: tuple[str, ...] = (),
     include_candidates: bool = False,
     max_secret_lines: int = 0,
+    max_facts: int | None = None,
 ) -> Retrieval:
     """Build the bounded memory view for one writing task.
 
@@ -389,6 +390,9 @@ def retrieve(
                 omitted += 1
                 continue
             secret_lines += 1
+        if max_facts is not None and len(fact_ids) >= max_facts:
+            omitted += 1
+            continue
         line = _line(fact)
         cost = estimate_tokens(line)
         if used + cost > token_budget:
@@ -433,6 +437,42 @@ def storyboard_view(db, project_id: str, *, token_budget: int = 900,
     return {"facts": retrieval.context_text, "fact_ids": retrieval.fact_ids,
             "omitted": retrieval.omitted, "snapshot_id": retrieval.snapshot_id,
             "warnings": retrieval.warnings}
+
+
+def active_scene_facts(
+    db,
+    project_id: str,
+    *,
+    characters: tuple[str, ...] | list[str] = (),
+    location: str | None = None,
+    max_facts: int = 10,
+    token_budget: int = 900,
+    include_candidates: bool = False,
+) -> dict[str, Any] | None:
+    """Return 5-10 active StoryMemory facts scoped to one scene's characters and location."""
+    subjects = tuple(dict.fromkeys([
+        *(str(c).strip() for c in characters if isinstance(c, str) and str(c).strip()),
+        *([str(location).strip()] if isinstance(location, str) and str(location).strip() else []),
+    ]))
+    retrieval = retrieve(
+        db,
+        project_id,
+        token_budget=token_budget,
+        kinds=("character", "relationship", "clue", "foreshadow"),
+        subject_names=subjects,
+        include_candidates=include_candidates,
+        max_secret_lines=0,
+        max_facts=max_facts,
+    )
+    if not retrieval.fact_ids and not retrieval.context_text.strip():
+        return None
+    return {
+        "facts": retrieval.context_text,
+        "fact_ids": retrieval.fact_ids,
+        "omitted": retrieval.omitted,
+        "snapshot_id": retrieval.snapshot_id,
+        "warnings": retrieval.warnings,
+    }
 
 
 def context_block(retrieval: Retrieval) -> dict[str, Any]:

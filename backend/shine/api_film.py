@@ -1816,6 +1816,30 @@ def generate_storyboard(
                 f"{first.get('min_avg_dialogue_chars', 6)} chars for dialogue/hybrid scenes). Rewrite "
                 "key confrontation/exchange beats as concrete 8-24 character spoken lines that advance stakes "
                 "or reveal facts, eliminating empty one-word filler."),
+            "DRAMA_UNFILMABLE_ON_SCREEN_TEXT": (
+                f" The previous answer placed unfilmable on-screen calligraphy, written text, or subtitle "
+                f"instructions ('{first.get('matched', '')}') inside visible_action ({refused() or 'a beat'}). "
+                "Video models distort rendered text: remove all on-screen text/calligraphy descriptions from "
+                "visible_action and express the meaning through physical action, reaction, spoken dialogue, "
+                "or (if allowed) off-screen narration."),
+            "DRAMA_STATIC_PINGPONG": (
+                f" The previous answer staged {first.get('run_length', 3)} consecutive static short-dialogue "
+                f"beats ({refused() or 'consecutive beats'}) for the same cast ({first.get('characters', [])}) "
+                "with no physical movement or prop state change. Merge short Q&A lines into a cohesive "
+                "multi-line exchange beat or insert concrete blocking, doorway threshold crossing, or prop "
+                "interaction."),
+            "DRAMA_STAGING_ISOLATION_CONFLICT": (
+                f" The previous answer violated staging isolation in {refused() or 'a beat'} "
+                f"(staging_isolation={first.get('staging_isolation', 'shared_space')}, "
+                f"reveal_visibility={first.get('reveal_visibility', 'none')}, "
+                f"reason={first.get('reason', 'sightline_conflict')}): a private subzone or audience-only "
+                "reveal was written as an open-window or face-to-face witness exposure. Keep uninvolved "
+                "characters out of separate_subzone beats or add explicit physical concealment/back-turned blocking."),
+            "DRAMA_PUBLIC_REVEAL_NO_REACTION": (
+                f" The previous answer staged a public reveal with multiple on-screen characters "
+                f"({first.get('characters', [])}) in {refused() or 'a beat'} without any visible witness "
+                "reaction. Add concrete physical shock, flinch, step-back, or dropped-prop reaction inside "
+                "that beat or in the immediately following beat."),
             "ARCHITECTURE_LOCATIONS_MISSING": (
                 " The previous answer registered no place. locations needs one entry per distinct place "
                 "the scenes are staged in."),
