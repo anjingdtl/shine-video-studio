@@ -34,6 +34,8 @@ frontend/node_modules/
 frontend/node_modules.before-storage-*/
 frontend/dist/
 frontend/.vite/
+# Vite/vitest cache written at the repository root when the suite runs there
+/.vite/
 .npm/
 .pnpm-store/
 
@@ -92,6 +94,8 @@ Desktop.ini
 
 # Local agent workspace notes (never shipped in a package)
 .workbuddy/
+# Trae IDE local documents and scratch plans
+.trae/
 # Local agent scratch space (plans/, tmp/). It changes on every session, so it
 # must never enter history: an untracked-but-not-ignored directory keeps the
 # working tree permanently dirty and hides real changes during review.
