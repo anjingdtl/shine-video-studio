@@ -773,12 +773,14 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             # render_verified_families，按指纹键控）。指纹不依赖活体 object_info，
             # 所以空闲渲染器下也能读到已验证事实——一次真实成功出图本身就证明
             # 运行合同在该指纹下跑通过，不必每次切页都重新活体探测一遍。
-            persisted_verified = bool(runtime.render_verified_families(
-                db, str(report.get("fingerprint") or "")))
-            facts["WORKFLOW_VALIDATED"] = graph_complete or persisted_verified
-            facts["RENDER_VERIFIED"] = report.get("layer") == "RENDER_VERIFIED" or persisted_verified
+            verified_families = runtime.render_verified_families(
+                db, str(report.get("fingerprint") or ""))
+            any_verified = bool(verified_families)
+            all_families_verified = all(family in verified_families for family in runtime.FAMILIES)
+            facts["WORKFLOW_VALIDATED"] = graph_complete or any_verified
+            facts["RENDER_VERIFIED"] = report.get("layer") == "RENDER_VERIFIED" or all_families_verified
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
-                                             and facts["WORKFLOW_VALIDATED"])
+                                             and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"])
             advisories.extend(report.get("blockers") or [])
         elif capability == "relayvsr":
             report = relayvsr_machine_readiness(db, settings, installation=installation, file_evidence=evidence)
@@ -1227,9 +1229,6 @@ def _next_action(installation: dict, capabilities: dict[str, dict], *,
                 trial = trial or {**step, "capability": row["key"]}
                 continue
             return {**step, "capability": row["key"]}
-    if trial and not project_id:
-        return {"code": "PROJECT_REQUIRED_FOR_TRIAL", "label": "建立作品后可以真实试镜",
-                "reason": "运行合同已核对，建立作品后即可开始试镜。", "action": "SELECT_PROJECT"}
     return trial
 
 

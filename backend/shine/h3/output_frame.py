@@ -23,7 +23,7 @@ BASELINE: dict[str, tuple[int, int]] = {
 
 #: Resolution tiers relative to the baseline (1.0 = native).  Suggested values;
 #: each is rounded to the 32-pixel grid and clamped to the OutputSpec window.
-RESOLUTION_SCALES: tuple[float, ...] = (0.3, 0.5, 0.7, 1.0)
+RESOLUTION_SCALES: tuple[float, ...] = (0.3, 0.5, 0.7, 0.8, 1.0)
 
 MIN_SIDE = 256
 MAX_SIDE = 2048

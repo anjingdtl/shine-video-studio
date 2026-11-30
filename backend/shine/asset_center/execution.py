@@ -60,9 +60,16 @@ _POLL_INTERVAL_S = image_execution.POLL_INTERVAL_S
 _POLL_LIMIT = image_execution.POLL_LIMIT
 
 
-def _claim_next(factory, worker_id: str) -> str | None:
+def _claim_next(
+    factory,
+    worker_id: str,
+    *,
+    task_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> str | None:
+    if task_ids is not None and not task_ids:
+        return None
     with factory() as db:
-        row = db.scalar(
+        stmt = (
             select(LibraryRenderTask)
             .where(
                 LibraryRenderTask.kind == "image",
@@ -73,6 +80,9 @@ def _claim_next(factory, worker_id: str) -> str | None:
             .order_by(LibraryRenderTask.created_at, LibraryRenderTask.id)
             .limit(1)
         )
+        if task_ids is not None:
+            stmt = stmt.where(LibraryRenderTask.id.in_(tuple(task_ids)))
+        row = db.scalar(stmt)
         if row is None:
             return None
         result = db.execute(
@@ -1845,9 +1855,15 @@ def _finish_without_submit(factory, task_id: str, status: str, error_code: str) 
             task.updated_at = utcnow()
 
 
-def run_one_pending_job(factory, settings, worker_id: str) -> int:
+def run_one_pending_job(
+    factory,
+    settings,
+    worker_id: str,
+    *,
+    task_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> int:
     """Process at most one projectless T2I job after project and H3 work."""
-    task_id = _claim_next(factory, worker_id)
+    task_id = _claim_next(factory, worker_id, task_ids=task_ids)
     if task_id is None:
         return 0
     _execute_one(factory, settings, task_id, worker_id)

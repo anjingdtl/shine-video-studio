@@ -127,7 +127,7 @@ def test_the_baseline_is_the_model_native_canvas():
 
 def test_every_tier_is_a_valid_output_spec_on_the_h3_grid():
     options = frame_options()
-    assert len(options) == 8  # 2 orientations x 4 scales
+    assert len(options) == 10  # 2 orientations x 5 scales
     for option in options:
         width, height = option["width"], option["height"]
         assert width % 32 == 0 and height % 32 == 0
@@ -140,3 +140,5 @@ def test_the_lowest_tier_clamps_the_short_side_to_the_h3_floor():
     assert frame_size("landscape", 0.3) == (416, 256)
     assert frame_size("portrait", 0.3) == (256, 416)
     assert frame_size("landscape", 0.5) == (672, 384)
+    assert frame_size("landscape", 0.8) == (1088, 608)
+    assert frame_size("portrait", 0.8) == (608, 1088)

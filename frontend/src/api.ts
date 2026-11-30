@@ -79,7 +79,7 @@ export const ERROR_CODE_LABELS: Record<string, string> = {
   MATERIAL_BATCH_CONFLICT: '这个批次键已经被别的请求占用，请刷新后重试。',
   LICENSE_NOT_APPROVED: '还没有已批准的生成授权（研究用途），请先登记并批准一次生成授权。',
   IMAGE_RUNTIME_NOT_READY: '本机的出图环境还没就绪，无法真正出图。到「设置 → 制作环境」会自动补齐缺的运行配置与节点核对。',
-  IMAGE_FAMILY_NOT_RENDER_VERIFIED: '这一类素材还没有在本机真实出过一张小样，所以正式生成被拦住了。请到「素材中心 → 图片工坊」点一次「运行一次本机验证样例」（基础配置里的「验证三类真实小样」也可以），出图成功后再回来生成。',
+  IMAGE_FAMILY_NOT_RENDER_VERIFIED: '这一类素材还没有在本机真实出过验证样片，所以正式生成被拦住了。请到「设置 → 制作环境」点击「生成一次验证样片」（或到「素材中心 → 图片工坊」运行本机验证样例），通过后会自动放行。',
   IMAGE_GRAPH_NOT_VERIFIED: '本机渲染器没有通过节点与参数核对。请确认渲染器已启动，并让它在基础配置里完成一次核对。',
   IMAGE_MODEL_FILES_NOT_VERIFIED: '出图权重没有通过固定清单校验，请到基础配置核对缺失或损坏的那一份。',
   IMAGE_REAL_PROVIDER_REQUIRED: '出图入口只接受真实渲染，不接受模拟。',

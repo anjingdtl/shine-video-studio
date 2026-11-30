@@ -2042,12 +2042,13 @@ def run_pending_image_items(factory, settings, worker_id: str, *, limit: int = 1
         try:
             result = execute_item(factory, settings, item_id, worker_id)
         except ImageExecutionError as exc:
-            result = {"item_id": item_id, "status": ITEM_FAILED, "code": exc.code}
+            code = _blocking_code(exc)
+            result = {"item_id": item_id, "status": ITEM_FAILED, "code": code}
             with factory() as db:
                 item = db.get(MaterialItem, item_id)
                 if item is not None and item.status not in ITEM_TERMINAL:
                     item.status = ITEM_FAILED
-                    item.error_code = exc.code
+                    item.error_code = code
                     item.state_version += 1
                     db.commit()
         except Exception as exc:  # noqa: BLE001 - an unexpected fault must not kill the Worker

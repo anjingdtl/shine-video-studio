@@ -303,8 +303,12 @@ def _capabilities(db, settings) -> dict[str, Any]:
             )
     ready_families = [name for name, row in families.items() if row.get("can_generate")]
     ready = bool(ready_families)
+    runtime_can_validate = qwen.get("layer") in {
+        image_runtime.LAYER_GRAPH_VERIFIED,
+        image_runtime.LAYER_RENDER_VERIFIED,
+    }
     edit_report = None
-    edit_can_validate = False
+    edit_can_validate = runtime_can_validate
     if object_info:
         try:
             probe_graph = build_qwen_edit_graph(
@@ -317,23 +321,23 @@ def _capabilities(db, settings) -> dict[str, Any]:
             validate_graph(probe_graph, required_nodes=[node["class_type"] for node in probe_graph.values()])
             edit_report = validate_against_object_info(probe_graph, {}, object_info)
             edit_report["complete"] = not edit_report["missing_nodes"] and not edit_report["missing_inputs"]
-            edit_can_validate = edit_report["complete"] and qwen.get("layer") in {
-                image_runtime.LAYER_GRAPH_VERIFIED,
-                image_runtime.LAYER_RENDER_VERIFIED,
-            }
+            edit_can_validate = edit_report["complete"] and runtime_can_validate
         except Exception as exc:  # noqa: BLE001 - an unknown graph is a blocker, never an implicit fallback
             edit_report = {"complete": False, "error_code": type(exc).__name__}
-    runtime_can_validate = qwen.get("layer") in {
-        image_runtime.LAYER_GRAPH_VERIFIED,
-        image_runtime.LAYER_RENDER_VERIFIED,
-    }
+            edit_can_validate = False
     edit_reason = (
-        "官方编辑图和本机模型合同已匹配；运行一次本机验证样例后才能用于正式候选。"
-        if edit_can_validate
-        else "需要本机 ComfyUI、模型文件及官方编辑节点合同通过验证。"
+        "出图渲染器当前未运行，执行本机验证样例时会自动拉起并校验官方编辑节点合同。"
+        if object_info_error and edit_can_validate
+        else (
+            "官方编辑图和本机模型合同已匹配；运行一次本机验证样例后才能用于正式候选。"
+            if edit_can_validate
+            else (
+                f"本机工作流检查暂不可用：{object_info_error}。"
+                if object_info_error
+                else "需要本机 ComfyUI、模型文件及官方编辑节点合同通过验证。"
+            )
+        )
     )
-    if object_info_error:
-        edit_reason = f"本机工作流检查暂不可用：{object_info_error}。"
     edit = {
         "state": "PENDING_LOCAL_VALIDATION",
         "workflow": f"{QWEN_EDIT_REPOSITORY}/{QWEN_EDIT_PATH}",

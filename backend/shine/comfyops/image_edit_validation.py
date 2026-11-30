@@ -60,6 +60,85 @@ def _mask_png(width: int, height: int) -> bytes:
     )
 
 
+def queue_image_t2i_validation(
+    factory,
+    settings,
+    *,
+    families: tuple[str, ...] = ("character", "scene", "prop"),
+    task_id: str = "",
+    size: int = 512,
+) -> dict[str, list[str]]:
+    """Queue missing T2I family small samples at machine level (no project required)."""
+    from fastapi import HTTPException
+
+    from shine.api_asset_center import ImageJobRequest, create_image_jobs
+    from shine.materialprep import runtime as image_runtime
+    from shine.materialprep.service import VALIDATION_BRIEFS
+
+    with factory() as db:
+        report = image_runtime.readiness(db, settings, object_info=None)
+        fingerprint = str(report.get("fingerprint") or "")
+        verified = image_runtime.render_verified_families(db, fingerprint) if fingerprint else {}
+
+    pending_families = [family for family in families if family not in verified]
+    if not pending_families:
+        return {}
+    if report.get("layer") not in {image_runtime.LAYER_GRAPH_VERIFIED, image_runtime.LAYER_RENDER_VERIFIED}:
+        raise HTTPException(
+            409,
+            {
+                "code": "IMAGE_GRAPH_NOT_VERIFIED",
+                "message": "出图运行时或节点合同尚未核对，无法排队三类真实小样。",
+            },
+        )
+
+    tasks: dict[str, list[str]] = {}
+    for family in pending_families:
+        brief = VALIDATION_BRIEFS[family]
+        body = ImageJobRequest(
+            idempotency_key=f"setup-t2i-{family}-{task_id or uuid4().hex[:12]}",
+            title=f"基础配置 {family} 真实小样验证",
+            mode="T2I",
+            prompt=str(brief["appearance"]),
+            negative_prompt=", ".join(brief.get("avoid") or []),
+            category=family,
+            output={"width": size, "height": size},
+            candidate_count=1,
+            validation_only=True,
+        )
+        with factory() as db:
+            result = create_image_jobs(body=body, settings=settings, db=db)
+            items = result.get("items", [])
+            if any(item.get("status") == "BLOCKED_CAPABILITY" for item in items):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "IMAGE_GRAPH_NOT_VERIFIED",
+                        "message": "出图运行时或节点合同尚未就绪，无法排队三类真实小样。",
+                    },
+                )
+            tasks[family] = [item["id"] for item in items]
+    return tasks
+
+
+def t2i_validation_state(db, settings, task_ids: dict[str, Any]) -> dict[str, str]:
+    """Read authoritative T2I family validation status under the current runtime fingerprint."""
+    from shine.materialprep import runtime as image_runtime
+
+    report = image_runtime.readiness(db, settings, object_info=None)
+    fingerprint = str(report.get("fingerprint") or "")
+    verified = image_runtime.render_verified_families(db, fingerprint) if fingerprint else {}
+    state: dict[str, str] = {}
+    for family in (task_ids or {}):
+        if family in verified:
+            state[family] = "READY"
+        elif _task_pending(db, task_ids[family]):
+            state[family] = "RUNNING"
+        else:
+            state[family] = "FAILED"
+    return state
+
+
 def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup",
                                 size: int = 512) -> dict[str, Any]:
     """Register isolated test images and queue every edit-mode validation.
@@ -75,8 +154,23 @@ def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup
     short sessions itself rather than running inside an outer ``begin()`` block
     (which would double-commit and raise "closed transaction").
     """
-    from shine.api_asset_center import ImageJobRequest, ImageReference, create_image_jobs
+    from shine.api_asset_center import ImageJobRequest, ImageReference, _capabilities, create_image_jobs
     from shine.asset_center import service
+
+    cap_key = {
+        "I2I": "QWEN_IMAGE_I2I",
+        "INPAINT": "QWEN_IMAGE_INPAINT",
+        "MULTIREF": "QWEN_IMAGE_MULTIREF",
+        "WARDROBE": "QWEN_IMAGE_WARDROBE",
+        "RGBA": "QWEN_IMAGE_RGBA",
+    }
+    with factory() as db:
+        capabilities = _capabilities(db, settings)["image_capabilities"]
+    pending_modes = [
+        mode for mode, key in cap_key.items() if not (capabilities.get(key) or {}).get("can_generate")
+    ]
+    if not pending_modes:
+        return {}
 
     base_bytes = _solid_png(size, size, (118, 138, 158))
     ref_bytes = _solid_png(size, size, (158, 128, 98))
@@ -113,7 +207,8 @@ def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup
         "RGBA": ([], None, True),
     }
     tasks: dict[str, Any] = {}
-    for mode, (references, mask_id, transparent) in specs.items():
+    for mode in pending_modes:
+        references, mask_id, transparent = specs[mode]
         prompt = ("a single red apple centered on a fully transparent background, "
                   "PNG cutout, no backdrop" if mode == "RGBA"
                   else "a calm portrait in soft window light, plain background")

@@ -16,7 +16,7 @@ ASPECT_TO_ORIENTATION: dict[str, Orientation] = {
     "9:16": "portrait",
     "portrait": "portrait",
 }
-RESOLUTION_SCALES: tuple[float, ...] = (0.3, 0.5, 0.7, 1.0)
+RESOLUTION_SCALES: tuple[float, ...] = (0.3, 0.5, 0.7, 0.8, 1.0)
 MIN_SIDE = 256
 MAX_SIDE = 2048
 GRID = 32

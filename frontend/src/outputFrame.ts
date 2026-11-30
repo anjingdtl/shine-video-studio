@@ -12,7 +12,7 @@ export const BASELINE: Record<Orientation, [number, number]> = {
   portrait: [768, 1344],
 };
 
-export const RESOLUTION_SCALES = [0.3, 0.5, 0.7, 1.0] as const;
+export const RESOLUTION_SCALES = [0.3, 0.5, 0.7, 0.8, 1.0] as const;
 
 const MIN_SIDE = 256;
 const MAX_SIDE = 2048;

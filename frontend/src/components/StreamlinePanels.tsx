@@ -1800,6 +1800,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
 
     <MaterialGenerationProgress projectId={projectId} refreshKey={progressKey}
       onInFlightChange={setGenerating}
+      onGoStage={onGoStage}
       masters={requirements.filter((row) => row.strategy === 'reuse_master' && row.matched_master)
         .map((row) => ({
           requirement_id: row.requirement_id, entity_id: row.entity_id, family: row.family,

@@ -75,8 +75,10 @@ def test_project_scoped_steps_skip_on_machine_level(env):
     task = {"project_id": None, "request": {"capabilities": ["h3"]}}
     profiles = setup_preparation._step_profiles(factory, settings, task)
     assert profiles["status"] == "SKIPPED"
+    # 三类真实出图小样已收归机器级：未核对运行时合同前不再静默跳过，而是具名拒绝。
     samples = setup_preparation._step_image_samples(factory, settings, task)
-    assert samples["status"] == "SKIPPED"
+    assert samples["status"] == "FAILED"
+    assert samples["code"] == "IMAGE_GRAPH_NOT_VERIFIED"
 
 
 def test_reconcile_skips_when_no_installation_found(env, monkeypatch):
@@ -449,3 +451,106 @@ def test_recipe_waits_for_a_live_lease_and_continues_without_another_click(env, 
         assert task["task_id"] == first["task_id"]
         assert task["result"]["recipe_sha256"] == "configured"
     assert configured == [True]
+
+
+def test_image_samples_runs_at_machine_level_without_project(env, monkeypatch):
+    """Machine-level setup queues T2I samples via asset-center without a project."""
+    from sqlalchemy import select
+
+    from shine.asset_center.models import LibraryRenderTask
+    from shine.materialprep import runtime as image_runtime
+    from shine.models import Project
+
+    _, factory, _, settings = env
+    verified_families: dict[str, str] = {}
+
+    monkeypatch.setattr(
+        image_runtime,
+        "readiness",
+        lambda db, st, object_info=None: {
+            "layer": image_runtime.LAYER_GRAPH_VERIFIED,
+            "fingerprint": "f" * 64,
+            "configured": True,
+            "runnable": True,
+        },
+    )
+    monkeypatch.setattr(
+        image_runtime,
+        "render_verified_families",
+        lambda db, fp: dict(verified_families) if fp == "f" * 64 else {},
+    )
+
+    with factory() as db:
+        assert db.scalar(select(Project.id).limit(1)) is None
+
+    task = {"task_id": "setup-machine-img", "project_id": None, "request": {"capabilities": ["image"]}, "result": {}}
+    first = setup_preparation._step_image_samples(factory, settings, task)
+    assert first["status"] == "PENDING"
+    sample_tasks = task["result"]["image_sample_tasks"]
+    assert set(sample_tasks.keys()) == {"character", "scene", "prop"}
+
+    with factory() as db:
+        rows = db.scalars(select(LibraryRenderTask).order_by(LibraryRenderTask.id)).all()
+        assert len(rows) == 3
+        for row in rows:
+            assert row.kind == "image"
+            assert row.mode == "T2I"
+            assert (row.payload or {}).get("validation_only") is True
+
+    # Second tick while tasks are queued stays PENDING without creating more tasks.
+    second = setup_preparation._step_image_samples(factory, settings, task)
+    assert second["status"] == "PENDING"
+    with factory() as db:
+        assert len(db.scalars(select(LibraryRenderTask)).all()) == 3
+
+    # Once all 3 families have real sample evidence under this fingerprint, step completes.
+    verified_families.update({"character": "a1", "scene": "a2", "prop": "a3"})
+    done = setup_preparation._step_image_samples(factory, settings, task)
+    assert done["status"] == "DONE"
+
+    # A fresh task on the already-verified machine completes immediately with 0 new tasks.
+    fresh_task = {"task_id": "setup-machine-img-2", "project_id": None, "request": {"capabilities": ["image"]}, "result": {}}
+    immediate = setup_preparation._step_image_samples(factory, settings, fresh_task)
+    assert immediate["status"] == "DONE"
+    with factory() as db:
+        assert len(db.scalars(select(LibraryRenderTask)).all()) == 3
+
+
+def test_worker_runs_scoped_library_validation_when_video_runtime_inactive(env, monkeypatch):
+    """Scoped task_ids claims only the targeted validation task, ignoring unrelated tasks."""
+    from shine.asset_center import execution as ac_execution
+    from shine.asset_center.models import LibraryRenderTask
+
+    _, factory, _, settings = env
+    with factory.begin() as db:
+        unrelated = LibraryRenderTask(
+            idempotency_key="unrelated-t2i",
+            request_hash="u" * 64,
+            kind="image",
+            mode="T2I",
+            payload={"mode": "T2I", "category": "character"},
+            status="QUEUED",
+            external_outcome="NOT_SENT",
+        )
+        target = LibraryRenderTask(
+            idempotency_key="scoped-t2i",
+            request_hash="t" * 64,
+            kind="image",
+            mode="T2I",
+            payload={"mode": "T2I", "category": "character", "validation_only": True},
+            status="QUEUED",
+            external_outcome="NOT_SENT",
+        )
+        db.add_all([unrelated, target])
+        db.flush()
+        unrelated_id, target_id = unrelated.id, target.id
+
+    executed: list[str] = []
+    monkeypatch.setattr(ac_execution, "_execute_one", lambda f, s, tid, wid: executed.append(tid))
+
+    ran = ac_execution.run_one_pending_job(factory, settings, "worker-1", task_ids=[target_id])
+    assert ran == 1
+    assert executed == [target_id]
+    with factory() as db:
+        assert db.get(LibraryRenderTask, unrelated_id).status == "QUEUED"
+        assert db.get(LibraryRenderTask, target_id).status == "RUNNING"

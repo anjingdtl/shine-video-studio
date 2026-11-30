@@ -152,6 +152,11 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
     serverMessage: true,
   },
   IMAGE_RUNTIME_NOT_READY: { reason: '本机出图环境还没就绪', action: { label: '去基础配置', target: 'setup-env' } },
+  IMAGE_FAMILY_NOT_RENDER_VERIFIED: {
+    reason: '这一类素材还没有在本机真实出过验证样片',
+    why: '正式出图前需要先在制作环境完成一次三类真实样片验证，验证通过后会自动放行。',
+    action: { label: '去基础配置验证样片', target: 'setup-env' },
+  },
   LLM_NOT_CONFIGURED: { reason: '还没配置文本模型', action: { label: '去配置文本模型', target: 'setup-models' } },
   // 装机与门禁常见拒绝：服务端消息已说清原因，这里补上「去哪里处理」。
   HOST_NOT_QUALIFIED: {

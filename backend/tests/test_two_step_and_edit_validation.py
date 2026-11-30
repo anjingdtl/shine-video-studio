@@ -161,3 +161,68 @@ def test_validation_pngs_are_valid_and_aligned():
     corner = rows[0][0:4]
     assert center == b"\xff\xff\xff\xff"
     assert corner == b"\x00\x00\x00\xff"
+
+
+def test_image_capability_requires_all_three_families_and_exposes_trial_without_project(studio, monkeypatch):
+    from shine.comfyops import setup_summary
+    from shine.comfyops.setup_summary import _next_action
+    from shine.materialprep import runtime as image_runtime
+
+    _, factory, _tmp, settings = studio
+    verified_families = {"character": "att-1"}
+
+    monkeypatch.setattr(
+        setup_summary,
+        "_image_binding_state",
+        lambda st: {"binding_state": "READY", "recipe": {"state": "READY"}},
+    )
+    monkeypatch.setattr(
+        image_runtime,
+        "readiness",
+        lambda db, st, object_info=None: {
+            "layer": image_runtime.LAYER_GRAPH_VERIFIED,
+            "fingerprint": "f" * 64,
+            "graph_report": {"complete": True},
+            "blockers": [],
+        },
+    )
+    monkeypatch.setattr(
+        image_runtime,
+        "render_verified_families",
+        lambda db, fp: dict(verified_families),
+    )
+    monkeypatch.setattr(setup_summary, "_component_ids_for", lambda *a, **k: {"qwen"})
+    monkeypatch.setattr(
+        setup_summary,
+        "model_file_presence",
+        lambda *a, **k: {"found": [{"component_id": "qwen"}], "missing": []},
+    )
+    monkeypatch.setattr(
+        setup_summary,
+        "_verified_components",
+        lambda *a, **k: {"verified": {"qwen"}, "in_place": {"qwen"}},
+    )
+
+    with factory() as db:
+        partial_report = capability_report(db, settings, "image", installation={"root": "r"}, project_id=None)
+    assert partial_report["facts"]["WORKFLOW_VALIDATED"] is True
+    assert partial_report["facts"]["RENDER_VERIFIED"] is False
+    assert partial_report["facts"]["PRODUCTION_READY"] is False
+    assert partial_report["two_step"]["run"]["state"] == "UNVERIFIED"
+    action = _next_action(
+        {"choice_required": False},
+        {"image": partial_report},
+        project_id=None,
+    )
+    assert action is not None
+    assert action["code"] == "TRIAL_NOT_RUN"
+    assert action["action"] == "TRIAL"
+    assert action["capability"] == "image"
+
+    verified_families.update({"scene": "att-2", "prop": "att-3"})
+    with factory() as db:
+        full_report = capability_report(db, settings, "image", installation={"root": "r"}, project_id=None)
+    assert full_report["facts"]["RENDER_VERIFIED"] is True
+    assert full_report["facts"]["PRODUCTION_READY"] is True
+    assert full_report["two_step"]["run"]["state"] == "READY"
+    assert _next_action({"choice_required": False}, {"image": full_report}, project_id=None) is None

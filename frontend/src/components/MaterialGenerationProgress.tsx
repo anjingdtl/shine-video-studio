@@ -10,6 +10,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, RefreshCw } from 'lucide-react';
 import { API, ApiError, api, promoteMaterialCandidate, type AdoptionReport, type RequirementShotBinding } from '../api';
+import { describeBlocker, type ErrorActionTarget } from '../errorActions';
+import { RequiredActionNotice } from './RequiredActionNotice';
 
 type CandidateInfo = {
   candidate_id: string;
@@ -78,13 +80,15 @@ function selectable(candidate: CandidateInfo): boolean {
   return candidate.status === 'READY_FOR_REVIEW' && !candidate.formal_asset_id;
 }
 
-export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromoted, onUnadopt, refreshKey = 0, masters = [], onInFlightChange }: {
+export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromoted, onUnadopt, onGoStage, refreshKey = 0, masters = [], onInFlightChange }: {
   projectId: string;
   onOpenLibrary?: () => void;
   /** 提供时在本页展示候选并晋升；晋升后回调父组件刷新需求清单。 */
   onPromoted?: () => void;
   /** 提供时已采用素材可取消：走同一决策执行者改回生成并解绑镜头。 */
   onUnadopt?: (requirementId: string) => Promise<void> | void;
+  /** 失败项需要引导用户前往修复页面时触发。 */
+  onGoStage?: (target: ErrorActionTarget) => void;
   /** 提交决策后由父组件 bump，立即刷新而不必等下一个轮询周期。 */
   refreshKey?: number;
   /** 已上传/已采用的主素材，与生成候选同列展示，避免两套选图面。 */
@@ -274,6 +278,12 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
       const inflight = run.counts.running + run.counts.queued;
       const working = inflight > 0;
       const inflightItems = run.items.filter((item) => item.status === 'RUNNING' || item.status === 'BRIEF_RUNNING');
+      const actionableFailure = !working && run.counts.failed > 0 && onGoStage
+        ? run.items.find((item) => item.status === 'FAILED' && item.error_code && describeBlocker(item.error_code, item.error_code).action)
+        : undefined;
+      const actionableDescribed = actionableFailure?.error_code
+        ? describeBlocker(actionableFailure.error_code, actionableFailure.error_code)
+        : null;
       return <div className="mgp-run" key={run.run_id}>
         <div className="mgp-head">
           <b>{working ? '后台正在生成素材…'
@@ -317,14 +327,18 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
           {onOpenLibrary && !onPromoted && <button type="button" className="btn-text" onClick={onOpenLibrary}>
             去素材中心核对</button>}
         </p>}
+        {actionableFailure?.error_code && actionableDescribed && onGoStage && (
+          <RequiredActionNotice
+            error={new ApiError(actionableDescribed.reason, 409, actionableFailure.error_code)}
+            onGoStage={onGoStage}
+          />
+        )}
         <details className="mgp-items"><summary>逐项状态</summary>
           <ul>{run.items.map((item) => <li key={item.item_id}>
             <span>{FAMILY_LABEL[item.family ?? ''] ?? item.family} · {item.entity_id ?? '素材'}</span>
             <em className={item.status === 'FAILED' || item.status === 'NEEDS_REVIEW' ? 'warn' : ''}>
               {ITEM_LABEL[item.status] ?? item.status}
-              {item.error_code === 'CHARACTER_SHEET_LORA_REQUIRED' || item.error_code === 'SCENE_SHEET_LORA_REQUIRED'
-                ? '（缺少「Qwen 多视角镜头」LoRA，请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载）'
-                : item.error_code ? `（${item.error_code}）` : ''}</em>
+              {item.error_code ? `（${describeBlocker(item.error_code, item.error_code).reason}）` : ''}</em>
           </li>)}</ul>
         </details>
       </div>;

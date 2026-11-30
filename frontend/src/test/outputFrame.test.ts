@@ -27,9 +27,12 @@ describe('outputFrame', () => {
   });
 
   it('最低档短边夹到 H3 下限，不承诺渲染不了的尺寸', () => {
+    expect(RESOLUTION_SCALES).toContain(0.8);
     expect(frameSize('landscape', 0.3)).toEqual({ width: 416, height: 256 });
     expect(frameSize('portrait', 0.3)).toEqual({ width: 256, height: 416 });
     expect(frameSize('landscape', 0.5)).toEqual({ width: 672, height: 384 });
     expect(frameSize('landscape', 0.7)).toEqual({ width: 928, height: 544 });
+    expect(frameSize('landscape', 0.8)).toEqual({ width: 1088, height: 608 });
+    expect(frameSize('portrait', 0.8)).toEqual({ width: 608, height: 1088 });
   });
 });

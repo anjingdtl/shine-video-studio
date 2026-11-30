@@ -4826,15 +4826,29 @@ def run_configured_once(session_factory, provider, worker_id, *, settings, comfy
             # Only this task's own sample batch runs here: the runtime gate is
             # down for video, and an unscoped claim would execute whatever
             # unrelated production item happened to be oldest.
+            from shine.asset_center.execution import run_one_pending_job
             from shine.materialprep.execution import run_pending_image_items
 
             with session_factory() as setup_db:
-                sample_run_id = (read_task(setup_db).get("result") or {}).get("image_sample_run_id")
+                setup_result = (read_task(setup_db).get("result") or {})
+            sample_run_id = setup_result.get("image_sample_run_id")
             if sample_run_id:
                 images = run_pending_image_items(
                     session_factory, settings, worker_id, limit=1, run_id=str(sample_run_id))
                 if images:
                     return f"material-image:{images}"
+            scoped_library_ids = [
+                tid
+                for key in ("image_sample_tasks", "image_edit_validation")
+                for ids in (setup_result.get(key) or {}).values()
+                for tid in (ids if isinstance(ids, list) else [])
+                if tid
+            ]
+            if scoped_library_ids:
+                images = run_one_pending_job(
+                    session_factory, settings, worker_id, task_ids=scoped_library_ids)
+                if images:
+                    return f"library-image-validation:{images}"
         raise
     if current != settings:
         # No inherited client may point at an old port after activation. Use a

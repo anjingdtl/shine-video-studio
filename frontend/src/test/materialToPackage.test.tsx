@@ -555,4 +555,33 @@ describe('④ 素材来源从素材中心导入与生成中锁定', () => {
     const btn = await screen.findByRole('button', { name: /素材生成中/ });
     expect(btn).toBeDisabled();
   });
+
+  it('出图失败返回 IMAGE_FAMILY_NOT_RENDER_VERIFIED 时直接展示中文行动引导并跳往基础配置', async () => {
+    const goStage = vi.fn();
+    stub.add({
+      method: 'GET',
+      pattern: /projects\/p1\/material-preparation\/generation-progress$/,
+      respond: () => jsonResponse({
+        project_id: 'p1',
+        runs: [{
+          run_id: 'run-fail-1',
+          status: 'FAILED',
+          kind: 'production',
+          counts: { total: 1, candidate_ready: 0, failed: 1, needs_review: 0, queued: 0, running: 0 },
+          items: [{
+            item_id: 'item-1',
+            entity_id: '宁采臣',
+            family: 'character',
+            status: 'FAILED',
+            error_code: 'IMAGE_FAMILY_NOT_RENDER_VERIFIED',
+          }],
+        }],
+      }),
+    });
+    render(<MaterialGenerationProgress projectId="p1" onGoStage={goStage} />);
+    expect(await screen.findByText('这一类素材还没有在本机真实出过验证样片')).toBeInTheDocument();
+    const goButton = await screen.findByRole('button', { name: '去基础配置验证样片' });
+    await userEvent.setup().click(goButton);
+    expect(goStage).toHaveBeenCalledWith('setup-env');
+  });
 });
