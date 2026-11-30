@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1462,6 +1463,30 @@ class FilmAgentDispatcher:
                 refusal=refusal,
             )
 
+        if self._should_use_chunked_scene_board(db, project_id, body, profile):
+            return self._run_chunked_scene_board(
+                db,
+                project_id,
+                project=project,
+                body=body,
+                role=role,
+                inputs=inputs,
+                context=context,
+                style=style,
+                pack=pack,
+                profile=profile,
+                raw_config=raw_config,
+                bounded_config=bounded_config,
+                model_context_metadata=model_context_metadata,
+                agent_output_limit=agent_output_limit,
+                cache_state=cache_state,
+                storyboard_request_sha256=storyboard_request_sha256,
+                repair_visual_language=repair_visual_language,
+                repair_contract_note=repair_contract_note,
+                authorize_replay_task_id=authorize_replay_task_id,
+                refusal=refusal,
+            )
+
         context_payload_utf8_bytes = len(
             json.dumps(model_context, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
@@ -2398,3 +2423,1176 @@ class FilmAgentDispatcher:
         )
         db.commit()
         return artifact
+
+    def _should_use_chunked_scene_board(
+        self,
+        db: Session,
+        project_id: str,
+        body: FilmRunRequest,
+        profile,
+    ) -> bool:
+        """Select chunked Stage A/B/C execution unless explicitly rolled back via flag."""
+        if body.tool != "scene_board" or body.offline_preview:
+            return False
+        from shine.literary import flags
+
+        env_raw = os.getenv("SHINE_CHUNKED_SHOTBOARD")
+        if env_raw is not None:
+            return flags._normalise(env_raw) == "on"
+        row = db.get(AppSetting, f"literary-feature:{project_id}:chunked_shotboard")
+        if row is not None and isinstance(row.value, dict):
+            override = flags._normalise(str(row.value.get("mode") or ""))
+            if override is not None:
+                return override == "on"
+        return profile.kind != "mock"
+
+    def _resolve_scene_board_translations(
+        self,
+        db: Session,
+        project_id: str,
+        role: str,
+        context: dict[str, Any],
+        style: Any,
+        body: FilmRunRequest,
+        *,
+        task_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, list[str], int]:
+        """Resolve and cache English prompt_style & prompt_story_facts once per frozen style/facts."""
+        from shine.literary.requests import compile_request
+
+        cjk_re = re.compile(r"[\u3400-\u9fff]")
+        style_snapshot = context.get("style") if isinstance(context.get("style"), dict) else None
+        style_hash = str(context.get("style_hash") or "")
+        director_binding = getattr(style, "director_style_binding", None) if style is not None else None
+        facts = list(body.locked_story_facts or [])
+        facts_hash = digest(facts)
+        llm_calls = 0
+
+        prompt_style, prompt_facts = scene_director.resolve_cached_translations(
+            context,
+            style_snapshot=style_snapshot,
+            director_style_binding=director_binding,
+            locked_story_facts=facts,
+        )
+
+        if prompt_style is None and style_hash:
+            row_s = db.get(AppSetting, f"style-translation:{style_hash}")
+            if row_s is not None and isinstance(row_s.value, dict):
+                cached_s = row_s.value.get("prompt_style")
+                if isinstance(cached_s, dict) and not any(
+                    cjk_re.search(str(v)) for v in cached_s.values() if isinstance(v, str)
+                ):
+                    prompt_style = dict(cached_s)
+
+        if not prompt_facts and facts:
+            row_f = db.get(AppSetting, f"facts-translation:{facts_hash}")
+            if row_f is not None and isinstance(row_f.value, dict):
+                cached_f = row_f.value.get("prompt_story_facts")
+                if (
+                    isinstance(cached_f, list)
+                    and len(cached_f) == len(facts)
+                    and all(isinstance(t, str) and t.strip() and not cjk_re.search(t) for t in cached_f)
+                ):
+                    prompt_facts = [str(t).strip() for t in cached_f]
+
+        if prompt_style is None or (facts and len(prompt_facts) != len(facts)):
+            for prior in db.scalars(
+                select(AgentArtifact)
+                .where(
+                    AgentArtifact.project_id == project_id,
+                    AgentArtifact.kind == "SceneShotBoard",
+                    AgentArtifact.stale.is_(False),
+                )
+                .order_by(AgentArtifact.created_at.desc())
+            ):
+                pl = prior.payload_json or {}
+                if (
+                    prompt_style is None
+                    and style_hash
+                    and pl.get("translated_style_sha256") == style_hash
+                    and isinstance(pl.get("prompt_style"), dict)
+                ):
+                    prompt_style = dict(pl["prompt_style"])
+                if (
+                    facts
+                    and len(prompt_facts) != len(facts)
+                    and pl.get("facts_sha256") == facts_hash
+                    and isinstance(pl.get("prompt_story_facts"), list)
+                    and len(pl["prompt_story_facts"]) == len(facts)
+                ):
+                    prompt_facts = [str(t).strip() for t in pl["prompt_story_facts"]]
+                if (prompt_style is not None or not style_snapshot) and (
+                    not facts or len(prompt_facts) == len(facts)
+                ):
+                    break
+
+        if facts and len(prompt_facts) != len(facts):
+            from shine.agents.acting_director import _extract_json_payload
+            from shine.agents.crew_salvage import parse_with_salvage
+
+            llm_calls += 1
+            compiled_t = compile_request(
+                system=(
+                    "Translate each Chinese locked_story_facts item faithfully into one concise English "
+                    "visual-prompt sentence in exact order. Return ONLY PromptStoryFactsTranslation JSON."
+                ),
+                user=json.dumps({"locked_story_facts": facts}, ensure_ascii=False, separators=(",", ":")),
+                schema=scene_director.PromptStoryFactsTranslation.model_json_schema(),
+            )
+            res = self.gateway.complete_for_role(
+                db,
+                role,
+                precompiled=compiled_t,
+                budget={"completion_cap": 1024},
+            )
+            raw_t = res.parsed if res.parsed is not None else res.raw_text
+            if isinstance(raw_t, str):
+                raw_t = _extract_json_payload(raw_t) or json.loads(raw_t)
+            parsed_t, _ = parse_with_salvage(raw_t, scene_director.PromptStoryFactsTranslation)
+            prompt_facts = [str(x).strip() for x in parsed_t.prompt_story_facts]
+            if len(prompt_facts) != len(facts) or any(not t or cjk_re.search(t) for t in prompt_facts):
+                raise ValueError("H3_LOCKED_FACT_TRANSLATION_REQUIRED")
+            db.merge(AppSetting(
+                key=f"facts-translation:{facts_hash}",
+                value={"prompt_story_facts": prompt_facts, "source_task_id": task_id},
+            ))
+
+        if (
+            prompt_style is None
+            and isinstance(style_snapshot, dict)
+            and any(cjk_re.search(str(v)) for v in style_snapshot.values() if isinstance(v, str))
+        ):
+            from shine.agents.acting_director import _extract_json_payload
+            from shine.agents.crew_salvage import parse_with_salvage
+
+            llm_calls += 1
+            compiled_s = compile_request(
+                system=(
+                    "Translate the frozen Chinese StyleBible fields faithfully into concise English "
+                    "visual-prompt prose matching StyleBible JSON. Keep enum fields like film_type as-is."
+                ),
+                user=json.dumps({"style": style_snapshot}, ensure_ascii=False, separators=(",", ":")),
+                schema=scene_director.StyleBible.model_json_schema(),
+            )
+            res_s = self.gateway.complete_for_role(
+                db,
+                role,
+                precompiled=compiled_s,
+                budget={"completion_cap": 1024},
+            )
+            raw_s = res_s.parsed if res_s.parsed is not None else res_s.raw_text
+            if isinstance(raw_s, str):
+                raw_s = _extract_json_payload(raw_s) or json.loads(raw_s)
+            parsed_s, _ = parse_with_salvage(raw_s, scene_director.StyleBible)
+            dumped_s = parsed_s.model_dump(mode="json")
+            if any(cjk_re.search(str(v)) for v in dumped_s.values() if isinstance(v, str)):
+                raise ValueError("H3_STYLE_TRANSLATION_REQUIRED")
+            prompt_style = dumped_s
+
+        if prompt_style is not None and style_hash:
+            db.merge(AppSetting(
+                key=f"style-translation:{style_hash}",
+                value={"prompt_style": prompt_style, "source_task_id": task_id},
+            ))
+
+        return prompt_style, prompt_facts, llm_calls
+
+    def _run_chunked_scene_board(
+        self,
+        db: Session,
+        project_id: str,
+        *,
+        project,
+        body: FilmRunRequest,
+        role: str,
+        inputs: list[AgentArtifact],
+        context: dict[str, Any],
+        style: Any,
+        pack,
+        profile,
+        raw_config,
+        bounded_config,
+        model_context_metadata: dict[str, Any],
+        agent_output_limit: int | None,
+        cache_state: list[dict[str, Any]],
+        storyboard_request_sha256: str | None,
+        repair_visual_language: bool,
+        repair_contract_note: str | None,
+        authorize_replay_task_id: str | None,
+        refusal: dict | None,
+    ) -> AgentArtifact:
+        """Execute Stage A skeleton -> parallel Stage B (B1/B2/B3) -> Stage C merge & local/ripple repair."""
+        from shine.agents.acting_director import (
+            PerformanceGroupPatch,
+            _extract_json_payload,
+            build_stage_b2_payload,
+            compute_pre_speech_budget,
+            parse_performance_group_patch,
+            shot_beat_energies,
+            stage_b2_performance_system_prompt,
+            validate_performance_shot_patch,
+        )
+        from shine.agents.crew_salvage import parse_with_salvage, sanitize_off_frame_prose_tokens
+        from shine.agents.execution import guard_request
+        from shine.literary.requests import compile_request
+        from shine.llm.transport_policy import policy_for
+
+        contract = scene_director.SceneShotBoard
+        contract_hash = digest(contract.model_json_schema())
+        context_payload_utf8_bytes = len(
+            json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        skill_selection = select_skills_for_role(
+            role,
+            tool=body.tool,
+            brief=body.brief,
+            style=context.get("style"),
+            inputs=context.get("inputs"),
+            assets=context.get("assets"),
+            editorial_timing_plan=context.get("editorial_timing_plan"),
+            production_context=context.get("production_context"),
+        )
+        db.commit()
+        for attempt in range(5):
+            try:
+                db.execute(text("BEGIN IMMEDIATE"))
+                break
+            except Exception as exc:  # noqa: BLE001 - sqlite lock race
+                if "database is locked" not in str(exc).lower() or attempt == 4:
+                    raise
+                time.sleep(0.4 * (attempt + 1))
+        guard_request(
+            db, project_id, role, digest(context), profile,
+            contract_hash=contract_hash,
+            authorize_replay_task_id=authorize_replay_task_id,
+        )
+        task = AgentTaskRecord(
+            project_id=project_id,
+            role_id=role,
+            input_hash=digest(context),
+            style_version_id=project.frozen_style_version_id,
+            asset_manifest_hash=digest(context["assets"]),
+            rulepack_id=pack.id,
+            rulepack_hash=pack.sha256,
+            model_profile_id=profile.id,
+            model_id=profile.model,
+            schema_version=contract.model_fields["schema_version"].default,
+            status="RUNNING",
+            trace={
+                "tool": body.tool,
+                "phase": "PREPARING",
+                "chunked_mode": True,
+                "offline_preview": body.offline_preview,
+                "remote_text_consent": body.allow_remote_text,
+                "is_mock": profile.kind == "mock",
+                "input_revision_ids": body.input_revision_ids,
+                **({"production_context": context["production_context"]}
+                   if body.production_context is not None else {}),
+                "schema": contract.__name__,
+                "review_contract_sha256": contract_hash,
+                "model_context": {
+                    **model_context_metadata,
+                    "context_payload_utf8_bytes": context_payload_utf8_bytes,
+                    "agent_output_limit_tokens": agent_output_limit,
+                    "input_policy": "chunked_spine_halo",
+                },
+                **({"storyboard_request_sha256": storyboard_request_sha256}
+                   if storyboard_request_sha256 else {}),
+                "review_provider": text_provider_snapshot(profile),
+                "source_cache": [{"sha256": s["sha256"], "status": s["local_cache_status"]} for s in cache_state],
+                **({"editorial_refusal": refusal} if refusal else {}),
+                "cinema_skills": skill_selection.as_trace(),
+            },
+        )
+        db.add(task)
+        if authorize_replay_task_id:
+            previous = db.get(AgentTaskRecord, authorize_replay_task_id)
+            if previous is not None and previous.status in {"REJECTED", "FAILED"}:
+                previous.status = "SUPERSEDED"
+                previous.state_version += 1
+        db.commit()
+
+        _transport_policy = policy_for(bounded_config)
+        _effective_timeout_s = (
+            max(_transport_policy.first_event_s, _transport_policy.idle_s)
+            if _transport_policy.streaming else profile.timeout_s
+        )
+
+        def record_progress(phase: str) -> None:
+            task.trace = {
+                **task.trace,
+                "phase": phase,
+                "phase_started_at": utcnow().isoformat(),
+                "network_timeout_s": _effective_timeout_s,
+            }
+            db.commit()
+
+        def _parse_json_obj(raw: Any) -> Any:
+            if isinstance(raw, str):
+                parsed = _extract_json_payload(raw)
+                if parsed is not None:
+                    return parsed
+                return json.loads(raw)
+            return raw
+
+        def _salvage_format_error(exc: Exception) -> str | None:
+            """Return complete provider_text carried on LLMFormatError so salvage can recover."""
+            if not isinstance(exc, LLMError) or exc.code != "LLM_FORMAT":
+                return None
+            details = getattr(exc, "details", None) or {}
+            finish = str(details.get("finish_reason") or details.get("provider_finish_reason") or "").lower()
+            if finish in {"length", "max_tokens", "content_filter"}:
+                return None
+            text_val = details.get("provider_text")
+            if isinstance(text_val, str) and text_val.strip():
+                return text_val
+            return None
+
+        try:
+            t_start = time.monotonic()
+            if refusal:
+                raise ValueError(refusal["code"])
+            if body.consent_document_id or body.production_context is not None:
+                from shine.materialprep import text_consent
+                source = context.get("production_context") or {}
+                text_consent.guard(
+                    project_id,
+                    source.get("document_id") or body.consent_document_id,
+                    source.get("document_sha256") or body.consent_document_sha256,
+                    role,
+                    text_consent.fingerprint(profile),
+                    self.gateway,
+                )(db)
+
+            scene_artifact = next((a for a in inputs if a.kind == "DramaSceneScript"), inputs[0])
+            scene_payload = dict(scene_artifact.payload_json or {})
+            production = context.get("production_context") or {}
+            verdict_context = {
+                "max_shot_seconds": context.get("max_shot_seconds"),
+                "continuity_predecessor": bool(production.get("continuity_predecessor")),
+                "previous_blocking": production.get("previous_shot_blocking"),
+                "previous_shot": production.get("previous_shot"),
+                "registered_locations": production.get("registered_locations") or [],
+                "character_tokens": production.get("character_tokens") or [],
+            }
+            token_map = continuity_engine._character_token_map(
+                production.get("character_tokens"), None
+            )
+            assets_by_id = {a["id"]: a for a in context["assets"]}
+
+            prompt_style, prompt_facts, trans_calls = self._resolve_scene_board_translations(
+                db, project_id, role, context, style, body, task_id=task.id
+            )
+            db.commit()
+
+            # --- Stage A: Light SceneSkeleton + Immediate L0 Verdict -----------
+            narration_allowed = context.get("narration_level") in {"low", "high"}
+            stage_a_sys = scene_director.stage_a_skeleton_prompt(
+                max_shot_seconds=context.get("max_shot_seconds"),
+                continuity_predecessor=bool(production.get("continuity_predecessor")),
+                scene_budget_seconds=production.get("scene_budget_seconds"),
+                episode_progress=production.get("episode_progress"),
+                has_approved_assets=bool(context.get("assets")),
+            )
+            if repair_contract_note:
+                stage_a_sys += repair_contract_note
+            if repair_visual_language:
+                stage_a_sys += " Use pure English in scene_stage and handoff_cue (zero Chinese)."
+
+            spine_a = scene_director.build_narrative_spine(scene_payload, context)
+            stage_a_user_base = {
+                "narrative_spine": spine_a,
+                "assets": [
+                    {"id": a["id"], "role": a["role"], "name": a.get("name") or a.get("entity_id") or ""}
+                    for a in context["assets"]
+                    if a.get("role") not in SHOT_REFERENCE_EXCLUDED_ROLES
+                ],
+                "registered_locations": [
+                    loc.get("name") if isinstance(loc, dict) else loc
+                    for loc in (production.get("registered_locations") or [])
+                ],
+                "character_tokens": production.get("character_tokens") or [],
+                "narration_allowed": narration_allowed,
+                **(
+                    {"previous_shot_exit_state": production.get("previous_shot_exit_state")}
+                    if production.get("previous_shot_exit_state") else {}
+                ),
+            }
+
+            stage_a_attempts = 0
+            stage_a_first_pass = False
+            stage_a_t0 = time.monotonic()
+            skeleton_board: dict[str, Any] = {}
+            framed_per_shot: list[list[str]] = []
+            retry_note_a = ""
+            salvage_notes_all: list[str] = []
+            json_total = 0
+            json_first_ok = 0
+
+            for a_idx in range(3):
+                stage_a_attempts += 1
+                json_total += 1
+                record_progress(f"STAGE_A_SKELETON_{a_idx + 1}")
+                u_payload = dict(stage_a_user_base)
+                if retry_note_a:
+                    u_payload["retry_feedback"] = retry_note_a
+                compiled_a = compile_request(
+                    system=stage_a_sys,
+                    user=json.dumps(u_payload, ensure_ascii=False, separators=(",", ":")),
+                    schema=scene_director.SceneSkeleton.model_json_schema(),
+                )
+                try:
+                    try:
+                        res_a = self.gateway.complete_for_role(
+                            db,
+                            role,
+                            precompiled=compiled_a,
+                            budget={"completion_cap": 6144 if a_idx == 0 else 8192},
+                        )
+                        raw_cand_a = res_a.parsed if res_a.parsed is not None else res_a.raw_text
+                    except LLMError as fmt_exc:
+                        recovered_a = _salvage_format_error(fmt_exc)
+                        if recovered_a is None:
+                            raise
+                        raw_cand_a = recovered_a
+                        salvage_notes_all.append(f"stage_a:{a_idx}:recovered_from_llm_format")
+                    parsed_raw_a = _parse_json_obj(raw_cand_a)
+                    task.trace = {
+                        **task.trace,
+                        "received_result_sha256": digest(raw_cand_a),
+                    }
+                    skeleton_obj, sk_notes = parse_with_salvage(parsed_raw_a, scene_director.SceneSkeleton)
+                    salvage_notes_all.extend(sk_notes)
+                except LLMError as exc:
+                    if exc.code == "LLM_FORMAT" and a_idx < 2:
+                        retry_note_a = (
+                            "Previous skeleton JSON failed provider schema/length constraints. "
+                            "Keep world_zone/stance concise (<100 chars) and return valid compact SceneSkeleton JSON."
+                        )
+                        continue
+                    raise
+                except (ValidationError, ValueError, TypeError) as exc:
+                    if a_idx == 2:
+                        raise
+                    retry_note_a = (
+                        f"Previous skeleton JSON failed validation ({str(exc)[:180]}). "
+                        "Return valid SceneSkeleton JSON."
+                    )
+                    continue
+
+                skeleton_board, framed_per_shot = scene_director.skeleton_to_board_stub(
+                    skeleton_obj,
+                    scene_payload,
+                    context,
+                    prompt_style=prompt_style,
+                    prompt_story_facts=prompt_facts,
+                )
+                sk_verdict = continuity_engine.review_scene_board(
+                    skeleton_board, scene_payload, verdict_context, stage="skeleton"
+                )
+                stage_cjk = [
+                    field
+                    for field, txt in continuity_engine.english_prose_fields(skeleton_board)
+                    if field.startswith("scene_stage.")
+                    and re.search(r"[\u3400-\u9fff]", descriptive_text(txt))
+                ]
+                bad_assets = [
+                    aid
+                    for s in skeleton_board["shots"]
+                    for aid in (s.get("asset_ids") or [])
+                    if aid not in assets_by_id
+                ]
+                excluded_used = any(
+                    assets_by_id[aid]["role"] in SHOT_REFERENCE_EXCLUDED_ROLES
+                    for s in skeleton_board["shots"]
+                    for aid in (s.get("asset_ids") or [])
+                    if aid in assets_by_id
+                )
+                if sk_verdict.accepted and not bad_assets and not excluded_used and not stage_cjk:
+                    if a_idx == 0:
+                        stage_a_first_pass = True
+                        json_first_ok += 1
+                    break
+                if a_idx == 2:
+                    if stage_cjk:
+                        raise _visual_language_error(stage_cjk[0])
+                    if sk_verdict.refusals:
+                        raise _refusal_error(sk_verdict.first_code(), sk_verdict.refusals)
+                    if bad_assets:
+                        raise ValueError("UNAPPROVED_ASSET_OR_UNKNOWN_BEAT")
+                    raise ValueError("EXCLUDED_REFERENCE_USED")
+                parts = []
+                if stage_cjk:
+                    parts.append(
+                        f"ALL text in {stage_cjk} MUST be pure English — translate every Chinese "
+                        "place/object noun (e.g. 'west wing room'), zero Chinese characters anywhere in scene_stage."
+                    )
+                if sk_verdict.refusals:
+                    parts.append(
+                        continuity_engine.repair_notes_for_refusals(sk_verdict.refusals)
+                        or f"Fix skeleton refusal {sk_verdict.first_code()}."
+                    )
+                    for ref in sk_verdict.refusals:
+                        if ref.get("code") == "SPEAKER_NOT_PRIMARY_FOCUS" and ref.get("speaker"):
+                            parts.append(
+                                f"Shot {ref.get('shot_id')}: sole speaker is {ref['speaker']} — "
+                                f"set focus_subject to {ref['speaker']} (never a silent watcher)."
+                            )
+                if bad_assets:
+                    parts.append(f"Remove invalid asset_ids {bad_assets[:4]}.")
+                if excluded_used:
+                    parts.append("Do not include style or last-frame asset_ids.")
+                retry_note_a = " ".join(parts)
+
+            stage_a_ms = round((time.monotonic() - stage_a_t0) * 1000)
+
+            # --- Pre-Stage-B: Spine + Plans + Chunks + Halo Context ------------
+            stub_shots = skeleton_board["shots"]
+            spine_b = scene_director.build_narrative_spine(
+                scene_payload, context, scene_stage=skeleton_board.get("scene_stage")
+            )
+            plans_by_id = {
+                str(s["id"]): compute_pre_speech_budget(s, shot_beat_energies(s, scene_payload))
+                for s in stub_shots
+            }
+            beats_by_id = {b["id"]: b for b in continuity_engine.scene_beats(scene_payload)}
+            raw_beats = [b for b in (scene_payload.get("beats") or []) if isinstance(b, dict)]
+
+            def _shot_beat_details(shot_dict: dict[str, Any]) -> list[dict[str, Any]]:
+                bids = list(shot_dict.get("beat_ids") or []) + [
+                    bid for c in (shot_dict.get("internal_cuts") or []) for bid in (c.get("beat_ids") or [])
+                ]
+                out_bd: list[dict[str, Any]] = []
+                for bid in bids:
+                    if bid.startswith("B") and bid[1:].isdigit():
+                        bi = int(bid[1:]) - 1
+                        if 0 <= bi < len(raw_beats):
+                            rb = raw_beats[bi]
+                            out_bd.append({
+                                "id": bid,
+                                "beat_type": rb.get("beat_type") or "action",
+                                "visible_action": str(rb.get("visible_action") or "")[:200],
+                                "staging_isolation": rb.get("staging_isolation") or "shared_space",
+                                "reveal_visibility": rb.get("reveal_visibility") or "none",
+                                "prop_anchors": rb.get("prop_anchors") or {},
+                            })
+                return out_bd
+
+            chunks = scene_director.partition_shot_chunks(len(stub_shots))
+            b1_sys = scene_director.stage_b1_dp_blocking_prompt(
+                continuity_predecessor=bool(production.get("continuity_predecessor"))
+            )
+            b2_sys = stage_b2_performance_system_prompt()
+            b3_sys = scene_director.stage_b3_foley_ambience_prompt()
+
+            stage_b_tasks: list[dict[str, Any]] = []
+            for c_idx, chunk_indices in enumerate(chunks):
+                halo = scene_director.build_halo_context(stub_shots, chunk_indices)
+                chunk_shots = [stub_shots[i] for i in chunk_indices]
+                chunk_framed = {str(stub_shots[i]["id"]): framed_per_shot[i] for i in chunk_indices}
+
+                b1_payload = {
+                    "narrative_spine": spine_b,
+                    "halo_context": halo,
+                    "character_tokens": production.get("character_tokens") or [],
+                    **(
+                        {"previous_shot_blocking": production.get("previous_shot_blocking"),
+                         "previous_shot_exit_state": production.get("previous_shot_exit_state")}
+                        if c_idx == 0 and production.get("continuity_predecessor") else {}
+                    ),
+                    "shots": [
+                        {
+                            "shot_id": s["id"],
+                            "beat_ids": s["beat_ids"],
+                            "duration_s": s["duration_s"],
+                            "location": s["location"],
+                            "camera_setup": (s.get("camera") or {}).get("camera_setup"),
+                            "focus_subject": (s.get("camera") or {}).get("focus_subject"),
+                            "scene_angle": (s.get("camera") or {}).get("scene_angle"),
+                            "scene_angle_end": (s.get("camera") or {}).get("scene_angle_end"),
+                            "transition_motivation": s["transition_motivation"],
+                            "handoff_cue": s.get("handoff_cue") or "",
+                            "framed_characters": chunk_framed[str(s["id"])] or list(
+                                beats_by_id.get(s["beat_ids"][0], {}).get("characters") or []
+                            ),
+                            "has_internal_cut": bool(s.get("internal_cuts")),
+                            "beat_details": _shot_beat_details(s),
+                        }
+                        for s in chunk_shots
+                    ],
+                }
+                b1_user = json.dumps(b1_payload, ensure_ascii=False, separators=(",", ":"))
+                b1_schema = scene_director.DPBlockingGroupPatch.model_json_schema()
+                b1_budget = {"completion_cap": 6144}
+                compiled_b1 = compile_request(system=b1_sys, user=b1_user, schema=b1_schema)
+                stage_b_tasks.append({
+                    "kind": "b1",
+                    "chunk_idx": c_idx,
+                    "chunk_indices": chunk_indices,
+                    "shot_ids": [str(s["id"]) for s in chunk_shots],
+                    "system": b1_sys,
+                    "user": b1_user,
+                    "schema": b1_schema,
+                    "budget": b1_budget,
+                    "payload_obj": b1_payload,
+                    "compiled": compiled_b1,
+                    "prepared": self.gateway.prepare_role_call(
+                        db, role, precompiled=compiled_b1, budget=b1_budget
+                    ),
+                })
+
+                b2_entries = [
+                    (s, plans_by_id[str(s["id"])], shot_beat_energies(s, scene_payload))
+                    for s in chunk_shots
+                ]
+                b2_payload = build_stage_b2_payload(
+                    b2_entries,
+                    narrative_spine=spine_b,
+                    halo_context=halo,
+                    token_map=token_map,
+                    beat_details_by_shot={str(s["id"]): _shot_beat_details(s) for s in chunk_shots},
+                )
+                b2_user = json.dumps(b2_payload, ensure_ascii=False, separators=(",", ":")).replace("\\/", "/")
+                b2_schema = PerformanceGroupPatch.model_json_schema()
+                b2_budget = {"completion_cap": 6144}
+                compiled_b2 = compile_request(system=b2_sys, user=b2_user, schema=b2_schema)
+                stage_b_tasks.append({
+                    "kind": "b2",
+                    "chunk_idx": c_idx,
+                    "chunk_indices": chunk_indices,
+                    "shot_ids": [str(s["id"]) for s in chunk_shots],
+                    "system": b2_sys,
+                    "user": b2_user,
+                    "schema": b2_schema,
+                    "budget": b2_budget,
+                    "payload_obj": b2_payload,
+                    "compiled": compiled_b2,
+                    "prepared": self.gateway.prepare_role_call(
+                        db, role, precompiled=compiled_b2, budget=b2_budget
+                    ),
+                })
+
+            b3_payload = {
+                "narrative_spine": spine_b,
+                "shots": [
+                    {
+                        "shot_id": str(s["id"]),
+                        "duration_s": s["duration_s"],
+                        "location": s["location"],
+                        "beat_ids": s["beat_ids"],
+                        "window_slots": list(plans_by_id[str(s["id"])].window_slots),
+                        "beat_details": _shot_beat_details(s),
+                    }
+                    for s in stub_shots
+                ],
+            }
+            b3_user = json.dumps(b3_payload, ensure_ascii=False, separators=(",", ":"))
+            b3_schema = scene_director.FoleyScenePatch.model_json_schema()
+            b3_budget = {"completion_cap": 4096}
+            compiled_b3 = compile_request(system=b3_sys, user=b3_user, schema=b3_schema)
+            stage_b_tasks.append({
+                "kind": "b3",
+                "chunk_idx": 0,
+                "chunk_indices": list(range(len(stub_shots))),
+                "shot_ids": [str(s["id"]) for s in stub_shots],
+                "system": b3_sys,
+                "user": b3_user,
+                "schema": b3_schema,
+                "budget": b3_budget,
+                "payload_obj": b3_payload,
+                "compiled": compiled_b3,
+                "prepared": self.gateway.prepare_role_call(
+                    db, role, precompiled=compiled_b3, budget=b3_budget
+                ),
+            })
+
+            # --- Stage B Fan-Out Execution -------------------------------------
+            record_progress("STAGE_B_FANOUT")
+            stage_b_t0 = time.monotonic()
+            can_parallel = len(stage_b_tasks) > 1 and all(
+                not t["prepared"]["needs_local_gpu"] for t in stage_b_tasks
+            )
+            b_raw_results: list[tuple[dict[str, Any], Any, Exception | None]] = []
+            if can_parallel:
+                def _exec_b(prep):
+                    return self.gateway.execute_prepared_call(prep)
+
+                with ThreadPoolExecutor(max_workers=min(6, len(stage_b_tasks))) as pool:
+                    futs = [pool.submit(_exec_b, t["prepared"]) for t in stage_b_tasks]
+                    for t_item, fut in zip(stage_b_tasks, futs, strict=True):
+                        try:
+                            b_raw_results.append((t_item, fut.result(), None))
+                        except Exception as exc:  # noqa: BLE001
+                            b_raw_results.append((t_item, None, exc))
+            else:
+                for t_item in stage_b_tasks:
+                    try:
+                        resp = self.gateway.complete_for_role(
+                            db, role,
+                            precompiled=t_item["compiled"],
+                            budget=t_item["budget"],
+                        )
+                        b_raw_results.append((t_item, resp, None))
+                    except Exception as exc:  # noqa: BLE001
+                        b_raw_results.append((t_item, None, exc))
+
+            b1_by_id: dict[str, dict[str, Any]] = {}
+            b2_by_id: dict[str, dict[str, Any]] = {}
+            b3_by_id: dict[str, dict[str, Any]] = {}
+            stage_b_retries = 0
+            stub_by_id = {str(s["id"]): s for s in stub_shots}
+
+            for t_item, resp, call_err in b_raw_results:
+                kind = t_item["kind"]
+                expected_ids = t_item["shot_ids"]
+                json_total += 1
+
+                def _ingest_b(raw_val: Any, _kind=kind, _expected=expected_ids) -> dict[str, str]:
+                    errs: dict[str, str] = {}
+                    if _kind == "b1":
+                        try:
+                            obj_raw = _parse_json_obj(raw_val)
+                            grp, g_notes = parse_with_salvage(obj_raw, scene_director.DPBlockingGroupPatch)
+                            salvage_notes_all.extend(g_notes)
+                            for p in grp.shots:
+                                b1_by_id[p.shot_id] = p.model_dump(mode="json")
+                            for sid in _expected:
+                                if sid not in b1_by_id:
+                                    errs[sid] = "missing_in_response"
+                        except Exception as exc:  # noqa: BLE001
+                            for sid in _expected:
+                                errs[sid] = str(exc)[:120]
+                    elif _kind == "b2":
+                        valid_p, p_errs, p_notes = parse_performance_group_patch(raw_val, _expected)
+                        salvage_notes_all.extend(p_notes)
+                        for sid, patch in valid_p.items():
+                            v_err = validate_performance_shot_patch(
+                                patch, stub_by_id[sid], token_map=token_map
+                            )
+                            if v_err is not None:
+                                p_errs[sid] = v_err
+                            else:
+                                b2_by_id[sid] = patch.model_dump(mode="json")
+                        errs.update(p_errs)
+                    else:
+                        try:
+                            obj_raw = _parse_json_obj(raw_val)
+                            grp3, f_notes = parse_with_salvage(obj_raw, scene_director.FoleyScenePatch)
+                            salvage_notes_all.extend(f_notes)
+                            for p in grp3.shots:
+                                b3_by_id[p.shot_id] = p.model_dump(mode="json")
+                            for sid in _expected:
+                                if sid not in b3_by_id:
+                                    errs[sid] = "missing_in_response"
+                        except Exception as exc:  # noqa: BLE001
+                            for sid in _expected:
+                                errs[sid] = str(exc)[:120]
+                    return errs
+
+                if call_err is not None:
+                    recovered_b = _salvage_format_error(call_err)
+                    if recovered_b is not None:
+                        salvage_notes_all.append(f"stage_b:{kind}:recovered_from_llm_format")
+                        missing_errs = _ingest_b(recovered_b)
+                        if not missing_errs:
+                            json_first_ok += 1
+                    else:
+                        missing_errs = {sid: str(call_err)[:120] for sid in expected_ids}
+                else:
+                    raw_ans = resp.parsed if resp.parsed is not None else resp.raw_text
+                    missing_errs = _ingest_b(raw_ans)
+                    if not missing_errs:
+                        json_first_ok += 1
+
+                if missing_errs:
+                    leftover = dict(missing_errs)
+                    for b_try in range(2):
+                        stage_b_retries += 1
+                        json_total += 1
+                        retry_payload = dict(t_item["payload_obj"])
+                        retry_payload["retry_feedback"] = (
+                            f"Missing or invalid patches for {sorted(leftover)}: {leftover}. "
+                            "Return valid compact JSON with ONLY schema-allowed keys for the requested shots."
+                        )
+                        retry_compiled = compile_request(
+                            system=t_item["system"],
+                            user=json.dumps(retry_payload, ensure_ascii=False, separators=(",", ":")),
+                            schema=t_item["schema"],
+                        )
+                        retry_budget = {
+                            **t_item["budget"],
+                            "completion_cap": max(8192, int(t_item["budget"].get("completion_cap") or 6144)),
+                        }
+                        try:
+                            retry_resp = self.gateway.complete_for_role(
+                                db, role,
+                                precompiled=retry_compiled,
+                                budget=retry_budget,
+                            )
+                            retry_raw = retry_resp.parsed if retry_resp.parsed is not None else retry_resp.raw_text
+                        except LLMError as retry_exc:
+                            recovered_retry = _salvage_format_error(retry_exc)
+                            if recovered_retry is None:
+                                if retry_exc.code == "LLM_FORMAT" and b_try == 0:
+                                    leftover = {sid: "LLM_FORMAT" for sid in expected_ids}
+                                    continue
+                                raise
+                            retry_raw = recovered_retry
+                            salvage_notes_all.append(f"stage_b:{kind}_retry{b_try}:recovered_from_llm_format")
+                        leftover = _ingest_b(retry_raw)
+                        if not leftover:
+                            break
+                    if leftover:
+                        logger.warning(
+                            "chunked_stage_b_failed task=%s kind=%s leftover=%s",
+                            task.id,
+                            kind,
+                            leftover,
+                        )
+                        raise ValueError(f"STAGE_B_{kind.upper()}_FAILED:{leftover}")
+
+            stage_b_wall_ms = round((time.monotonic() - stage_b_t0) * 1000)
+
+            # --- Stage C: Deterministic Merge + Full L0 + Local & Ripple Repair ---
+            record_progress("STAGE_C_MERGE")
+            merged, merge_notes = scene_director.merge_chunked_shotboard(
+                skeleton_board,
+                list(b1_by_id.values()),
+                list(b2_by_id.values()),
+                list(b3_by_id.values()),
+                scene_payload,
+                context,
+                plans_by_id=plans_by_id,
+                prompt_style=prompt_style,
+                prompt_story_facts=prompt_facts,
+            )
+            salvage_notes_all.extend(merge_notes)
+
+            def _repair_call(sys_p: str, payload_obj: dict[str, Any], schema_obj: dict[str, Any], parse_fn):
+                last_err = ""
+                for rep_try in range(2):
+                    req_obj = dict(payload_obj)
+                    if rep_try == 1:
+                        req_obj["retry_feedback"] = (
+                            f"{req_obj.get('retry_feedback', '')} "
+                            f"Previous repair failed ({last_err[:120]}). "
+                            "Return ONLY exact schema keys (no extra fields)."
+                        ).strip()
+                    compiled_r = compile_request(
+                        system=sys_p,
+                        user=json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")),
+                        schema=schema_obj,
+                    )
+                    try:
+                        resp_r = self.gateway.complete_for_role(
+                            db,
+                            role,
+                            precompiled=compiled_r,
+                            budget={"completion_cap": 6144 if rep_try == 0 else 8192},
+                        )
+                        raw_r = resp_r.parsed if resp_r.parsed is not None else resp_r.raw_text
+                    except LLMError as exc:
+                        recovered_rep = _salvage_format_error(exc)
+                        if recovered_rep is None:
+                            if exc.code == "LLM_FORMAT" and rep_try == 0:
+                                last_err = "LLM_FORMAT"
+                                continue
+                            raise
+                        salvage_notes_all.append(f"stage_c_repair:{rep_try}:recovered_from_llm_format")
+                        raw_r = recovered_rep
+                    try:
+                        return parse_fn(raw_r)
+                    except (ValidationError, ValueError, TypeError) as exc:
+                        last_err = str(exc)
+                        if rep_try == 0:
+                            continue
+                        raise
+
+            def _parse_b1_single(raw_v: Any, target_sid: str):
+                grp, _ = parse_with_salvage(_parse_json_obj(raw_v), scene_director.DPBlockingGroupPatch)
+                for p in grp.shots:
+                    if p.shot_id == target_sid:
+                        return p
+                raise ValueError(f"STAGE_C_MISSING_B1:{target_sid}")
+
+            def _parse_b2_single(raw_v: Any, target_sid: str):
+                v_p2, e2, _n2 = parse_performance_group_patch(raw_v, [target_sid])
+                if target_sid in v_p2:
+                    return v_p2[target_sid]
+                raise ValueError(f"STAGE_C_MISSING_B2:{target_sid}:{e2}")
+
+            def _parse_b3_single(raw_v: Any, target_sid: str):
+                grp3, _ = parse_with_salvage(_parse_json_obj(raw_v), scene_director.FoleyScenePatch)
+                for p in grp3.shots:
+                    if p.shot_id == target_sid:
+                        return p
+                raise ValueError(f"STAGE_C_MISSING_B3:{target_sid}")
+
+            local_repairs = 0
+            ripple_repairs = 0
+            for _rep_round in range(2):
+                verdict_c = continuity_engine.review_scene_board(
+                    merged, scene_payload, verdict_context, stage="full"
+                )
+                cjk_fields = [
+                    field
+                    for field, txt in continuity_engine.english_prose_fields(merged)
+                    if re.search(r"[\u3400-\u9fff]", descriptive_text(txt))
+                ]
+                if verdict_c.accepted and not cjk_fields:
+                    break
+                targets = scene_director.classify_shot_refusals(
+                    verdict_c.refusals, cjk_fields, merged["shots"]
+                )
+                if not targets:
+                    break
+                shots_list = merged["shots"]
+                id_to_idx = {str(s["id"]): idx for idx, s in enumerate(shots_list)}
+                repair_note_c = (
+                    continuity_engine.repair_notes_for_refusals(verdict_c.refusals) or ""
+                )
+                if cjk_fields:
+                    repair_note_c += f" Rewrite non-English fields in pure English: {cjk_fields[:4]}."
+
+                for sid, workers in targets.items():
+                    s_idx = id_to_idx.get(sid)
+                    if s_idx is None:
+                        continue
+                    cur_shot = shots_list[s_idx]
+                    before_sig = scene_director.shot_seam_signature(cur_shot)
+                    halo_one = scene_director.build_halo_context(shots_list, [s_idx])
+
+                    if "b1" in workers:
+                        local_repairs += 1
+                        json_total += 1
+                        one_b1 = {
+                            "narrative_spine": spine_b,
+                            "halo_context": halo_one,
+                            "character_tokens": production.get("character_tokens") or [],
+                            "retry_feedback": f"Repair shot {sid}: {repair_note_c}",
+                            **({"previous_shot": shots_list[s_idx - 1]} if s_idx > 0 else {}),
+                            "shots": [{
+                                "shot_id": sid,
+                                "beat_ids": cur_shot["beat_ids"],
+                                "duration_s": cur_shot["duration_s"],
+                                "location": cur_shot["location"],
+                                "camera_setup": (cur_shot.get("camera") or {}).get("camera_setup"),
+                                "focus_subject": (cur_shot.get("camera") or {}).get("focus_subject"),
+                                "scene_angle": (cur_shot.get("camera") or {}).get("scene_angle"),
+                                "scene_angle_end": (cur_shot.get("camera") or {}).get("scene_angle_end"),
+                                "transition_motivation": cur_shot["transition_motivation"],
+                                "handoff_cue": cur_shot.get("handoff_cue") or "",
+                                "framed_characters": framed_per_shot[s_idx],
+                                "has_internal_cut": bool(cur_shot.get("internal_cuts")),
+                                "beat_details": _shot_beat_details(cur_shot),
+                            }],
+                        }
+                        p_b1 = _repair_call(
+                            b1_sys,
+                            one_b1,
+                            scene_director.DPBlockingGroupPatch.model_json_schema(),
+                            lambda raw_v, _sid=sid: _parse_b1_single(raw_v, _sid),
+                        )
+                        b1_by_id[sid] = p_b1.model_dump(mode="json")
+
+                    if "b2" in workers:
+                        local_repairs += 1
+                        json_total += 1
+                        one_b2 = build_stage_b2_payload(
+                            [(cur_shot, plans_by_id[sid], shot_beat_energies(cur_shot, scene_payload))],
+                            narrative_spine=spine_b,
+                            halo_context=halo_one,
+                            token_map=token_map,
+                            beat_details_by_shot={sid: _shot_beat_details(cur_shot)},
+                            retry_feedback=f"Repair shot {sid}: {repair_note_c}",
+                        )
+                        p_b2 = _repair_call(
+                            b2_sys,
+                            one_b2,
+                            PerformanceGroupPatch.model_json_schema(),
+                            lambda raw_v, _sid=sid: _parse_b2_single(raw_v, _sid),
+                        )
+                        b2_by_id[sid] = p_b2.model_dump(mode="json")
+
+                    if "b3" in workers:
+                        local_repairs += 1
+                        json_total += 1
+                        one_b3 = {
+                            "narrative_spine": spine_b,
+                            "retry_feedback": f"Repair shot {sid} pure-English non-vocal audio: {repair_note_c}",
+                            "shots": [{
+                                "shot_id": sid,
+                                "duration_s": cur_shot["duration_s"],
+                                "location": cur_shot["location"],
+                                "beat_ids": cur_shot["beat_ids"],
+                                "window_slots": list(plans_by_id[sid].window_slots),
+                            }],
+                        }
+                        p_b3 = _repair_call(
+                            b3_sys,
+                            one_b3,
+                            scene_director.FoleyScenePatch.model_json_schema(),
+                            lambda raw_v, _sid=sid: _parse_b3_single(raw_v, _sid),
+                        )
+                        b3_by_id[sid] = p_b3.model_dump(mode="json")
+
+                    merged, _ = scene_director.merge_chunked_shotboard(
+                        skeleton_board,
+                        list(b1_by_id.values()),
+                        list(b2_by_id.values()),
+                        list(b3_by_id.values()),
+                        scene_payload,
+                        context,
+                        plans_by_id=plans_by_id,
+                        prompt_style=prompt_style,
+                        prompt_story_facts=prompt_facts,
+                    )
+                    shots_list = merged["shots"]
+                    after_sig = scene_director.shot_seam_signature(shots_list[s_idx])
+                    if after_sig != before_sig and s_idx + 1 < len(shots_list):
+                        next_shot = shots_list[s_idx + 1]
+                        next_sid = str(next_shot["id"])
+                        ripple_repairs += 1
+                        json_total += 1
+                        ripple_payload = {
+                            "narrative_spine": spine_b,
+                            "halo_context": scene_director.build_halo_context(shots_list, [s_idx + 1]),
+                            "character_tokens": production.get("character_tokens") or [],
+                            "previous_shot": shots_list[s_idx],
+                            "retry_feedback": (
+                                f"Ripple seam repair for {next_sid}: predecessor {sid} updated its exit_state / "
+                                "prop_state. Stitch entry_state, blocking.placements, and prop_state smoothly to match."
+                            ),
+                            "shots": [{
+                                "shot_id": next_sid,
+                                "beat_ids": next_shot["beat_ids"],
+                                "duration_s": next_shot["duration_s"],
+                                "location": next_shot["location"],
+                                "camera_setup": (next_shot.get("camera") or {}).get("camera_setup"),
+                                "focus_subject": (next_shot.get("camera") or {}).get("focus_subject"),
+                                "scene_angle": (next_shot.get("camera") or {}).get("scene_angle"),
+                                "scene_angle_end": (next_shot.get("camera") or {}).get("scene_angle_end"),
+                                "transition_motivation": next_shot["transition_motivation"],
+                                "handoff_cue": next_shot.get("handoff_cue") or "",
+                                "framed_characters": framed_per_shot[s_idx + 1],
+                                "has_internal_cut": bool(next_shot.get("internal_cuts")),
+                                "beat_details": _shot_beat_details(next_shot),
+                            }],
+                        }
+                        p_rip = _repair_call(
+                            b1_sys,
+                            ripple_payload,
+                            scene_director.DPBlockingGroupPatch.model_json_schema(),
+                            lambda raw_v, _nsid=next_sid: _parse_b1_single(raw_v, _nsid),
+                        )
+                        b1_by_id[next_sid] = p_rip.model_dump(mode="json")
+                        merged, _ = scene_director.merge_chunked_shotboard(
+                            skeleton_board,
+                            list(b1_by_id.values()),
+                            list(b2_by_id.values()),
+                            list(b3_by_id.values()),
+                            scene_payload,
+                            context,
+                            plans_by_id=plans_by_id,
+                            prompt_style=prompt_style,
+                            prompt_story_facts=prompt_facts,
+                        )
+                        shots_list = merged["shots"]
+
+            if token_map:
+                extra_off = sanitize_off_frame_prose_tokens(merged, token_map)
+                salvage_notes_all.extend(extra_off)
+
+            post_verdict = continuity_engine.review_scene_board(
+                merged, scene_payload, verdict_context, stage="full"
+            )
+            post_cjk = [
+                field
+                for field, txt in continuity_engine.english_prose_fields(merged)
+                if re.search(r"[\u3400-\u9fff]", descriptive_text(txt))
+            ]
+            if not post_verdict.accepted or post_cjk:
+                logger.warning(
+                    "chunked_stage_c_post_repair task=%s refusals=%s cjk=%s",
+                    task.id,
+                    [r.get("code") for r in post_verdict.refusals],
+                    post_cjk[:6],
+                )
+
+            proposal = contract.model_validate(merged)
+            validate_output(role, proposal, body, inputs, context)
+
+            db.expire_all()
+            project = require_project(db, project_id)
+            if (
+                project.frozen_style_version_id != task.style_version_id
+                or digest(asset_context(db, project_id)) != task.asset_manifest_hash
+            ):
+                raise ValueError("INPUT_CONTEXT_CHANGED_DURING_CALL")
+            load_inputs(db, project_id, body.input_revision_ids)
+
+            payload = proposal.model_dump(mode="json")
+            verdict_final = continuity_engine.review_scene_board(
+                payload, scene_payload, verdict_context, stage="full"
+            )
+            payload.update(scene_director.board_server_fields(payload, scene_artifact, context, verdict_final))
+
+            total_ms = round((time.monotonic() - t_start) * 1000)
+            total_calls = (
+                trans_calls + stage_a_attempts + len(stage_b_tasks)
+                + stage_b_retries + local_repairs + ripple_repairs
+            )
+            chunk_telemetry = {
+                "stage_a_attempts": stage_a_attempts,
+                "stage_a_first_pass": stage_a_first_pass,
+                "stage_a_latency_ms": stage_a_ms,
+                "stage_b_chunks": len(chunks),
+                "stage_b_calls": len(stage_b_tasks),
+                "stage_b_parallel": can_parallel,
+                "stage_b_wall_ms": stage_b_wall_ms,
+                "stage_b_retries": stage_b_retries,
+                "stage_c_local_repairs": local_repairs,
+                "stage_c_ripple_repairs": ripple_repairs,
+                "translation_calls": trans_calls,
+                "total_llm_calls": total_calls,
+                "total_retries": (stage_a_attempts - 1) + stage_b_retries + local_repairs + ripple_repairs,
+                "json_first_pass_rate": round(json_first_ok / max(1, json_total), 4),
+                "total_latency_ms": total_ms,
+            }
+
+            artifact = AgentArtifact(
+                project_id=project_id,
+                kind=contract.__name__,
+                schema_version=proposal.schema_version,
+                payload_json=payload,
+                sha256=digest(payload),
+                producer_role=role,
+                source_task_id=task.id,
+                input_revision_ids=body.input_revision_ids,
+            )
+            db.add(artifact)
+            task.status = "SUCCEEDED"
+            task.trace = {
+                **task.trace,
+                "phase": "SUCCEEDED",
+                "output_hash": artifact.sha256,
+                "schema_valid": True,
+                "latency_ms": total_ms,
+                "chunked_shotboard": chunk_telemetry,
+                **({"salvage_notes": salvage_notes_all} if salvage_notes_all else {}),
+            }
+            if body.supersedes_artifact_id:
+                invalidate_artifact(db, project_id, body.supersedes_artifact_id)
+            add_audit(
+                db,
+                "film-agent",
+                "FILM_PROPOSAL_CREATED",
+                "agent_task",
+                task.id,
+                {"role": role, "kind": artifact.kind, "output_hash": artifact.sha256, "chunked": True},
+                project_id=project_id,
+            )
+            db.commit()
+            return artifact
+        except Exception as exc:  # noqa: BLE001 - classified in _record_task_failure
+            raise _record_task_failure(db, task.id, role, exc) from None

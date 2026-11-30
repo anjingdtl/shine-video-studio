@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from shine.asset_identity import split_character_names
 from shine.h3.narrator import is_narrator_speaker
@@ -321,14 +321,25 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
 # --- The verdict ----------------------------------------------------------------
 
 
-def review_scene_board(board: dict[str, Any], scene: dict[str, Any], context: dict[str, Any]) -> BoardVerdict:
-    """The zero-token verdict on one shot board.
+def review_scene_board(
+    board: dict[str, Any],
+    scene: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    stage: Literal["full", "skeleton"] = "full",
+) -> BoardVerdict:
+    """The zero-token verdict on one shot board (full or Stage A skeleton).
 
-    ``context`` carries the two facts that are not in the board: the frozen
+    ``context`` carries the facts that are not in the board: the frozen
     per-shot ceiling (``max_shot_seconds``) and whether an earlier shot of the
     same episode exists (``continuity_predecessor``).  Everything the verdict
     needs about the story it reads from the scene itself.
+    When ``stage == "skeleton"``, prose/blocking/timeline/lighting/foley checks
+    are skipped so Stage A can lock structure, beats, dialogue timing, and
+    reverse-angle coverage before Stage B fan-out.
     """
+    if stage not in {"full", "skeleton"}:
+        raise ValueError(f"Unsupported review_scene_board stage: {stage!r}")
     verdict = BoardVerdict()
     views, unreadable = read_board(board, scene)
     verdict.refusals += unreadable
@@ -347,14 +358,22 @@ def review_scene_board(board: dict[str, Any], scene: dict[str, Any], context: di
                        str(scene.get("location") or "").strip(),
                        registered_locations=registered_locations)
         _judge_cast(verdict, view, shots[view.index])
-        _judge_prose_cast(verdict, view, shots[view.index], token_map)
-        _judge_camera(verdict, view, shots[view.index])
+        if stage == "full":
+            _judge_prose_cast(verdict, view, shots[view.index], token_map)
+            _judge_camera(verdict, view, shots[view.index])
+        else:
+            cam = shots[view.index].get("camera") or {}
+            move = str(cam.get("move") or "static")
+            if len(view.sub_shots) > 1 and move in BIG_MOVES_IN_CUT_SEGMENT:
+                verdict.refusals.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
         _judge_speaker_focus(verdict, view, shots[view.index], token_map)
         _judge_confrontation_staging(verdict, view, shots[view.index], beats)
     _judge_coverage(verdict, views, beats)
     _judge_dialogue(verdict, views, beats)
     _judge_reverse_angle_coverage(verdict, views, shots, beats, token_map)
     _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")))
+    if stage == "skeleton":
+        return verdict
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
     _judge_cross_shot_physical_state(verdict, views, shots, previous_shot=context.get("previous_shot"))
     _judge_axis(verdict, views, shots, previous_blocking=context.get("previous_blocking"), token_map=token_map)
@@ -686,9 +705,9 @@ def _judge_reverse_angle_coverage(
     beats: dict[str, Any],
     token_map: dict[str, str],
 ) -> None:
-    """Axiom 2: 4+ shot scenes with 2+ confronting/speaking leads cannot stay locked on 1 scene_angle
-    or leave a speaking rival with 0 focal shots."""
-    if len(views) < 4:
+    """Axiom 2: 3+ shot scenes with 2+ confronting/speaking leads cannot stay locked on 1 scene_angle
+    (or leave all scene_angle fields unset) or leave a speaking rival with 0 focal shots."""
+    if len(views) < 3:
         return
 
     speaking_chars = list(dict.fromkeys(
@@ -714,6 +733,11 @@ def _judge_reverse_angle_coverage(
         or any(
             len([c for c in view.cast if not is_narrator_speaker(c)]) >= 2
             or str(shots[view.index].get("transition_motivation") or "") in {"shot_reverse_shot", "eyeline_match"}
+            or (
+                len([c for c in view.beat_cast if not is_narrator_speaker(c)]) >= 2
+                and str((shots[view.index].get("camera") or {}).get("camera_setup") or "")
+                in {"flank_axis_two_shot", "ots_focus", "dynamic_orbit", "establishing_wide"}
+            )
             for view in views
         )
     )
@@ -728,7 +752,7 @@ def _judge_reverse_angle_coverage(
             if val:
                 explicit_angles.add(val)
 
-    single_angle_stuck = bool(explicit_angles) and len(explicit_angles) == 1
+    single_angle_stuck = len(explicit_angles) <= 1
     missing_focus: list[str] = []
     if len(speaking_chars) >= 2:
         speaker_shot_counts: dict[str, int] = {sp: 0 for sp in speaking_chars}

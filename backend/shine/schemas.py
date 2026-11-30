@@ -480,10 +480,15 @@ class ShotSpec(APIModel):
         # A chorus line names several speakers in one field ("S1, S2"); every
         # person it names has to be listed in the shot's characters.
         from shine.asset_identity import split_character_names
+        from shine.h3.narrator import is_narrator_speaker
 
         spoken: set[str] = set()
         for line in self.dialogue:
-            spoken.update(split_character_names(line.speaker_id))
+            spoken.update(
+                name
+                for name in split_character_names(line.speaker_id)
+                if not is_narrator_speaker(name)
+            )
         if spoken and not spoken.issubset(set(self.characters)):
             raise ValueError("every dialogue speaker must be listed in characters")
         return self

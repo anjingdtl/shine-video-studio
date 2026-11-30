@@ -85,6 +85,8 @@ def _make_shot(
             "motive": "",
             "movement": "The camera holds still.",
             "lighting": "Warm table lamp key.",
+            "scene_angle": "front" if speaker == "林晚" else "reverse",
+            "focus_subject": token,
         },
         "ambience": "Steady rain against wooden shutters.",
         "music": "none",

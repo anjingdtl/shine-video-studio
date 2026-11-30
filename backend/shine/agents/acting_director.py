@@ -90,6 +90,19 @@ class ActingGroupPatch(APIModel):
     shots: list[ActingShotPatch] = Field(min_length=1, max_length=8)
 
 
+class PerformanceShotPatch(ActingShotPatch):
+    """Stage B-2 narrow patch: owns visual_description, cut_visual_description, timeline, and vocal delivery."""
+
+    visual_description: str = Field(min_length=1, max_length=2000)
+    cut_visual_description: str = Field(default="", max_length=800)
+
+
+class PerformanceGroupPatch(APIModel):
+    """Stage B-2 chunk patch (2-3 shots per group)."""
+
+    shots: list[PerformanceShotPatch] = Field(min_length=1, max_length=6)
+
+
 @dataclass
 class PreSpeechPlan:
     """Server-owned deterministic pre-speech pause & timeline window plan."""
@@ -1042,6 +1055,206 @@ def polish_scene_board_acting(
         "salvage_notes_count": len(salvage_notes_all),
     }
     return polished, warnings, meta
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage B-2 Chunked Performance & Visual Timeline (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def stage_b2_performance_system_prompt() -> str:
+    """Stage B-2 prompt: visual_description + timeline + 4D vocal delivery only (strict field ownership)."""
+    return (
+        "You are Shine's Performance & Timeline Director (Stage B-2) for MiniMax-H3 Ref2VA film production. "
+        "You receive read-only narrative_spine, 1-shot halo_context (prev_shot/next_shot), and target shots[] with "
+        "server-computed window_slots and indexed dialogue_lines.\n"
+        "Return ONLY compact PerformanceGroupPatch JSON (no Markdown, no commentary).\n"
+        "STRICT FIELD OWNERSHIP: you write ONLY visual_description, cut_visual_description "
+        "(when has_internal_cut=true), windows[] (action, expression, camera_beat, world_reaction — NEVER write sfx!), "
+        "deliveries[] (line_index + 4D delivery), and exit_acting_state. NEVER output camera setup/angle/move, "
+        "blocking, environment, entry_state, exit_state, dialogue text, ambience, sfx, or music.\n"
+        "HARD RULES:\n"
+        "1. PURE ENGLISH & FRAMED CAST SAFETY: every field MUST be pure English (zero Chinese). Refer to characters "
+        "ONLY by the exact {{Ck}} tokens in each shot's allowed_tokens (if 1 token is allowed, describe ONLY that 1 "
+        "character on frame and write 'looks off-frame' for unseen counterparts; NEVER write 'both figures' or 'two "
+        "people' in a single-cast shot). Honor beat staging_isolation, reveal_visibility, and prop_anchors.\n"
+        "2. ANATOMICAL FACIAL DISSECTION ONLY: NEVER use bare emotion words (angry, furious, sad, shocked, "
+        "surprised, fearful, scared, happy, nervous, anxious, worried, upset, frustrated, disappointed, guilty, "
+        "confused, relieved) on their own. Describe observable facial muscle & breath anatomy (brows, eyelids, "
+        "pupils, nostrils, lips, jaw, swallow, breathing).\n"
+        "3. PRE-SPEECH RAMP & 4D VOCAL DELIVERY: honor window_slots (pre_speech / delivery / aftermath) verbatim. "
+        "For every line in dialogue_lines emit deliveries[] by line_index using {volume: whispered|hushed|soft|"
+        "conversational|raised|shouting, pace: halting|slow|measured|brisk|rushed, voice_quality: breathy|hoarse|"
+        "trembling|crisp|strained|warm|flat, pitch: low_flat|steady|rising|falling|cracking}.\n"
+        "4. SINGLE-EXECUTION ACTION & CAMERA-ADAPTIVE DENSITY: perform each discrete prop/movement gesture once in "
+        "one window; keep gaze locked onto gaze_targets (never the lens); on flank_axis_two_shot/dynamic_orbit never "
+        "twist heads toward the camera; sync world_reaction (<=14 words, pure English, allowed_tokens only) with set "
+        "ecology."
+    )
+
+
+def build_stage_b2_payload(
+    chunk_entries: list[tuple[dict[str, Any], PreSpeechPlan, list[str]]],
+    *,
+    narrative_spine: dict[str, Any],
+    halo_context: dict[str, Any],
+    token_map: dict[str, str],
+    beat_details_by_shot: dict[str, list[dict[str, Any]]] | None = None,
+    retry_feedback: str = "",
+) -> dict[str, Any]:
+    """Build Stage B-2 chunk payload mounting read-only Narrative Spine + 1-shot Halo Context."""
+    base = build_acting_group_payload(
+        chunk_entries,
+        token_map=token_map,
+        carry_over_state="",
+        retry_feedback="",
+        scene_stage=None,
+    )
+    enriched_shots: list[dict[str, Any]] = []
+    for (shot, _plan, _energies), row in zip(chunk_entries, base["shots"], strict=True):
+        cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else {}
+        cuts = shot.get("internal_cuts") or []
+        row["scene_angle"] = cam.get("scene_angle")
+        row["beat_ids"] = list(shot.get("beat_ids") or [])
+        row["has_internal_cut"] = bool(cuts)
+        if cuts and isinstance(cuts[0], dict):
+            row["cut_start_s"] = float(cuts[0].get("start_s") or 0.0)
+            row["cut_beat_ids"] = list(cuts[0].get("beat_ids") or [])
+        if beat_details_by_shot and row["shot_id"] in beat_details_by_shot:
+            row["beat_details"] = beat_details_by_shot[row["shot_id"]]
+        enriched_shots.append(row)
+    payload: dict[str, Any] = {
+        "narrative_spine": narrative_spine,
+        "halo_context": halo_context,
+        "shots": enriched_shots,
+    }
+    if retry_feedback:
+        payload["retry_feedback"] = retry_feedback
+    return payload
+
+
+def parse_performance_group_patch(
+    raw: Any,
+    expected_shot_ids: list[str],
+) -> tuple[dict[str, PerformanceShotPatch], dict[str, str], list[str]]:
+    """Parse ``PerformanceGroupPatch`` per shot with tolerant salvage."""
+    notes: list[str] = []
+    payload = _extract_json_payload(raw)
+    if payload is None:
+        return {}, {sid: "invalid_json" for sid in expected_shot_ids}, ["b2_group:invalid_json"]
+
+    raw_shots = payload.get("shots")
+    if not isinstance(raw_shots, list):
+        if "shot_id" in payload and ("windows" in payload or "timeline" in payload):
+            raw_shots = [payload]
+        else:
+            return {}, {sid: "missing_shots_list" for sid in expected_shot_ids}, ["b2_group:missing_shots_list"]
+
+    valid: dict[str, PerformanceShotPatch] = {}
+    errors: dict[str, str] = {}
+    expected_set = set(expected_shot_ids)
+    for idx, item in enumerate(raw_shots):
+        base_patch, err, item_notes = _salvage_one_shot_patch(item, idx=idx)
+        notes.extend(item_notes)
+        if base_patch is None:
+            if isinstance(item, dict):
+                sid = str(item.get("shot_id") or item.get("id") or "").strip()
+                if sid in expected_set and err:
+                    errors[sid] = err
+            continue
+        vis = str(
+            item.get("visual_description") or item.get("visual") or ""
+        ).strip()[:2000]
+        if not vis:
+            if base_patch.shot_id in expected_set:
+                errors[base_patch.shot_id] = "missing_visual_description"
+            continue
+        cut_vis = str(
+            item.get("cut_visual_description") or item.get("cut_visual") or ""
+        ).strip()[:800]
+        # Stage B-2 never owns sfx; drop any leaked window.sfx silently.
+        clean_windows = [
+            win.model_copy(update={"sfx": ""}) if win.sfx else win
+            for win in base_patch.windows
+        ]
+        try:
+            perf_patch = PerformanceShotPatch.model_validate({
+                "shot_id": base_patch.shot_id,
+                "visual_description": vis,
+                "cut_visual_description": cut_vis,
+                "windows": [w.model_dump(mode="json") for w in clean_windows],
+                "deliveries": [d.model_dump(mode="json") for d in base_patch.deliveries],
+                "exit_acting_state": base_patch.exit_acting_state,
+            })
+        except ValidationError as exc:
+            if base_patch.shot_id in expected_set:
+                errors[base_patch.shot_id] = f"schema_invalid:{exc.error_count()}"
+            continue
+        if perf_patch.shot_id in expected_set:
+            valid[perf_patch.shot_id] = perf_patch
+    for sid in expected_shot_ids:
+        if sid not in valid and sid not in errors:
+            errors[sid] = "missing_in_response"
+    return valid, errors, notes
+
+
+def validate_performance_shot_patch(
+    patch: PerformanceShotPatch,
+    shot: dict[str, Any],
+    *,
+    token_map: dict[str, str],
+) -> str | None:
+    """Validate B-2 visual_description, cut_visual_description, timeline, and allowed_tokens."""
+    base_err = validate_shot_patch(patch, shot, token_map=token_map)
+    if base_err is not None:
+        return base_err
+    allowed_tokens = set(_allowed_tokens_for_shot(shot, token_map))
+    if _CJK_RE.search(patch.visual_description):
+        return "cjk_in_visual_description"
+    if token_map:
+        used = set(_CHAR_TOKEN_RE.findall(patch.visual_description))
+        disallowed = sorted(used - allowed_tokens)
+        if disallowed:
+            return f"off_cast_token_visual:{','.join(disallowed)}"
+    if shot.get("internal_cuts"):
+        cut_vis = patch.cut_visual_description.strip()
+        if not cut_vis:
+            return "missing_cut_visual_description"
+        if _CJK_RE.search(cut_vis):
+            return "cjk_in_cut_visual_description"
+        if token_map:
+            used_c = set(_CHAR_TOKEN_RE.findall(cut_vis))
+            disallowed_c = sorted(used_c - allowed_tokens)
+            if disallowed_c:
+                return f"off_cast_token_cut_visual:{','.join(disallowed_c)}"
+    return None
+
+
+def apply_performance_shot_patch(
+    shot: dict[str, Any],
+    patch: PerformanceShotPatch,
+    plan: PreSpeechPlan,
+    *,
+    token_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Apply ONLY Stage B-2 owned fields onto one shot while preserving existing B-3 ``sfx``."""
+    prev_sfx = [
+        str(w.get("sfx") or "").strip()
+        for w in (shot.get("timeline") or [])
+        if isinstance(w, dict)
+    ]
+    # Ensure B-2 never overwrites or injects sfx via apply_shot_patch.
+    b2_clean_patch = patch.model_copy(
+        update={"windows": [w.model_copy(update={"sfx": ""}) for w in patch.windows]}
+    )
+    updated = apply_shot_patch(shot, b2_clean_patch, plan, token_map=token_map)
+    for idx, sfx_text in enumerate(prev_sfx):
+        if idx < len(updated.get("timeline") or []) and sfx_text:
+            updated["timeline"][idx]["sfx"] = sfx_text
+    updated["visual_description"] = patch.visual_description.strip()
+    if updated.get("internal_cuts") and patch.cut_visual_description.strip():
+        updated["internal_cuts"][0]["visual_description"] = patch.cut_visual_description.strip()
+    return updated
 
 
 def polish_single_shot_spec(

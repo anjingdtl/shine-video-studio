@@ -271,6 +271,19 @@ _FIELD_ALIASES: dict[str, dict[str, str]] = {
     "StageActorAnchor": {"name": "character", "zone": "world_zone",
                          "position": "world_zone", "facing": "faces_target",
                          "faces": "faces_target", "orientation": "faces_target"},
+    "SkeletonShot": {"setup": "camera_setup", "camera_type": "camera_setup",
+                     "framing_setup": "camera_setup", "shot_setup": "camera_setup",
+                     "focus": "focus_subject", "primary_subject": "focus_subject",
+                     "angle_start": "scene_angle", "start_angle": "scene_angle",
+                     "angle_end": "scene_angle_end", "end_angle": "scene_angle_end",
+                     "characters": "framed_characters", "cast": "framed_characters",
+                     "cuts": "internal_cuts", "motivation": "transition_motivation"},
+    "DPCameraDetails": {"frame": "composition", "camera": "composition",
+                        "camera_movement": "movement",
+                        "height": "camera_height", "elevation": "camera_height",
+                        "parallax": "foreground_parallax"},
+    "DPShotPatch": {"id": "shot_id"},
+    "FoleyShotPatch": {"id": "shot_id", "sfx": "timeline_sfx", "window_sfx": "timeline_sfx"},
 }
 
 
@@ -911,7 +924,13 @@ def _resolve_camera_move_token(raw_move: Any) -> str | None:
     return None
 
 
-def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, path: str) -> None:
+def _normalize_directed_camera(
+    working: dict[str, Any],
+    notes: list[str],
+    *,
+    path: str,
+    set_default_movement: bool = True,
+) -> None:
     """Losslessly normalize DirectedCamera optional enum typos (move / scene_angle / camera_height / camera_setup)."""
     for alias_key, canonical_key in _FIELD_ALIASES.get("DirectedCamera", {}).items():
         if alias_key in working and canonical_key not in working:
@@ -929,7 +948,11 @@ def _normalize_directed_camera(working: dict[str, Any], notes: list[str], *, pat
                     notes.append(f"{path}.move:normalized_to_{resolved_move}")
                 else:
                     notes.append(f"{path}.move:synonym_folded_{tok_m}_to_{resolved_move}")
-    if (working.get("move") in (None, "static")) and str(working.get("movement") or "").strip() == "":
+    if (
+        set_default_movement
+        and (working.get("move") in (None, "static"))
+        and str(working.get("movement") or "").strip() == ""
+    ):
         working["movement"] = "The camera holds still."
         notes.append(f"{path}.movement:default_static_prose_filled")
 
@@ -1046,6 +1069,12 @@ def _normalize_character_placement(working: dict[str, Any], notes: list[str], *,
     for opt_text in ("posture", "gaze_target"):
         if opt_text in working and working[opt_text] is None:
             working[opt_text] = ""
+    for field_name, limit in (("posture", 200), ("gaze_target", 120)):
+        if isinstance(working.get(field_name), str):
+            clamped, changed = _clamp_stage_text(working[field_name], limit)
+            if changed:
+                working[field_name] = clamped
+                notes.append(f"{path}.{field_name}:clamped_to_{limit}")
 
 
 def _clamp_stage_text(value: Any, limit: int) -> tuple[str, bool]:
@@ -1109,15 +1138,17 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
         _normalize_drama_beat(working, notes, path=path)
     elif model.__name__ == "BeatAnnotationItem":
         _normalize_beat_annotations(working, notes, path=path, default_when_invalid=False)
-    elif model.__name__ == "DirectedCamera":
-        _normalize_directed_camera(working, notes, path=path)
+    elif model.__name__ in {"DirectedCamera", "DPCameraDetails", "SkeletonShot"}:
+        _normalize_directed_camera(
+            working, notes, path=path, set_default_movement=model.__name__ != "SkeletonShot"
+        )
     elif model.__name__ == "CharacterPlacement":
         _normalize_character_placement(working, notes, path=path)
     elif model.__name__ == "SceneStage":
         _normalize_scene_stage(working, notes, path=path)
     elif model.__name__ == "StageActorAnchor":
         _normalize_stage_actor(working, notes, path=path)
-    if model.__name__ == "DirectedShot":
+    if model.__name__ in {"DirectedShot", "SkeletonShot"}:
         raw_motivation = working.get("transition_motivation")
         if isinstance(raw_motivation, str) and raw_motivation.strip():
             tok_mot = _slug_token(raw_motivation)

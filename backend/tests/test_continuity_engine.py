@@ -41,13 +41,20 @@ def placement(name, zone, facing, props=()):
 
 def shot(key, beats, *, duration=6.0, dialogue=(), placements=(), location="钟表铺",
          motivation="match_on_action", move="static", motive="", movement="The camera holds still.",
-         cuts=(), axis="counter"):
+         cuts=(), axis="counter", scene_angle=None, focus_subject=""):
+    camera = {
+        "composition": "Medium close-up, subject left third.", "move": move, "motive": motive,
+        "movement": movement, "lighting": "Warm lamp key from screen right.",
+    }
+    if scene_angle is not None:
+        camera["scene_angle"] = scene_angle
+    if focus_subject:
+        camera["focus_subject"] = focus_subject
     return {
         "id": key, "beat_ids": list(beats), "duration_s": duration,
         "visual_description": "A watchmaker lifts a pocket watch to his ear.",
         "asset_ids": [], "location": location, "dialogue": list(dialogue),
-        "camera": {"composition": "Medium close-up, subject left third.", "move": move, "motive": motive,
-                   "movement": movement, "lighting": "Warm lamp key from screen right."},
+        "camera": camera,
         "ambience": "", "music": "", "blocking": {"axis": axis, "placements": list(placements)},
         "environment": {"depth": "Counter foreground, clock wall behind.", "light": "Warm desk lamp.",
                         "micro_motion": "Dust in the lamplight."},
@@ -66,15 +73,19 @@ def first_of(**overrides):
     """The scene's opening shot: 老周 alone with his one line."""
     options = {"dialogue": [line(FIRST, ZHOU, 1.0, 2.6)],
                "placements": [placement(ZHOU, "left_fg", "facing_right")],
-               "motivation": "establishing_reset"}
+               "motivation": "establishing_reset",
+               "scene_angle": "front"}
     options.update(overrides)
+    if "focus_subject" not in overrides and len(options.get("placements") or ()) > 1:
+        options["focus_subject"] = ZHOU
     return shot("S1", ["B1"], **options)
 
 
 BOTH = (placement(ZHOU, "left_fg", "facing_right"), placement(GUEST, "right_fg", "facing_left"))
 SECOND_SHOT = shot("S2", ["B2"], dialogue=[line(SECOND, GUEST, 0.8, 2.2)], placements=BOTH,
-                   motivation="shot_reverse_shot")
-LAST_SHOT = shot("S3", ["B3"], duration=5.0, placements=[placement(GUEST, "right_fg", "facing_left")])
+                   motivation="shot_reverse_shot", scene_angle="reverse", focus_subject=GUEST)
+LAST_SHOT = shot("S3", ["B3"], duration=5.0, placements=[placement(GUEST, "right_fg", "facing_left")],
+                 scene_angle="left")
 GOOD = board(first_of(), SECOND_SHOT, LAST_SHOT)
 
 

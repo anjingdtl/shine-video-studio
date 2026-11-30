@@ -235,7 +235,14 @@ def _chain_responder(registry: dict, *, fail_section: str | None = None,
                     })
                 return rows
 
+            speaker_freq: dict[str, int] = {}
+            for _b in scene_beats:
+                for _l in _b.get("spoken_lines") or []:
+                    _sp = str(_l.get("speaker") or "").strip()
+                    if _sp:
+                        speaker_freq[_sp] = speaker_freq.get(_sp, 0) + 1
             shots: list[dict] = []
+            focused_speakers: set[str] = set()
             idx = 0
             while idx < len(scene_beats):
                 b1 = scene_beats[idx]
@@ -264,6 +271,13 @@ def _chain_responder(registry: dict, *, fail_section: str | None = None,
                              "start_s": round(cut_s + 0.4, 2), "end_s": round(cut_s + 0.4 + d2, 2)},
                         ]
                         mid = round(total_s / 2, 2)
+                        pair_speakers = [b1_lines[0]["speaker"], b2_lines[0]["speaker"]]
+                        unfocused = [sp for sp in pair_speakers if sp not in focused_speakers]
+                        pair_focus = min(
+                            unfocused or pair_speakers,
+                            key=lambda sp: (speaker_freq.get(sp, 0), 0 if sp == pair_speakers[1] else 1),
+                        )
+                        focused_speakers.add(pair_focus)
                         shots.append({
                             "id": f"S{len(shots) + 1}",
                             "beat_ids": [b1_id],
@@ -280,6 +294,8 @@ def _chain_responder(registry: dict, *, fail_section: str | None = None,
                                 "move": "static", "motive": "",
                                 "movement": "The camera holds still.",
                                 "lighting": "Warm desk lamp key against cool rainlight.",
+                                "scene_angle": "front" if len(shots) % 2 == 0 else "reverse",
+                                "focus_subject": pair_focus,
                             },
                             "ambience": "Rain pattering steadily on the shop glass.",
                             "music": "none",
@@ -327,6 +343,13 @@ def _chain_responder(registry: dict, *, fail_section: str | None = None,
                 base_s = 7.0 if dialogue else 6.0
                 total_s = min(cap, max(base_s if needed <= base_s else round(needed, 2), 4.0))
                 mid = round(total_s / 2, 2)
+                shot_focus = (
+                    dialogue[0]["speaker_id"]
+                    if len({d["speaker_id"] for d in dialogue if d.get("speaker_id")}) == 1
+                    else (cast[0] if len(cast) == 1 else "")
+                )
+                if shot_focus:
+                    focused_speakers.add(shot_focus)
                 shots.append({
                     "id": f"S{len(shots) + 1}",
                     "beat_ids": [b1_id],
@@ -341,6 +364,8 @@ def _chain_responder(registry: dict, *, fail_section: str | None = None,
                         "move": "static", "motive": "",
                         "movement": "The camera holds still.",
                         "lighting": "Warm desk lamp key from screen right.",
+                        "scene_angle": "front" if len(shots) % 2 == 0 else "reverse",
+                        **({"focus_subject": shot_focus} if shot_focus else {}),
                     },
                     "ambience": "Rain pattering steadily on the shop glass.",
                     "music": "none",

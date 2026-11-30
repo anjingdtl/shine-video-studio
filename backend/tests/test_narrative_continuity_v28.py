@@ -79,6 +79,7 @@ def _shot(
     motivation: str = "match_on_action",
     dialogue: list[dict] | None = None,
     fg_parallax: str = "",
+    scene_angle: str = "front",
 ) -> dict:
     return {
         "id": sid,
@@ -97,7 +98,7 @@ def _shot(
             "motive": "intensify the standoff",
             "movement": "Slow push in toward the vanguard.",
             "lighting": "Overcast autumn daylight.",
-            "scene_angle": "front",
+            "scene_angle": scene_angle,
             "camera_height": "eye_level",
             "foreground_parallax": fg_parallax,
         },
@@ -163,6 +164,7 @@ def test_cross_shot_planted_blade_contradictions_are_refused_even_on_cut():
         exit_state="The heavy modao stands planted into the earth blade down.",
         timeline_action="{{C1}} drives the modao blade into the earth.",
         motivation="match_on_action",
+        scene_angle="reverse",
     )
     # S3 (cut!) illegally opens with the modao raised blade-up without pulling it out.
     s3_bad = _shot(
@@ -259,6 +261,7 @@ def test_cross_shot_mount_teleport_refused_unless_transition_staged():
         exit_state="{{C1}} sits mounted on horseback.",
         timeline_action="{{C1}} glares forward from the saddle.",
         motivation="shot_reverse_shot",
+        scene_angle="reverse",
     )
     s3 = _shot(
         "S3",

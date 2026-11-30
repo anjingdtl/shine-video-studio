@@ -19,13 +19,17 @@ verdict is not here, and nothing here calls a model or writes the ledger.
 
 from __future__ import annotations
 
+import copy
 import math
+import re
 from typing import Any, Literal
 
 from pydantic import Field
 
 from shine.agents import continuity_engine as engine
+from shine.foundation.h3_audio import sanitize_foley_sfx_text
 from shine.h3.rulebook import digest
+from shine.literary.drama import spoken_seconds
 from shine.schemas import (
     APIModel,
     DialogueLine,
@@ -48,9 +52,10 @@ class StageActorAnchor(APIModel):
     """One performer's persistent world anchor across the whole scene."""
 
     character: str = Field(min_length=1, max_length=80)
-    world_zone: str = Field(min_length=1, max_length=120)
-    faces_target: str = Field(default="", max_length=160)
-    stance: str = Field(default="", max_length=160)
+    # Schema allows extra headroom so provider-side maxLength doesn't reject before salvage.
+    world_zone: str = Field(min_length=1, max_length=240)
+    faces_target: str = Field(default="", max_length=320)
+    stance: str = Field(default="", max_length=320)
 
 
 class SceneStage(APIModel):
@@ -203,6 +208,614 @@ class SceneShotBoard(APIModel):
         default_factory=list, max_length=100,
         description="One faithful English visual-prompt translation per locked story fact, in order, under the "
                     "same condition as prompt_style.")
+
+
+# --- Chunked ShotBoard Contracts & Strict Field Ownership (Phase 2) -------------
+
+#: Strictly disjoint per-stage field ownership sets enforced by Stage C merge.
+CODE_OWNED_FIELDS = frozenset({"dialogue", "music", "location", "prompt_style", "prompt_story_facts"})
+STAGE_A_OWNED_FIELDS = frozenset({
+    "id", "beat_ids", "duration_s", "location", "camera_setup", "focus_subject",
+    "scene_angle", "scene_angle_end", "transition_motivation", "handoff_cue",
+    "asset_ids", "internal_cuts", "framed_characters",
+})
+B1_OWNED_FIELDS = frozenset({"camera", "blocking", "environment", "entry_state", "exit_state", "cut_camera"})
+B1_CAMERA_DETAIL_FIELDS = frozenset({
+    "composition", "shot_size", "angle", "lens", "move", "motive",
+    "movement", "lighting", "camera_height", "foreground_parallax",
+})
+B2_OWNED_FIELDS = frozenset({
+    "visual_description", "cut_visual_description", "timeline",
+    "windows", "deliveries", "exit_acting_state",
+})
+B3_OWNED_FIELDS = frozenset({"ambience", "timeline_sfx"})
+
+_CAMERA_SETUP_LITERAL = Literal[
+    "establishing_wide",
+    "flank_axis_two_shot",
+    "single_focus",
+    "reverse_focus",
+    "ots_focus",
+    "dynamic_orbit",
+    "insert_detail",
+]
+_SCENE_ANGLE_LITERAL = Literal["front", "left", "right", "reverse"]
+_CJK_TEXT_RE = re.compile(r"[\u3400-\u9fff]")
+_INLINE_CHAR_TOKEN_RE = re.compile(r"\s*[(\[（]?\s*\{\{\s*C\d+\s*\}\}\s*[)\]）]?\s*")
+
+
+def normalize_cast_name(raw_name: Any, token_map: dict[str, str] | None = None) -> str:
+    """Resolve bare/hybrid token character names like '宁采臣 {{C2}}' -> '宁采臣'."""
+    text = " ".join(str(raw_name or "").split()).strip()
+    if not text:
+        return ""
+    tmap = token_map or {}
+    if text in tmap:
+        return tmap[text]
+    m_exact = re.fullmatch(r"\{\{\s*(C\d+)\s*\}\}", text)
+    if m_exact:
+        canon_tok = "{{" + m_exact.group(1) + "}}"
+        if canon_tok in tmap:
+            return tmap[canon_tok]
+    stripped = _INLINE_CHAR_TOKEN_RE.sub(" ", text).strip()
+    return " ".join(stripped.split()) or text
+
+
+class SkeletonCut(APIModel):
+    """Stage A lightweight internal cut slot (no prose or dialogue text)."""
+
+    start_s: float = Field(gt=0, lt=15, allow_inf_nan=False)
+    beat_ids: list[str] = Field(min_length=1, max_length=6)
+    line_indices: list[int] | None = Field(default=None, max_length=20)
+
+
+class SkeletonShot(APIModel):
+    """Stage A lightweight shot skeleton (beats, duration, camera setup, reverse angle, cut motivation)."""
+
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+    beat_ids: list[str] = Field(min_length=1, max_length=8)
+    duration_s: float = Field(ge=4, le=15, allow_inf_nan=False)
+    location: str = Field(default="", max_length=80)
+    camera_setup: _CAMERA_SETUP_LITERAL
+    focus_subject: str = Field(default="", max_length=120)
+    scene_angle: _SCENE_ANGLE_LITERAL
+    scene_angle_end: _SCENE_ANGLE_LITERAL | None = None
+    transition_motivation: TransitionMotivation
+    handoff_cue: str = Field(default="", max_length=300)
+    framed_characters: list[str] = Field(default_factory=list, max_length=12)
+    asset_ids: list[str] = Field(default_factory=list, max_length=12)
+    internal_cuts: list[SkeletonCut] = Field(default_factory=list, max_length=1)
+    line_indices: list[int] | None = Field(default=None, max_length=20)
+
+
+class SceneSkeleton(APIModel):
+    """Stage A in-memory output: global scene_stage + light shot skeletons."""
+
+    scene_stage: SceneStage
+    shots: list[SkeletonShot] = Field(min_length=1, max_length=60)
+
+
+class DPCameraDetails(APIModel):
+    """Stage B-1 camera execution details (never alters Stage A camera_setup/focus_subject/scene_angle)."""
+
+    composition: str = Field(min_length=1, max_length=800)
+    shot_size: str = Field(default="", max_length=60)
+    angle: str = Field(default="", max_length=120)
+    lens: str = Field(default="", max_length=120)
+    move: Literal[
+        "static", "push_in", "pull_back", "pan", "tilt", "track", "handheld",
+        "crane", "orbit", "zoom", "whip_pan",
+    ] = "static"
+    motive: str = Field(default="", max_length=300)
+    movement: str = Field(default="", max_length=400)
+    lighting: str = Field(default="", max_length=600)
+    camera_height: Literal["eye_level", "low_angle", "high_angle", "overhead", "ground_level"] | None = None
+    foreground_parallax: str = Field(default="", max_length=160)
+
+
+class DPShotPatch(APIModel):
+    """Stage B-1 per-shot DP & blocking patch."""
+
+    shot_id: str = Field(min_length=1, max_length=40)
+    camera: DPCameraDetails
+    blocking: ShotBlocking
+    environment: ShotEnvironment
+    entry_state: str = Field(min_length=1, max_length=600)
+    exit_state: str = Field(min_length=1, max_length=600)
+    cut_camera: str = Field(default="", max_length=200)
+
+
+class DPBlockingGroupPatch(APIModel):
+    """Stage B-1 chunk patch for 2-3 shots."""
+
+    shots: list[DPShotPatch] = Field(min_length=1, max_length=6)
+
+
+class FoleyShotPatch(APIModel):
+    """Stage B-3 per-shot non-vocal ambience and window-aligned Foley SFX."""
+
+    shot_id: str = Field(min_length=1, max_length=40)
+    ambience: str = Field(default="", max_length=600)
+    timeline_sfx: list[str] = Field(default_factory=list, max_length=8)
+
+
+class FoleyScenePatch(APIModel):
+    """Stage B-3 scene-wide Foley & ambience patch."""
+
+    shots: list[FoleyShotPatch] = Field(min_length=1, max_length=60)
+
+
+class PromptStoryFactsTranslation(APIModel):
+    """One-time cached English rendering of locked_story_facts."""
+
+    prompt_story_facts: list[str] = Field(default_factory=list, max_length=100)
+
+
+# --- Mechanical Field Takeover & Anti-Fragmentation Context (Phase 2) -----------
+
+
+def _collect_subshot_lines(
+    beat_ids: list[str],
+    beats_by_id: dict[str, dict[str, Any]],
+    line_indices: list[int] | None = None,
+) -> list[dict[str, str]]:
+    """Collect verbatim spoken lines for one sub-shot in exact DramaSceneScript order."""
+    raw: list[dict[str, str]] = []
+    for bid in beat_ids:
+        beat = beats_by_id.get(bid)
+        if not beat:
+            continue
+        for line in beat.get("lines") or []:
+            text = str(line.get("text") or "")
+            if not text.strip():
+                continue
+            raw.append({
+                "speaker_id": str(line.get("speaker") or "").strip(),
+                "text": text,
+            })
+    # Never let LLM-supplied line_indices drop or reorder beat lines: a sub-shot owns
+    # every spoken line of its beat_ids in exact DramaSceneScript order.
+    _ = line_indices
+    return raw
+
+
+def _schedule_subshot_lines(
+    lines: list[dict[str, str]],
+    window_start: float,
+    window_end: float,
+    *,
+    is_last_subshot: bool,
+) -> tuple[list[dict[str, Any]], float]:
+    """Place lines sequentially inside [window_start, window_end]; returns (placed, min_required_end)."""
+    if not lines:
+        return [], window_start
+    n = len(lines)
+    paces = [spoken_seconds(item["text"]) for item in lines]
+    min_durs = [round(max(0.95, p * engine.FASTEST_SPEECH_RATIO + 0.03), 2) for p in paces]
+    pref_durs = [round(max(m, p + 0.12), 2) for p, m in zip(paces, min_durs, strict=True)]
+
+    lead = 0.35
+    gap = 0.25
+    tail = 0.8 if is_last_subshot else 0.2
+    avail = max(0.0, window_end - window_start)
+
+    pref_total = lead + sum(pref_durs) + gap * max(0, n - 1) + tail
+    min_lead = 0.15
+    min_gap = 0.10
+    min_tail = max(engine.MIN_DIALOGUE_END_TAIL_S + 0.02, 0.55) if is_last_subshot else 0.10
+    min_total = min_lead + sum(min_durs) + min_gap * max(0, n - 1) + min_tail
+
+    if pref_total <= avail + 1e-6:
+        used_lead, used_gap, durs = lead, gap, pref_durs
+    elif min_total <= avail + 1e-6:
+        # Shrink breathing gaps first, then interpolate speaking durations smoothly above FASTEST_SPEECH_RATIO.
+        used_lead = min_lead
+        used_gap = min_gap
+        speech_budget = avail - used_lead - used_gap * max(0, n - 1) - min_tail
+        sum_min = sum(min_durs)
+        sum_pref = sum(pref_durs)
+        if sum_pref > sum_min + 1e-6:
+            ratio = max(0.0, min(1.0, (speech_budget - sum_min) / (sum_pref - sum_min)))
+            durs = [round(m + ratio * (p - m), 2) for m, p in zip(min_durs, pref_durs, strict=True)]
+        else:
+            durs = list(min_durs)
+    else:
+        used_lead, used_gap, durs = min_lead, min_gap, list(min_durs)
+
+    cursor = window_start + used_lead
+    placed: list[dict[str, Any]] = []
+    for idx, (item, dur) in enumerate(zip(lines, durs, strict=True)):
+        start_s = round(cursor, 2)
+        end_s = round(start_s + dur, 2)
+        placed.append({
+            "speaker_id": item["speaker_id"],
+            "text": item["text"],
+            "start_s": start_s,
+            "end_s": end_s,
+        })
+        cursor = end_s + (used_gap if idx + 1 < n else 0.0)
+    required_end = round(cursor + min_tail, 2)
+    return placed, required_end
+
+
+def populate_shot_dialogue(
+    shot: dict[str, Any],
+    beats_by_id: dict[str, dict[str, Any]],
+    *,
+    max_shot_seconds: float | None = None,
+) -> tuple[list[dict[str, Any]], float, list[dict[str, Any]]]:
+    """Deterministically copy verbatim Chinese dialogue & compute sub-shot aligned timestamps."""
+    cap = float(max_shot_seconds) if max_shot_seconds is not None else 15.0
+    duration = float(shot.get("duration_s") or 6.0)
+    cuts = [dict(c) for c in (shot.get("internal_cuts") or []) if isinstance(c, dict)]
+    open_beats = [str(b) for b in (shot.get("beat_ids") or [])]
+    open_lines = _collect_subshot_lines(open_beats, beats_by_id, shot.get("line_indices"))
+
+    if not cuts:
+        placed, req_end = _schedule_subshot_lines(open_lines, 0.0, duration, is_last_subshot=True)
+        if req_end > duration + 1e-6 and req_end <= cap + 1e-6:
+            duration = round(min(cap, max(duration, req_end)), 2)
+            placed, _ = _schedule_subshot_lines(open_lines, 0.0, duration, is_last_subshot=True)
+        return placed, duration, []
+
+    cut = cuts[0]
+    cut_start = float(cut.get("start_s") or max(2.0, duration / 2.0))
+    cut_beats = [str(b) for b in (cut.get("beat_ids") or [])]
+    cut_lines = _collect_subshot_lines(cut_beats, beats_by_id, cut.get("line_indices"))
+
+    p0, req0 = _schedule_subshot_lines(open_lines, 0.0, cut_start, is_last_subshot=False)
+    if req0 > cut_start + 1e-6:
+        shifted_cut = round(max(engine.MIN_SUB_SHOT_SECONDS, req0), 2)
+        if shifted_cut + engine.MIN_SUB_SHOT_SECONDS <= cap + 1e-6:
+            cut_start = shifted_cut
+            duration = max(duration, round(cut_start + engine.MIN_SUB_SHOT_SECONDS, 2))
+            p0, _ = _schedule_subshot_lines(open_lines, 0.0, cut_start, is_last_subshot=False)
+
+    p1, req1 = _schedule_subshot_lines(cut_lines, cut_start, duration, is_last_subshot=True)
+    if req1 > duration + 1e-6 and req1 <= cap + 1e-6:
+        duration = round(min(cap, max(duration, req1)), 2)
+        p1, _ = _schedule_subshot_lines(cut_lines, cut_start, duration, is_last_subshot=True)
+
+    cut["start_s"] = round(cut_start, 2)
+    return [*p0, *p1], round(duration, 2), [cut]
+
+
+def resolve_cached_translations(
+    context: dict[str, Any],
+    *,
+    style_snapshot: dict[str, Any] | None = None,
+    director_style_binding: dict[str, Any] | None = None,
+    locked_story_facts: list[str] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Resolve English prompt_style & prompt_story_facts from cache/projection without extra LLM cost."""
+    production = context.get("production_context") if isinstance(context.get("production_context"), dict) else {}
+    cached = production.get("translation") if isinstance(production.get("translation"), dict) else {}
+
+    prompt_style: dict[str, Any] | None = None
+    raw_style = cached.get("prompt_style")
+    if isinstance(raw_style, dict) and raw_style:
+        if not any(_CJK_TEXT_RE.search(str(v)) for v in raw_style.values() if isinstance(v, str)):
+            prompt_style = dict(raw_style)
+    if prompt_style is None and isinstance(style_snapshot, dict) and style_snapshot:
+        if any(_CJK_TEXT_RE.search(str(v)) for v in style_snapshot.values() if isinstance(v, str)):
+            from shine.director_styles.service import default_english_style_bible, english_style_bible
+
+            projected = english_style_bible(director_style_binding) or default_english_style_bible(style_snapshot)
+            if projected is not None:
+                dumped = projected.model_dump(mode="json")
+                dumped.pop("film_type", None)
+                prompt_style = dumped
+
+    facts = list(locked_story_facts or [])
+    prompt_facts: list[str] = []
+    raw_facts = cached.get("prompt_story_facts")
+    if (
+        isinstance(raw_facts, list)
+        and len(raw_facts) == len(facts)
+        and all(isinstance(t, str) and t.strip() and not _CJK_TEXT_RE.search(t) for t in raw_facts)
+    ):
+        prompt_facts = [str(t).strip() for t in raw_facts]
+    elif facts and not any(_CJK_TEXT_RE.search(str(f)) for f in facts):
+        prompt_facts = [str(f).strip() for f in facts]
+
+    return prompt_style, prompt_facts
+
+
+def apply_mechanical_fields(
+    shot: dict[str, Any],
+    *,
+    scene_location: str,
+    registered_locations: set[str],
+    beats_by_id: dict[str, dict[str, Any]],
+    max_shot_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Deterministically enforce code-owned fields (dialogue, music='none', default location)."""
+    updated = copy.deepcopy(shot)
+    raw_loc = str(updated.get("location") or "").strip()
+    allowed_locs = ({scene_location} if scene_location else set()) | set(registered_locations or ())
+    if not raw_loc or (allowed_locs and raw_loc not in allowed_locs):
+        updated["location"] = scene_location
+    else:
+        updated["location"] = raw_loc
+    updated["music"] = "none"
+    dialogue, new_dur, new_cuts = populate_shot_dialogue(
+        updated, beats_by_id, max_shot_seconds=max_shot_seconds
+    )
+    updated["dialogue"] = dialogue
+    updated["duration_s"] = new_dur
+    updated["internal_cuts"] = new_cuts
+    return updated
+
+
+def partition_shot_chunks(shot_count: int, *, min_chunk: int = 2, max_chunk: int = 3) -> list[list[int]]:
+    """Partition shots into balanced 2-3 shot chunks without orphan 1-shot tails (except N=1)."""
+    if shot_count <= 0:
+        return []
+    if shot_count <= max_chunk:
+        return [list(range(shot_count))]
+    chunks: list[list[int]] = []
+    idx = 0
+    while idx < shot_count:
+        rem = shot_count - idx
+        if rem <= max_chunk:
+            chunks.append(list(range(idx, shot_count)))
+            break
+        if rem == max_chunk + 1:  # e.g. 4 -> 2 + 2
+            size = min_chunk
+        else:
+            size = max_chunk
+        chunks.append(list(range(idx, idx + size)))
+        idx += size
+    return chunks
+
+
+def build_narrative_spine(
+    scene: dict[str, Any],
+    context: dict[str, Any],
+    scene_stage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build compact read-only Narrative Spine (episode arc + scene goal + memory + stage + beat tags)."""
+    production = context.get("production_context") if isinstance(context.get("production_context"), dict) else {}
+    ep_bp = production.get("episode_blueprint") if isinstance(production.get("episode_blueprint"), dict) else {}
+    slot = production.get("scene_slot") if isinstance(production.get("scene_slot"), dict) else {}
+    memory = context.get("memory") if isinstance(context.get("memory"), dict) else {}
+    raw_facts = str(memory.get("facts") or "").strip()
+    if len(raw_facts) > 450:
+        raw_facts = raw_facts[:447].rstrip() + "..."
+
+    beat_cards: list[dict[str, Any]] = []
+    for pos, beat in enumerate(scene.get("beats") or [], start=1):
+        if not isinstance(beat, dict):
+            continue
+        card: dict[str, Any] = {
+            "id": f"B{pos}",
+            "beat_type": str(beat.get("beat_type") or "action"),
+            "characters": list(beat.get("characters") or []),
+            "action": str(beat.get("visible_action") or beat.get("description") or "").strip()[:110],
+        }
+        if beat.get("beat_energy"):
+            card["beat_energy"] = str(beat["beat_energy"])
+        if beat.get("staging_isolation") and beat.get("staging_isolation") != "shared_space":
+            card["staging_isolation"] = str(beat["staging_isolation"])
+        if beat.get("reveal_visibility") and beat.get("reveal_visibility") != "none":
+            card["reveal_visibility"] = str(beat["reveal_visibility"])
+        if isinstance(beat.get("prop_anchors"), dict) and beat["prop_anchors"]:
+            card["prop_anchors"] = dict(list(beat["prop_anchors"].items())[:4])
+        beat_cards.append(card)
+
+    compact_stage: dict[str, Any] | None = None
+    if isinstance(scene_stage, dict) and scene_stage:
+        compact_stage = {
+            "layout_summary": str(scene_stage.get("layout_summary") or "")[:240],
+            "actors": [
+                {
+                    "character": str(a.get("character") or ""),
+                    "world_zone": str(a.get("world_zone") or ""),
+                    "faces_target": str(a.get("faces_target") or "")[:80],
+                }
+                for a in (scene_stage.get("actors") or [])
+                if isinstance(a, dict) and a.get("character")
+            ],
+            **({"extras_ecology": str(scene_stage["extras_ecology"])[:160]}
+               if str(scene_stage.get("extras_ecology") or "").strip() else {}),
+        }
+
+    spine: dict[str, Any] = {
+        "episode": {
+            "opening_hook": str(ep_bp.get("opening_hook") or "")[:120],
+            "climax_beat": str(ep_bp.get("climax_beat") or "")[:120],
+            "cliffhanger": str(ep_bp.get("cliffhanger") or "")[:120],
+        },
+        "scene": {
+            "location": str(scene.get("location") or slot.get("location") or ""),
+            "time_of_day": str(scene.get("time_of_day") or "unspecified"),
+            "dramatic_goal": str(slot.get("dramatic_goal") or "")[:160],
+            "viewer_must_know": [str(x)[:80] for x in (slot.get("viewer_must_know") or [])[:4]],
+            "expected_exit_state": str(slot.get("expected_exit_state") or scene.get("exit_state") or "")[:160],
+        },
+        **({"active_memory_facts": raw_facts} if raw_facts else {}),
+        **({"scene_stage": compact_stage} if compact_stage else {}),
+        "beats": beat_cards,
+    }
+    return spine
+
+
+def build_halo_context(skeleton_shots: list[dict[str, Any]], chunk_indices: list[int]) -> dict[str, Any]:
+    """1-shot read-only neighbor Halo Context (prev_shot + next_shot skeletons) for chunk coherence."""
+    def _summary(shot: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(shot, dict):
+            return None
+        cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else {}
+        return {
+            "id": str(shot.get("id") or ""),
+            "beat_ids": list(shot.get("beat_ids") or []),
+            "duration_s": float(shot.get("duration_s") or 6.0),
+            "location": str(shot.get("location") or ""),
+            "camera_setup": cam.get("camera_setup") or shot.get("camera_setup"),
+            "focus_subject": str(cam.get("focus_subject") or shot.get("focus_subject") or ""),
+            "scene_angle": cam.get("scene_angle") or shot.get("scene_angle"),
+            "scene_angle_end": cam.get("scene_angle_end") or shot.get("scene_angle_end"),
+            "transition_motivation": str(shot.get("transition_motivation") or ""),
+            "framed_characters": list(shot.get("framed_characters") or []),
+        }
+
+    first_i = chunk_indices[0]
+    last_i = chunk_indices[-1]
+    prev_shot = _summary(skeleton_shots[first_i - 1]) if first_i > 0 else None
+    next_shot = _summary(skeleton_shots[last_i + 1]) if last_i + 1 < len(skeleton_shots) else None
+    return {"prev_shot": prev_shot, "next_shot": next_shot}
+
+
+def skeleton_to_board_stub(
+    skeleton: SceneSkeleton | dict[str, Any],
+    scene: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    prompt_style: dict[str, Any] | None = None,
+    prompt_story_facts: list[str] | None = None,
+) -> tuple[dict[str, Any], list[list[str]]]:
+    """Convert Stage A ``SceneSkeleton`` + deterministic mechanical fields into a board stub.
+
+    Returns ``(board_stub, framed_characters_per_shot)`` ready for
+    ``continuity_engine.review_scene_board(..., stage="skeleton")`` and Stage B fan-out.
+    """
+    raw = skeleton.model_dump(mode="json") if isinstance(skeleton, SceneSkeleton) else copy.deepcopy(skeleton)
+    beats_by_id = {b["id"]: b for b in engine.scene_beats(scene)}
+    scene_loc = str(scene.get("location") or "").strip()
+    production = context.get("production_context") if isinstance(context.get("production_context"), dict) else {}
+    token_map = engine._character_token_map(production.get("character_tokens"), None)
+    reg_locs = engine._location_names(production.get("registered_locations") or context.get("registered_locations"))
+    max_shot_s = context.get("max_shot_seconds")
+
+    stage_obj = raw.get("scene_stage")
+    if isinstance(stage_obj, dict) and isinstance(stage_obj.get("actors"), list):
+        for actor in stage_obj["actors"]:
+            if isinstance(actor, dict) and actor.get("character"):
+                actor["character"] = normalize_cast_name(actor["character"], token_map)
+
+    stub_shots: list[dict[str, Any]] = []
+    framed_per_shot: list[list[str]] = []
+    for sk_shot in raw.get("shots") or []:
+        framed: list[str] = []
+        for c in sk_shot.get("framed_characters") or []:
+            cname = normalize_cast_name(c, token_map)
+            if cname and cname not in framed:
+                framed.append(cname)
+        framed_per_shot.append(framed)
+        base_shot: dict[str, Any] = {
+            "id": str(sk_shot["id"]),
+            "beat_ids": list(sk_shot.get("beat_ids") or []),
+            "duration_s": float(sk_shot.get("duration_s") or 6.0),
+            "visual_description": "Pending Stage B-2 visual prose.",
+            "asset_ids": list(sk_shot.get("asset_ids") or []),
+            "location": str(sk_shot.get("location") or scene_loc),
+            "line_indices": sk_shot.get("line_indices"),
+            "camera": {
+                "composition": "Pending Stage B-1 composition.",
+                "move": "static",
+                "motive": "",
+                "movement": "The camera holds still.",
+                "lighting": "Pending Stage B-1 lighting.",
+                "camera_setup": sk_shot.get("camera_setup"),
+                "focus_subject": str(sk_shot.get("focus_subject") or ""),
+                "scene_angle": sk_shot.get("scene_angle"),
+                "scene_angle_end": sk_shot.get("scene_angle_end"),
+            },
+            "ambience": "",
+            "music": "none",
+            "blocking": {
+                "axis": "stage_axis",
+                "placements": [
+                    {
+                        "character": name,
+                        "zone": "left_mg" if idx % 2 == 0 else "right_mg",
+                        "facing": "facing_right" if idx % 2 == 0 else "facing_left",
+                        "posture": "standing",
+                        "props": [],
+                    }
+                    for idx, name in enumerate(framed)
+                ],
+            },
+            "environment": {"depth": "Pending.", "light": "Pending.", "micro_motion": "Pending."},
+            "timeline": [{
+                "start_s": 0.0,
+                "end_s": float(sk_shot.get("duration_s") or 6.0),
+                "action": "Pending Stage B-2 action.",
+                "expression": "Steady.",
+                "camera": "The camera holds still.",
+            }],
+            "entry_state": "Pending Stage B-1 entry state.",
+            "exit_state": "Pending Stage B-1 exit state.",
+            "transition_motivation": sk_shot.get("transition_motivation") or "match_on_action",
+            "handoff_cue": str(sk_shot.get("handoff_cue") or ""),
+            "internal_cuts": [
+                {
+                    "start_s": float(c["start_s"]),
+                    "beat_ids": list(c.get("beat_ids") or []),
+                    "visual_description": "Pending Stage B-2 cut prose.",
+                    "camera": "",
+                    **({"line_indices": c["line_indices"]} if c.get("line_indices") is not None else {}),
+                }
+                for c in (sk_shot.get("internal_cuts") or [])
+                if isinstance(c, dict)
+            ],
+        }
+        filled = apply_mechanical_fields(
+            base_shot,
+            scene_location=scene_loc,
+            registered_locations=reg_locs,
+            beats_by_id=beats_by_id,
+            max_shot_seconds=max_shot_s,
+        )
+        # Deterministic single-speaker focus alignment (never suppress speaker behind silent watcher).
+        cam_setup = str((filled.get("camera") or {}).get("camera_setup") or "").strip().lower()
+        speakers = list(dict.fromkeys(
+            name
+            for line in (filled.get("dialogue") or [])
+            for name in engine.split_character_names(str((line or {}).get("speaker_id") or ""))
+            if name and not engine.is_narrator_speaker(name)
+        ))
+        if len(speakers) == 1 and cam_setup != "insert_detail":
+            sole_speaker = speakers[0]
+            cast_pool = list(dict.fromkeys(
+                list(token_map.values())
+                + framed
+                + [
+                    name
+                    for b in beats_by_id.values()
+                    for bline in (b.get("lines") or [])
+                    for name in engine.split_character_names(str((bline or {}).get("speaker_id") or ""))
+                    if name and not engine.is_narrator_speaker(name)
+                ]
+            ))
+            focus_raw = str((filled.get("camera") or {}).get("focus_subject") or "").strip()
+            points_to_silent = bool(focus_raw) and not engine._text_matches_character(
+                focus_raw, sole_speaker, token_map
+            ) and any(
+                engine._text_matches_character(focus_raw, other, token_map)
+                for other in cast_pool
+                if other and not engine._text_matches_character(other, sole_speaker, token_map)
+            )
+            if not focus_raw or points_to_silent:
+                filled["camera"]["focus_subject"] = sole_speaker
+        # Drop temporary line_indices hints before strict SceneShotBoard validation.
+        filled.pop("line_indices", None)
+        for cut in filled.get("internal_cuts") or []:
+            cut.pop("line_indices", None)
+        # Update placeholder timeline end_s to match populated duration_s.
+        filled["timeline"][0]["end_s"] = filled["duration_s"]
+        stub_shots.append(filled)
+
+    token_map = engine._character_token_map(production.get("character_tokens"), None)
+    board_stub: dict[str, Any] = {
+        "schema_version": "1.0",
+        "scene_stage": raw.get("scene_stage"),
+        "shots": stub_shots,
+        **({"character_tokens": token_map} if token_map else {}),
+        **({"prompt_style": prompt_style} if prompt_style is not None else {}),
+        **({"prompt_story_facts": list(prompt_story_facts)} if prompt_story_facts else {}),
+    }
+    return board_stub, framed_per_shot
 
 
 def _episode_scene_count(episode_progress: dict | None) -> int:
@@ -608,6 +1221,420 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "Verify before ending shots[] that every beat id up to the last beat of inputs has been placed. "
         f"{translation}"
     )
+
+
+# --- Focused Stage A / B-1 / B-3 Prompts (Phase 2) ------------------------------
+
+
+def stage_a_skeleton_prompt(
+    *,
+    max_shot_seconds: float | None,
+    continuity_predecessor: bool,
+    scene_budget_seconds: float | None = None,
+    episode_progress: dict | None = None,
+    has_approved_assets: bool = True,
+) -> str:
+    """Stage A prompt: light SceneSkeleton only (no prose, no dialogue copy, no lighting/foley)."""
+    ceiling = int(max_shot_seconds) if max_shot_seconds is not None else 15
+    budget_note = (
+        f"Soft scene budget is {float(scene_budget_seconds):g}s (±10s). "
+        if scene_budget_seconds and scene_budget_seconds > 0 else ""
+    )
+    progress_note = ""
+    if isinstance(episode_progress, dict) and episode_progress.get("scene_count"):
+        progress_note = (
+            f"Episode progress: scene {episode_progress.get('scene_index')} of "
+            f"{episode_progress.get('scene_count')}, prior_shots={episode_progress.get('prior_shot_count', 0)}. "
+        )
+    opening = (
+        "Shot 1 opens the episode on a cut (establishing_reset or time_or_space_jump)."
+        if not continuity_predecessor
+        else (
+            "Shot 1 may use continuous_action/emotional_hold ONLY if it continues "
+            "previous_shot_exit_state without prop/lighting changes; otherwise cut."
+        )
+    )
+    asset_clause = (
+        "For asset_ids, list only valid approved asset ids from context.assets visible in each shot."
+        if has_approved_assets
+        else "context.assets is empty: set asset_ids to [] on EVERY shot."
+    )
+    return (
+        "You are Shine's Stage & Cut Architect (Stage A). Return ONLY compact SceneSkeleton JSON (no Markdown). "
+        "DO NOT write dialogue text, visual_description, lighting, blocking details, environment, timeline, ambience, "
+        "music, or style translations — the server and Stage B handle all of those.\n"
+        "HARD RULES:\n"
+        "1. scene_stage (English): set layout_summary (1 sentence fixing room/exterior geography & landmarks), "
+        "actors[] (character verbatim bare Chinese cast name ONLY without {{C1}} tokens, world_zone <=100 chars, "
+        "faces_target toward counterpart — NEVER camera, stance <=120 chars), extras_ecology.\n"
+        "2. BEAT UNIQUENESS & COVERAGE: every beat B1..Bn from narrative_spine.beats MUST appear EXACTLY ONCE "
+        "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
+        "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
+        f"3. DURATION & PACING: each shot duration_s is 4 to {ceiling}s. {budget_note}{progress_note}"
+        "Ensure duration_s leaves enough time for that shot's spoken lines (chars / 4.2 + 1.2s breathing tail) "
+        "and keep at most 2 lines before internal_cuts[0].start_s so dialogue never overflows the cut window.\n"
+        "4. STAGING ISOLATION & REVEALS: obey beat staging_isolation ('separate_subzone' excludes uninvolved/unaware "
+        "targets from framed_characters; 'concealed_observer' excludes hidden observer from unaware subject's shot "
+        "unless wide/split) and obey reveal_visibility ('public' reveals with >=2 cast need a reaction beat/shot).\n"
+        "5. REVERSE-ANGLE & SPEAKER FOCUS AXIOMS: "
+        "(a) SPEAKER FOCUS LOCK: Whenever a shot has dialogue from ONE speaker (even if another character "
+        "silently watches from a window), focus_subject MUST name that speaking character (or their {{Ck}} token) "
+        "— NEVER set focus_subject to a silent watcher; framed_characters must list ONLY bare Chinese cast names "
+        "(never append {{C1}} tokens) visible on-frame; "
+        "(b) In >=3-shot scenes with >=2 characters, NEVER leave all shots on the same scene_angle — alternate "
+        "scene_angle across {front, reverse, left, right} and give EVERY speaking rival dedicated focal coverage "
+        "(single_focus / reverse_focus / ots_focus).\n"
+        "6. LOCATION & BOUNDARY: leave shot.location empty to inherit scene location (only name another "
+        "registered_locations entry on a physical space switch with time_or_space_jump/establishing_reset). "
+        f"{opening} {asset_clause}"
+    )
+
+
+def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
+    """Stage B-1 prompt: DP & Blocking patch only (camera details, blocking, environment, entry/exit_state)."""
+    pred_note = (
+        "Honor context.previous_shot_blocking / previous_shot_exit_state on Shot 1 when transition_motivation is "
+        "continuous_action or emotional_hold. "
+        if continuity_predecessor else ""
+    )
+    return (
+        "You are Shine's DP & Spatial Blocking Director (Stage B-1). You receive read-only narrative_spine, "
+        "1-shot halo_context (prev_shot/next_shot), and target shots[]. "
+        "Return ONLY compact DPBlockingGroupPatch JSON.\n"
+        "STRICT FIELD OWNERSHIP: you write ONLY camera (composition, shot_size, angle, lens, move, motive, movement, "
+        "lighting, camera_height, foreground_parallax), blocking (axis, placements[]), environment "
+        "(depth, light, micro_motion), entry_state, exit_state, and optional cut_camera. NEVER output "
+        "visual_description, timeline, dialogue, ambience, sfx, music, camera_setup, focus_subject, or scene_angle.\n"
+        "HARD RULES:\n"
+        "1. PURE ENGLISH PROSE: every field you write MUST be English (only blocking.placements[].character copies "
+        "bare canonical Chinese cast name without {{C1}} tokens). Use {{Ck}} tokens in entry_state/exit_state/"
+        "composition ONLY for characters placed in that shot's blocking.placements[].\n"
+        "2. FRAMED CAST & 180-DEGREE AXIS: blocking.placements[] MUST match that shot's framed_characters (and "
+        "speakers) only — never put an off-frame or separate_subzone character in placements[]. Always set "
+        "blocking.axis to 'group_1' (or context.previous_shot_blocking.axis verbatim on Shot 1 when "
+        "continuous_action/emotional_hold); never invent per-shot axis names and never flip left/right screen "
+        "order without establishing_reset / time_or_space_jump / match_on_action. "
+        "In single-speaker shots NEVER place a silent listener in fg ahead of a mg/bg speaker. "
+        "In confrontations NEVER put a front-facing fg character with their back to an mg/bg "
+        "opponent unless ots_focus with back_to_camera.\n"
+        "3. PROP ANCHORS & CONTINUITY: honor beat prop_anchors (exact surface e.g. stone step vs table vs "
+        "windowsill) and track prop_state ('held'|'drawn'|'planted_or_placed'|'concealed') consistently across "
+        "entry_state, placements, and exit_state. posture describes <=180-char 0.0s static pose ONLY (never multi-step "
+        "actions, never worn garments in props).\n"
+        "4. CAMERA GRAMMAR: camera.movement MUST explicitly contain the move keyword for camera.move "
+        "(static -> 'holds still'/'static', push_in -> 'push', pull_back -> 'pull', pan -> 'pan', tilt -> 'tilt', "
+        "track -> 'track'/'dolly', handheld -> 'handheld', crane -> 'crane', orbit -> 'orbit'/'arc', zoom -> 'zoom', "
+        "whip_pan -> 'whip'; non-static moves MUST have non-empty motive). "
+        "Keep shots with internal_cuts static or small "
+        "(no crane/orbit/zoom/whip_pan). "
+        "foreground_parallax is architectural/atmospheric only (no weapons/horses/body parts). "
+        f"{pred_note}Match halo_context.prev_shot and next_shot seamlessly across continuations."
+    )
+
+
+def stage_b3_foley_ambience_prompt() -> str:
+    """Stage B-3 prompt: non-vocal ambience and per-window Foley SFX only."""
+    return (
+        "You are Shine's Sound Designer (Stage B-3). You receive read-only narrative_spine and shots[] with server "
+        "window_slots. Return ONLY compact FoleyScenePatch JSON.\n"
+        "STRICT FIELD OWNERSHIP: you write ONLY ambience (non-vocal environmental sound bed) and timeline_sfx "
+        "(one short <=12-word English non-vocal Foley string per window_slot in exact order, empty '' if silent). "
+        "NEVER touch visuals, camera, blocking, dialogue, or music.\n"
+        "HARD RULES: pure English only (zero Chinese). Strictly non-vocal — NEVER write speech, voice, whispering, "
+        "singing, humming, shouting, cries, or music in ambience or timeline_sfx (rain, wind, footsteps, cloth rustle, "
+        "wood creak, stone clink, sword ring, breath are allowed)."
+    )
+
+
+# --- Stage C Deterministic Merge, Refusal Routing & Ripple Detection ------------
+
+
+def _strip_unauthorized_keys(
+    raw: dict[str, Any],
+    allowed: frozenset[str],
+    *,
+    shot_id: str,
+    worker: str,
+    strict_ownership: bool,
+    notes: list[str],
+    nested_camera_allowed: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for key, val in raw.items():
+        if key == "shot_id":
+            cleaned[key] = val
+            continue
+        if key not in allowed:
+            if strict_ownership:
+                raise ValueError(f"PATCH_FIELD_OWNERSHIP_VIOLATION:{worker}:{shot_id}:{key}")
+            notes.append(f"{shot_id}:{worker}:unauthorized_field_ignored:{key}")
+            continue
+        if key == "camera" and nested_camera_allowed is not None and isinstance(val, dict):
+            cam_clean: dict[str, Any] = {}
+            for ck, cv in val.items():
+                if ck not in nested_camera_allowed:
+                    if strict_ownership:
+                        raise ValueError(f"PATCH_FIELD_OWNERSHIP_VIOLATION:{worker}:{shot_id}:camera.{ck}")
+                    notes.append(f"{shot_id}:{worker}:unauthorized_field_ignored:camera.{ck}")
+                    continue
+                cam_clean[ck] = cv
+            cleaned[key] = cam_clean
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def shot_seam_signature(shot: dict[str, Any]) -> dict[str, Any]:
+    """Outgoing seam state of one shot used by Stage C to trigger Ripple Repair on S[i+1]."""
+    placements = sorted(
+        (
+            (
+                str(p.get("character") or "").strip(),
+                str(p.get("zone") or "").strip(),
+                str(p.get("prop_state") or ""),
+                tuple(sorted(str(pr).strip() for pr in (p.get("props") or []) if str(pr).strip())),
+            )
+            for p in ((shot.get("blocking") or {}).get("placements") or [])
+            if isinstance(p, dict)
+        ),
+        key=lambda item: item[0],
+    )
+    return {
+        "exit_state": " ".join(str(shot.get("exit_state") or "").split()).strip(),
+        "axis": str((shot.get("blocking") or {}).get("axis") or "").strip(),
+        "placements": placements,
+        "env_light": " ".join(str((shot.get("environment") or {}).get("light") or "").split()).strip(),
+    }
+
+
+def classify_shot_refusals(
+    refusals: list[dict[str, Any]],
+    offending_visual_fields: list[str],
+    shots: list[dict[str, Any]],
+) -> dict[str, set[str]]:
+    """Map Stage C full-board refusals to exact offending shot_id -> responsible workers {'b1','b2','b3'}."""
+    by_shot: dict[str, set[str]] = {}
+
+    def _mark(sid: str, worker: str) -> None:
+        if sid:
+            by_shot.setdefault(sid, set()).add(worker)
+
+    b1_codes = frozenset({
+        "CAMERA_MOVE_WITHOUT_MOTIVE",
+        "CAMERA_PROSE_MISMATCH",
+        "CAMERA_MOVE_IN_CUT_SEGMENT",
+        "PLACEMENT_NOT_IN_CAST",
+        "SPEAKER_NOT_PRIMARY_FOCUS",
+        "STAGING_BACK_TO_OPPONENT",
+        "AXIS_ORDER_FLIPPED",
+        "AXIS_FACING_REVERSED",
+        "AXIS_CHANGED_WITHOUT_BREAK",
+        "CONTINUATION_OPENING_CONFLICT",
+        "CROSS_SHOT_PROP_STATE_CONFLICT",
+        "CROSS_SHOT_MOUNT_CONFLICT",
+    })
+    b2_codes = frozenset({
+        "PROSE_CHARACTER_NOT_IN_CAST",
+        "SINGLE_CAST_MULTI_PERSON_PROSE",
+    })
+    for ref in refusals:
+        code = str(ref.get("code") or "")
+        sid = str(ref.get("shot_id") or "").strip()
+        if not sid:
+            continue
+        if code in b1_codes:
+            _mark(sid, "b1")
+        elif code in b2_codes:
+            _mark(sid, "b2")
+        else:
+            _mark(sid, "b1")
+            _mark(sid, "b2")
+
+    idx_to_id = {idx: str(s.get("id") or "") for idx, s in enumerate(shots)}
+    for field in offending_visual_fields:
+        m = re.match(r"shots\[(\d+)\]\.(.+)$", str(field))
+        if not m:
+            continue
+        sid = idx_to_id.get(int(m.group(1)), "")
+        sub = m.group(2)
+        if sub == "ambience" or sub.endswith(".sfx"):
+            _mark(sid, "b3")
+        elif sub.startswith(("camera.", "blocking.", "environment.", "entry_state", "exit_state")):
+            _mark(sid, "b1")
+        else:
+            _mark(sid, "b2")
+    return by_shot
+
+
+def merge_chunked_shotboard(
+    skeleton_board: dict[str, Any],
+    b1_patches: list[dict[str, Any]],
+    b2_patches: list[dict[str, Any]],
+    b3_patches: list[dict[str, Any]],
+    scene: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    plans_by_id: dict[str, Any] | None = None,
+    prompt_style: dict[str, Any] | None = None,
+    prompt_story_facts: list[str] | None = None,
+    strict_ownership: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Stage C deterministic merger producing one authoritative SceneShotBoard."""
+    from shine.agents.acting_director import (
+        PerformanceShotPatch,
+        apply_performance_shot_patch,
+        compute_pre_speech_budget,
+        shot_beat_energies,
+    )
+    from shine.agents.crew_salvage import parse_with_salvage, sanitize_off_frame_prose_tokens
+
+    board = copy.deepcopy(skeleton_board)
+    notes: list[str] = []
+    production = context.get("production_context") if isinstance(context.get("production_context"), dict) else {}
+    token_map = engine._character_token_map(production.get("character_tokens"), board.get("character_tokens"))
+    beats_by_id = {b["id"]: b for b in engine.scene_beats(scene)}
+    scene_loc = str(scene.get("location") or "").strip()
+    reg_locs = engine._location_names(production.get("registered_locations") or context.get("registered_locations"))
+    max_shot_s = context.get("max_shot_seconds")
+
+    b1_by_id = {str(p.get("shot_id") or ""): p for p in b1_patches if isinstance(p, dict) and p.get("shot_id")}
+    b2_by_id = {str(p.get("shot_id") or ""): p for p in b2_patches if isinstance(p, dict) and p.get("shot_id")}
+    b3_by_id = {str(p.get("shot_id") or ""): p for p in b3_patches if isinstance(p, dict) and p.get("shot_id")}
+
+    merged_shots: list[dict[str, Any]] = []
+    for raw_shot in board.get("shots") or []:
+        sid = str(raw_shot.get("id") or "")
+        shot = copy.deepcopy(raw_shot)
+
+        # 1. Stage B-1 (DP & Blocking): strictly camera details, blocking, environment, entry/exit_state
+        raw_b1 = b1_by_id.get(sid)
+        if raw_b1 is not None:
+            clean_b1 = _strip_unauthorized_keys(
+                raw_b1, B1_OWNED_FIELDS, shot_id=sid, worker="B1",
+                strict_ownership=strict_ownership, notes=notes,
+                nested_camera_allowed=B1_CAMERA_DETAIL_FIELDS,
+            )
+            dp_patch, dp_notes = parse_with_salvage(clean_b1, DPShotPatch)
+            notes.extend(f"{sid}:B1:{n}" for n in dp_notes)
+            cam_merged = dict(shot.get("camera") or {})
+            for ck, cv in dp_patch.camera.model_dump(mode="json").items():
+                cam_merged[ck] = cv
+            shot["camera"] = cam_merged
+            blocking_dumped = dp_patch.blocking.model_dump(mode="json")
+            for pl in blocking_dumped.get("placements") or []:
+                if isinstance(pl, dict) and pl.get("character"):
+                    pl["character"] = normalize_cast_name(pl["character"], token_map)
+            shot["blocking"] = blocking_dumped
+            shot["environment"] = dp_patch.environment.model_dump(mode="json")
+            shot["entry_state"] = dp_patch.entry_state
+            shot["exit_state"] = dp_patch.exit_state
+            if dp_patch.cut_camera and shot.get("internal_cuts"):
+                shot["internal_cuts"][0]["camera"] = dp_patch.cut_camera
+
+        # 2. Re-anchor code-owned dialogue & mechanical fields before B-2 pre-speech shift
+        shot["music"] = "none"
+        raw_loc = str(shot.get("location") or "").strip()
+        allowed_locs = ({scene_loc} if scene_loc else set()) | set(reg_locs or ())
+        shot["location"] = raw_loc if raw_loc and (not allowed_locs or raw_loc in allowed_locs) else scene_loc
+        dialogue, dur_s, cuts = populate_shot_dialogue(shot, beats_by_id, max_shot_seconds=max_shot_s)
+        shot["dialogue"] = dialogue
+        shot["duration_s"] = dur_s
+        shot["internal_cuts"] = cuts
+
+        plan = (plans_by_id or {}).get(sid)
+        if plan is None:
+            plan = compute_pre_speech_budget(shot, shot_beat_energies(shot, scene))
+
+        # 3. Stage B-2 (Performance & Timeline): visual_description, cut visual, timeline, deliveries
+        raw_b2 = b2_by_id.get(sid)
+        if raw_b2 is not None:
+            clean_b2 = _strip_unauthorized_keys(
+                raw_b2, B2_OWNED_FIELDS, shot_id=sid, worker="B2",
+                strict_ownership=strict_ownership, notes=notes,
+            )
+            # B-2 never writes sfx; strip any leaked sfx inside windows unless strict_ownership.
+            if isinstance(clean_b2.get("windows"), list):
+                sanitized_wins = []
+                for w in clean_b2["windows"]:
+                    if isinstance(w, dict) and "sfx" in w and str(w.get("sfx") or "").strip():
+                        if strict_ownership:
+                            raise ValueError(f"PATCH_FIELD_OWNERSHIP_VIOLATION:B2:{sid}:windows.sfx")
+                        notes.append(f"{sid}:B2:unauthorized_field_ignored:windows.sfx")
+                        w = {k: v for k, v in w.items() if k != "sfx"}
+                    sanitized_wins.append(w)
+                clean_b2["windows"] = sanitized_wins
+            perf_patch, perf_notes = parse_with_salvage(clean_b2, PerformanceShotPatch)
+            notes.extend(f"{sid}:B2:{n}" for n in perf_notes)
+            shot = apply_performance_shot_patch(shot, perf_patch, plan, token_map=token_map)
+        else:
+            shot["dialogue"] = list(plan.adjusted_dialogue)
+
+        # 4. Stage B-3 (Foley & Ambience): non-vocal ambience + per-window sfx
+        raw_b3 = b3_by_id.get(sid)
+        if raw_b3 is not None:
+            clean_b3 = _strip_unauthorized_keys(
+                raw_b3, B3_OWNED_FIELDS, shot_id=sid, worker="B3",
+                strict_ownership=strict_ownership, notes=notes,
+            )
+            foley_patch, foley_notes = parse_with_salvage(clean_b3, FoleyShotPatch)
+            notes.extend(f"{sid}:B3:{n}" for n in foley_notes)
+            shot["ambience"] = sanitize_foley_sfx_text(foley_patch.ambience)
+            timeline = list(shot.get("timeline") or [])
+            for idx, win in enumerate(timeline):
+                if idx < len(foley_patch.timeline_sfx):
+                    cleaned_sfx = sanitize_foley_sfx_text(foley_patch.timeline_sfx[idx])
+                    if cleaned_sfx:
+                        win["sfx"] = cleaned_sfx
+                    else:
+                        win.pop("sfx", None)
+            shot["timeline"] = timeline
+
+        merged_shots.append(shot)
+
+    if not strict_ownership and merged_shots:
+        prev_block = production.get("previous_shot_blocking") if isinstance(production, dict) else None
+        prev_axis = str(prev_block.get("axis") or "").strip() if isinstance(prev_block, dict) else ""
+        first_mot = str(merged_shots[0].get("transition_motivation") or "").strip()
+        if (
+            prev_axis
+            and first_mot in engine.CONTINUE_MOTIVATIONS
+            and isinstance(merged_shots[0].get("blocking"), dict)
+            and merged_shots[0]["blocking"].get("axis") != prev_axis
+        ):
+            merged_shots[0]["blocking"]["axis"] = prev_axis
+            notes.append(f"{merged_shots[0].get('id')}:B1:axis_aligned_to_prev")
+        for idx in range(1, len(merged_shots)):
+            cur = merged_shots[idx]
+            prev = merged_shots[idx - 1]
+            mot = str(cur.get("transition_motivation") or "").strip()
+            if (
+                mot not in engine.BREAK_MOTIVATIONS
+                and str(cur.get("location") or "").strip() == str(prev.get("location") or "").strip()
+                and isinstance(cur.get("blocking"), dict)
+                and isinstance(prev.get("blocking"), dict)
+            ):
+                p_axis = str(prev["blocking"].get("axis") or "").strip()
+                c_axis = str(cur["blocking"].get("axis") or "").strip()
+                if p_axis and c_axis != p_axis:
+                    cur["blocking"]["axis"] = p_axis
+                    notes.append(f"{cur.get('id')}:B1:axis_aligned_to_prev")
+
+    board["shots"] = merged_shots
+    board.pop("character_tokens", None)
+    if prompt_style is not None:
+        board["prompt_style"] = prompt_style
+    if prompt_story_facts is not None:
+        board["prompt_story_facts"] = list(prompt_story_facts)
+    if token_map:
+        off_notes = sanitize_off_frame_prose_tokens(board, token_map)
+        notes.extend(off_notes)
+    if strict_ownership:
+        validated = SceneShotBoard.model_validate(board).model_dump(mode="json")
+    else:
+        parsed_board, board_notes = parse_with_salvage(board, SceneShotBoard)
+        notes.extend(board_notes)
+        validated = parsed_board.model_dump(mode="json")
+    return validated, notes
 
 
 # --- Reading a finished board ---------------------------------------------------

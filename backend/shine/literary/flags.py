@@ -25,6 +25,7 @@ FEATURES = {
     "beats": ("SHINE_LITERARY_BEATS", "on"),
     "qa": ("SHINE_LITERARY_QA", "on"),
     "governor": ("SHINE_LITERARY_GOVERNOR", "on"),
+    "chunked_shotboard": ("SHINE_CHUNKED_SHOTBOARD", "on"),
 }
 
 
