@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -21,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.api_operator import Operator
 from shine.config import Settings
 from shine.llm.openai_compatible import chat_completions_url
 from shine.llm.secrets import SecretStore
@@ -233,6 +235,89 @@ def refuse_workflow_switch(project_id: str, body: SwitchWorkflowBody, db: Platfo
         "workflow_kind": current["workflow_kind"],
         "selection_revision": current["selection_revision"],
     }
+
+
+class ProjectDeletionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+def _deletion_context(request: Request) -> dict[str, Any]:
+    """Where a work's files live and which factories reach its two ledgers.
+
+    Read with its own short session: the deletion opens and owns its own
+    transactions, and must not inherit one.
+    """
+    from shine.media.output_layout import output_root
+
+    state = request.app.state
+    settings = state.settings
+    with state.session_factory() as db:
+        root = output_root(db, settings, default=getattr(state, "asset_root", None) or settings.data_dir)
+    return {
+        "root": root,
+        "data_dir": Path(settings.data_dir),
+        "m4_root": getattr(state, "m4_root", None),
+        "m4_factory": getattr(state, "m4_session_factory", None),
+    }
+
+
+@router.post("/projects/deletion-preview")
+def preview_project_deletions(
+    body: ProjectDeletionBody, request: Request, actor: Operator,
+) -> dict[str, Any]:
+    """What deleting these works would do.
+
+    Read-only for the machine: no stack is closed and nothing is committed.
+    Each work comes back either as deletable - with the stacks that would be
+    closed and the files that would go - or with the reasons it may not be
+    deleted yet.  The browser shows this list; it never works one out itself.
+    """
+    from shine.project_deletion import preview_project_deletion
+
+    context = _deletion_context(request)
+    factory = request.app.state.session_factory
+    items = [
+        preview_project_deletion(factory, project_id, root=context["root"], m4_factory=context["m4_factory"])
+        for project_id in dict.fromkeys(body.project_ids)
+    ]
+    deletable = [item for item in items if item["deletable"]]
+    return {
+        "items": items,
+        "deletable_count": len(deletable),
+        "refused_count": len(items) - len(deletable),
+        "totals": {
+            "file_count": sum(item["file_count"] for item in deletable),
+            "byte_size": sum(item["byte_size"] for item in deletable),
+            "shared_file_count": sum(item["shared_file_count"] for item in deletable),
+            "stacks_to_close": sum(len(item["stacks_to_close"]) for item in deletable),
+        },
+    }
+
+
+@router.post("/projects/delete")
+def delete_projects_route(body: ProjectDeletionBody, request: Request, actor: Operator) -> dict[str, Any]:
+    """Delete these works, each on its own.
+
+    Every work goes through the one deletion executor, so one work that is
+    refused - it started rendering, an outcome is still unknown - never stops
+    the others and is never deleted partly.
+    """
+    from shine.project_deletion import delete_project
+
+    context = _deletion_context(request)
+    factory = request.app.state.session_factory
+    deleted: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    for project_id in dict.fromkeys(body.project_ids):
+        result = delete_project(factory, project_id, actor=actor, **context)
+        (deleted if result["deleted"] else refused).append(result)
+        logger.info(
+            "project_delete id=%s deleted=%s files=%s",
+            project_id, result["deleted"], result.get("files_deleted"),
+        )
+    return {"deleted": deleted, "refused": refused}
 
 
 @router.post("/manual4-projects", status_code=201)

@@ -161,6 +161,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 完成态与进度只来自服务端（journey、台账）：前端不得另算就绪、不得累计自己的进度。三处配置入口同读 `GET /api/v1/setup/verdict`。
 - ⑦后期成片是单一选集链路；字幕的生成、批准、应用只在⑦；字幕事实读 `shot.spec.dialogue`，时码与装配同源。每集秒数的唯一裁决是 `episode_video_seconds`；画幅只在⑤一个控制节点。
 - 成片库是既有台账的只读视图；成片删除是墓碑，不改写历史；「当前采用版本」只在用户显式选中时改变（`media/video_layout.py`）。全机只有一个输出根目录（`media/output_layout.py::output_root`），变更只走 `PUT /api/v1/settings/output-directory`：保存即迁移，逐字节核验通过才在一个事务里切换。
+- 删除作品不可逆、没有回收站，只能由用户在项目管理页勾选后经清单式确认触发（连文件一并删除，2026-11-30 用户裁定）：`project_deletion.deletion_blockers` 是「现在能否删除」的唯一裁决，`delete_project` 是唯一执行者（批量即逐部调用，每部独立成败），预览是同一执行者跑到提交前再回滚。后台栈只经 `release_managed_processes_guarded(only=…)` 定向关闭；正在出片、结果未知或持有活的 GPU 租约的作品具名拒绝、绝不中断，排队未开始的随作品放弃。文件归属只看台账（`output_layout._referenced_paths`）：只删不再被任何台账行引用的文件，绝不整棵删除作品文件夹。审计、支持台账与安装历史保留；删除作品的能力不声明给 Copilot。（2026-11-30 修订）
 
 **Copilot（AI 管家）**
 
@@ -221,6 +222,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 环境就绪与能力标签 / 运行身份 | `foundation/environment.py` / `source_identity.py` |
 | 页面步骤完成态 / 排产镜头范围 | `GET /projects/{id}/journey` / 其 storyboard `planned_shot_ids` |
 | Copilot 能力声明 / 授权事实 / 执行入口 | `copilot/declarations.py` / `SupportDelegation.payload["grant"]` / `execute_under_grant` |
+| 作品可否删除 / 删除执行者 / 作品文件归属 | `project_deletion.deletion_blockers` / `project_deletion.delete_project`（预览同源，回滚） / `output_layout._referenced_paths` |
 | 目标是否完成 / 最小修复范围 | `copilot/objective_verify.py` / `support/diagnostics.minimal_repair_scope` |
 | 整栈启动 / 停止 / 代码更新 / 栈存活裁决 | `scripts/start_shine.ps1` / `scripts/stop_shine.py` / `scripts/update_checkout.ps1` / `shine_supervisor.py::_stack_live` |
 
@@ -262,13 +264,14 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 整栈启动 / 恢复 | `scripts/start_shine.ps1` | 选端口、收尾旧栈、迁移数据库、换代判定、写 `processes.json` |
 | 整栈停止（含隔离栈） | `scripts/stop_shine.py --data-dir <目录>` | 唯一的进程身份核验与收尾，含 supervisor |
 | 关闭本机后台并释放显存 | `POST /api/v1/setup/managed-processes/release` | 工作台唯一的关闭动作 |
+| 批量删除作品 | `POST /api/v1/platform/projects/delete`（先经 `…/platform/projects/deletion-preview` 核对，再逐项确认） | 每部作品走同一个删除执行者；挂 `/platform` 前缀以同时覆盖七阶与四阶 |
 | 后端全量回归 | `.\run_backend_shards.ps1 -WorkRoot <测试根>`（8 分片） | 唯一的全量执行者（§5.4） |
 | 定向测试 | 仓库根 `pytest … --basetemp=<测试根>\manual\<轮次>\bt` | 测试根见 §2；不用 `%TEMP%` 的默认目录 |
 | 前端全量 | `frontend\` 下 `npx vitest run --no-file-parallelism`、`tsc --noEmit`、`npm run build` | tinypool worker 在部分机器上会崩，与代码无关 |
 | 隔离验收栈 | `scripts/start_shine.ps1 -DataDir <测试根>\acceptance\<轮次>\data`，非日常端口，并设 `SHINE_RUNTIME_ENV_PATH` | §5.3、§6.1 |
 | 测试根的解析 | `scripts/shine_test_root.py` | 参数优先，环境变量 `SHINE_TEST_ROOT` 兜底；脚本不得写死本机目录 |
 | 竣工清理与占盘测量 | `scripts/clean_test_workspace.py --work-root <测试根>` | §6.3 口径的唯一执行者：默认演练，`--apply` 才删，只拆链接 |
-| 能力声明再生成 | `backend/scripts/generate_shine_copilot_contracts.py`、`generate_copilot_knowledge.py` | 生成器无参数才写入；开发检出不带 `--commit` |
+| 能力声明再生成 | `backend/scripts/generate_shine_copilot_contracts.py`、`generate_copilot_knowledge.py` | 生成器无参数才写入；开发检出不带 `--commit`。两者都导入 `shine.main`，开发机上运行（含 `--check`）前先把 `SHINE_DATA_DIR` 指到隔离目录 |
 | 打包 | `scripts\build_test_package.ps1 -OutDir releases -Verify` | 只从已提交的树（§5.7） |
 | 提交 / 推送 | `git add <明确路径>` → commit → 用户授权后普通 push `main` | 不 `git add -A`、不 `--force`（§5.6 C） |
 

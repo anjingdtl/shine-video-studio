@@ -1544,6 +1544,14 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .portfolio-create-copy span{font-size:var(--fs-caption);color:var(--muted-2);margin-top:3px;line-height:1.5}
 .portfolio-create-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .portfolio-create-actions .new-project-inline{width:190px!important}
+.portfolio-check{width:15px;height:15px;margin:0 8px 0 0;vertical-align:middle;accent-color:var(--olive)}
+.portfolio-table thead .portfolio-check{margin-right:6px}
+.portfolio-table tbody tr.selected{background:var(--olive-bg)}
+.portfolio-toolbar{margin:8px 0 10px}
+.portfolio-refused{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 12px}
+.portfolio-refused>span{display:inline-flex;align-items:flex-start;gap:5px;color:var(--danger-deep)}
+.portfolio-refused>span svg{flex:none;margin-top:4px}
+.portfolio-refused .btn-text{flex:none}
 @media(max-width:760px){
   .portfolio{padding:14px}
   .portfolio-table{min-width:840px}

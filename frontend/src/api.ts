@@ -2481,6 +2481,64 @@ export const createManual4Project = (payload: {
 }) =>
   api<PlatformProject>('/platform/manual4-projects', json('POST', payload));
 
+export type DeletionBlocker = { code: string; message: string; where: string };
+
+/** 服务端对「这部作品现在能不能删」的裁决。预览与删除读的是同一个裁决，浏览器不自己判断。 */
+export type ProjectDeletionPreviewItem = {
+  project_id: string;
+  title: string | null;
+  workflow_kind?: WorkflowKind;
+  deletable: boolean;
+  blockers: DeletionBlocker[];
+  /** 删除前会先关闭的后台进程（这部作品拉起的渲染器或审片服务）。 */
+  stacks_to_close?: Array<{ target_id: string; label: string }>;
+  file_count?: number;
+  byte_size?: number;
+  /** 被其他作品或素材中心共用、因此会保留的文件。 */
+  shared_file_count?: number;
+  shared_byte_size?: number;
+  library_versions_sourced?: number;
+};
+
+export type ProjectDeletionPreview = {
+  items: ProjectDeletionPreviewItem[];
+  deletable_count: number;
+  refused_count: number;
+  totals: {
+    file_count: number;
+    byte_size: number;
+    shared_file_count: number;
+    stacks_to_close: number;
+  };
+};
+
+export type ProjectDeletionResultItem = {
+  project_id: string;
+  title: string | null;
+  deleted: boolean;
+  deletable: boolean;
+  blockers: DeletionBlocker[];
+  stacks_closed?: string[];
+  files_deleted?: number;
+  bytes_freed?: number;
+  files_kept_shared?: number;
+  /** 台账已删、但文件被占用而没能删掉的本机路径。 */
+  leftover?: string[];
+  /** 四阶镜像库没能一并提交；作品已从主库删除。 */
+  mirror_leftover?: boolean;
+};
+
+export type ProjectDeletionResult = {
+  deleted: ProjectDeletionResultItem[];
+  refused: ProjectDeletionResultItem[];
+};
+
+export const previewProjectDeletion = (projectIds: string[]) =>
+  api<ProjectDeletionPreview>('/platform/projects/deletion-preview', json('POST', { project_ids: projectIds }));
+
+export const deleteProjects = (projectIds: string[]) =>
+  api<ProjectDeletionResult>('/platform/projects/delete', json('POST', { project_ids: projectIds }));
+
 export type GpuTelemetry = {
   index: number;
   name: string;

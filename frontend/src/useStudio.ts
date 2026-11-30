@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ApiError, api, createManual4Project as apiCreateManual4Project, getPlatformProjects, json, noteSupervisorPort, timeoutSignal,
-  type AgentRoute, type Asset, type AuditPage, type Job, type Project,
+  ApiError, api, createManual4Project as apiCreateManual4Project, deleteProjects as apiDeleteProjects,
+  getPlatformProjects, json, noteSupervisorPort, timeoutSignal,
+  type AgentRoute, type Asset, type AuditPage, type Job, type Project, type ProjectDeletionResult,
   type PromptPreview, type ProviderProfile, type QCReport, type QualityGate, type RepairSuggestion,
   type Shot, type Style, type StyleVersion, type SystemStatus, type WorkflowKind, type WorkflowProfile,
 } from './api';
@@ -358,6 +359,24 @@ export function useStudio() {
       report('四阶 H3 自主制片作品已建好。下一步：在「① 人工分镜书」导入或编辑分镜计划。');
     });
     return createdId;
+  }
+
+  /** 删除作品：裁决与执行都在服务端。删完只做一件事——重读作品列表；
+   *  「当前打开哪一部」仍由 loadProjects 的既有规则决定（当前作品不在列表里就落到第一部）。 */
+  async function removeProjects(ids: string[]): Promise<ProjectDeletionResult> {
+    const outcome = await apiDeleteProjects(ids);
+    // A list that will not reload is shown by the ordinary connection notice;
+    // it must not hide the fact that the works were deleted.
+    await refreshWorkspace().catch(() => undefined);
+    const deleted = outcome.deleted.reduce((sum, row) => sum + (row.files_deleted ?? 0), 0);
+    if (outcome.deleted.length && !outcome.refused.length) {
+      report(`已删除 ${outcome.deleted.length} 部作品，清理 ${deleted} 个本机文件。`);
+    } else if (outcome.deleted.length) {
+      report(`已删除 ${outcome.deleted.length} 部作品；${outcome.refused.length} 部未能删除（已保留勾选）。`, 'error');
+    } else {
+      report(`没有删除任何作品：${outcome.refused.length} 部现在不能删（已保留勾选）。`, 'error');
+    }
+    return outcome;
   }
 
   async function saveStyle(preserveDirectorStyle = false) {
@@ -731,7 +750,7 @@ export function useStudio() {
     // loaders
     loadAudit, refreshAll,
     // actions
-    createProject, createManual4Project, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
+    createProject, createManual4Project, removeProjects, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze, unlockAsset,
     setShotContinuity, previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,

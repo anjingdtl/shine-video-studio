@@ -788,37 +788,54 @@ def _copy_verified(source: Path, target: Path, digest: str, byte_size: int) -> b
         ) from exc
 
 
-def _referenced_paths(db) -> set[str]:
-    """Every path the ledger still names after the switch."""
+def _referenced_paths(db, project_id: str | None = None) -> set[str]:
+    """Every path the ledger still names, for the whole machine or for one work.
+
+    ``project_id`` narrows the answer to the rows that name that work.  The
+    material centre's rows belong to no work and are left out then, which is
+    what lets a caller tell a work's own files from the ones it only shares.
+    """
     from shine.asset_center.models import LibraryMedia, LibraryVersion
     from shine.comfyops.models import CandidateAsset
-    from shine.models import Asset, JobAttempt, MediaArtifact
+    from shine.models import Asset, Job, JobAttempt, MediaArtifact
+
+    def owned(model, attribute):
+        stmt = select(attribute)
+        if project_id is not None:
+            if model is JobAttempt:
+                stmt = stmt.join(Job, Job.id == JobAttempt.job_id).where(Job.project_id == project_id)
+            else:
+                stmt = stmt.where(model.project_id == project_id)
+        return db.scalars(stmt).all()
+
+    def unowned(attribute):
+        return db.scalars(select(attribute)).all() if project_id is None else []
 
     paths: set[str] = set()
     from shine.asset_center.scene_sheet import scene_sheet_views_from_provenance
 
-    for value in db.scalars(select(Asset.storage_path)).all():
+    for value in owned(Asset, Asset.storage_path):
         if value:
             paths.add(str(value))
-    for provenance in db.scalars(select(Asset.provenance)).all():
+    for provenance in owned(Asset, Asset.provenance):
         for view in scene_sheet_views_from_provenance(provenance).values():
             paths.add(view["storage_path"])
-    for payload in db.scalars(select(CandidateAsset.payload)).all():
+    for payload in owned(CandidateAsset, CandidateAsset.payload):
         if payload and payload.get("storage_path"):
             paths.add(str(payload["storage_path"]))
         if isinstance(payload, dict):
             for view in scene_sheet_views_from_provenance(payload.get("provenance")).values():
                 paths.add(view["storage_path"])
-    for value in db.scalars(select(LibraryMedia.storage_path)).all():
+    for value in unowned(LibraryMedia.storage_path):
         paths.add(str(value))
-    for value in db.scalars(select(LibraryVersion.storage_path)).all():
+    for value in unowned(LibraryVersion.storage_path):
         paths.add(str(value))
-    for value in db.scalars(select(MediaArtifact.storage_path)).all():
+    for value in owned(MediaArtifact, MediaArtifact.storage_path):
         paths.add(str(value))
-    for value in db.scalars(select(JobAttempt.output_path)).all():
+    for value in owned(JobAttempt, JobAttempt.output_path):
         if value:
             paths.add(str(value))
-    for provenance in db.scalars(select(MediaArtifact.provenance)).all():
+    for provenance in owned(MediaArtifact, MediaArtifact.provenance):
         source = (provenance or {}).get("source") if isinstance(provenance, dict) else None
         if isinstance(source, dict) and source.get("storage_path"):
             paths.add(str(source["storage_path"]))

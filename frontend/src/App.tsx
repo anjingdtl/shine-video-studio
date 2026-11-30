@@ -34,7 +34,7 @@ import type { RailBlocker } from './components/ActionRail';
 import { describeBlocker, type ErrorActionTarget } from './errorActions';
 import { ABANDONED_RENDER_FAILURE_CODE, UNCERTAIN_RENDER_FAILURE_CODES } from './constants';
 import { ProjectPortfolio } from './components/ProjectPortfolio';
-import { getDirectorOverview, getJourney, presencePing, restartStack, restartStatus, supervisorPort, type DirectorOverview, type Journey, type JourneyStage } from './api';
+import { getDirectorOverview, getJourney, presencePing, previewProjectDeletion, restartStack, restartStatus, supervisorPort, type DirectorOverview, type Journey, type JourneyStage } from './api';
 import { AssetsWorkspace, type AssetCenterPage } from './asset-center/AssetsWorkspace';
 import { ShineCopilot } from './components/ShineCopilot';
 import { CopilotSettingsPage } from './components/CopilotSettingsPage';
@@ -162,7 +162,7 @@ function App() {
     system, systemChecked, apiOnline, checkConnection, refreshWorkspace, production, profiles, routes, workflowProfiles, audit, preview, setPreview,
     notices, report, dismissNotice, busy, dataEpoch,
     loadAudit, refreshAll,
-    createProject, createManual4Project,
+    createProject, createManual4Project, removeProjects,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze,
     previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,
@@ -977,6 +977,8 @@ function App() {
                   goToDirectorPage(nextStage?.page ?? 'creative');
                 }}
                 onCreate={() => void createProjectAndEnter()}
+                onPreviewDeletion={previewProjectDeletion}
+                onDelete={removeProjects}
               />
             </div>}
 
