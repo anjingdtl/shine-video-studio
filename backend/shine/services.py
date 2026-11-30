@@ -792,6 +792,9 @@ _PROP_BILINGUAL_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("钥匙", ("silver key", "rusty key", "iron key", "key")),
     ("提灯", ("lantern",)),
     ("灯笼", ("lantern",)),
+    ("油灯", ("oil lamp", "lamp", "kerosene lamp")),
+    ("灯盏", ("oil lamp", "lamp")),
+    ("烛台", ("candlestick", "candle holder", "candle")),
     ("长矛", ("spear", "halberd")),
     ("长枪", ("spear", "lance")),
     ("弓", ("bow",)),
@@ -817,6 +820,8 @@ def _prop_match_terms(asset: Asset, requirement_payload: dict | None = None) -> 
     # Match distinctive bilingual aliases when the prop's Chinese entity_id contains them.
     for zh_key, en_aliases in _PROP_BILINGUAL_ALIASES:
         if zh_key in entity:
+            if len(zh_key) >= 2 and zh_key not in terms:
+                terms.append(zh_key)
             for alias in en_aliases:
                 if alias not in terms:
                     terms.append(alias)
@@ -1158,6 +1163,103 @@ def resolve_scene_angle_views(
     ]
 
 
+def _prop_is_active_in_shot(
+    asset: Asset,
+    binding: ShotBindingInput,
+    shot_spec: ShotSpec | Mapping[str, Any] | None,
+) -> bool:
+    """Return True only when a bound prop master is visibly held, interacted with, or named in this shot.
+
+    Pure environmental props (absent from blocking props/prop_anchors/focus_subject/
+    visual_description/timeline, or explicitly marked ``concealed`` without being
+    drawn/focused) are excluded from the shot's Ref2VA ``reference_manifest`` so the
+    renderer relies on the 4-view scene plate instead of floating ungrounded props.
+    """
+    if shot_spec is None:
+        return True
+    terms = _prop_match_terms(asset)
+    role_text = str(binding.role or "").strip()
+    if role_text and role_text.lower() not in {"prop", "continuity_derivative"}:
+        if role_text not in terms:
+            terms.append(role_text)
+        for zh_key, en_aliases in _PROP_BILINGUAL_ALIASES:
+            if zh_key in role_text:
+                if len(zh_key) >= 2 and zh_key not in terms:
+                    terms.append(zh_key)
+                for alias in en_aliases:
+                    if alias not in terms:
+                        terms.append(alias)
+    if not terms:
+        return True
+
+    if isinstance(shot_spec, ShotSpec):
+        camera = dict(shot_spec.camera or {})
+        placements = (
+            [p.model_dump(mode="json") for p in shot_spec.blocking.placements]
+            if shot_spec.blocking and shot_spec.blocking.placements
+            else []
+        )
+        visual_chunks = [
+            str(shot_spec.story_beat or ""),
+            *(str(getattr(c, "visual_description", "") or "") for c in (shot_spec.internal_cuts or ())),
+        ]
+        timeline_chunks = [str(getattr(w, "action", "") or "") for w in (shot_spec.timeline or ())]
+        prop_anchors = dict(getattr(shot_spec, "prop_anchors", None) or {})
+    elif isinstance(shot_spec, Mapping):
+        camera = dict(shot_spec.get("camera") or {}) if isinstance(shot_spec.get("camera"), Mapping) else {}
+        blocking = shot_spec.get("blocking") if isinstance(shot_spec.get("blocking"), Mapping) else {}
+        placements = [dict(p) for p in (blocking.get("placements") or []) if isinstance(p, Mapping)]
+        visual_chunks = [
+            str(shot_spec.get("visual_description") or ""),
+            str(shot_spec.get("story_beat") or ""),
+            *(
+                str(c.get("visual_description") or "")
+                for c in (shot_spec.get("internal_cuts") or [])
+                if isinstance(c, Mapping)
+            ),
+        ]
+        timeline_chunks = [
+            str(w.get("action") or "")
+            for w in (shot_spec.get("timeline") or [])
+            if isinstance(w, Mapping)
+        ]
+        raw_pa = shot_spec.get("prop_anchors")
+        prop_anchors = dict(raw_pa) if isinstance(raw_pa, Mapping) else {}
+    else:
+        return True
+
+    focus_subject = str(camera.get("focus_subject") or "").strip()
+    if not placements and not any(c.strip() for c in timeline_chunks) and not focus_subject and not prop_anchors:
+        # Legacy pre-V4 ShotSpec without blocking/timeline/focus/prop_anchors:
+        # keep bound prop references compatible with historical shots and tests.
+        return True
+
+    for pl in placements:
+        prop_state = str(pl.get("prop_state") or "").strip().lower()
+        if prop_state == "concealed":
+            continue
+        pl_props_text = " ".join(str(p).strip() for p in (pl.get("props") or []) if str(p or "").strip())
+        if pl_props_text:
+            pl_lower = pl_props_text.lower()
+            if any(_prop_term_in_text(term, pl_lower, pl_props_text) for term in terms):
+                return True
+
+    candidate_chunks: list[str] = [
+        str(camera.get("focus_subject") or ""),
+        *visual_chunks,
+        *timeline_chunks,
+    ]
+    for pa_key, pa_val in prop_anchors.items():
+        val_low = str(pa_val or "").strip().lower()
+        if val_low not in {"concealed", "hidden"}:
+            candidate_chunks.append(str(pa_key or ""))
+    raw_text = " ".join(chunk for chunk in candidate_chunks if chunk.strip())
+    if not raw_text:
+        return False
+    lowered_text = raw_text.lower()
+    return any(_prop_term_in_text(term, lowered_text, raw_text) for term in terms)
+
+
 def build_reference_manifest(
     bindings: list[ShotBindingInput],
     assets: dict[str, Asset],
@@ -1187,6 +1289,19 @@ def build_reference_manifest(
         bindings,
         key=lambda item: (REFERENCE_FAMILY_ORDER.get(item.use_as.value, 9), item.ordinal, item.asset_id),
     )
+    filtered: list[ShotBindingInput] = []
+    for binding in ordered:
+        asset = assets[binding.asset_id]
+        if (
+            binding.use_as.value == "picture"
+            and getattr(asset, "role", None) == "prop"
+            and binding.role != "continuity_derivative"
+            and binding.frame_role is None
+            and not _prop_is_active_in_shot(asset, binding, shot_spec)
+        ):
+            continue
+        filtered.append(binding)
+    ordered = filtered
     max_images = MAX_REFERENCE_COUNTS["image"]
     current_images = sum(1 for b in ordered if b.use_as.value in {"subject", "picture"})
     current_total = len(ordered)

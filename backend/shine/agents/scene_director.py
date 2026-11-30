@@ -613,6 +613,8 @@ def build_narrative_spine(
                     "character": str(a.get("character") or ""),
                     "world_zone": str(a.get("world_zone") or ""),
                     "faces_target": str(a.get("faces_target") or "")[:80],
+                    **({"stance": str(a.get("stance") or "").strip()[:120]}
+                       if str(a.get("stance") or "").strip() else {}),
                 }
                 for a in (scene_stage.get("actors") or [])
                 if isinstance(a, dict) and a.get("character")
@@ -688,11 +690,15 @@ def skeleton_to_board_stub(
     reg_locs = engine._location_names(production.get("registered_locations") or context.get("registered_locations"))
     max_shot_s = context.get("max_shot_seconds")
 
+    stage_stance_by_char: dict[str, str] = {}
     stage_obj = raw.get("scene_stage")
     if isinstance(stage_obj, dict) and isinstance(stage_obj.get("actors"), list):
         for actor in stage_obj["actors"]:
             if isinstance(actor, dict) and actor.get("character"):
                 actor["character"] = normalize_cast_name(actor["character"], token_map)
+                raw_stance = " ".join(str(actor.get("stance") or "").split()).strip().rstrip(".")
+                if raw_stance and not _CJK_TEXT_RE.search(raw_stance):
+                    stage_stance_by_char[actor["character"]] = raw_stance[:180]
 
     stub_shots: list[dict[str, Any]] = []
     framed_per_shot: list[list[str]] = []
@@ -731,7 +737,7 @@ def skeleton_to_board_stub(
                         "character": name,
                         "zone": "left_mg" if idx % 2 == 0 else "right_mg",
                         "facing": "facing_right" if idx % 2 == 0 else "facing_left",
-                        "posture": "standing",
+                        "posture": stage_stance_by_char.get(name, "standing"),
                         "props": [],
                     }
                     for idx, name in enumerate(framed)
@@ -1063,9 +1069,11 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "eyeline_match instead. "
         "MANDATORY CROSS-SHOT PHYSICAL STATE LEDGER (applies to BOTH cuts and last_frame joins within the same "
         "scene unless transition_motivation is time_or_space_jump): "
-        "(a) MOUNT/FOOT CONTINUITY: keep each character's on-foot vs mounted-on-horseback/vehicle state fixed "
-        "across shots; NEVER teleport a standing on-foot character onto a horse (or vice versa) between cuts "
-        "without explicitly staging the mounting/dismounting action; "
+        "(a) POSTURE & MOUNT CONTINUITY: keep each character's physical body posture (mounted, seated, standing, "
+        "kneeling, lying) and shared physical support (e.g. 'seated at the wooden table') fixed across BOTH "
+        "cuts and continuations; NEVER teleport a seated character into standing (or vice versa) or a standing "
+        "on-foot character onto a horse between cuts without explicitly staging the transition verb "
+        "(stands up / rises / sits down / takes a seat / mounts / dismounts) in the closing beat or opening beat; "
         "(b) BLOCKING ZONE CONTINUITY: once a character is positioned in open foreground/vanguard space, never "
         "reset them back into pushing through a crowd or formation in a later shot; "
         "(c) WEAPON/CORE-PROP ORIENTATION & prop_state CONTINUITY: track prop_state causally across shots "
@@ -1268,7 +1276,9 @@ def stage_a_skeleton_prompt(
         "HARD RULES:\n"
         "1. scene_stage (English): set layout_summary (1 sentence fixing room/exterior geography & landmarks), "
         "actors[] (character verbatim bare Chinese cast name ONLY without {{C1}} tokens, world_zone <=100 chars, "
-        "faces_target toward counterpart — NEVER camera, stance <=120 chars), extras_ecology.\n"
+        "faces_target toward counterpart — NEVER camera, stance <=120 chars explicitly naming initial posture "
+        "AND shared physical support when seated/kneeling/lying/mounted e.g. 'seated at the wooden table'), "
+        "extras_ecology.\n"
         "2. BEAT UNIQUENESS & COVERAGE: every beat B1..Bn from narrative_spine.beats MUST appear EXACTLY ONCE "
         "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
         "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
@@ -1321,10 +1331,14 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         "In single-speaker shots NEVER place a silent listener in fg ahead of a mg/bg speaker. "
         "In confrontations NEVER put a front-facing fg character with their back to an mg/bg "
         "opponent unless ots_focus with back_to_camera.\n"
-        "3. PROP ANCHORS & CONTINUITY: honor beat prop_anchors (exact surface e.g. stone step vs table vs "
+        "3. PROP ANCHORS & POSTURE PERSISTENCE: honor beat prop_anchors (exact surface e.g. stone step vs table vs "
         "windowsill) and track prop_state ('held'|'drawn'|'planted_or_placed'|'concealed') consistently across "
         "entry_state, placements, and exit_state. posture describes <=180-char 0.0s static pose ONLY (never multi-step "
-        "actions, never worn garments in props).\n"
+        "actions, never worn garments in props). When narrative_spine.scene_stage.actors[].stance is seated "
+        "(or kneeling/lying/mounted) and no explicit stand-up/posture-change transition has occurred, EVERY "
+        "un-risen shot's blocking.placements[].posture MUST explicitly keep 'seated' and the shared physical "
+        "support (e.g. 'seated at the wooden table'), overriding any default standing character-sheet prior; "
+        "never switch a seated character to 'standing' across a cut without an explicit stand-up verb.\n"
         "4. CAMERA GRAMMAR: camera.movement MUST explicitly contain the move keyword for camera.move "
         "(static -> 'holds still'/'static', push_in -> 'push', pull_back -> 'pull', pan -> 'pan', tilt -> 'tilt', "
         "track -> 'track'/'dolly', handheld -> 'handheld', crane -> 'crane', orbit -> 'orbit'/'arc', zoom -> 'zoom', "
@@ -1623,6 +1637,134 @@ def merge_chunked_shotboard(
                     cur["blocking"]["axis"] = p_axis
                     notes.append(f"{cur.get('id')}:B1:axis_aligned_to_prev")
 
+        # Reinforce seated stance + physical support from scene_stage for un-risen shots so the
+        # character-sheet standing prior never silently erases seated table blocking.
+        stage_seated_by_char: dict[str, str] = {}
+        stage_obj = board.get("scene_stage")
+        if isinstance(stage_obj, dict):
+            for actor in stage_obj.get("actors") or []:
+                if not isinstance(actor, dict):
+                    continue
+                cname = normalize_cast_name(actor.get("character"), token_map)
+                stance = " ".join(str(actor.get("stance") or "").split()).strip().rstrip(".")
+                if (
+                    cname
+                    and stance
+                    and not _CJK_TEXT_RE.search(stance)
+                    and engine._body_posture_state_from_text(stance) == "seated"
+                ):
+                    stage_seated_by_char[cname] = stance
+        if stage_seated_by_char:
+            risen_chars: set[str] = set()
+            all_stage_chars = set(stage_seated_by_char)
+            for shot in merged_shots:
+                sid = str(shot.get("id") or "")
+                mot = str(shot.get("transition_motivation") or "").strip()
+                if mot == "time_or_space_jump":
+                    risen_chars.clear()
+                cur_loc = str(shot.get("location") or "").strip()
+                if scene_loc and cur_loc and cur_loc != scene_loc:
+                    continue
+                placements = (shot.get("blocking") or {}).get("placements") or []
+                shot_chars = {
+                    str(pl.get("character") or "").strip()
+                    for pl in placements
+                    if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+                }
+                char_pool = all_stage_chars | shot_chars
+                # Check if an actor stands up right at entry_state before updating placements.
+                entry_txt = str(shot.get("entry_state") or "")
+                for cname in list(stage_seated_by_char):
+                    if cname not in risen_chars and engine._text_has_posture_transition_for_char(
+                        entry_txt,
+                        engine._POSTURE_TO_STANDING_RE,
+                        char_name=cname,
+                        all_chars=char_pool,
+                        token_map=token_map,
+                    ):
+                        risen_chars.add(cname)
+                for pl in placements:
+                    if not isinstance(pl, dict):
+                        continue
+                    cname = str(pl.get("character") or "").strip()
+                    stance = stage_seated_by_char.get(cname)
+                    if not stance or cname in risen_chars:
+                        continue
+                    cur_posture = " ".join(str(pl.get("posture") or "").split()).strip()
+                    cur_state = engine._body_posture_state_from_text(cur_posture)
+                    support_match = re.search(
+                        r"\b(?:at|on|upon|beside|behind|in|by)\s+.+$",
+                        stance,
+                        flags=re.IGNORECASE,
+                    )
+                    support_tail = support_match.group(0).strip() if support_match else ""
+                    if cur_state is None:
+                        pl["posture"] = f"{stance}, {cur_posture}"[:200] if cur_posture else stance[:200]
+                        notes.append(f"{sid}:B1:seated_stance_preserved:{cname}")
+                    elif cur_state == "seated" and support_tail:
+                        has_support = bool(
+                            re.search(r"\b(?:at|on|upon|beside|behind|in|by)\b", cur_posture, flags=re.IGNORECASE)
+                        )
+                        if not has_support:
+                            lead_m = re.match(r"^(?:seated|sitting)\b", cur_posture, flags=re.IGNORECASE)
+                            tail_rest = cur_posture[lead_m.end():].lstrip(", ") if lead_m else cur_posture
+                            pl["posture"] = f"{stance}, {tail_rest}"[:200] if tail_rest else stance[:200]
+                            notes.append(f"{sid}:B1:seated_support_preserved:{cname}")
+                # Track transitions out of (or back into) seated across this shot's action windows & exit.
+                shot_beats_txt = " ".join(
+                    str((beats_by_id.get(bid) or {}).get("visible_action") or "")
+                    for bid in (
+                        list(shot.get("beat_ids") or [])
+                        + [b for c in (shot.get("internal_cuts") or []) for b in (c.get("beat_ids") or [])]
+                    )
+                )
+                flow_chunks = [
+                    shot_beats_txt,
+                    *(str(w.get("action") or "") for w in (shot.get("timeline") or []) if isinstance(w, dict)),
+                    str(shot.get("exit_state") or ""),
+                ]
+                for cname in stage_seated_by_char:
+                    for chunk in flow_chunks:
+                        if (
+                            engine._text_has_posture_transition_for_char(
+                                chunk,
+                                engine._POSTURE_TO_STANDING_RE,
+                                char_name=cname,
+                                all_chars=char_pool,
+                                token_map=token_map,
+                            )
+                            or engine._text_has_posture_transition_for_char(
+                                chunk,
+                                engine._POSTURE_TO_KNEELING_RE,
+                                char_name=cname,
+                                all_chars=char_pool,
+                                token_map=token_map,
+                            )
+                            or engine._text_has_posture_transition_for_char(
+                                chunk,
+                                engine._POSTURE_TO_LYING_RE,
+                                char_name=cname,
+                                all_chars=char_pool,
+                                token_map=token_map,
+                            )
+                            or engine._text_has_posture_transition_for_char(
+                                chunk,
+                                engine._MOUNT_TRANSITION_RE,
+                                char_name=cname,
+                                all_chars=char_pool,
+                                token_map=token_map,
+                            )
+                        ):
+                            risen_chars.add(cname)
+                        elif engine._text_has_posture_transition_for_char(
+                            chunk,
+                            engine._POSTURE_TO_SEATED_RE,
+                            char_name=cname,
+                            all_chars=char_pool,
+                            token_map=token_map,
+                        ):
+                            risen_chars.discard(cname)
+
     board["shots"] = merged_shots
     board.pop("character_tokens", None)
     if prompt_style is not None:
@@ -1654,6 +1796,7 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
     director's own field or a fact the engine derived from the scene.
     """
     verdict = engine.review_scene_board(board, scene, context)
+    beats_by_id = {beat["id"]: beat for beat in engine.scene_beats(scene)}
     rows = []
     for view in verdict.views:
         shot = board["shots"][view.index]
@@ -1674,6 +1817,19 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
         ):
             if str(camera.get(key) or "").strip():
                 camera_fields[key] = str(camera[key]).strip()
+        shot_beat_ids = list(shot.get("beat_ids") or []) + [
+            bid for cut in (shot.get("internal_cuts") or []) for bid in (cut.get("beat_ids") or [])
+        ]
+        merged_prop_anchors: dict[str, str] = {}
+        for bid in shot_beat_ids:
+            beat_obj = beats_by_id.get(bid)
+            raw_pa = beat_obj.get("prop_anchors") if isinstance(beat_obj, dict) else None
+            if isinstance(raw_pa, dict):
+                for pk, pv in raw_pa.items():
+                    k_str = str(pk or "").strip()
+                    v_str = str(pv or "").strip()
+                    if k_str and v_str:
+                        merged_prop_anchors[k_str] = v_str
         rows.append({
             "id": shot["id"], "visual": str(shot.get("visual_description") or ""),
             "duration_s": float(shot["duration_s"]), "asset_ids": list(shot.get("asset_ids") or []),
@@ -1688,6 +1844,7 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
             "blocking": shot.get("blocking"), "environment": shot.get("environment"),
             "timeline": list(shot.get("timeline") or []),
             "entry_state": str(shot.get("entry_state") or ""), "exit_state": str(shot.get("exit_state") or ""),
+            **({"prop_anchors": merged_prop_anchors} if merged_prop_anchors else {}),
         })
     return rows, verdict
 

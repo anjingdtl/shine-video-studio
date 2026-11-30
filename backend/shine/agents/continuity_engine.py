@@ -179,6 +179,9 @@ def scene_beats(scene: dict[str, Any]) -> list[dict[str, Any]]:
                       if isinstance(line, dict) and str(line.get("text") or "").strip()],
             "visible_action": str(beat.get("visible_action") or beat.get("description") or "").strip(),
             "beat_energy": beat.get("beat_energy"),
+            **({"prop_anchors": dict(beat["prop_anchors"])}
+               if isinstance(beat.get("prop_anchors"), dict) and beat["prop_anchors"]
+               else {}),
         })
     return beats
 
@@ -377,7 +380,15 @@ def review_scene_board(
     if stage == "skeleton":
         return verdict
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
-    _judge_cross_shot_physical_state(verdict, views, shots, previous_shot=context.get("previous_shot"))
+    _judge_cross_shot_physical_state(
+        verdict,
+        views,
+        shots,
+        previous_shot=context.get("previous_shot"),
+        scene_stage=board.get("scene_stage") if isinstance(board.get("scene_stage"), dict) else None,
+        scene_location=str(scene.get("location") or "").strip(),
+        token_map=token_map,
+    )
     _judge_axis(verdict, views, shots, previous_blocking=context.get("previous_blocking"), token_map=token_map)
     _report_props(verdict, views, shots)
     _report_bare_emotions(verdict, views, shots)
@@ -1409,11 +1420,65 @@ _ON_FOOT_RE = re.compile(
     r"stands?\s+(?:grounded|on\s+foot))\b|(?:徒步|步战|立于阵前|双脚踩在)",
     flags=re.IGNORECASE,
 )
+_STANDING_RE = re.compile(
+    rf"(?:{_ON_FOOT_RE.pattern}|"
+    r"\b(?:standing|stands|stood|on\s+(?:his|her|their)\s+feet|walking|walks|pacing|paces|striding|strides)\b|"
+    r"(?:站着|站在|站立|立于|屹立|伫立|站姿))",
+    flags=re.IGNORECASE,
+)
+_SEATED_RE = re.compile(
+    r"\b(?:seated|sitting|sits|sat|"
+    r"perched\s+on\s+(?:a|the|his|her)?\s*(?:chair|bench|stool|seat|couch|sofa|bed|step|ledge)|"
+    r"slumped\s+(?:in|on)\s+(?:a|the)?\s*(?:chair|bench|seat|couch|sofa))\b|"
+    r"(?:坐着|坐在|端坐|正坐|落座|入座|盘坐|盘腿坐|席地而坐|坐姿)",
+    flags=re.IGNORECASE,
+)
+_KNEELING_RE = re.compile(
+    r"\b(?:kneeling|kneels|knelt|on\s+(?:one|both|his|her|their)\s+knees?|genuflecting)\b|"
+    r"(?:跪着|跪在|单膝跪|双膝跪|跪地|跪姿)",
+    flags=re.IGNORECASE,
+)
+_LYING_RE = re.compile(
+    r"\b(?:(?:lying|lies)\s+(?:down|flat|prone|supine|still|motionless|on|across|in)|"
+    r"laid\s+out|prostrate|sprawled\s+(?:on|across)|stretched\s+out\s+on|bedridden)\b|"
+    r"(?:躺着|躺在|平躺|仰卧|俯卧|卧床|倒卧)",
+    flags=re.IGNORECASE,
+)
 _MOUNT_TRANSITION_RE = re.compile(
     r"\b(?:mounts?\s+(?:a|the|his|her)?\s*(?:black\s+|war)?(?:horse|steed|charger|saddle)|"
     r"dismounts?|leaps?\s+(?:onto|from|off)\s+(?:the\s+)?(?:horse|steed|saddle)|"
     r"swings?\s+(?:into|out\s+of)\s+(?:the\s+)?saddle|drops?\s+(?:from|off)\s+(?:the\s+)?(?:horse|saddle))\b|"
     r"(?:翻身上马|跨上马背|下马|翻身下马|跃下马背)",
+    flags=re.IGNORECASE,
+)
+_POSTURE_TO_STANDING_RE = re.compile(
+    r"\b(?:stands?\s+up|stood\s+up|standing\s+up|rises?|rose|rising|gets?\s+up|got\s+up|getting\s+up|"
+    r"pushes?\s+(?:up|back)\s+from\s+(?:the\s+|a\s+)?(?:chair|table|bench|seat|stool|ground|floor)|"
+    r"(?:climbs?|springs?|leaps?|scrambles?)\s+to\s+(?:his|her|their)\s+feet|"
+    r"lifts?\s+(?:himself|herself|themselves)\s+up|straightens?\s+up\s+from)\b|"
+    r"(?:起身|站起|站起身|站了起来|霍然起身|猛然站起|扶桌起身|推椅起身|起立)",
+    flags=re.IGNORECASE,
+)
+_POSTURE_TO_SEATED_RE = re.compile(
+    r"\b(?:sits?\s+down|sat\s+down|sitting\s+down|takes?\s+a\s+seat|took\s+a\s+seat|taking\s+a\s+seat|"
+    r"(?:settles?|drops?|sinks?|lowers?\s+(?:himself|herself|themselves))\s+(?:down\s+|back\s+)?"
+    r"(?:into|onto|on|at)\s+(?:the\s+|a\s+)?(?:chair|bench|stool|seat|couch|sofa|table)|"
+    r"pulls?\s+out\s+(?:a|the)\s+chair\s+and\s+sits)\b|"
+    r"(?:坐下|坐了下来|落座|入座|坐回|坐上|坐到)",
+    flags=re.IGNORECASE,
+)
+_POSTURE_TO_KNEELING_RE = re.compile(
+    r"\b(?:kneels?\s+down|knelt\s+down|"
+    r"(?:drops?|falls?|sinks?|goes?\s+down)\s+(?:to|on)\s+(?:one|both|his|her|their)\s+knees?)\b|"
+    r"(?:跪下|跪倒|单膝跪地|双膝跪地|扑通跪下)",
+    flags=re.IGNORECASE,
+)
+_POSTURE_TO_LYING_RE = re.compile(
+    r"\b(?:lies?\s+down|lay\s+down|lying\s+down|"
+    r"collapses?\s+(?:onto|to)\s+(?:the\s+)?(?:floor|ground|bed|cot)|"
+    r"falls?\s+(?:flat|back|onto\s+(?:the\s+)?(?:bed|floor|ground))|"
+    r"slumps?\s+to\s+(?:the\s+)?(?:floor|ground)|stretches?\s+out\s+on)\b|"
+    r"(?:躺下|倒地|卧倒|瘫倒|躺倒)",
     flags=re.IGNORECASE,
 )
 _LIGHT_EXTINGUISHED_RE = re.compile(
@@ -1717,20 +1782,40 @@ def _closing_prop_state_map(shot: dict[str, Any] | None) -> dict[str, str]:
     return {}
 
 
-def _mount_state_from_text(text: str) -> str | None:
+_POSTURE_TRANSITION_BY_TARGET: dict[str, re.Pattern[str]] = {
+    "standing": _POSTURE_TO_STANDING_RE,
+    "seated": _POSTURE_TO_SEATED_RE,
+    "kneeling": _POSTURE_TO_KNEELING_RE,
+    "lying": _POSTURE_TO_LYING_RE,
+}
+
+
+def _body_posture_state_from_text(text: str) -> str | None:
+    """Classify unambiguous physical posture into ``mounted | seated | standing | kneeling | lying``."""
     if not text:
         return None
     mounted = bool(_MOUNTED_RE.search(text))
-    on_foot = bool(_ON_FOOT_RE.search(text))
-    if mounted and not on_foot:
-        return "mounted"
-    if on_foot and not mounted:
-        return "on_foot"
-    return None
+    kneeling = bool(_KNEELING_RE.search(text))
+    lying = bool(_LYING_RE.search(text))
+    # "sits mounted on horseback" is mounted, not seated.
+    seated = bool(_SEATED_RE.search(text)) and not mounted
+    standing = bool(_STANDING_RE.search(text))
+    states = [
+        name
+        for name, hit in (
+            ("mounted", mounted),
+            ("seated", seated),
+            ("standing", standing),
+            ("kneeling", kneeling),
+            ("lying", lying),
+        )
+        if hit
+    ]
+    return states[0] if len(states) == 1 else None
 
 
-def _character_mount_states(shot: dict[str, Any], *, phase: str) -> dict[str, str]:
-    """Extract unambiguous per-character ``mounted | on_foot`` state at shot opening or closing."""
+def _character_posture_states(shot: dict[str, Any], *, phase: str) -> dict[str, str]:
+    """Extract unambiguous per-character body posture at shot opening or closing."""
     out: dict[str, str] = {}
     placements = [
         pl for pl in ((shot.get("blocking") or {}).get("placements") or [])
@@ -1738,29 +1823,136 @@ def _character_mount_states(shot: dict[str, Any], *, phase: str) -> dict[str, st
     ]
     for pl in placements:
         name = str(pl.get("character") or "").strip()
-        state = _mount_state_from_text(str(pl.get("posture") or ""))
+        state = _body_posture_state_from_text(str(pl.get("posture") or ""))
         if state:
             out[name] = state
     if len(placements) == 1:
         only_name = str(placements[0].get("character") or "").strip()
         state_text = str(shot.get("entry_state" if phase == "open" else "exit_state") or "")
-        extra = _mount_state_from_text(state_text)
-        if extra:
+        extra = _body_posture_state_from_text(state_text)
+        if extra and (phase == "close" or only_name not in out):
             out[only_name] = extra
     return out
 
 
-def _shot_has_mount_transition(shot: dict[str, Any]) -> bool:
-    chunks = [
-        str(shot.get("visual_description") or ""),
-        str(shot.get("entry_state") or ""),
-        str(shot.get("exit_state") or ""),
-        _blocking_posture_text(shot),
+def _clause_attributes_other_character(
+    text: str,
+    char_name: str,
+    all_chars: set[str],
+    token_map: dict[str, str] | None,
+) -> bool:
+    """Return True when ``text`` explicitly names another cast member without naming ``char_name``."""
+    if len(all_chars) <= 1:
+        return False
+    tmap = token_map or {}
+    if _text_matches_character(text, char_name, tmap):
+        return False
+    return any(
+        other != char_name and _text_matches_character(text, other, tmap)
+        for other in all_chars
+    )
+
+
+def _text_has_posture_transition_for_char(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    char_name: str,
+    all_chars: set[str],
+    token_map: dict[str, str] | None,
+) -> bool:
+    if not text or not pattern.search(text):
+        return False
+    for clause in re.split(r"[.;\n]+", text):
+        if not pattern.search(clause):
+            continue
+        if not _clause_attributes_other_character(clause, char_name, all_chars, token_map):
+            return True
+    return False
+
+
+def _has_posture_transition(
+    prev: dict[str, Any] | None,
+    cur: dict[str, Any],
+    prev_state: str,
+    cur_state: str,
+    *,
+    char_name: str,
+    token_map: dict[str, str] | None = None,
+) -> bool:
+    """Check whether prev tail or cur opening stages an explicit transition into ``cur_state``."""
+    if "mounted" in {prev_state, cur_state}:
+        pattern = _MOUNT_TRANSITION_RE
+    else:
+        pattern = _POSTURE_TRANSITION_BY_TARGET.get(cur_state)
+    if pattern is None:
+        return False
+
+    cur_placements = [
+        pl for pl in ((cur.get("blocking") or {}).get("placements") or [])
+        if isinstance(pl, dict) and str(pl.get("character") or "").strip()
     ]
-    for w in shot.get("timeline") or []:
-        if isinstance(w, dict):
-            chunks.append(str(w.get("action") or ""))
-    return bool(_MOUNT_TRANSITION_RE.search(" ".join(chunks)))
+    prev_placements = [
+        pl for pl in (((prev or {}).get("blocking") or {}).get("placements") or [])
+        if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+    ]
+    all_chars = {
+        str(pl.get("character") or "").strip()
+        for pl in (*prev_placements, *cur_placements)
+        if str(pl.get("character") or "").strip()
+    }
+    if char_name:
+        all_chars.add(char_name)
+
+    if isinstance(prev, dict):
+        # Scan prev timeline chronologically + exit_state so an earlier reverse move
+        # (e.g. sitting down in S1) cannot excuse standing up without a verb in S2.
+        prev_timeline = sorted(
+            (w for w in (prev.get("timeline") or []) if isinstance(w, dict)),
+            key=lambda w: float(w.get("start_s") or 0.0),
+        )
+        prev_tail_chunks = [str(w.get("action") or "") for w in prev_timeline]
+        prev_tail_chunks.append(str(prev.get("exit_state") or ""))
+        if not prev_timeline:
+            prev_tail_chunks.append(str(prev.get("visual_description") or ""))
+        reverse_pattern = (
+            _MOUNT_TRANSITION_RE if "mounted" in {prev_state, cur_state}
+            else _POSTURE_TRANSITION_BY_TARGET.get(prev_state)
+        )
+        net_transitioned = False
+        for chunk in prev_tail_chunks:
+            if _text_has_posture_transition_for_char(
+                chunk, pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+            ):
+                net_transitioned = True
+            elif reverse_pattern is not None and _text_has_posture_transition_for_char(
+                chunk, reverse_pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+            ):
+                net_transitioned = False
+        if net_transitioned:
+            return True
+
+    cur_timeline = sorted(
+        (w for w in (cur.get("timeline") or []) if isinstance(w, dict)),
+        key=lambda w: float(w.get("start_s") or 0.0),
+    )
+    char_posture = next(
+        (str(pl.get("posture") or "") for pl in cur_placements if str(pl.get("character") or "").strip() == char_name),
+        "",
+    )
+    cur_opening_chunks = [
+        str(cur.get("entry_state") or ""),
+        str(cur_timeline[0].get("action") or "") if cur_timeline else "",
+        char_posture,
+    ]
+    if not cur_timeline:
+        cur_opening_chunks.append(str(cur.get("visual_description") or ""))
+    return any(
+        _text_has_posture_transition_for_char(
+            chunk, pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+        )
+        for chunk in cur_opening_chunks
+    )
 
 
 def _judge_cross_shot_physical_state(
@@ -1769,182 +1961,230 @@ def _judge_cross_shot_physical_state(
     shots: list[dict[str, Any]],
     *,
     previous_shot: dict[str, Any] | None = None,
+    scene_stage: dict[str, Any] | None = None,
+    scene_location: str = "",
+    token_map: dict[str, str] | None = None,
 ) -> None:
     """Enforce causal cross-shot physical state across BOTH cuts and last_frame joins.
 
     Skips ``time_or_space_jump`` and explicit location changes.  Prefers
     structured ``blocking.placements[].prop_state`` and smoothly falls back to
     prose regex when ``prop_state`` is absent, unifying prop/weapon continuity
-    under one rule:
+    and body posture continuity under one rule:
     1. Prop ``planted_or_placed`` at shot N close -> cannot jump to ``held``/``drawn``
        or raised blade at shot N+1 without a visible pull-out / pick-up action;
     2. Prop ``concealed`` at shot N close -> cannot jump to ``held`` at shot N+1
        without a visible draw / reveal action;
     3. Weapon already ``held``/raised (not planted) -> first action pulls it out of the ground;
-    4. Same character flips unambiguously between ``on_foot`` and ``mounted`` with no mount/dismount beat.
+    4. Same character flips unambiguously between body postures
+       (``mounted | seated | standing | kneeling | lying``) across adjacent shots
+       (including hard ``cut`` joins) without an explicit transition verb in the
+       previous shot's tail or current shot's opening.
     """
+    stage_postures: dict[str, str] = {}
+    if isinstance(scene_stage, dict):
+        for actor in scene_stage.get("actors") or []:
+            if not isinstance(actor, dict):
+                continue
+            cname = str(actor.get("character") or "").strip()
+            st = _body_posture_state_from_text(str(actor.get("stance") or ""))
+            if cname and st:
+                stage_postures[cname] = st
+    last_postures: dict[str, str] = (
+        _character_posture_states(previous_shot, phase="close")
+        if isinstance(previous_shot, dict)
+        else dict(stage_postures)
+    )
+    last_loc = (
+        str(previous_shot.get("location") or previous_shot.get("location_id") or "").strip()
+        if isinstance(previous_shot, dict)
+        else str(scene_location or "").strip()
+    )
+
     for view in views:
         cur = shots[view.index]
         prev = shots[view.index - 1] if view.index > 0 else previous_shot
-        if not isinstance(prev, dict):
-            continue
-        if view.motivation == "time_or_space_jump":
-            continue
-        prev_loc = str(prev.get("location") or prev.get("location_id") or "").strip()
         cur_loc = str(cur.get("location") or cur.get("location_id") or "").strip()
-        if prev_loc and cur_loc and prev_loc != cur_loc:
+        prev_loc = (
+            str(prev.get("location") or prev.get("location_id") or "").strip()
+            if isinstance(prev, dict)
+            else last_loc
+        )
+        location_changed = bool(prev_loc and cur_loc and prev_loc != cur_loc)
+        if view.motivation == "time_or_space_jump" or location_changed:
+            last_postures = _character_posture_states(cur, phase="close")
+            last_loc = cur_loc or prev_loc
             continue
 
         # 1. Unified cross-shot prop state continuity (structured prop_state first, regex fallback).
-        prev_states = _closing_prop_state_map(prev)
-        entry_text = str(cur.get("entry_state") or "")
-        blocking_text = _blocking_posture_text(cur)
-        timeline = sorted(
-            (w for w in (cur.get("timeline") or []) if isinstance(w, dict)),
-            key=lambda w: float(w.get("start_s") or 0.0),
-        )
-        first_action = str(timeline[0].get("action") or "") if timeline else ""
-        cur_placements = [
-            p for p in ((cur.get("blocking") or {}).get("placements") or [])
-            if isinstance(p, dict) and str(p.get("character") or "").strip()
-        ]
-        cur_structured = {
-            str(p.get("character") or "").strip(): str(p.get("prop_state") or "").strip().lower()
-            for p in cur_placements
-            if str(p.get("prop_state") or "").strip()
-        }
-        entry_pole, blocking_pole = _opening_blade_pole(cur)
-        has_pull_or_pickup = bool(
-            _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
-            or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
-            or _PROP_PICKUP_RE.search(entry_text)
-            or _PROP_PICKUP_RE.search(first_action)
-        )
-        has_draw = bool(
-            has_pull_or_pickup
-            or _PROP_DRAW_RE.search(entry_text)
-            or _PROP_DRAW_RE.search(first_action)
-        )
-        cur_opens_planted_text = bool(
-            _BLADE_PLANTED_RE.search(entry_text)
-            or _BLADE_PLANTED_RE.search(blocking_text)
-            or _PROP_PLACED_RE.search(entry_text)
-            or _PROP_PLACED_RE.search(blocking_text)
-            or _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
-            or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
-        )
+        if isinstance(prev, dict):
+            prev_states = _closing_prop_state_map(prev)
+            entry_text = str(cur.get("entry_state") or "")
+            blocking_text = _blocking_posture_text(cur)
+            timeline = sorted(
+                (w for w in (cur.get("timeline") or []) if isinstance(w, dict)),
+                key=lambda w: float(w.get("start_s") or 0.0),
+            )
+            first_action = str(timeline[0].get("action") or "") if timeline else ""
+            cur_placements = [
+                p for p in ((cur.get("blocking") or {}).get("placements") or [])
+                if isinstance(p, dict) and str(p.get("character") or "").strip()
+            ]
+            cur_structured = {
+                str(p.get("character") or "").strip(): str(p.get("prop_state") or "").strip().lower()
+                for p in cur_placements
+                if str(p.get("prop_state") or "").strip()
+            }
+            entry_pole, blocking_pole = _opening_blade_pole(cur)
+            has_pull_or_pickup = bool(
+                _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
+                or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
+                or _PROP_PICKUP_RE.search(entry_text)
+                or _PROP_PICKUP_RE.search(first_action)
+            )
+            has_draw = bool(
+                has_pull_or_pickup
+                or _PROP_DRAW_RE.search(entry_text)
+                or _PROP_DRAW_RE.search(first_action)
+            )
+            cur_opens_planted_text = bool(
+                _BLADE_PLANTED_RE.search(entry_text)
+                or _BLADE_PLANTED_RE.search(blocking_text)
+                or _PROP_PLACED_RE.search(entry_text)
+                or _PROP_PLACED_RE.search(blocking_text)
+                or _BLADE_PULL_FROM_GROUND_RE.search(entry_text)
+                or _BLADE_PULL_FROM_GROUND_RE.search(first_action)
+            )
 
-        # Pair previous closing prop state with current opening prop state.
-        # Per-character matching avoids cross-contaminating two characters' different weapons;
-        # ``__shot__`` applies when previous shot used regex fallback or shared single-shot prop.
-        pairs: list[tuple[str | None, str, str | None]] = []
-        if cur_structured:
-            for char_name, cur_st in cur_structured.items():
-                if char_name in prev_states:
-                    pairs.append((char_name, prev_states[char_name], cur_st))
-                elif "__shot__" in prev_states:
-                    pairs.append((char_name, prev_states["__shot__"], cur_st))
-                elif prev_states and (_props(prev) & _props(cur)):
-                    # Shared prop passed across characters (e.g. watch left on table by A, picked up by B).
-                    shared_prev = next(
-                        (st for st in prev_states.values() if st == "planted_or_placed"),
-                        next(iter(prev_states.values())),
-                    )
-                    pairs.append((char_name, shared_prev, cur_st))
-        elif prev_states:
-            # Current shot has no structured prop_state -> check against shot-level fallback.
-            for p_char, p_st in prev_states.items():
-                if p_char == "__shot__" or any(
-                    str(pl.get("character") or "").strip() == p_char for pl in cur_placements
-                ) or len(prev_states) == 1:
-                    pairs.append((None if p_char == "__shot__" else p_char, p_st, None))
+            # Pair previous closing prop state with current opening prop state.
+            # Per-character matching avoids cross-contaminating two characters' different weapons;
+            # ``__shot__`` applies when previous shot used regex fallback or shared single-shot prop.
+            pairs: list[tuple[str | None, str, str | None]] = []
+            if cur_structured:
+                for char_name, cur_st in cur_structured.items():
+                    if char_name in prev_states:
+                        pairs.append((char_name, prev_states[char_name], cur_st))
+                    elif "__shot__" in prev_states:
+                        pairs.append((char_name, prev_states["__shot__"], cur_st))
+                    elif prev_states and (_props(prev) & _props(cur)):
+                        # Shared prop passed across characters (e.g. watch left on table by A, picked up by B).
+                        shared_prev = next(
+                            (st for st in prev_states.values() if st == "planted_or_placed"),
+                            next(iter(prev_states.values())),
+                        )
+                        pairs.append((char_name, shared_prev, cur_st))
+            elif prev_states:
+                # Current shot has no structured prop_state -> check against shot-level fallback.
+                for p_char, p_st in prev_states.items():
+                    if p_char == "__shot__" or any(
+                        str(pl.get("character") or "").strip() == p_char for pl in cur_placements
+                    ) or len(prev_states) == 1:
+                        pairs.append((None if p_char == "__shot__" else p_char, p_st, None))
 
-        prop_conflict_emitted = False
-        for char_name, prev_st, cur_st in pairs:
-            if prop_conflict_emitted:
-                break
-            if prev_st == "planted_or_placed":
-                if cur_st == "held":
-                    if has_pull_or_pickup and entry_pole != "raised" and blocking_pole != "raised":
-                        continue
-                    verdict.refusals.append({
-                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
-                        "shot_id": view.id,
-                        **({"character": char_name} if char_name else {}),
-                        "detail": (
-                            "planted_to_raised_without_pull"
-                            if (entry_pole == "raised" or blocking_pole == "raised")
-                            else "planted_to_held_without_pull"
-                        ),
-                        "previous_state": "planted_or_placed",
-                        "opening_state": "held",
-                    })
-                    prop_conflict_emitted = True
-                elif cur_st == "drawn":
-                    if (entry_pole == "raised" or blocking_pole == "raised") or not has_pull_or_pickup:
+            prop_conflict_emitted = False
+            for char_name, prev_st, cur_st in pairs:
+                if prop_conflict_emitted:
+                    break
+                if prev_st == "planted_or_placed":
+                    if cur_st == "held":
+                        if has_pull_or_pickup and entry_pole != "raised" and blocking_pole != "raised":
+                            continue
                         verdict.refusals.append({
                             "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
                             "shot_id": view.id,
                             **({"character": char_name} if char_name else {}),
-                            "detail": "planted_to_drawn_without_pull",
+                            "detail": (
+                                "planted_to_raised_without_pull"
+                                if (entry_pole == "raised" or blocking_pole == "raised")
+                                else "planted_to_held_without_pull"
+                            ),
                             "previous_state": "planted_or_placed",
-                            "opening_state": "drawn",
+                            "opening_state": "held",
                         })
                         prop_conflict_emitted = True
-                elif cur_st is None:
-                    if not cur_opens_planted_text and (entry_pole == "raised" or blocking_pole == "raised"):
+                    elif cur_st == "drawn":
+                        if (entry_pole == "raised" or blocking_pole == "raised") or not has_pull_or_pickup:
+                            verdict.refusals.append({
+                                "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                                "shot_id": view.id,
+                                **({"character": char_name} if char_name else {}),
+                                "detail": "planted_to_drawn_without_pull",
+                                "previous_state": "planted_or_placed",
+                                "opening_state": "drawn",
+                            })
+                            prop_conflict_emitted = True
+                    elif cur_st is None:
+                        if not cur_opens_planted_text and (entry_pole == "raised" or blocking_pole == "raised"):
+                            verdict.refusals.append({
+                                "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                                "shot_id": view.id,
+                                **({"character": char_name} if char_name else {}),
+                                "detail": "planted_to_raised_without_pull",
+                                "previous_state": "planted_in_ground",
+                                "opening_state": "raised_blade_up",
+                            })
+                            prop_conflict_emitted = True
+                elif prev_st == "concealed":
+                    if cur_st == "held" and not has_draw:
                         verdict.refusals.append({
                             "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
                             "shot_id": view.id,
                             **({"character": char_name} if char_name else {}),
-                            "detail": "planted_to_raised_without_pull",
-                            "previous_state": "planted_in_ground",
-                            "opening_state": "raised_blade_up",
+                            "detail": "concealed_to_held_without_draw",
+                            "previous_state": "concealed",
+                            "opening_state": "held",
                         })
                         prop_conflict_emitted = True
-            elif prev_st == "concealed":
-                if cur_st == "held" and not has_draw:
-                    verdict.refusals.append({
-                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
-                        "shot_id": view.id,
-                        **({"character": char_name} if char_name else {}),
-                        "detail": "concealed_to_held_without_draw",
-                        "previous_state": "concealed",
-                        "opening_state": "held",
-                    })
-                    prop_conflict_emitted = True
-            elif prev_st == "held":
-                cur_plants_first = bool(
-                    cur_st == "planted_or_placed"
-                    or _BLADE_PLANTED_RE.search(entry_text)
-                    or _BLADE_PLANTED_RE.search(blocking_text)
-                    or _BLADE_PLANTED_RE.search(first_action)
-                )
-                if not cur_plants_first and _BLADE_PULL_FROM_GROUND_RE.search(first_action):
-                    verdict.refusals.append({
-                        "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
-                        "shot_id": view.id,
-                        **({"character": char_name} if char_name else {}),
-                        "detail": "pull_from_ground_when_not_planted",
-                        "previous_state": "raised_blade_up",
-                        "opening_state": "pull_from_ground",
-                    })
-                    prop_conflict_emitted = True
+                elif prev_st == "held":
+                    cur_plants_first = bool(
+                        cur_st == "planted_or_placed"
+                        or _BLADE_PLANTED_RE.search(entry_text)
+                        or _BLADE_PLANTED_RE.search(blocking_text)
+                        or _BLADE_PLANTED_RE.search(first_action)
+                    )
+                    if not cur_plants_first and _BLADE_PULL_FROM_GROUND_RE.search(first_action):
+                        verdict.refusals.append({
+                            "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
+                            "shot_id": view.id,
+                            **({"character": char_name} if char_name else {}),
+                            "detail": "pull_from_ground_when_not_planted",
+                            "previous_state": "raised_blade_up",
+                            "opening_state": "pull_from_ground",
+                        })
+                        prop_conflict_emitted = True
 
-        # 2. Cross-shot per-character mount/foot consistency check.
-        if not _shot_has_mount_transition(prev) and not _shot_has_mount_transition(cur):
-            prev_mounts = _character_mount_states(prev, phase="close")
-            cur_mounts = _character_mount_states(cur, phase="open")
-            for char_name, cur_state in cur_mounts.items():
-                prev_state = prev_mounts.get(char_name)
-                if prev_state and prev_state != cur_state:
+        # 2. Cross-shot per-character body posture continuity (mounted/seated/standing/kneeling/lying).
+        cur_open_postures = _character_posture_states(cur, phase="open")
+        for char_name, cur_state in cur_open_postures.items():
+            prev_state = last_postures.get(char_name)
+            if prev_state and prev_state != cur_state:
+                if not _has_posture_transition(
+                    prev, cur, prev_state, cur_state, char_name=char_name, token_map=token_map
+                ):
                     verdict.refusals.append({
                         "code": "CROSS_SHOT_MOUNT_CONFLICT",
                         "shot_id": view.id,
                         "character": char_name,
+                        "detail": f"{prev_state}_to_{cur_state}_without_transition",
                         "previous_state": prev_state,
                         "opening_state": cur_state,
                     })
+
+        cur_close_postures = _character_posture_states(cur, phase="close")
+        # If a multi-character shot staged an explicit posture transition in its timeline/exit_state,
+        # carry the transitioned target posture forward for the next shot even if placement posture
+        # only recorded the 0.0s opening pose.
+        for char_name, open_st in cur_open_postures.items():
+            if cur_close_postures.get(char_name) == open_st:
+                for target_st in ("standing", "seated", "kneeling", "lying", "mounted"):
+                    if target_st != open_st and _has_posture_transition(
+                        cur, {}, open_st, target_st, char_name=char_name, token_map=token_map
+                    ):
+                        cur_close_postures[char_name] = target_st
+                        break
+        last_postures.update(cur_close_postures)
+        if cur_loc:
+            last_loc = cur_loc
 
 
 # --- What a refusal says ---------------------------------------------------------
@@ -1984,7 +2224,7 @@ REFUSAL_LABELS = {
     "AXIS_CHANGED_WITHOUT_BREAK": "人物站位在没有转场理由的地方变了",
     "CONTINUATION_OPENING_CONFLICT": "接拍镜头的起手姿态与上一镜末帧或首个动作自相矛盾，会导致动作重置重复",
     "CROSS_SHOT_PROP_STATE_CONFLICT": "相邻镜头间的武器/道具物理朝向或插地状态发生矛盾跳变",
-    "CROSS_SHOT_MOUNT_CONFLICT": "同一角色在相邻镜头间无过渡地从徒步瞬移上马或从马背瞬移徒步",
+    "CROSS_SHOT_MOUNT_CONFLICT": "同一角色在相邻镜头间无过渡地发生骑乘或站/坐/跪/躺姿态突变",
     "EXCLUDED_REFERENCE_USED": "镜头把风格图或末帧图当成了参考图",
 }
 
@@ -2100,10 +2340,13 @@ _REPAIRS = {
                                       "open with prop_state=planted_or_placed until visibly pulled out or picked up "
                                       "(never jump directly to held, and never pull an already-raised blade out of "
                                       "the ground).",
-    "CROSS_SHOT_MOUNT_CONFLICT": "The previous answer teleported {character} between on-foot and mounted states "
-                                 "({where}: previous={previous_state}, opening={opening_state}). Keep mount/foot "
-                                 "state consistent across consecutive shots unless an explicit mount or dismount "
-                                 "action is staged.",
+    "CROSS_SHOT_MOUNT_CONFLICT": "The previous answer teleported {character} between physical body postures "
+                                 "({where}: previous={previous_state}, opening={opening_state}). Keep body posture "
+                                 "(mounted, seated, standing, kneeling, lying) and shared physical support consistent "
+                                 "across consecutive shots (including hard cuts) unless an explicit transition action "
+                                 "(such as stands up, rises, sits down, takes a seat, mounts, dismounts, kneels, "
+                                 "or lies down) is staged in the closing beat of the previous shot or opening of "
+                                 "this shot.",
     "EXCLUDED_REFERENCE_USED": "The previous answer listed a style or last-frame image in asset_ids. Those are "
                                "never shot references: list only character, place and prop masters.",
 }

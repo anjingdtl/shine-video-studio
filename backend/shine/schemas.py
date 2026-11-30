@@ -431,6 +431,8 @@ class ShotSpec(APIModel):
     #: Stable character placeholder map (e.g. {"{{C1}}": "林晚"}) resolved into
     #: request-local <Subject n> labels by H3PromptCompiler.
     character_tokens: dict[str, str] = Field(default_factory=dict)
+    #: Optional per-prop physical surface anchors carried from beat prop_anchors.
+    prop_anchors: dict[str, str] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_lists(self, handler):
@@ -453,6 +455,8 @@ class ShotSpec(APIModel):
                     data.pop(prose, None)
             if not data.get("character_tokens"):
                 data.pop("character_tokens", None)
+            if not data.get("prop_anchors"):
+                data.pop("prop_anchors", None)
         return data
 
     @model_validator(mode="after")

@@ -877,6 +877,11 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                             if isinstance(board.get("character_tokens"), dict) and board.get("character_tokens")
                             else {}
                         ),
+                        **(
+                            {"prop_anchors": dict(row["prop_anchors"])}
+                            if isinstance(row.get("prop_anchors"), dict) and row.get("prop_anchors")
+                            else {}
+                        ),
                     },
                     material_notices=material_notices,
                     style_warnings=style_warnings,

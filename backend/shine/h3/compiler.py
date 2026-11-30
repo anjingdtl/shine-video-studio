@@ -154,7 +154,11 @@ LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION = "shine-h3-compiler/2.9.0"
 LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION = "shine-h3-compiler/2.10.0"
 # 2.11.0: clean performance windows and describe closed lips at the end of
 # spoken lines. Existing versions keep their exact prompt bytes.
-COMPILER_VERSION = "shine-h3-compiler/2.11.0"
+LEGACY_ACTING_V211_COMPILER_VERSION = "shine-h3-compiler/2.11.0"
+# 2.12.0: anchor non-held prop <Picture k> references to explicit physical
+# support surfaces in subject_definitions and [Shot 1] to prevent mid-air
+# floating props.  All <=2.11.0 historical versions stay byte-identical.
+COMPILER_VERSION = "shine-h3-compiler/2.12.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -174,6 +178,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
     LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
+    LEGACY_ACTING_V211_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -253,6 +258,10 @@ LEGACY_290_VERSIONS = (
 LEGACY_2100_VERSIONS = (
     *LEGACY_290_VERSIONS,
     LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
+)
+LEGACY_2110_VERSIONS = (
+    *LEGACY_2100_VERSIONS,
+    LEGACY_ACTING_V211_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -350,6 +359,8 @@ class _Context:
     camera_world_v210: bool = False
     #: 2.11.0+: clean positive performance windows and line-end mouth closure.
     acting_v211: bool = False
+    #: 2.12.0+: anchor non-held prop <Picture k> references to physical support surfaces.
+    grounding_v212: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1697,6 +1708,24 @@ def _shot_text_thin(ctx: _Context) -> str:
     for sentence in ordered_opening:
         if sentence:
             blocks[0].append(sentence)
+    if ctx.grounding_v212:
+        grounded_props = [
+            (item.label, _non_held_prop_support_phrase(ctx, item))
+            for item in ctx.manifest
+            if (
+                item.use_as == ReferenceUse.PICTURE
+                and item.asset_role == "prop"
+                and not item.frame_role
+                and item.role != "continuity_derivative"
+                and not _prop_is_handheld_in_shot(ctx.spec, item)
+            )
+        ]
+        if grounded_props:
+            blocks[0].append(
+                "Prop grounding: "
+                + "; ".join(f"{label} is {support}" for label, support in grounded_props)
+                + "."
+            )
     environment = spec.sound.get("environment")
     if environment and not spec.dialogue:
         environment = non_vocal_ambience_text(environment)
@@ -2015,6 +2044,201 @@ def _ordinal(index: int) -> str:
     return _ORDINALS[index] if 0 <= index < len(_ORDINALS) else f"number {index + 1}"
 
 
+_PROP_SUPPORT_BILINGUAL_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("陌刀", ("modao", "mo-dao", "mo dao", "tang broadsword")),
+    ("长刀", ("long blade", "broadsword", "modao", "saber", "sabre")),
+    ("战刀", ("war blade", "broadsword", "saber", "sabre")),
+    ("长剑", ("longsword", "sword")),
+    ("怀表", ("pocket watch", "brass watch", "watch")),
+    ("钥匙", ("silver key", "rusty key", "iron key", "key")),
+    ("提灯", ("lantern",)),
+    ("灯笼", ("lantern",)),
+    ("油灯", ("oil lamp", "lamp", "kerosene lamp")),
+    ("灯盏", ("oil lamp", "lamp")),
+    ("烛台", ("candlestick", "candle holder", "candle")),
+    ("长矛", ("spear", "halberd")),
+    ("长枪", ("spear", "lance")),
+    ("匕首", ("dagger",)),
+    ("玉佩", ("jade pendant", "pendant")),
+    ("令牌", ("token", "command tablet")),
+    ("书信", ("letter",)),
+)
+_PROP_HELD_VERBS_RE = re.compile(
+    r"\b(?:holds?|holding|carries|carrying|grips?|gripping|clutches?|clutching|"
+    r"wields?|wielding|draws?|drawing|lifts?|lifting|raises?|raising)\b",
+    flags=re.IGNORECASE,
+)
+_PROP_SURFACE_CLAUSE_RE = re.compile(
+    r"\b(?:resting(?:\s+flat)?|placed|planted|set|laid|mounted|hanging|hung|standing|sitting)\s+"
+    r"(?:on|onto|upon|against|into|in|from)\s+(?:the\s+|a\s+|an\s+)?"
+    r"[A-Za-z0-9' -]{3,48}",
+    flags=re.IGNORECASE,
+)
+_PROP_PREP_SURFACE_RE = re.compile(
+    r"\b(?:on|onto|upon|atop|against|into|in)\s+(?:the\s+|a\s+|an\s+)?[A-Za-z0-9' -]{3,44}",
+    flags=re.IGNORECASE,
+)
+
+
+def _prop_terms_for_item(item: ReferenceManifestItem) -> list[str]:
+    terms: list[str] = []
+    for raw in (item.entity_id, item.role):
+        val = str(raw or "").strip()
+        if val and val.lower() not in {"prop", "continuity_derivative"} and val not in terms:
+            terms.append(val)
+    base = " ".join(terms)
+    for zh_key, en_aliases in _PROP_SUPPORT_BILINGUAL_ALIASES:
+        if zh_key in base:
+            if len(zh_key) >= 2 and zh_key not in terms:
+                terms.append(zh_key)
+            for alias in en_aliases:
+                if alias not in terms:
+                    terms.append(alias)
+    return terms
+
+
+def _prop_term_matches(term: str, text: str) -> bool:
+    clean = term.strip()
+    if not clean or not text:
+        return False
+    if re.search(r"[\u3400-\u9fff]", clean):
+        return clean in text
+    if len(clean) < 3:
+        return False
+    return re.search(r"(?<!\w)" + re.escape(clean.lower()) + r"(?!\w)", text.lower()) is not None
+
+
+def _prop_is_handheld_in_shot(spec: ShotSpec, item: ReferenceManifestItem) -> bool:
+    terms = _prop_terms_for_item(item)
+    matched_blocking = False
+    for pl in _blocking_placements(spec.blocking):
+        pl_props = [str(p).strip() for p in (_placement_attr(pl, "props", ()) or ()) if str(p or "").strip()]
+        if not pl_props:
+            continue
+        props_text = " ".join(pl_props)
+        if terms and not any(_prop_term_matches(term, props_text) for term in terms):
+            continue
+        if not terms:
+            continue
+        matched_blocking = True
+        prop_state = str(_placement_attr(pl, "prop_state", None) or "").strip().lower()
+        posture_text = str(_placement_attr(pl, "posture", "") or "").strip()
+        if prop_state in {"held", "drawn"}:
+            return True
+        if prop_state == "planted_or_placed":
+            return False
+        if not prop_state and not _POSTURE_PLANTED_OR_PLACED_RE.search(posture_text):
+            return True
+
+    if matched_blocking:
+        return False
+
+    # If prop_anchors explicitly grounds the prop on a surface, treat as non-held unless prose says held.
+    prop_anchors = getattr(spec, "prop_anchors", None) or {}
+    if isinstance(prop_anchors, dict) and terms:
+        for k, v in prop_anchors.items():
+            if any(_prop_term_matches(term, str(k or "")) for term in terms) and str(v or "").strip():
+                return False
+
+    if terms:
+        opening_texts = [
+            str(spec.entry_state or ""),
+            str(spec.story_beat or ""),
+            str(spec.timeline[0].action or "") if spec.timeline else "",
+        ]
+        for chunk in opening_texts:
+            for clause in re.split(r"[.;\n]+", chunk):
+                if _PROP_HELD_VERBS_RE.search(clause) and any(_prop_term_matches(term, clause) for term in terms):
+                    return True
+    return False
+
+
+def _normalize_prop_support_phrase(raw_anchor: str) -> str:
+    text = " ".join(str(raw_anchor or "").split()).strip().rstrip(".")
+    if not text:
+        return "resting solidly on a supporting surface in the scene"
+    if re.search(r"[\u3400-\u9fff]", text):
+        if any(k in text for k in ("桌", "案")):
+            return "resting flat on the wooden table"
+        if "柜台" in text:
+            return "resting flat on the wooden counter"
+        if any(k in text for k in ("墙", "壁", "架", "钩")):
+            return "mounted on the wooden wall bracket"
+        if any(k in text for k in ("石阶", "台阶")):
+            return "resting flat on the stone step"
+        if "窗台" in text:
+            return "resting flat on the windowsill"
+        if any(k in text for k in ("地", "泥", "土")):
+            return "resting solidly on the ground"
+        return "resting solidly on a supporting surface in the scene"
+    low = text.lower()
+    if re.match(
+        r"^(?:resting|placed|planted|set|laid|mounted|hanging|hung|standing|sitting)\b",
+        low,
+    ):
+        return text
+    if re.match(r"^(?:on|onto|upon|atop|against|into|in)\b", low):
+        if any(k in low for k in ("bracket", "hook", "sconce", "wall")):
+            return f"mounted {text}"
+        return f"resting {text}"
+    noun = text if re.match(r"^(?:the|a|an)\b", low) else f"the {text}"
+    if any(k in low for k in ("bracket", "hook", "sconce", "wall")):
+        return f"mounted on {noun}"
+    return f"resting flat on {noun}"
+
+
+def _non_held_prop_support_phrase(ctx: _Context, item: ReferenceManifestItem) -> str:
+    terms = _prop_terms_for_item(item)
+    prop_anchors = getattr(ctx.spec, "prop_anchors", None) or {}
+    if isinstance(prop_anchors, dict):
+        for k, v in prop_anchors.items():
+            val_str = str(v or "").strip()
+            if not val_str or val_str.lower() in {"concealed", "hidden"}:
+                continue
+            if (terms and any(_prop_term_matches(term, str(k or "")) for term in terms)) or (
+                not terms and val_str
+            ):
+                resolved = _resolve_character_tokens(val_str, ctx)
+                return _normalize_prop_support_phrase(resolved)
+
+    def _trim_clause(phrase: str) -> str:
+        cut = re.split(r"\s*(?:,|;|\.| and | while | with | as )\s*", phrase, maxsplit=1, flags=re.IGNORECASE)[0]
+        return cut.strip()
+
+    # Priority 2: explicit placed/mounted surface prose in blocking posture, entry_state, story_beat, timeline[0].
+    search_sources = [
+        str(_placement_attr(pl, "posture", "") or "")
+        for pl in _blocking_placements(ctx.spec.blocking)
+    ] + [
+        str(ctx.spec.entry_state or ""),
+        str(ctx.spec.story_beat or ""),
+        str(ctx.spec.timeline[0].action or "") if ctx.spec.timeline else "",
+    ]
+    for src in search_sources:
+        if not src.strip():
+            continue
+        for clause in re.split(r"[.;\n]+", src):
+            if terms and any(_prop_term_matches(term, clause) for term in terms):
+                m = _PROP_SURFACE_CLAUSE_RE.search(clause)
+                if m:
+                    return _normalize_prop_support_phrase(_trim_clause(m.group(0)))
+                for term in terms:
+                    if re.search(r"[\u3400-\u9fff]", term):
+                        continue
+                    pm = re.search(
+                        rf"(?<!\w){re.escape(term)}(?!\w)\s+({_PROP_PREP_SURFACE_RE.pattern})",
+                        clause,
+                        flags=re.IGNORECASE,
+                    )
+                    if pm:
+                        return _normalize_prop_support_phrase(_trim_clause(pm.group(1)))
+    for src in search_sources:
+        m = _PROP_SURFACE_CLAUSE_RE.search(src)
+        if m:
+            return _normalize_prop_support_phrase(_trim_clause(m.group(0)))
+    return "resting solidly on a supporting surface in the scene"
+
+
 def _subject_definitions(ctx: _Context) -> str:
     lines: list[str] = []
     positions = _image_positions(ctx.manifest)
@@ -2076,10 +2300,18 @@ def _subject_definitions(ctx: _Context) -> str:
                 else:
                     lines.append(f"{item.label} is the preceding-shot final-frame continuity reference for [Shot 1].")
             elif ctx.anchored_v21 and item.asset_role == "prop":
-                lines.append(
-                    f"{item.label} is a prop appearance reference for [Shot 1]; "
-                    "keep this object's design and details consistent when shown."
-                )
+                if ctx.grounding_v212 and not _prop_is_handheld_in_shot(ctx.spec, item):
+                    support = _non_held_prop_support_phrase(ctx, item)
+                    lines.append(
+                        f"{item.label} is a non-held prop appearance reference for [Shot 1], physically "
+                        f"{support} with firm gravity contact; keep this object's design, scale and surface "
+                        "contact consistent when shown."
+                    )
+                else:
+                    lines.append(
+                        f"{item.label} is a prop appearance reference for [Shot 1]; "
+                        "keep this object's design and details consistent when shown."
+                    )
             elif ctx.anchored_v21 and item.asset_role == "scene":
                 role_tag = str(item.role or "")
                 ensemble_guard = (
@@ -2400,6 +2632,7 @@ class H3PromptCompiler:
         immersion_foley_v29 = compiler_version not in LEGACY_280_VERSIONS
         camera_world_v210 = compiler_version not in LEGACY_290_VERSIONS
         acting_v211 = compiler_version not in LEGACY_2100_VERSIONS
+        grounding_v212 = compiler_version not in LEGACY_2110_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -2438,6 +2671,7 @@ class H3PromptCompiler:
             immersion_foley_v29=immersion_foley_v29,
             camera_world_v210=camera_world_v210,
             acting_v211=acting_v211,
+            grounding_v212=grounding_v212,
         )
         if language_fallback:
             ctx.warnings.append(
