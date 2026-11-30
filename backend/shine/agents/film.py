@@ -1912,6 +1912,7 @@ class FilmAgentDispatcher:
                 input_revision_ids=body.input_revision_ids,
             )
             db.add(artifact)
+            db.flush()
             if isinstance(proposal, DramaSceneScript):
                 try:
                     from shine.literary import drama as drama_mod
@@ -3354,10 +3355,16 @@ class FilmAgentDispatcher:
                 if cjk_fields:
                     repair_note_c += f" Rewrite non-English fields in pure English: {cjk_fields[:4]}."
 
-                for sid, workers in targets.items():
-                    s_idx = id_to_idx.get(sid)
-                    if s_idx is None:
-                        continue
+                ordered_targets = sorted(
+                    ((id_to_idx[sid], sid, workers) for sid, workers in targets.items() if sid in id_to_idx),
+                    key=lambda item: item[0],
+                )
+                pending_b1_sids = {
+                    sid for _idx, sid, workers in ordered_targets if "b1" in workers
+                }
+
+                for s_idx, sid, workers in ordered_targets:
+                    pending_b1_sids.discard(sid)
                     cur_shot = shots_list[s_idx]
                     before_sig = scene_director.shot_seam_signature(cur_shot)
                     halo_one = scene_director.build_halo_context(shots_list, [s_idx])
@@ -3452,52 +3459,63 @@ class FilmAgentDispatcher:
                     if after_sig != before_sig and s_idx + 1 < len(shots_list):
                         next_shot = shots_list[s_idx + 1]
                         next_sid = str(next_shot["id"])
-                        ripple_repairs += 1
-                        json_total += 1
-                        ripple_payload = {
-                            "narrative_spine": spine_b,
-                            "halo_context": scene_director.build_halo_context(shots_list, [s_idx + 1]),
-                            "character_tokens": production.get("character_tokens") or [],
-                            "previous_shot": shots_list[s_idx],
-                            "retry_feedback": (
-                                f"Ripple seam repair for {next_sid}: predecessor {sid} updated its exit_state / "
-                                "prop_state. Stitch entry_state, blocking.placements, and prop_state smoothly to match."
-                            ),
-                            "shots": [{
-                                "shot_id": next_sid,
-                                "beat_ids": next_shot["beat_ids"],
-                                "duration_s": next_shot["duration_s"],
-                                "location": next_shot["location"],
-                                "camera_setup": (next_shot.get("camera") or {}).get("camera_setup"),
-                                "focus_subject": (next_shot.get("camera") or {}).get("focus_subject"),
-                                "scene_angle": (next_shot.get("camera") or {}).get("scene_angle"),
-                                "scene_angle_end": (next_shot.get("camera") or {}).get("scene_angle_end"),
-                                "transition_motivation": next_shot["transition_motivation"],
-                                "handoff_cue": next_shot.get("handoff_cue") or "",
-                                "framed_characters": framed_per_shot[s_idx + 1],
-                                "has_internal_cut": bool(next_shot.get("internal_cuts")),
-                                "beat_details": _shot_beat_details(next_shot),
-                            }],
-                        }
-                        p_rip = _repair_call(
-                            b1_sys,
-                            ripple_payload,
-                            scene_director.DPBlockingGroupPatch.model_json_schema(),
-                            lambda raw_v, _nsid=next_sid: _parse_b1_single(raw_v, _nsid),
+                        next_mot = str(next_shot.get("transition_motivation") or "").strip()
+                        same_location = (
+                            str(next_shot.get("location") or "").strip()
+                            == str(shots_list[s_idx].get("location") or "").strip()
                         )
-                        b1_by_id[next_sid] = p_rip.model_dump(mode="json")
-                        merged, _ = scene_director.merge_chunked_shotboard(
-                            skeleton_board,
-                            list(b1_by_id.values()),
-                            list(b2_by_id.values()),
-                            list(b3_by_id.values()),
-                            scene_payload,
-                            context,
-                            plans_by_id=plans_by_id,
-                            prompt_style=prompt_style,
-                            prompt_story_facts=prompt_facts,
-                        )
-                        shots_list = merged["shots"]
+                        if (
+                            next_sid not in pending_b1_sids
+                            and next_mot not in continuity_engine.BREAK_MOTIVATIONS
+                            and same_location
+                        ):
+                            ripple_repairs += 1
+                            json_total += 1
+                            ripple_payload = {
+                                "narrative_spine": spine_b,
+                                "halo_context": scene_director.build_halo_context(shots_list, [s_idx + 1]),
+                                "character_tokens": production.get("character_tokens") or [],
+                                "previous_shot": shots_list[s_idx],
+                                "retry_feedback": (
+                                    f"Ripple seam repair for {next_sid}: predecessor {sid} updated its "
+                                    "exit_state / prop_state. Stitch entry_state, blocking.placements, and "
+                                    "prop_state smoothly to match."
+                                ),
+                                "shots": [{
+                                    "shot_id": next_sid,
+                                    "beat_ids": next_shot["beat_ids"],
+                                    "duration_s": next_shot["duration_s"],
+                                    "location": next_shot["location"],
+                                    "camera_setup": (next_shot.get("camera") or {}).get("camera_setup"),
+                                    "focus_subject": (next_shot.get("camera") or {}).get("focus_subject"),
+                                    "scene_angle": (next_shot.get("camera") or {}).get("scene_angle"),
+                                    "scene_angle_end": (next_shot.get("camera") or {}).get("scene_angle_end"),
+                                    "transition_motivation": next_shot["transition_motivation"],
+                                    "handoff_cue": next_shot.get("handoff_cue") or "",
+                                    "framed_characters": framed_per_shot[s_idx + 1],
+                                    "has_internal_cut": bool(next_shot.get("internal_cuts")),
+                                    "beat_details": _shot_beat_details(next_shot),
+                                }],
+                            }
+                            p_rip = _repair_call(
+                                b1_sys,
+                                ripple_payload,
+                                scene_director.DPBlockingGroupPatch.model_json_schema(),
+                                lambda raw_v, _nsid=next_sid: _parse_b1_single(raw_v, _nsid),
+                            )
+                            b1_by_id[next_sid] = p_rip.model_dump(mode="json")
+                            merged, _ = scene_director.merge_chunked_shotboard(
+                                skeleton_board,
+                                list(b1_by_id.values()),
+                                list(b2_by_id.values()),
+                                list(b3_by_id.values()),
+                                scene_payload,
+                                context,
+                                plans_by_id=plans_by_id,
+                                prompt_style=prompt_style,
+                                prompt_story_facts=prompt_facts,
+                            )
+                            shots_list = merged["shots"]
 
             if token_map:
                 extra_off = sanitize_off_frame_prose_tokens(merged, token_map)

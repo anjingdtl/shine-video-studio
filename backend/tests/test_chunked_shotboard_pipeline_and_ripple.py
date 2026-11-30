@@ -145,7 +145,7 @@ def _six_beat_drama_script() -> dict:
     }
 
 
-def _skeleton_answer(*, bad_angles: bool = False) -> dict:
+def _skeleton_answer(*, bad_angles: bool = False, s6_motivation: str = "time_or_space_jump") -> dict:
     angles = ["front", "front", "front", "front", "front", "front"] if bad_angles else [
         "front", "front", "reverse", "left", "right", "front"
     ]
@@ -194,7 +194,7 @@ def _skeleton_answer(*, bad_angles: bool = False) -> dict:
             {
                 "id": "S6", "beat_ids": ["B6"], "duration_s": 5.0,
                 "camera_setup": "single_focus", "focus_subject": "{{C1}}",
-                "scene_angle": angles[5], "transition_motivation": "time_or_space_jump",
+                "scene_angle": angles[5], "transition_motivation": s6_motivation,
                 "framed_characters": ["宁采臣"],
             },
         ],
@@ -495,7 +495,7 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(api, monkey
         if title == "PromptStoryFactsTranslation":
             return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
         if title == "SceneSkeleton":
-            return _skeleton_answer()
+            return _skeleton_answer(s6_motivation="eyeline_match")
         if title == "DPBlockingGroupPatch":
             sids = [s["shot_id"] for s in payload["shots"]]
             b1_requested_shot_ids.append(sids)
@@ -649,3 +649,196 @@ def test_stage_a_cjk_scene_stage_retries_only_stage_a(api, monkeypatch):
     assert len(stage_a_feedbacks) == 1
     assert "scene_stage" in stage_a_feedbacks[0]
     assert set(stage_b_seen) == {"DPBlockingGroupPatch", "PerformanceGroupPatch", "FoleyScenePatch"}
+
+
+def test_stage_c_adjacent_targets_do_not_double_repair_b1(api, monkeypatch):
+    monkeypatch.setenv("SHINE_CHUNKED_SHOTBOARD", "on")
+    client, factory, settings, project, masters = _setup_qiannu_project(api, sections=1)
+    base = _chain_responder({"asset": masters["宁采臣"]})
+    b1_requested_shot_ids: list[list[str]] = []
+    s6_prev_shots: list[dict | None] = []
+    updated_s5_exit = "{{C4}} leaves the gold ingot on the steps and withdraws into mist."
+    stitched_s6_entry = "{{C1}} peers out as the gold ingot rests on the steps."
+
+    def responder(messages, schema):
+        title = str(schema.get("title") or "")
+        payload = json.loads(messages[-1].content.split(SCHEMA_INSTRUCTION)[0])
+        if title == "SeriesArchitecture":
+            return {
+                "locations": [{"name": "兰若寺大殿", "description": "破败古寺。"}],
+                "episodes": [{
+                    "episode_id": "ep-01",
+                    "opening_hook": "雨夜荒寺敲门声",
+                    "climax_beat": "石阶白骨",
+                    "cliffhanger": "木门合拢",
+                }],
+                "scene_slots": [{
+                    "production_section_id": "sec-01",
+                    "location": "兰若寺大殿",
+                    "dramatic_goal": "借宿",
+                    "viewer_must_know": ["宁采臣守礼"],
+                    "transition_from_prev": "episode_open",
+                    "expected_exit_state": "退守门内",
+                }],
+            }
+        if title == "DramaSceneScript":
+            return _six_beat_drama_script()
+        if title == "PromptStoryFactsTranslation":
+            return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
+        if title == "SceneSkeleton":
+            return _skeleton_answer(s6_motivation="eyeline_match")
+        if title == "DPBlockingGroupPatch":
+            sids = [s["shot_id"] for s in payload["shots"]]
+            b1_requested_shot_ids.append(sids)
+            is_retry = bool(payload.get("retry_feedback"))
+            if not is_retry and "S5" in sids:
+                patches = []
+                for s in payload["shots"]:
+                    p = _default_b1_patch(s, s5_conflict=(s["shot_id"] == "S5"))
+                    if s["shot_id"] == "S6":
+                        p["camera"]["move"] = "push_in"
+                        p["camera"]["motive"] = ""
+                        p["camera"]["movement"] = "Slow push toward {{C1}}."
+                    patches.append(p)
+                return {"shots": patches}
+            if is_retry and sids == ["S5"]:
+                fixed = _default_b1_patch(payload["shots"][0], s5_conflict=False)
+                fixed["exit_state"] = updated_s5_exit
+                return {"shots": [fixed]}
+            if is_retry and sids == ["S6"]:
+                s6_prev_shots.append(payload.get("previous_shot"))
+                stitched = _default_b1_patch(payload["shots"][0])
+                stitched["entry_state"] = stitched_s6_entry
+                return {"shots": [stitched]}
+            return {"shots": [_default_b1_patch(s) for s in payload["shots"]]}
+        if title == "PerformanceGroupPatch":
+            return {"shots": [_default_b2_patch(s) for s in payload["shots"]]}
+        if title == "FoleyScenePatch":
+            return {
+                "shots": [
+                    {
+                        "shot_id": s["shot_id"],
+                        "ambience": "Night rain.",
+                        "timeline_sfx": ["Soft footsteps." for _ in s["window_slots"]],
+                    }
+                    for s in payload["shots"]
+                ]
+            }
+        return base(messages, schema)
+
+    gateway = LLMGateway(SecretStore(settings.secret_store_dir), mock_responder=responder)
+    for _ in range(30):
+        if not streamline.run_pending_director_storyboard(factory, settings, "worker-adj", gateway=gateway):
+            break
+
+    state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    assert state["status"] == "SUCCEEDED", state
+    assert b1_requested_shot_ids.count(["S5"]) == 1
+    assert b1_requested_shot_ids.count(["S6"]) == 1
+    assert b1_requested_shot_ids.index(["S5"]) < b1_requested_shot_ids.index(["S6"])
+    assert len(s6_prev_shots) == 1
+    assert s6_prev_shots[0] is not None
+    assert s6_prev_shots[0]["exit_state"] == updated_s5_exit
+
+    with factory() as db:
+        dir_task = db.scalars(
+            select(AgentTaskRecord).where(
+                AgentTaskRecord.project_id == project,
+                AgentTaskRecord.role_id == "director",
+                AgentTaskRecord.status == "SUCCEEDED",
+            )
+        ).one()
+        tel = dir_task.trace["chunked_shotboard"]
+        assert tel["stage_c_local_repairs"] == 2
+        assert tel["stage_c_ripple_repairs"] == 0
+        board = db.scalars(
+            select(AgentArtifact).where(AgentArtifact.project_id == project, AgentArtifact.kind == "SceneShotBoard")
+        ).one()
+        assert board.payload_json["shots"][5]["entry_state"] == stitched_s6_entry
+
+
+def test_stage_c_ripple_skips_break_motivation_next_shot(api, monkeypatch):
+    monkeypatch.setenv("SHINE_CHUNKED_SHOTBOARD", "on")
+    client, factory, settings, project, masters = _setup_qiannu_project(api, sections=1)
+    base = _chain_responder({"asset": masters["宁采臣"]})
+    b1_requested_shot_ids: list[list[str]] = []
+
+    def responder(messages, schema):
+        title = str(schema.get("title") or "")
+        payload = json.loads(messages[-1].content.split(SCHEMA_INSTRUCTION)[0])
+        if title == "SeriesArchitecture":
+            return {
+                "locations": [{"name": "兰若寺大殿", "description": "破败古寺。"}],
+                "episodes": [{
+                    "episode_id": "ep-01",
+                    "opening_hook": "雨夜荒寺敲门声",
+                    "climax_beat": "石阶白骨",
+                    "cliffhanger": "木门合拢",
+                }],
+                "scene_slots": [{
+                    "production_section_id": "sec-01",
+                    "location": "兰若寺大殿",
+                    "dramatic_goal": "借宿",
+                    "viewer_must_know": ["宁采臣守礼"],
+                    "transition_from_prev": "episode_open",
+                    "expected_exit_state": "退守门内",
+                }],
+            }
+        if title == "DramaSceneScript":
+            return _six_beat_drama_script()
+        if title == "PromptStoryFactsTranslation":
+            return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
+        if title == "SceneSkeleton":
+            return _skeleton_answer(s6_motivation="time_or_space_jump")
+        if title == "DPBlockingGroupPatch":
+            sids = [s["shot_id"] for s in payload["shots"]]
+            b1_requested_shot_ids.append(sids)
+            is_retry = bool(payload.get("retry_feedback"))
+            if not is_retry and "S5" in sids:
+                return {
+                    "shots": [
+                        _default_b1_patch(s, s5_conflict=(s["shot_id"] == "S5"))
+                        for s in payload["shots"]
+                    ]
+                }
+            if is_retry and sids == ["S5"]:
+                fixed = _default_b1_patch(payload["shots"][0], s5_conflict=False)
+                fixed["exit_state"] = "{{C4}} leaves the gold ingot on the steps and withdraws into mist."
+                return {"shots": [fixed]}
+            return {"shots": [_default_b1_patch(s) for s in payload["shots"]]}
+        if title == "PerformanceGroupPatch":
+            return {"shots": [_default_b2_patch(s) for s in payload["shots"]]}
+        if title == "FoleyScenePatch":
+            return {
+                "shots": [
+                    {
+                        "shot_id": s["shot_id"],
+                        "ambience": "Night rain.",
+                        "timeline_sfx": ["Soft footsteps." for _ in s["window_slots"]],
+                    }
+                    for s in payload["shots"]
+                ]
+            }
+        return base(messages, schema)
+
+    gateway = LLMGateway(SecretStore(settings.secret_store_dir), mock_responder=responder)
+    for _ in range(30):
+        if not streamline.run_pending_director_storyboard(factory, settings, "worker-skip", gateway=gateway):
+            break
+
+    state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    assert state["status"] == "SUCCEEDED", state
+    assert ["S5"] in b1_requested_shot_ids
+    assert ["S6"] not in b1_requested_shot_ids
+
+    with factory() as db:
+        dir_task = db.scalars(
+            select(AgentTaskRecord).where(
+                AgentTaskRecord.project_id == project,
+                AgentTaskRecord.role_id == "director",
+                AgentTaskRecord.status == "SUCCEEDED",
+            )
+        ).one()
+        tel = dir_task.trace["chunked_shotboard"]
+        assert tel["stage_c_local_repairs"] == 1
+        assert tel["stage_c_ripple_repairs"] == 0
