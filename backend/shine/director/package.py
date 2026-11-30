@@ -1131,17 +1131,26 @@ def package_readiness(db: Session, package: DirectorPackageVersion) -> dict[str,
 
 
 def confirm_package(db: Session, package: DirectorPackageVersion, *, actor: str) -> DirectorPackageVersion:
+    from shine.services import add_audit
+
     if package.status == "CONFIRMED":
         return package
     if package.stale:
         raise HTTPException(409, "DIRECTOR_PACKAGE_STALE")
     readiness = package_readiness(db, package)
-    hard = [row for row in readiness["blockers"] if row["code"] not in {"PACKAGE_NOT_CONFIRMED"}]
-    if hard:
-        raise HTTPException(409, {"code": "DIRECTOR_PACKAGE_NOT_READY", "blockers": hard})
+    if not readiness["ready"]:
+        raise HTTPException(409, {
+            "code": "DIRECTOR_PACKAGE_NOT_READY",
+            "message": "这份导演包还没有通过预检，请先处理缺项",
+            "blockers": readiness["blockers"],
+        })
     package.status = "CONFIRMED"
     package.confirmed_by = actor
     package.confirmed_at = utcnow()
+    add_audit(db, actor, "DIRECTOR_PACKAGE_CONFIRMED", "director_package", package.id,
+              {"revision": package.revision, "manifest_sha256": package.manifest_sha256,
+               "scope_digest": package.scope_digest},
+              project_id=package.project_id)
     db.flush()
     return package
 

@@ -2,8 +2,7 @@
  * V2 导演模式的按集状态卡与唯一开拍入口。
  *
  * 这两个组件只读后端投影（`/director/overview`），不自己猜完成度：一张集卡的
- * 状态、缺项和下一步全部来自权威台账。⑤⑥ 只保留一个主操作 ——「确认拍摄方案并
- * 开始真实制作」；它复用既有导演包与 Run 引擎，不另起执行链。
+ * 状态、缺项和下一步全部来自权威台账。⑤的导演包确认与一键开拍共用同一套快照。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -393,10 +392,10 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
       : [...current, episodeId]);
   };
 
-  const start = useCallback(async () => {
+  const submit = useCallback(async (confirmOnly: boolean) => {
     if (submitting.current || !selected.length || !chosenVariantAvailable || running) return;
     submitting.current = true;
-    setBusy('start'); setProblem(''); setStyleGap(false);
+    setBusy(confirmOnly ? 'package' : 'start'); setProblem(''); setStyleGap(false);
     try {
       const secondPassReady = options.second_pass.supported;
       const upscaleReady = options.upscale.some((row) => row.enabled);
@@ -421,7 +420,13 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         episode_ids: selected,
         strategy,
         output: { width: frame.width, height: frame.height, fps: 24 },
+        ...(confirmOnly ? { confirm_only: true } : {}),
       });
+      if (confirmOnly) {
+        onMessage?.('导演包第 ' + result.package_revision + ' 版已确认，可稍后在本页开拍。', 'success');
+        onRefresh?.();
+        return;
+      }
       const shotCount = result.episodes.reduce((sum, row) => sum + row.shot_count, 0);
       onMessage?.(result.created
         ? `已开始真实制作：第 ${result.episodes.map((row) => row.position).join('、')} 集，系统已为 ${shotCount} 镜自动安排参考素材和生成策略。`
@@ -511,19 +516,28 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         : running ? '这次拍摄正在视频生产里进行，完成或取消后再开拍' : undefined;
   const primary: RailAction | null = mode === 'package' && !running
     ? { label: startLabel,
-        onClick: () => void start(),
+        onClick: () => void submit(false),
         loading: busy === 'start',
         disabled: busy !== '' || !selected.length || demo || !chosenVariantAvailable,
         disabledReason: startBlockedReason,
         icon: <Clapperboard size={14} /> }
     : null;
   // ⑥ 还没有运行时不留空卡：右栏必须说清这一步该做什么。
-  const secondary: RailAction[] = mode === 'run' && !run && onNavigate
-    ? [{ label: '去导演包选择要拍的集', onClick: () => onNavigate('package') }]
-    : [];
+  const confirmAction: RailAction = {
+    label: '确认导演包',
+    onClick: () => void submit(true),
+    loading: busy === 'package',
+    disabled: !!startBlockedReason || busy !== '',
+    disabledReason: startBlockedReason,
+    icon: <ShieldCheck size={14} />,
+  };
+  const secondary: RailAction[] = mode === 'package' && !running
+    ? [confirmAction]
+    : mode === 'run' && !run && onNavigate
+      ? [{ label: '去导演包选择要拍的集', onClick: () => onNavigate('package') }]
+      : [];
   useStageRail(`director-shoot-${mode}`, { priority: 1, primary, secondary },
-    [mode, selected, busy, demo, running, chosenVariantAvailable,
-      variantId, acceleratorId, secondPass, upscale, run, orientation, resolutionScale, styleLoras]);
+    [mode, busy, startLabel, startBlockedReason, submit, run, onNavigate]);
 
   const blockedEpisodes = episodes.filter((row) => !shootable.includes(row.episode_id));
 
@@ -563,7 +577,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           <div>
             <div className="section-kicker">第 5 阶段 · 导演包版本历史</div>
             <h2>每一版拍摄方案的配置记录</h2>
-            <p>每次开拍冻结一版导演包；重拍递增新版，旧版保留可核对。版本台账在服务端，切页回来不丢。</p>
+            <p>导演包记录各版的拍摄范围、风格和规格。相同配置可以复用同一版。</p>
           </div>
           <span className="head-chip">{packages.length} 版</span>
         </div>
@@ -592,7 +606,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           <div>
             <div className="section-kicker">第 5 阶段 · 拍摄范围</div>
             <h2>这次要拍哪几集</h2>
-            <p>只把准备好的集纳入本次拍摄；没准备好的集不参与，也不影响其他集。确认后系统会冻结这一版拍摄方案并直接开始真实制作。</p>
+            <p>选择准备好的集和拍摄方案。可以确认导演包后稍后开拍，也可以一次确认并开始制作。</p>
           </div>
           <span className={`head-chip ${selected.length ? 'ok' : ''}`}>{selected.length} 集已选</span>
         </div>
@@ -729,12 +743,18 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         </div>
 
         {problem && <p role="alert" className="form-error">{problem}</p>}
-        {!railPresent && <button type="button" className="btn-primary"
-          disabled={!selected.length || demo || busy !== '' || !chosenVariantAvailable || running}
-          title={startBlockedReason}
-          onClick={() => void start()}>
-          <Clapperboard size={14} /> 确认拍摄方案并开始真实制作
-        </button>}
+        {!railPresent && <div className="setup-actions">
+          <button type="button" className="btn-primary"
+            disabled={!!startBlockedReason || busy !== ''}
+            title={startBlockedReason}
+            onClick={() => void submit(false)}>
+            <Clapperboard size={14} /> 确认拍摄方案并开始真实制作
+          </button>
+          <button type="button" className="btn-secondary" disabled={confirmAction.disabled}
+            title={confirmAction.disabledReason} onClick={confirmAction.onClick}>
+            {confirmAction.icon} {confirmAction.loading ? '正在确认导演包…' : confirmAction.label}
+          </button>
+        </div>}
 
         {/* 没有可拍的集时，必须说清下一步在哪里，而不是只留一个灰色按钮。 */}
         {pendingShoot.length === 0 && blockedEpisodes.length > 0 && <p className="shoot-empty-hint">

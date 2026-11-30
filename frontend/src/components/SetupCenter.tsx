@@ -222,9 +222,6 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const [variantId, setVariantId] = useState(restored?.variantChosenByUser ? restored.variantId : '');
   const [caps, setCaps] = useState(EMPTY_CAPS);
   const [detectedAt, setDetectedAt] = useState(restored?.detectedAt ?? '');
-  /** 用户确认「重复下载」的能力：已有权重也重新下载。 */
-  const [force, setForce] = useState(EMPTY_CAPS);
-  const [redownloadPrompt, setRedownloadPrompt] = useState<null | CapabilityKey>(null);
   const [running, setRunning] = useState<{ label: string; note: string } | null>(null);
   /** 提交整备后只刷新整备投影，不重跑整页检测。 */
   const [prepEpoch, setPrepEpoch] = useState(0);
@@ -355,15 +352,12 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const imageBytes = image?.upstream?.required_bytes || IMAGE_BYTES;
   // 出图权重是否已有，读后端能力结论与受管运行时 readiness，不再自查第二套扫描。
   const imagePresent = !!capFacts('image')?.FILES_FOUND;
-  // 勾选且（缺权重 或 用户确认重复下载）才计入下载体积。
-  // H3 是一个和素材出图、审片一样独立的能力：勾不勾由人决定，综合就绪状态
-  // 不再替人做决定。
-  const h3Want = caps.h3 && (!h3Complete || force.h3);
-  const imageWant = caps.image && (!imagePresent || force.image);
-  const vlmWant = caps.vlm && (!vlmReady || force.vlm);
-  const asrWant = caps.asr && (!asrReady || force.asr);
+  const h3Want = caps.h3 && !h3Complete;
+  const imageWant = caps.image && !imagePresent;
+  const vlmWant = caps.vlm && !vlmReady;
+  const asrWant = caps.asr && !asrReady;
   const relayvsrPresent = !!summary?.capabilities?.relayvsr?.facts?.FILES_FOUND;
-  const relayvsrWant = caps.relayvsr && (!relayvsrPresent || force.relayvsr);
+  const relayvsrWant = caps.relayvsr && !relayvsrPresent;
   const imageLoraPack = summary?.capabilities?.image_loras;
   const imageLorasWant = caps.image_loras && !imageLoraPack?.facts?.RESOURCE_REGISTERED;
   const imageLoraBytes = imageLoraPack?.missing_bytes ?? null;
@@ -372,11 +366,8 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const characterSheetBytes = characterSheetPack?.missing_bytes ?? null;
 
   const h3Bytes = selectedVariant?.total_bytes ?? 0;
-  // 下载量读后端同一结论里的「实际缺项」字节；只有用户明确重复下载时才按整档
-  // 体积计。R5 B6/INV-14：summary 读不到时是「未知」，不是「缺整档」——
-  // 不得把超时/未到达显示成「需要下载几十 GiB」。
+  // 下载量读后端同一结论里的实际缺项。summary 未返回时显示未知。
   const capDownloadBytes = (key: CapabilityKey, fullBytes: number): number | null => {
-    if (force[key]) return fullBytes;
     if (!summary) return null;
     return summary.capabilities?.[key]?.missing_bytes ?? fullBytes;
   };
@@ -399,7 +390,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
     return rows;
-  }, [h3Want, imageWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary, force]);
+  }, [h3Want, imageWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -492,11 +483,8 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     }
   }
 
-  /** 已有权重时勾选能力：先二次确认「重复下载 / 仅复用」，不静默重下。 */
-  function toggleCap(key: CapabilityKey, present: boolean, checked: boolean) {
-    if (checked && present) { setRedownloadPrompt(key); return; }
+  function toggleCap(key: CapabilityKey, checked: boolean) {
     setCaps((current) => ({ ...current, [key]: checked }));
-    if (!checked) setForce((current) => ({ ...current, [key]: false }));
   }
 
   const verdict = verdictLine(variants);
@@ -596,10 +584,10 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       </div>
 
       <div className="setup-capabilities">
-        <h3>要准备哪些能力 <GuideTip tight>勾选才会下载；不勾的以后可以随时回来补</GuideTip></h3>
+        <h3>要准备哪些能力 <GuideTip tight>优先复用本机权重，只下载所选能力的缺件。</GuideTip></h3>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.h3} disabled={!!running}
-            onChange={(event) => toggleCap('h3', h3Complete, event.target.checked)} />
+            onChange={(event) => toggleCap('h3', event.target.checked)} />
           <Video size={14} /><span><b>H3 视频生成</b>
             <em className={h3Complete ? 'cap-found-warn' : undefined}>
               {capFacts('h3')?.FILES_VERIFIED
@@ -614,7 +602,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.image} disabled={!!running}
-            onChange={(event) => toggleCap('image', imagePresent, event.target.checked)} />
+            onChange={(event) => toggleCap('image', event.target.checked)} />
           <ImageIcon size={14} /><span><b>素材出图（人物 / 场景 / 道具）</b>
             <em className={imagePresent ? 'cap-found-warn' : undefined}>
               {capFacts('image')?.FILES_VERIFIED
@@ -629,19 +617,19 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.vlm} disabled={!!running}
-            onChange={(event) => toggleCap('vlm', vlmReady, event.target.checked)} />
+            onChange={(event) => toggleCap('vlm', event.target.checked)} />
           <MonitorCheck size={14} /><span><b>画面审片（只给建议，不卡出片）</b>
             <em className={vlmReady ? 'cap-found-warn' : undefined}>{summary?.capabilities.vlm?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.asr} disabled={!!running}
-            onChange={(event) => toggleCap('asr', asrReady, event.target.checked)} />
+            onChange={(event) => toggleCap('asr', event.target.checked)} />
           <Mic size={14} /><span><b>语音核对（只给建议，不卡出片）</b>
             <em className={asrReady ? 'cap-found-warn' : undefined}>{summary?.capabilities.asr?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.relayvsr} disabled={!!running}
-            onChange={(event) => toggleCap('relayvsr', false, event.target.checked)} />
+            onChange={(event) => toggleCap('relayvsr', event.target.checked)} />
           <Sparkles size={14} /><span><b>RelayVSR 2X 精修（后期放大，可选）</b>
             <em className={relayvsrPresent ? 'cap-found-warn' : undefined}>
               {capFacts('relayvsr')?.FILES_VERIFIED
@@ -656,35 +644,17 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.image_loras} disabled={!!running}
-            onChange={(event) => toggleCap('image_loras', false, event.target.checked)} />
+            onChange={(event) => toggleCap('image_loras', event.target.checked)} />
           <Sparkles size={14} /><span><b>生图风格 LoRA 包（写实 / 奇幻，约 436 MiB）</b>
             <em>{imageLoraPack?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.character_sheet} disabled={!!running}
-            onChange={(event) => toggleCap('character_sheet', false, event.target.checked)} />
+            onChange={(event) => toggleCap('character_sheet', event.target.checked)} />
           <Sparkles size={14} /><span><b>角色五视图定妆照（约 304 MiB）</b>
             <em>{characterSheetPack?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
       </div>
-
-      {redownloadPrompt && <div className="setup-confirm" role="group" aria-label="重复下载确认">
-        <div>
-          <b>「{CAP_LABELS[redownloadPrompt]}」本机已找到权重。</b>
-          <span>默认直接复用已有权重，不重复下载；仍要重复下载会再下载约 {gib(redownloadPrompt === 'h3' ? h3Bytes : redownloadPrompt === 'image' ? imageBytes : redownloadPrompt === 'vlm' ? REVIEW_BYTES.vlm : REVIEW_BYTES.asr)} 并写入隔离缓存，不会删除已核验文件。</span>
-        </div>
-        <button type="button" className="btn-primary" onClick={() => {
-          setCaps((current) => ({ ...current, [redownloadPrompt]: true }));
-          setForce((current) => ({ ...current, [redownloadPrompt]: true }));
-          setRedownloadPrompt(null);
-        }}>重复下载</button>
-        <button type="button" className="btn-secondary" onClick={() => {
-          setCaps((current) => ({ ...current, [redownloadPrompt]: true }));
-          setForce((current) => ({ ...current, [redownloadPrompt]: false }));
-          setRedownloadPrompt(null);
-        }}>仅复用，不下载</button>
-        <button type="button" className="btn-text" onClick={() => setRedownloadPrompt(null)}>取消</button>
-      </div>}
 
       <div className="setup-actions">
         <button type="button" className="btn-primary" disabled={!canPrepare || confirming}

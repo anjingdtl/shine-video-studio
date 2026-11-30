@@ -2121,8 +2121,8 @@ export type DirectorShootResult = {
   package_id: string;
   package_revision: number;
   package_built: boolean;
-  run_id: string;
-  run_status: string;
+  run_id: string | null;
+  run_status: string | null;
   created: boolean;
   episode_ids: string[];
   episodes: Array<{ episode_id: string; position: number; shot_count: number }>;
@@ -2229,7 +2229,8 @@ export const getVariantAvailability = (projectId: string) =>
 export const startDirectorProduction = (
   projectId: string,
   body: { episode_ids: string[]; workflow_profile_id?: string | null; strategy?: ProductionStrategy | null;
-    output?: { width: number; height: number; fps: 24; clip_seconds?: number | null } | null },
+    output?: { width: number; height: number; fps: 24; clip_seconds?: number | null } | null;
+    confirm_only?: boolean },
 ) => api<DirectorShootResult>(`/projects/${projectId}/director/production/start`, json('POST', body));
 
 /* ------------------------------------------------------------------------- *

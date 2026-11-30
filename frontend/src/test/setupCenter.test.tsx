@@ -129,7 +129,7 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(screen.getByRole('radio', { name: /第三方未核实槽位/ })).toBeDisabled();
   });
 
-  it('能力默认全部不勾选；已有权重标红，勾选时二次确认是否重复下载', async () => {
+  it('勾选已有权重时直接选中，提交前仍有一次整备确认', async () => {
     const current = setupSummary();
     current.capabilities.image.facts.FILES_FOUND = true;
     stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(current) });
@@ -148,13 +148,12 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(h3Box).not.toBeChecked();
     expect(checkbox).not.toBeChecked();
 
-    await user.click(checkbox); // 勾选已有权重 → 二次确认
-    const group = screen.getByRole('group', { name: '重复下载确认' });
-    expect(group).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: '重复下载' }));
-    expect(screen.queryByRole('group', { name: '重复下载确认' })).toBeNull();
+    await user.click(checkbox);
     expect(checkbox).toBeChecked();
-    expect(screen.getByRole('button', { name: /确认(下载|准备|整备|并完成配置)/ })).toBeEnabled();
+    expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: '确认并完成配置（不下载）' }));
+    expect(screen.getByRole('group', { name: '确认准备制作环境' })).toHaveTextContent('本机权重已齐');
+    expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
   });
 
   it('可自动补装的基础工具不阻断准备入口，并显示具体软件与端口', async () => {
@@ -245,7 +244,7 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(screen.getByRole('checkbox', { name: /素材出图/ })).not.toBeChecked();
 
     await user.click(screen.getByRole('checkbox', { name: /H3 视频生成/ }));
-    await user.click(screen.getByRole('button', { name: '仅复用，不下载' }));
+    expect(screen.getByRole('checkbox', { name: /H3 视频生成/ })).toBeChecked();
     expect(screen.getByRole('button', { name: /确认并完成配置（不下载）/ })).toBeEnabled();
   });
 });

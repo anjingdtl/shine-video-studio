@@ -203,6 +203,64 @@ def test_director_start_freezes_the_frame_and_changed_frame_builds_new_package(s
         assert package.manifest["binding"]["output"]["height"] == 1344
 
 
+def test_director_confirms_package_without_queueing_and_later_reuses_it(studio):
+    from sqlalchemy import func, select
+
+    from shine.comfyops.models import ResourceLease
+    from shine.models import Job
+    from tests.test_director_shoot import _ready_first_episode
+    from tests.test_director_streamline import LOCAL
+
+    client, factory, settings = studio
+    project_id, _pending = _ready_first_episode(client, settings)
+    shots_url = f"/api/v1/projects/{project_id}/director/storyboard/episodes/ep-01/shots"
+    dependent = client.get(shots_url).json()["shots"][1]
+    revised = client.patch(
+        f"/api/v1/projects/{project_id}/director/storyboard/shots/{dependent['shot_id']}",
+        json={"expected_revision": dependent["revision"], "continuity_mode": "last_frame"},
+        headers=LOCAL,
+    )
+    assert revised.status_code == 200, revised.text
+    url = f"/api/v1/projects/{project_id}/director/production/start"
+    selection = {
+        "episode_ids": ["ep-01"],
+        "strategy": DEFAULT_STRATEGY.model_dump(mode="json"),
+        "output": {"width": 1088, "height": 608, "fps": 24},
+    }
+    confirmed = client.post(url, json={**selection, "confirm_only": True}, headers=LOCAL)
+    assert confirmed.status_code == 201, confirmed.text
+    receipt = confirmed.json()
+    assert receipt["package_built"] is True
+    assert receipt["run_id"] is None
+    assert receipt["run_status"] is None
+    assert [row["episode_id"] for row in receipt["episodes"]] == ["ep-01"]
+    package_id = receipt["package_id"]
+    readiness = client.get(f"/api/v1/director-packages/{package_id}/readiness").json()
+    assert readiness["status"] == "CONFIRMED"
+    assert readiness["startable"] is True
+    assert any(row["shot_id"] == dependent["shot_id"] for row in readiness["pending_dependencies"])
+    overview = client.get(f"/api/v1/projects/{project_id}/director/overview").json()
+    episode = next(row for row in overview["episodes"] if row["episode_id"] == "ep-01")
+    assert episode["state"] == "READY_TO_SHOOT"
+    assert episode["package"]["startable"] is True
+    assert episode["package"]["blockers"] == []
+    assert client.get(f"/api/v1/projects/{project_id}/production-runs").json() == []
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(Job)) == 0
+        assert db.scalar(select(func.count()).select_from(ResourceLease)) == 0
+
+    replay = client.post(url, json={**selection, "confirm_only": True}, headers=LOCAL)
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["package_id"] == package_id
+    assert replay.json()["package_built"] is False
+    assert replay.json()["run_id"] is None
+
+    started = client.post(url, json=selection, headers=LOCAL)
+    assert started.status_code == 201, started.text
+    assert started.json()["package_id"] == package_id
+    assert started.json()["run_status"] == "QUEUED"
+
+
 def test_candidate_variant_strategy_is_refused_not_substituted(studio):
     """T05: W6A8 candidate strategy is a named refusal at series creation."""
     client, _factory, _settings = studio

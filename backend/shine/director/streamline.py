@@ -2527,9 +2527,10 @@ def start_director_production(
     db, project, *, settings, episode_ids: list[str], workflow_profile_id: str | None = None,
     strategy: dict | None = None,
     output: dict | None = None,
+    confirm_only: bool = False,
     actor: str = "local-user",
 ) -> dict[str, Any]:
-    """The single main operation of the director page: shoot the chosen episodes.
+    """Freeze the chosen episodes and optionally start their production run.
 
     It composes the existing services rather than owning a second production
     engine: readiness is read from the real ledger, a package covering exactly
@@ -2550,7 +2551,6 @@ def start_director_production(
         build_package,
         confirm_package,
         package_episodes,
-        package_readiness,
     )
     from shine.production import runner as run_engine
 
@@ -2651,20 +2651,20 @@ def start_director_production(
                 settings=settings,
             )
         built = True
-        readiness = package_readiness(db, package)
-        # ``ready`` answers "can this content be produced at all"; ``startable``
-        # additionally needs the confirmation this action is about to write.
-        if not readiness.get("ready"):
-            # The incomplete package stays visible so the person can read the
-            # exact gap; nothing is started and no run is created.
-            raise HTTPException(409, {
-                "code": "DIRECTOR_PACKAGE_NOT_READY",
-                "message": "这一版拍摄方案还没有通过预检；按下面的缺项处理后重试",
-                "package_id": package.id,
-                "revision": package.revision,
-                "blockers": (readiness.get("blockers") or [])[:20],
-            })
         confirm_package(db, package, actor=actor)
+
+    receipt = {
+        "package_id": package.id,
+        "package_revision": package.revision,
+        "package_built": built,
+        "episode_ids": requested,
+        "episodes": [
+            {"episode_id": row.episode_id, "position": row.position, "shot_count": row.shot_count}
+            for row in package_episodes(db, package.id)
+        ],
+    }
+    if confirm_only:
+        return {**receipt, "run_id": None, "run_status": None, "created": False}
 
     from shine.production.models import TERMINAL_RUN_STATUSES, ProductionRun
 
@@ -2701,19 +2701,10 @@ def start_director_production(
                "episode_ids": requested, "created": created,
                "package_built": built, "streamline": True}, project_id=project_id)
     return {
-        "package_id": package.id,
-        "package_revision": package.revision,
-        "package_built": built,
+        **receipt,
         "run_id": run.id,
         "run_status": run.status,
         "created": created,
-        "episode_ids": requested,
-        "episodes": [
-            {"episode_id": row.episode_id, "position": row.position,
-             "shot_count": row.shot_count}
-            for row in package_episodes(db, package.id)
-            if row.episode_id in set(requested)
-        ],
     }
 
 

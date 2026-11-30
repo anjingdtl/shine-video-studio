@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field, TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from shine.api_common import DBSession, app_settings
 from shine.api_loras import resolve_image_style_request
@@ -468,18 +468,22 @@ class ShootBody(APIModel):
     strategy: dict | None = None
     #: ⑤ 唯一画幅/分辨率控制节点产出的 OutputSpec（宽高/fps/片段长度）。
     output: dict | None = None
+    confirm_only: bool = False
 
 
 @router.post("/projects/{project_id}/director/production/start", status_code=201)
 def start_director_production(project_id: str, body: ShootBody, request: Request,
                               actor: Operator, db: DBSession) -> dict:
-    """Confirm the selected episodes' package and start the real run, once.
+    """Confirm the selected episodes' package and optionally start the real run.
 
     This is the only main production action in director mode.  It reuses the
     package and Run engines: the same selection replays the same run, an
     unfinished episode is a named per-episode refusal, and nothing is silently
     switched to a mock renderer.
     """
+    # Serialize snapshot lookup and creation across confirmation and one-click
+    # start so two concurrent submissions can reuse the same confirmed package.
+    db.execute(text("BEGIN IMMEDIATE"))
     project = require_project(db, project_id)
     result = streamline.start_director_production(
         db, project,
@@ -488,6 +492,7 @@ def start_director_production(project_id: str, body: ShootBody, request: Request
         workflow_profile_id=body.workflow_profile_id,
         strategy=body.strategy,
         output=body.output,
+        confirm_only=body.confirm_only,
         actor=actor,
     )
     db.commit()

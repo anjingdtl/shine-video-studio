@@ -1053,6 +1053,14 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
       const confirmedVersion = confirmedEpisodes[episode.episode_id];
       const applied = episode.status === 'APPLIED';
       const blocked = episode.status === 'BLOCKED';
+      const sectionLabels = new Map<string, string>();
+      for (const section of [...episode.units, ...(episode.sections ?? [])]) {
+        const title = section.section_title?.trim();
+        if (title) sectionLabels.set(section.production_section_id, title);
+        else if (section.section_order && !sectionLabels.has(section.production_section_id)) {
+          sectionLabels.set(section.production_section_id, `第 ${section.section_order} 场`);
+        }
+      }
       // 当前推进 frontier：被挡的那一段（或正在生成的那一段）。它还没落镜，
       // 所以在镜头表里占「下一镜」一行；镜位按同一份 集→场→镜 join 累加。
       const frontierUnit = blocked
@@ -1133,8 +1141,8 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
             <div className="shot-table-wrap">
             <table className="shot-table shot-table-fixed">
               <colgroup>
-                <col style={{ width: '4%' }} /><col style={{ width: '6%' }} />
-                <col style={{ width: '24%' }} /><col style={{ width: '17%' }} />
+                <col style={{ width: '4%' }} /><col style={{ width: '12%' }} />
+                <col style={{ width: '20%' }} /><col style={{ width: '15%' }} />
                 <col style={{ width: '7%' }} /><col style={{ width: '6%' }} />
                 <col style={{ width: '10%' }} /><col style={{ width: '8%' }} />
                 <col style={{ width: '18%' }} />
@@ -1146,7 +1154,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
               <tbody>
                 {table.shots.map((shot) => <tr key={shot.shot_id} className="shot-table-row">
                   <td>{shot.position}</td>
-                  <td>{shot.section_id ?? '—'}</td>
+                  <td className="shot-scene">{sectionLabels.get(shot.section_id ?? '') ?? '—'}</td>
                   <td className="shot-beat">
                     {shot.story_beat.split('\n')[0].slice(0, 56)}
                     {shot.internal_cuts.length > 0 && <em className="shot-cut-note">
@@ -1204,7 +1212,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                 </tr>)}
                 {frontierUnit && (blocked || running) && <tr className="scene-blocked-row">
                   <td>{frontierPosition}</td>
-                  <td>{frontierUnit.production_section_id}</td>
+                  <td className="shot-scene">{sectionLabels.get(frontierUnit.production_section_id) ?? '—'}</td>
                   <td className="shot-beat">
                     {blocked ? '被阻塞 · 待落镜（原因与核对按钮见上方）' : '生成中 · 待落镜'}
                   </td>
@@ -1825,7 +1833,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
       }} />
 
     {loaded && !requirements.length && <p className="empty-inline">
-      还没有按镜头的素材清单。先确认至少一集的镜头，再生成清单。
+      点击「按已确认镜头生成素材清单」查看本次需要的人物、场景和道具。
     </p>}
 
     {requirements.length > 0 && <>

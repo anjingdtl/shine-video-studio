@@ -91,6 +91,9 @@ it('折叠行带动态镜数；逐场表与阻塞通知同源；核对按钮命�
   expect(tables).toHaveLength(1);
   const rows = within(tables[0]).getAllByRole('row');
   expect(rows).toHaveLength(4); // 表头 + 2 已落镜 + frontier
+  for (const row of rows.slice(1)) {
+    expect(within(row).getByRole('cell', { name: '第3场·猝死' })).toBeInTheDocument();
+  }
   expect(rows[3].textContent).toContain('3');
   expect(rows[3].textContent).toContain('被阻塞 · 待落镜');
   expect(screen.queryByText(/第 4 场/)).toBeNull();

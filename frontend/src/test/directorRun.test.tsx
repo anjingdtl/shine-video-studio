@@ -100,6 +100,36 @@ function stubStrategyOptions() {
 }
 
 describe('⑤ 拍摄范围', () => {
+  it('确认导演包时提交同一套拍摄规格并停留在导演包页', async () => {
+    stubOverview(overviewBody([episode({})]));
+    stubStrategyOptions();
+    stub.add({ method: 'GET', pattern: /\/api\/v1\/system\/status$/, respond: () => jsonResponse({
+      ...SYSTEM_STATUS, render_mode: 'comfyui', h3_connected: true, production_mode: PRODUCTION_MODE_READY,
+    }) });
+    const path = /\/director\/production\/start$/;
+    stub.add({ method: 'POST', pattern: path, respond: () => jsonResponse({
+      package_id: 'package-1', package_revision: 1, package_built: true,
+      run_id: null, run_status: null, created: false,
+      episode_ids: ['ep-01'], episodes: [{ episode_id: 'ep-01', position: 1, shot_count: 4 }],
+    }, 201) });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await gotoDirectorPage(user, /第 5 阶段：导演包/);
+    const confirm = await screen.findByRole('button', { name: /^确认导演包$/ });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.selectOptions(screen.getByLabelText('分辨率档位'), '0.8');
+    await user.click(confirm);
+
+    expect(await screen.findByText('导演包第 1 版已确认，可稍后在本页开拍。')).toBeInTheDocument();
+    expect(screen.getByText('这次要拍哪几集')).toBeVisible();
+    expect(stub.callsOf('POST', path)).toHaveLength(1);
+    expect(stub.callsOf('POST', path)[0].body).toMatchObject({
+      episode_ids: ['ep-01'], confirm_only: true,
+      output: { width: 1088, height: 608, fps: 24 },
+    });
+  });
+
   it('只允许选择就绪的集，并用一次主操作开拍', async () => {
     stubOverview(overviewBody([
       episode({}),

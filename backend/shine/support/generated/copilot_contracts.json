@@ -1891,6 +1891,10 @@
     {
       "body": {
         "fields": {
+          "confirm_only": {
+            "default": false,
+            "type": "boolean"
+          },
           "episode_ids": {
             "maxItems": 200,
             "minItems": 1,
@@ -1913,6 +1917,10 @@
         "schema": {
           "additionalProperties": false,
           "properties": {
+            "confirm_only": {
+              "default": false,
+              "type": "boolean"
+            },
             "episode_ids": {
               "items": {
                 "type": "string"
@@ -1960,7 +1968,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "136fbc6ee2871917377262eca5778b75bfa3973a75e6f43eade764639aef2c88"
+        "schema_digest": "963be15b7c6a159ea290375de16bb22239381573d6ed55316893007d3b407618"
       },
       "operation": "POST /api/v1/projects/{}/director/production/start",
       "parameters": [
@@ -5865,7 +5873,7 @@
     },
     {
       "action_id": "production_start",
-      "api_contract_digest": "2eb141d1778a56acf84b84080bbc405543e350a1f939125c550540a29f3929e9",
+      "api_contract_digest": "a297546f66804d80a46b211321745d36c7195efdb3c13db16b92ed105cdd007d",
       "api_operations": [
         "POST /api/v1/projects/{}/director/production/start",
         "GET /api/v1/production-runs/{}"
@@ -9170,8 +9178,8 @@
     }
   ],
   "digests": {
-    "api_contract": "d95dff718250d157fd32bf40b93182b10e6854bb6eea3f3038beda2ca16bf355",
-    "api_schema": "5e199d460af3400029c04888cc1eb61658fb481e63d780842a7b7123bfb4480a",
+    "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
+    "api_schema": "9ab06a4325aa680521700f2e4e675e343568c552a02a0856c8719d311217e09d",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [

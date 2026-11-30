@@ -154,9 +154,6 @@ def _blockers_for_episode(
                 own.append(blocker)
             continue
         own.append(blocker)
-    for dependency in readiness.get("pending_dependencies") or []:
-        if dependency.get("episode_id") == episode_id or dependency.get("shot_id") in shot_ids:
-            own.append({**dependency, "code": dependency.get("code") or "PENDING_DEPENDENCY"})
     return own
 
 
@@ -340,8 +337,7 @@ def _episode_node(
                              shot_ids=set(confirmed_shots))
         if package_readiness_row is not None else []
     )
-    startable = bool(covering is not None and package_readiness_row is not None
-                     and package_readiness_row.get("startable") and not package_blockers)
+    startable = bool(package_readiness_row and package_readiness_row.get("startable"))
 
     run_episode = run_episodes.get(episode_id)
     latest_delivery = _latest_delivery(db, project.id, episode_id, delivery_cache)

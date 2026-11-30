@@ -548,10 +548,6 @@ def confirm_package_endpoint(package_id: str, actor: Operator, db: DBSession,
             body["expected_manifest_sha256"] != package.manifest_sha256:
         raise HTTPException(409, "DIRECTOR_PACKAGE_CHANGED")
     confirm_package(db, package, actor=actor)
-    add_audit(db, actor, "DIRECTOR_PACKAGE_CONFIRMED", "director_package", package.id,
-              {"revision": package.revision, "manifest_sha256": package.manifest_sha256,
-               "scope_digest": package.scope_digest},
-              project_id=package.project_id)
     db.commit()
     db.refresh(package)
     return package_public(package, episodes=package_episodes(db, package.id))
