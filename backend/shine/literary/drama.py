@@ -36,10 +36,10 @@ from shine.h3.narrator import is_narrator_speaker
 
 # --- Numbers the server owns ----------------------------------------------------
 
-#: Natural Mandarin pace: spoken characters per second.  4 characters is a
-#: comfortable line, 24 is the longest line that still fits a shot with room
-#: for the action around it (about 5.8 s).
+#: Default Mandarin pace in spoken characters per second for untagged beats.
 SPEECH_CHARS_PER_SECOND = 4.2
+_FAST_SPEECH_ENERGIES = ("erupt", "pressure")
+_SLOW_SPEECH_ENERGIES = ("calm", "aftermath", "turn_pause")
 #: The shortest a spoken line lasts, however few its characters.
 MIN_LINE_SECONDS = 1.2
 #: One line longer than this cannot be delivered at a natural pace inside a
@@ -134,19 +134,43 @@ _BEAT_SCOPED_REFUSAL_CODES = frozenset({
 })
 
 
-def spoken_seconds(text: str) -> float:
+def speech_rate_for_energy(beat_energy: str | None) -> float:
+    """Natural spoken characters per second for the source beat."""
+    if beat_energy in _FAST_SPEECH_ENERGIES:
+        return 4.6
+    if beat_energy in _SLOW_SPEECH_ENERGIES:
+        return 3.5
+    return SPEECH_CHARS_PER_SECOND
+
+
+def speech_pacing_guidance() -> str:
+    """Project the same timing facts into the writer and director briefs."""
+    fast = "/".join(_FAST_SPEECH_ENERGIES)
+    slow = "/".join(_SLOW_SPEECH_ENERGIES)
+    return (
+        "The server estimates speech by dividing the line's character count by the beat's rate: "
+        f"{fast} at {speech_rate_for_energy(_FAST_SPEECH_ENERGIES[0]):g} chars/s, "
+        f"{slow} at {speech_rate_for_energy(_SLOW_SPEECH_ENERGIES[0]):g} chars/s, "
+        f"and other beats at {speech_rate_for_energy(None):g} chars/s. "
+        f"Each line takes at least {MIN_LINE_SECONDS:g}s. "
+    )
+
+
+def spoken_seconds(text: str, *, beat_energy: str | None = None) -> float:
     """Seconds a line lasts at a natural pace: its characters over the rate.
 
     Punctuation counts: a comma or an ellipsis is a pause the performer takes.
     """
-    return max(MIN_LINE_SECONDS, len(_SPOKEN_CHARACTERS.sub("", text or "")) / SPEECH_CHARS_PER_SECOND)
+    return max(MIN_LINE_SECONDS, _spoken_char_count(text) / speech_rate_for_energy(beat_energy))
 
 
 def beat_speech_seconds(beat: dict[str, Any]) -> float:
-    lines = beat.get("spoken_lines") or []
-    if not lines:
-        return 0.0
-    return sum(spoken_seconds(str(line.get("text") or "")) for line in lines if isinstance(line, dict))
+    energy = beat.get("beat_energy")
+    return sum(
+        (spoken_seconds(str(line.get("text") or ""), beat_energy=energy)
+         for line in beat.get("spoken_lines") or [] if isinstance(line, dict)),
+        0.0,
+    )
 
 
 def beat_seconds(beat: dict[str, Any]) -> float:
@@ -264,6 +288,7 @@ def check_drama_scene(
                 })
         beat_has_non_empty_line = False
         non_empty_lines: list[tuple[str, int]] = []
+        energy = beat.get("beat_energy")
         for line_index, line in enumerate(beat.get("spoken_lines") or []):
             if not isinstance(line, dict):
                 continue
@@ -287,19 +312,21 @@ def check_drama_scene(
                     })
             else:
                 dialogue_char_lengths.append(char_count)
-            if spoken_seconds(text) > MAX_LINE_SECONDS + 1e-9:
+            seconds = spoken_seconds(text, beat_energy=energy)
+            if seconds > MAX_LINE_SECONDS + 1e-9:
                 verdict.refusals.append({
                     "code": "DRAMA_LINE_TOO_LONG", "beat": beat_index, "line": line_index,
                     "characters": char_count,
-                    "seconds": round(spoken_seconds(text), 2),
-                    "max_characters": int(MAX_LINE_SECONDS * SPEECH_CHARS_PER_SECOND),
+                    "seconds": round(seconds, 2),
+                    "max_characters": int(MAX_LINE_SECONDS * speech_rate_for_energy(energy)),
                 })
         if beat_has_non_empty_line:
             spoken_beats_count += 1
-        if beat_speech_seconds(beat) > MAX_BEAT_SPEECH_SECONDS + 1e-9:
+        speech_seconds = beat_speech_seconds(beat)
+        if speech_seconds > MAX_BEAT_SPEECH_SECONDS + 1e-9:
             verdict.refusals.append({
                 "code": "DRAMA_BEAT_SPEECH_TOO_LONG", "beat": beat_index,
-                "seconds": round(beat_speech_seconds(beat), 2),
+                "seconds": round(speech_seconds, 2),
             })
         inner = _INNER_STATE.search(action_text)
         if inner:

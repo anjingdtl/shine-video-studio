@@ -29,7 +29,7 @@ from pydantic import Field
 from shine.agents import continuity_engine as engine
 from shine.foundation.h3_audio import sanitize_foley_sfx_text
 from shine.h3.rulebook import digest
-from shine.literary.drama import spoken_seconds
+from shine.literary.drama import speech_pacing_guidance, spoken_seconds
 from shine.schemas import (
     APIModel,
     DialogueLine,
@@ -358,9 +358,9 @@ def _collect_subshot_lines(
     beat_ids: list[str],
     beats_by_id: dict[str, dict[str, Any]],
     line_indices: list[int] | None = None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Collect verbatim spoken lines for one sub-shot in exact DramaSceneScript order."""
-    raw: list[dict[str, str]] = []
+    raw: list[dict[str, Any]] = []
     for bid in beat_ids:
         beat = beats_by_id.get(bid)
         if not beat:
@@ -372,6 +372,7 @@ def _collect_subshot_lines(
             raw.append({
                 "speaker_id": str(line.get("speaker") or "").strip(),
                 "text": text,
+                "beat_energy": beat.get("beat_energy"),
             })
     # Never let LLM-supplied line_indices drop or reorder beat lines: a sub-shot owns
     # every spoken line of its beat_ids in exact DramaSceneScript order.
@@ -380,7 +381,7 @@ def _collect_subshot_lines(
 
 
 def _schedule_subshot_lines(
-    lines: list[dict[str, str]],
+    lines: list[dict[str, Any]],
     window_start: float,
     window_end: float,
     *,
@@ -390,7 +391,7 @@ def _schedule_subshot_lines(
     if not lines:
         return [], window_start
     n = len(lines)
-    paces = [spoken_seconds(item["text"]) for item in lines]
+    paces = [spoken_seconds(item["text"], beat_energy=item.get("beat_energy")) for item in lines]
     min_durs = [round(max(0.95, p * engine.FASTEST_SPEECH_RATIO + 0.03), 2) for p in paces]
     pref_durs = [round(max(m, p + 0.12), 2) for p, m in zip(paces, min_durs, strict=True)]
 
@@ -1010,8 +1011,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "internal_cuts[0].beat_ids ONLY the post-cut beat(s) AFTER T_cut (e.g. shot.beat_ids=[\"B4\"] and "
         "internal_cuts[0].beat_ids=[\"B5\"]); NEVER list the same beat_id in two shots or in both shot.beat_ids "
         "and internal_cuts[].beat_ids. "
-        "A line of N characters takes N divided by 4.2 "
-        "seconds to say (at least 1.2, and 3.4 to 3.8 chars/s for emphatic, slow, or shouted delivery): "
+        f"{speech_pacing_guidance()}"
         "give it at least that long plus a clear tail, ALWAYS leave at least 0.8 seconds of post-speech "
         "aftermath before the end of the shot (last line's end_s <= duration_s - 0.8) so a speaker is NEVER "
         "cut off mid-sentence, keep spoken dialogue comfortably under 75% of duration_s whenever possible "
@@ -1033,6 +1033,8 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "TRUE REVERSE-ANGLE COVERAGE: in any 4+ shot confrontation or multi-speaker exchange, NEVER keep 100% of "
         "shots on scene_angle='front'; alternate scene_angle across front/reverse/left/right (using reverse_focus + "
         "scene_angle='reverse' for the opposing side) and give EVERY speaking character dedicated focal coverage. "
+        "A sustained single_focus close-up can carry a solo erupt climax on one angle; alternating exchanges "
+        "still need reverse angles. "
         "FACE-TO-FACE STAGING AXIOM: in two-person standoffs, charges, or blade clashes, NEVER stage a false depth "
         "split (fg character facing camera/three-quarter while opponent is behind in mg/bg) unless using ots_focus "
         "with fg back_to_camera — put confronting leads on the SAME depth plane (left_mg + right_mg or left_fg + "
@@ -1271,7 +1273,8 @@ def stage_a_skeleton_prompt(
         "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
         "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
         f"3. DURATION & PACING: each shot duration_s is 4 to {ceiling}s. {budget_note}{progress_note}"
-        "Ensure duration_s leaves enough time for that shot's spoken lines (chars / 4.2 + 1.2s breathing tail) "
+        f"{speech_pacing_guidance()}"
+        "Ensure duration_s leaves enough time for that shot's spoken lines plus a 1.2s breathing tail "
         "and keep at most 2 lines before internal_cuts[0].start_s so dialogue never overflows the cut window.\n"
         "4. STAGING ISOLATION & REVEALS: obey beat staging_isolation ('separate_subzone' excludes uninvolved/unaware "
         "targets from framed_characters; 'concealed_observer' excludes hidden observer from unaware subject's shot "
@@ -1281,9 +1284,10 @@ def stage_a_skeleton_prompt(
         "silently watches from a window), focus_subject MUST name that speaking character (or their {{Ck}} token) "
         "— NEVER set focus_subject to a silent watcher; framed_characters must list ONLY bare Chinese cast names "
         "(never append {{C1}} tokens) visible on-frame; "
-        "(b) In >=3-shot scenes with >=2 characters, NEVER leave all shots on the same scene_angle — alternate "
-        "scene_angle across {front, reverse, left, right} and give EVERY speaking rival dedicated focal coverage "
-        "(single_focus / reverse_focus / ots_focus).\n"
+        "(b) In >=3-shot scenes with >=2 interacting characters, vary the scene_angle across "
+        "{front, reverse, left, right} and give EVERY speaking rival dedicated focal coverage "
+        "(single_focus / reverse_focus / ots_focus). A sustained single_focus close-up can hold one angle "
+        "for a solo erupt climax; alternating exchanges still need reverse angles.\n"
         "6. LOCATION & BOUNDARY: leave shot.location empty to inherit scene location (only name another "
         "registered_locations entry on a physical space switch with time_or_space_jump/establishing_reset). "
         f"{opening} {asset_clause}"

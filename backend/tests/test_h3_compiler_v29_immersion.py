@@ -21,6 +21,7 @@ from shine.foundation.h3_audio import (
 from shine.h3.compiler import (
     COMPILER_VERSION,
     LEGACY_ACTING_V25_COMPILER_VERSION,
+    LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
     LEGACY_CONTINUITY_CLEAN_V26_COMPILER_VERSION,
     LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION,
     LEGACY_HANDOFF_V23_COMPILER_VERSION,
@@ -644,7 +645,7 @@ def test_every_released_version_keeps_its_exact_prompt_bytes():
     assert set(REPLAY_BASELINE) == set(replay_cases())
     assert LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION == "shine-h3-compiler/2.8.0"
     assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION == "shine-h3-compiler/2.9.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.10.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.11.0"
     for name, case in replay_cases().items():
         for version in REPLAY_VERSIONS:
             compiled = _compile(case, version)
@@ -798,14 +799,14 @@ def _window_prose(description: str) -> list[str]:
 def test_a_window_without_world_reaction_or_sfx_reads_exactly_as_released():
     for name, case in replay_cases().items():
         v29 = _shot_text(_compile(case, LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION))
-        current = _shot_text(_compile(case, COMPILER_VERSION))
+        v210 = _shot_text(_compile(case, LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION))
         released = _shot_text(_compile(case, LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION))
         if case["spec"].timeline:
             assert _window_prose(v29), name
-            assert _window_prose(current), name
+            assert _window_prose(v210), name
         assert _window_prose(v29) == _window_prose(released), name
         if name != "dialogue_last_frame_internal_cut":
-            assert _window_prose(current) == _window_prose(released), name
+            assert _window_prose(v210) == _window_prose(released), name
 
 
 def test_vocal_cues_in_window_sound_and_world_reaction_never_reach_the_prompt():

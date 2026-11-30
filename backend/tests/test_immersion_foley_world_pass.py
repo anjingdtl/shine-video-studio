@@ -438,9 +438,9 @@ def test_the_acting_prompt_and_contract_tell_the_model_what_to_write():
     assert "10. WORLD REACTION & ACTION FOLEY (compiler 2.9.0)" in prompt
     assert "world_reaction (<= 14 words, pure English, only allowed_tokens)" in prompt
     assert "sfx (<= 12 words, pure English)" in prompt
-    assert ("sfx is strictly non-vocal: never speech, narration, voice-over, singing, shouting, cries or spoken "
-            "words") in prompt
-    assert "Anchor each sound to the action of its own window and never move it to another window" in prompt
+    assert "sfx is the physical sound of this window's own action and setting" in prompt
+    assert "impacts, steel, leather, hooves, wind, drums, rain, physical breath" in prompt
+    assert "Anchor each sound to the action of its own window" in prompt
     window = ad.ActingGroupPatch.model_json_schema()["$defs"]["ActingWindowPatch"]["properties"]
     assert window["world_reaction"]["maxLength"] == 300 and window["sfx"]["maxLength"] == 300
     # Both keys are optional: a model that never writes them still validates.

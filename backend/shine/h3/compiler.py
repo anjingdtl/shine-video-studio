@@ -11,6 +11,7 @@ from shine.foundation.h3_audio import (
     sanitize_foley_sfx_text,
     sanitize_h3_dialogue_text,
     sanitize_non_vocal_style_text,
+    sanitize_positive_performance_text,
 )
 from shine.h3.film_type import film_type_sentence
 from shine.h3.narrator import is_narrator_speaker, narrator_sentence
@@ -150,7 +151,10 @@ LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION = "shine-h3-compiler/2.9.0"
 # 0.0s held prop); (3) adds concise closed-mouth silent-listener isolation beside
 # single-speaker lines in multi-subject shots.  All <=2.9.0 historical versions
 # stay byte-identical for exact provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.10.0"
+LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION = "shine-h3-compiler/2.10.0"
+# 2.11.0: clean performance windows and describe closed lips at the end of
+# spoken lines. Existing versions keep their exact prompt bytes.
+COMPILER_VERSION = "shine-h3-compiler/2.11.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -169,6 +173,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_SCENE_ANGLE_V27_COMPILER_VERSION,
     LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION,
     LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
+    LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -244,6 +249,10 @@ LEGACY_280_VERSIONS = (
 LEGACY_290_VERSIONS = (
     *LEGACY_280_VERSIONS,
     LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
+)
+LEGACY_2100_VERSIONS = (
+    *LEGACY_290_VERSIONS,
+    LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -339,6 +348,8 @@ class _Context:
     #: gaze_target anchoring without lens-baiting three-quarter wording, prop_state
     #: handling, and closed-mouth silent-listener isolation on dialogue lines.
     camera_world_v210: bool = False
+    #: 2.11.0+: clean positive performance windows and line-end mouth closure.
+    acting_v211: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -712,6 +723,11 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
         bound_subjects = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
         if len(bound_subjects) >= 2 and len(labels) == 1:
             sentence += f" while the silent performer keeps mouth firmly closed and gaze fixed on {labels[0]}"
+    if ctx.acting_v211:
+        visible_voices = sum(not is_narrator_speaker(name) for name in speakers)
+        if visible_voices:
+            lips = "the speaker's lips" if visible_voices == 1 else "the speakers' lips"
+            sentence += f". At the end of the line, {lips} close."
     return sentence
 
 
@@ -1311,30 +1327,32 @@ def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
     the sound together.  A window without either key reads exactly as before.
     """
     windows: list[str] = []
+    acting_v211 = ctx is not None and ctx.acting_v211
     for beat in beats:
+        action = beat.action.strip()
+        expression = beat.expression.strip()
+        if acting_v211:
+            action = sanitize_positive_performance_text(action)
+            expression = sanitize_positive_performance_text(expression)
+        clauses = [action.rstrip(".")] if action or not acting_v211 else []
+        sfx = ""
         if ctx is not None and ctx.immersion_foley_v29:
             world = _resolve_character_tokens(
                 sanitize_foley_sfx_text(getattr(beat, "world_reaction", "")), ctx
             ).rstrip(".")
             sfx = _resolve_character_tokens(sanitize_foley_sfx_text(getattr(beat, "sfx", "")), ctx).rstrip(".")
-            window = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {beat.action.strip().rstrip('.')}"
             if world:
-                window += f"; {world}"
-            window += f"; {beat.expression.strip().rstrip('.')}." if beat.expression.strip() else "."
-            if sfx:
-                window += f" Sound: {sfx}."
-            if beat.camera.strip():
-                window += f" {beat.camera.strip().rstrip('.')}."
-            windows.append(window)
-            continue
-        window = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {beat.action.strip().rstrip('.')}"
-        if beat.expression.strip():
-            window += f"; {beat.expression.strip().rstrip('.')}."
-        else:
-            window += "."
-        if beat.camera.strip():
-            window += f" {beat.camera.strip().rstrip('.')}."
-        windows.append(window)
+                clauses.append(world)
+        if expression:
+            clauses.append(expression.rstrip("."))
+        sentences = ["; ".join(clauses)] if clauses else []
+        if sfx:
+            sentences.append(f"Sound: {sfx}")
+        if camera := beat.camera.strip():
+            sentences.append(camera.rstrip("."))
+        if sentences:
+            body = ". ".join(sentences)
+            windows.append(f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {body}.")
     return " ".join(windows)
 
 
@@ -2381,6 +2399,7 @@ class H3PromptCompiler:
         narrative_continuity_v28 = compiler_version not in LEGACY_270_VERSIONS
         immersion_foley_v29 = compiler_version not in LEGACY_280_VERSIONS
         camera_world_v210 = compiler_version not in LEGACY_290_VERSIONS
+        acting_v211 = compiler_version not in LEGACY_2100_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -2418,6 +2437,7 @@ class H3PromptCompiler:
             narrative_continuity_v28=narrative_continuity_v28,
             immersion_foley_v29=immersion_foley_v29,
             camera_world_v210=camera_world_v210,
+            acting_v211=acting_v211,
         )
         if language_fallback:
             ctx.warnings.append(

@@ -15,6 +15,8 @@ Shine's own words because the official guide text is not redistributed here.
 
 from __future__ import annotations
 
+from shine.literary.drama import MAX_BEAT_SPEECH_SECONDS, MAX_LINE_SECONDS, speech_pacing_guidance
+
 # The official H3 constraints that every crew output must survive.  Each line
 # names the rule id of the locked pack so a rejection can be traced back to it.
 H3_ALIGNMENT = (
@@ -459,17 +461,17 @@ def drama_screenwriter_prompt(
         "or prop_anchors in this initial draft — the script supervisor annotates them in Step 1B. "
         "Dialogue is written for the ear in the language named by project_spoken_language, in "
         "the speaker's own voice: conversational, sharp, and information-dense. Keep every spoken line "
-        "verbatim with its natural Chinese punctuation (，。？！……) and words; split speeches over 25 "
-        "characters at clause punctuation across two lines or two beats without stripping punctuation "
+        "verbatim with its natural Chinese punctuation (，。？！……) and words; split speeches that exceed "
+        "their beat's line limit at clause punctuation across two lines or two beats without stripping punctuation "
         "or dropping pronouns. Where the source only reports speech or inner thought, write the line "
         "a person would actually say to carry that meaning. "
         f"{dialogue_policy}"
         f"{narration_policy}"
         "Never write a shot, a camera move, a duration in seconds, H3 prompt text or an asset id. "
-        "The server measures every line at 4.2 characters per second and refuses what does not "
-        "fit: one line is at most 27 characters, and all lines of one beat together are at most "
-        f"35 characters (8.5 s). {beat_sizing}combine two short same-speaker clauses or crisp Q&A pairs "
-        "(total <= 32 chars, keeping punctuation) into two spoken_lines of one exchange beat anchored "
+        f"{speech_pacing_guidance()}"
+        f"Keep each line within {MAX_LINE_SECONDS:g}s and all lines of one beat within {MAX_BEAT_SPEECH_SECONDS:g}s. "
+        f"{beat_sizing}combine two short same-speaker clauses or crisp Q&A pairs "
+        "into two spoken_lines of one exchange beat, keeping punctuation, anchored "
         "with concrete physical blocking or prop interaction; NEVER emit 3 or more consecutive static "
         "beats with single <=10-character lines and no movement or prop state change (anti-pingpong). "
         f"{beat_weighting}"
@@ -515,8 +517,10 @@ def drama_local_repair_prompt() -> str:
         "read-only before_context and after_context beats. Output one patch per window with the "
         "EXACT same start_index and end_index, replacing ONLY those offending beats while keeping "
         "continuity with before_context/after_context and preserving every character name, spoken "
-        "line limit (<=27 chars per line, <=35 chars per beat), staging_isolation, reveal_visibility, "
-        "and prop_anchors. Never modify beats outside the requested windows."
+        "line limits, staging_isolation, reveal_visibility, and prop_anchors. "
+        f"{speech_pacing_guidance()}"
+        f"Keep each line within {MAX_LINE_SECONDS:g}s and each beat within {MAX_BEAT_SPEECH_SECONDS:g}s of speech. "
+        "Never modify beats outside the requested windows."
     )
 
 

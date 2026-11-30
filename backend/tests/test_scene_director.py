@@ -79,7 +79,9 @@ def test_the_prompt_states_what_the_engine_checks_and_lets_the_server_decide_the
     # The numbers the engine refuses by.
     assert "4 to 10 seconds" in prompt and "8 to 10 seconds" in prompt
     assert "exactly ONE internal cut" in prompt and "at least 2 seconds on each side of the cut" in prompt
-    assert "N divided by 4.2" in prompt
+    assert "erupt/pressure at 4.6 chars/s" in prompt
+    assert "calm/aftermath/turn_pause at 3.5 chars/s" in prompt
+    assert "other beats at 4.2 chars/s" in prompt
     # What the director states and what the server decides.
     assert "you never set a mode" in prompt
     assert "No earlier shot of this episode exists" in prompt and "establishing_reset" in prompt

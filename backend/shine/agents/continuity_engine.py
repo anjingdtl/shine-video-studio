@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any, Literal
 
 from shine.asset_identity import split_character_names
@@ -177,6 +178,7 @@ def scene_beats(scene: dict[str, Any]) -> list[dict[str, Any]]:
                       for line in beat.get("spoken_lines") or []
                       if isinstance(line, dict) and str(line.get("text") or "").strip()],
             "visible_action": str(beat.get("visible_action") or beat.get("description") or "").strip(),
+            "beat_energy": beat.get("beat_energy"),
         })
     return beats
 
@@ -710,13 +712,13 @@ def _judge_reverse_angle_coverage(
     if len(views) < 3:
         return
 
-    speaking_chars = list(dict.fromkeys(
-        name
+    speakers_by_shot = [
+        [name for line in view.lines for name in split_character_names(str(line.get("speaker_id") or ""))
+         if name and not is_narrator_speaker(name)]
         for view in views
-        for line in view.lines
-        for name in split_character_names(str(line.get("speaker_id") or ""))
-        if name and not is_narrator_speaker(name)
-    ))
+    ]
+    speaker_turns = [name for speakers in speakers_by_shot for name in speakers]
+    speaking_chars = list(dict.fromkeys(speaker_turns))
     all_cast = list(dict.fromkeys(
         [name for view in views for name in view.cast if not is_narrator_speaker(name)]
         + [
@@ -756,16 +758,9 @@ def _judge_reverse_angle_coverage(
     missing_focus: list[str] = []
     if len(speaking_chars) >= 2:
         speaker_shot_counts: dict[str, int] = {sp: 0 for sp in speaking_chars}
-        for view in views:
-            shot_speakers = {
-                name
-                for line in view.lines
-                for name in split_character_names(str(line.get("speaker_id") or ""))
-                if name and not is_narrator_speaker(name)
-            }
-            for sp in shot_speakers:
-                if sp in speaker_shot_counts:
-                    speaker_shot_counts[sp] += 1
+        for speakers in speakers_by_shot:
+            for sp in set(speakers):
+                speaker_shot_counts[sp] += 1
         if len(speaking_chars) >= 3 and not single_angle_stuck:
             required_speakers = [sp for sp in speaking_chars if speaker_shot_counts.get(sp, 0) >= 2]
             if not required_speakers:
@@ -780,6 +775,20 @@ def _judge_reverse_angle_coverage(
             sp for sp in required_speakers
             if not any(_shot_focuses_on(shots[v.index], v, sp, all_cast, token_map) for v in views)
         ]
+
+    # A single handoff can lead into a solo climax. A reply and another
+    # speaker change are an exchange, even with silent shots between turns.
+    if single_angle_stuck and sum(left != right for left, right in pairwise(speaker_turns)) < 2:
+        scene_duration = sum(view.duration_s for view in views)
+        single_angle_stuck = not any(
+            len(set(speakers)) == 1
+            and len(view.sub_shots) == 1
+            and view.duration_s >= 8.0
+            and (len(speaking_chars) <= 1 or view.duration_s >= 0.75 * scene_duration)
+            and (shots[view.index].get("camera") or {}).get("camera_setup") == "single_focus"
+            and any(beats[bid].get("beat_energy") == "erupt" for bid in view.beat_ids)
+            for view, speakers in zip(views, speakers_by_shot, strict=True)
+        )
 
     if single_angle_stuck or missing_focus:
         verdict.refusals.append({
@@ -865,7 +874,7 @@ def _judge_dialogue(verdict: BoardVerdict, views: list[ShotView], beats: dict[st
             if start < previous_end - 1e-6:
                 verdict.refusals.append({"code": "DIALOGUE_OVERLAP", "shot_id": view.id, "line": index})
             previous_end = max(previous_end, end)
-            pace = spoken_seconds(want["text"])
+            pace = spoken_seconds(want["text"], beat_energy=beats[beat].get("beat_energy"))
             if end - start < pace * FASTEST_SPEECH_RATIO - 1e-6:
                 verdict.refusals.append({"code": "DIALOGUE_TOO_FAST_TO_SPEAK", "shot_id": view.id, "line": index,
                                          "characters": len(re.sub(r"\s", "", want["text"])),

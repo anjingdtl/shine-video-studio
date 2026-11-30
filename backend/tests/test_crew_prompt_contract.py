@@ -435,7 +435,9 @@ def test_v5_architect_and_drama_screenwriter_prompts_follow_narrative_policy():
     low_default = crew_prompt("scriptwriter", tool="drama_scene")
     assert "dialogue_ratio_percent=60" in low_default
     assert "narration_level='low'" in low_default
-    assert "35 characters (8.5 s)" in low_default
+    assert "erupt/pressure at 4.6 chars/s" in low_default
+    assert "calm/aftermath/turn_pause at 3.5 chars/s" in low_default
+    assert "all lines of one beat within 8.5s" in low_default
     assert "viewer_must_know" in low_default
     assert "narration cannot be filmed" not in low_default
     assert "a beat without dialogue is normal" not in low_default

@@ -265,7 +265,8 @@ def test_a_line_a_shot_cannot_hold_is_refused_by_name_and_retried_with_its_numbe
     # The refused answer, its repair, then the second scene: nothing is
     # shortened by the server; the writer is asked again and told the numbers.
     assert len(writer_prompts) == 3
-    assert "one line is at most 27 characters" in writer_prompts[0]
+    assert "other beats at 4.2 chars/s" in writer_prompts[0]
+    assert "Keep each line within 6.5s" in writer_prompts[0]
     assert "a spoken line of 42 characters (10.0 s) in beat 1, line 1" in writer_prompts[1]
     with factory() as db:
         refused = [row for row in db.scalars(select(AgentTaskRecord).where(

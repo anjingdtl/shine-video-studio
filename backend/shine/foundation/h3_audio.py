@@ -114,6 +114,33 @@ def sanitize_non_vocal_style_text(text: str) -> str:
     return out
 
 
+_PERFORMANCE_DIRECTIVE_RE = re.compile(
+    r"\b(?:"
+    r"(?:do not|does not|don['’]t|doesn['’]t|never|not yet)\s+"
+    r"(?:speak(?:s|ing)?|talk(?:s|ing)?|mov(?:e|es|ing)|paus(?:e|es|ing)|"
+    r"say(?:s|ing)?(?:\s+(?:anything|a word|it|the line))?)(?:\s+(?:again|yet))?"
+    r"|without\s+(?:pausing|speaking|talking|saying\s+(?:anything|a word))"
+    r"|(?:(?:say|speak|deliver)\s+(?:it|(?:the|this)\s+(?:(?:whole|entire)\s+)?"
+    r"(?:line|sentence|dialogue))\s+)?in one breath(?!\s+of\b)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def sanitize_positive_performance_text(text: str) -> str:
+    """Drop spoken-direction phrases from visual prose while keeping physical performance."""
+    cleaned = " ".join(str(text or "").split())
+    cleaned, removed = _PERFORMANCE_DIRECTIVE_RE.subn("", cleaned)
+    if not removed:
+        return cleaned
+    cleaned = re.sub(r"(?:^|\s+)\b(?:and|or|but|while)\s*(?=[,;.!?]|$)", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"([,;])(?:\s*[,;])+", r"\1", cleaned)
+    cleaned = re.sub(r"[,;]\s*([.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([.!?])\s+[.!?](?=\s|$)", r"\1", cleaned)
+    cleaned = re.sub(r"\s+([,;.!?])", r"\1", cleaned)
+    return " ".join(cleaned.split()).strip(" ,;:").lstrip(".!? ")
+
+
 # --- Foley / world-reaction sanitizer (H3PromptCompiler 2.9.0) -------------------
 
 #: Human speech, narration, singing and vocalisation cues.  A Foley note that
