@@ -17,6 +17,7 @@ from shine.manual4.api.deps import (
 )
 from shine.manual4.comfy.client import is_loopback_url
 from shine.manual4.storage.models import m4_utcnow
+from shine.manual4.storyboard.parser import MAX_DOCUMENT_BYTES
 from shine.manual4.storyboard.service import (
     confirm_storyboard_plan,
     get_storyboard_state,
@@ -104,7 +105,7 @@ def m4_put_storyboard_draft(
 
 
 @storyboard_router.post("/projects/{project_id}/storyboard/import", status_code=201)
-async def m4_import_storyboard(
+def m4_import_storyboard(
     project_id: str,
     request: Request,
     actor: M4Operator,
@@ -120,7 +121,7 @@ async def m4_import_storyboard(
     project = _project(project_id, platform_db, m4_db)
     if file is not None:
         raw_name = file.filename or "storyboard.txt"
-        raw_bytes = await file.read(20 * 1024 * 1024 + 1)
+        raw_bytes = file.file.read(MAX_DOCUMENT_BYTES + 1)
     elif text is not None:
         raw_name = (filename or "pasted_storyboard.txt").strip() or "pasted_storyboard.txt"
         raw_bytes = text.encode("utf-8")

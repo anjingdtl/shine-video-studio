@@ -201,6 +201,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 续接派生媒体 | `shine/media/continuity.py`（Worker 拥有，按 lineage 校验） |
 | 导演包可否启动 / Run 推进 | `package_readiness`（每次派发重跑） / Worker tick 内的 `advance_runs` |
 | 分集产物来源 / 装配 / 后期合同 | `episode_current_jobs`（含 `run_owned_passed_jobs`） / `DeliveryAssembler.assemble` / `EpisodePostContract` |
+| 四阶分镜文档导入 / 集镜标题识别 | `manual4/storyboard/service.py::import_storyboard_source` / `manual4/storyboard/parser.py::match_episode_heading`、`match_shot_heading` |
 | 字幕事实与时码 / 字幕字号 | `shot.spec.dialogue` 与 `DeliveryOrder.edl_payload` / `subtitle-style:{project_id}`（裁决 `render_ass`） |
 | 每集秒数 / 画幅 | `director/contracts.py::episode_video_seconds` / ⑤的 `outputFrame.ts` 与 `h3/output_frame.py` |
 | 人工验收 / 镜头修订 | `delivery_acceptances` + `POST /deliveries/{id}/acceptance` / `POST /shots/{id}/revise` |

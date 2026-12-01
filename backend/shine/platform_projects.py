@@ -24,7 +24,9 @@ from sqlalchemy.orm import Session
 
 from shine.api_operator import Operator
 from shine.config import Settings
-from shine.llm.openai_compatible import chat_completions_url
+from shine.llm.base import ChatMessage, LLMFormatError, ProviderConfig
+from shine.llm.base import LLMError as LLMError
+from shine.llm.openai_compatible import OpenAICompatibleProvider, chat_completions_url
 from shine.llm.secrets import SecretStore
 from shine.models import Project, ProjectWorkflow, ProviderProfile, utcnow
 from shine.security import is_loopback_url
@@ -162,6 +164,28 @@ def resolve_platform_llm_connection(db: Session, settings: Settings, profile_id:
         "api_key": api_key,
         "generation_options": dict(row.generation_options or {}),
     }
+
+
+def complete_platform_llm_json(connection: dict[str, Any], system_prompt: str, source_text: str) -> dict[str, Any]:
+    """Use the configured Chat Completions connection and the shared provider transport."""
+    provider = OpenAICompatibleProvider(ProviderConfig(
+        profile_id=str(connection.get("id") or ""),
+        name=str(connection.get("name") or ""),
+        kind=str(connection.get("kind") or "llm"),
+        base_url=str(connection["base_url"]),
+        model=str(connection["model"]),
+        api_key=connection.get("api_key"),
+        timeout_s=float(connection.get("timeout_s") or 60),
+        max_retries=1,
+        rate_limit_retry_attempts=1,
+        temperature=0,
+        generation_options=connection.get("generation_options") or {},
+    ))
+    try:
+        result = provider.complete([ChatMessage("system", system_prompt), ChatMessage("user", source_text)])
+    except (AttributeError, IndexError, KeyError, TypeError, UnicodeError) as exc:
+        raise LLMFormatError("Malformed Chat Completions response") from exc
+    return result.parsed or {}
 
 
 class CreateManual4ProjectBody(BaseModel):

@@ -26,38 +26,14 @@ from shine.manual4.storage.models import (
 from shine.manual4.storyboard.parser import (
     MAX_CHUNK_CHARS,
     M4ParseError,
-    _parse_cn_or_int,
     chunk_storyboard_text,
+    match_episode_heading,
+    match_shot_heading,
     parse_m4_document,
 )
 from shine.platform_projects import chat_completions_url
 
 M4_PROMPT_DURATION_TOLERANCE_S = 2.0
-
-_EPISODE_HEADER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*|[-*•]\s+)?(?:\*\*)?\s*"
-    r"(?:第\s*([0-9零一二三四五六七八九十两]+)\s*集|EP(?:ISODE)?\s*0*(\d+))"
-    r"(?![-_]\s*s(?:hot)?\s*\d)"
-    r"(?=$|[\s:：\-—·|（(\[【*])",
-    re.IGNORECASE,
-)
-
-_EP_SHOT_HEADER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*|[-*•]\s+)?(?:\*\*)?\s*"
-    r"ep\s*0*(\d+)\s*[-_]\s*s(?:hot)?\s*0*(\d+)"
-    r"(?=$|[\s:：\-—|（(\[【*])(.*)$",
-    re.IGNORECASE,
-)
-
-_CN_EN_SHOT_HEADER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*|[-*•]\s+)?(?:\*\*)?\s*"
-    r"(?:第\s*([0-9零一二三四五六七八九十两]+)\s*[镜场]|"
-    r"镜头\s*([0-9零一二三四五六七八九十两]+)|"
-    r"镜\s*(\d+)|"
-    r"(?:SHOT\s*0*(\d+)|S0*(\d+)))"
-    r"(?=$|[\s:：\-—|（(\[【*])(.*)$",
-    re.IGNORECASE,
-)
 
 _BRACKET_DURATION_LEAD_RE = re.compile(
     r"^\s*[（(\[【]\s*(?:(?:时长|秒数|duration)\s*[:：]?\s*)?(\d+(?:\.\d+)?)\s*(?:s|sec|秒)\s*[)）\]】]",
@@ -225,46 +201,26 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
     for raw_line in normalized.split("\n"):
         stripped = raw_line.strip()
 
-        m_ep_shot = _EP_SHOT_HEADER_RE.match(stripped)
-        if m_ep_shot:
+        if shot_heading := match_shot_heading(stripped):
             _flush()
-            ep_no = int(m_ep_shot.group(1))
-            shot_no = int(m_ep_shot.group(2))
-            current_ep_no = ep_no
-            parsed_seconds, tail = _peel_header_duration_and_tail(m_ep_shot.group(3) or "")
-            current = {
-                "shot_code_hint": f"ep{ep_no:02d}-s{shot_no:02d}",
-                "episode_no": ep_no,
-                "shot_no": shot_no,
-                "parsed_seconds": parsed_seconds,
-                "_lines": [tail] if tail else [],
-            }
-            continue
-
-        m_ep = _EPISODE_HEADER_RE.match(stripped)
-        if m_ep:
-            _flush()
-            ep_raw = m_ep.group(1) or m_ep.group(2)
-            ep_no = _parse_cn_or_int(ep_raw)
+            ep_no, shot_no, details = shot_heading
             if ep_no is not None:
                 current_ep_no = ep_no
-            continue
-
-        m_shot = _CN_EN_SHOT_HEADER_RE.match(stripped)
-        if m_shot:
-            _flush()
-            raw_no = m_shot.group(1) or m_shot.group(2) or m_shot.group(3) or m_shot.group(4) or m_shot.group(5)
-            shot_no = _parse_cn_or_int(raw_no)
-            parsed_seconds, tail = _peel_header_duration_and_tail(m_shot.group(6) or "")
+            parsed_seconds, tail = _peel_header_duration_and_tail(details)
             current = {
                 "shot_code_hint": f"ep{current_ep_no:02d}-s{shot_no:02d}"
-                if (current_ep_no is not None and shot_no is not None)
+                if current_ep_no is not None
                 else None,
                 "episode_no": current_ep_no,
                 "shot_no": shot_no,
                 "parsed_seconds": parsed_seconds,
                 "_lines": [tail] if tail else [],
             }
+            continue
+
+        if episode_heading := match_episode_heading(stripped):
+            _flush()
+            current_ep_no = episode_heading[0]
             continue
 
         if current is None:

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from io import BytesIO
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -92,6 +95,101 @@ def test_p2_clear_storyboard_import_manual_edit_and_atomic_freeze_without_llm(tm
         ov = client.get(f"/api/v1/manual4/projects/{pid}/overview").json()
         assert ov["readiness"]["stages"][0]["done"] is True
         assert ov["readiness"]["next_stage"] == "materials"
+
+
+@pytest.mark.parametrize("upload", [False, True], ids=["paste", "markdown-file"])
+def test_p2_rich_markdown_import_preserves_shots_and_explicit_durations(tmp_path, upload):
+    app, _ = _setup_m4_client(tmp_path)
+
+    def unexpected_model_call(_text):
+        pytest.fail("Explicit shot headings and table rows should be parsed locally")
+
+    app.state.m4_llm_responder = unexpected_model_call
+    text = (
+        "# 雨夜分镜书\n"
+        "## 镜 1 · 临河街道 → 回廊入口收伞入廊\n"
+        "**ComfyUI 挂载**：不连参考图（纯文生首镜）。\n"
+        "**推荐时长**：**5s**（赶节奏时可改成 4s）。\n"
+        "- **人物：** 林晚（雨衣版）\n"
+        "- **场景**：回廊入口\n"
+        "- **道具**：**油纸伞**\n"
+        "- **对白**：林晚：「等一下。」\n"
+        "## **第二镜头（6 秒）**：廊下回望\n"
+        "第1镜的雨声继续。\n"
+        "## 镜头 3 · 安静等待\n"
+        "建议时长：5–7 秒\n"
+        "## 第二集 · 雨停（目标总时长：9s）\n"
+        "| 镜号 | 秒数 | 画面描述 | 人物 |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 04 | 9 | 林晚走向河岸 | 林晚（雨衣版） |\n"
+    ).strip()
+    with TestClient(app) as client:
+        project = client.post(
+            "/api/v1/platform/manual4-projects", headers=LOCAL_ACTION_HEADERS, json={"title": "复杂分镜"},
+        ).json()
+        source = {"files": {"file": ("shots.md", text.encode(), "text/markdown")}} if upload else {}
+        form = {"use_llm": "true"} if upload else {"use_llm": "true", "text": text}
+        response = client.post(
+            f"/api/v1/manual4/projects/{project['id']}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS, data=form, **source,
+        )
+    assert response.status_code == 201, response.text
+    result = response.json()
+    payload = result["draft"]["payload"]
+    assert payload["extractor"] == "deterministic"
+    first, second = payload["episodes"]
+    assert [(s["shot_no"], s["target_seconds"]) for s in first["shots"]] == [(1, 5), (2, 6), (3, None)]
+    shot = first["shots"][0]
+    assert shot["summary"].startswith("临河街道 → 回廊入口收伞入廊")
+    assert shot["dialogue"] == [{"speaker": "林晚", "text": "等一下。"}]
+    assert shot["requested_assets"] == [
+        {"family": "character", "name": "林晚", "variant": "雨衣版"},
+        {"family": "scene", "name": "回廊入口", "variant": ""},
+        {"family": "prop", "name": "油纸伞", "variant": ""},
+    ]
+    span = shot["source_span"]
+    assert span["document_id"] == result["document"]["id"]
+    assert text[span["start_offset"]:span["end_offset"]].endswith("林晚：「等一下。」")
+    assert first["shots"][1]["summary"] == "廊下回望\n第1镜的雨声继续。"
+    assert second["title"] == "雨停"
+    assert second["target_total_seconds"] == 9
+    assert [(s["shot_code"], s["target_seconds"], s["summary"]) for s in second["shots"]] == [
+        ("ep02-s04", 9, "林晚走向河岸"),
+    ]
+    assert any(note["code"] == "M4_AMBIGUITY_MISSING_DURATION" for note in payload["ambiguities"])
+
+
+def test_p2_word_table_import_keeps_columns_and_real_shot_numbers(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    rows = [
+        ("画面描述", "镜头编号", "时长（秒）", "角色", "道具"),
+        ("林晚打开纸伞 | 转身", "镜头十一", "7.5", "林晚（雨衣版）", "纸伞"),
+    ]
+    table = "".join(
+        "<w:tr>" + "".join(f"<w:tc><w:p><w:r><w:t>{escape(cell)}</w:t></w:r></w:p></w:tc>" for cell in row)
+        + "</w:tr>" for row in rows
+    )
+    docx = BytesIO()
+    with ZipFile(docx, "w") as archive:
+        archive.writestr("word/document.xml", (
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>第三集：回廊</w:t></w:r></w:p><w:tbl>"
+            f"{table}</w:tbl></w:body></w:document>"
+        ))
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/v1/platform/manual4-projects", headers=LOCAL_ACTION_HEADERS, json={"title": "Word 表格分镜"},
+        ).json()["id"]
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import", headers=LOCAL_ACTION_HEADERS,
+            files={"file": ("shot-table.docx", docx.getvalue())},
+        )
+    assert response.status_code == 201, response.text
+    episode, = response.json()["draft"]["payload"]["episodes"]
+    shot, = episode["shots"]
+    assert (episode["title"], shot["shot_code"], shot["target_seconds"]) == ("回廊", "ep03-s11", 7.5)
+    assert shot["summary"] == "林晚打开纸伞 | 转身"
+    assert [item["name"] for item in shot["requested_assets"]] == ["林晚", "纸伞"]
 
 
 def test_p2_missing_duration_and_atomic_rollback_and_episode_deviation(tmp_path):

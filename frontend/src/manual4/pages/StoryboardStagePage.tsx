@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   confirmM4Storyboard,
   fetchM4LlmOptions,
@@ -21,6 +21,8 @@ type Props = {
   onNextStage: () => void;
   onMessage?: (text: string, kind?: 'success' | 'error') => void;
 };
+
+type ImportSource = { text: string } | { file: File };
 
 function formatAssetsText(items: M4RequestedAsset[]): string {
   return items
@@ -129,12 +131,16 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [draftStatus, setDraftStatus] = useState('EMPTY');
   const [sourceSha, setSourceSha] = useState('');
   const [ackDeviation, setAckDeviation] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'paste' | 'file' | 'save' | 'confirm' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
   const [useLlm, setUseLlm] = useState(false);
   const [llmProfileId, setLlmProfileId] = useState('');
   const [remoteConsent, setRemoteConsent] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
+
+  const busy = operation !== null;
+  const importing = operation === 'paste' || operation === 'file';
 
   const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
   const needsRemoteConsent = Boolean(
@@ -170,20 +176,13 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     void loadDraft();
   }, [loadDraft]);
 
-  const handleImportText = async () => {
-    if (!pasteText.trim()) return;
-    if (missingRemoteConsent) {
-      const msg = '已选择远程辅助模型，请先勾选「确认允许将分镜文本发送至远程 LLM 接口」后再解析。';
-      setErrorText(msg);
-      onMessage?.(msg, 'error');
-      return;
-    }
-    setBusy(true);
+  const handleImport = async (source: ImportSource) => {
+    if (busy || missingRemoteConsent || ('text' in source && !source.text.trim())) return;
+    setOperation('file' in source ? 'file' : 'paste');
     setErrorText('');
     try {
       const res = await importM4Storyboard(overview.project.id, {
-        text: pasteText,
-        filename: 'manual_paste.txt',
+        ...('file' in source ? source : { text: source.text, filename: 'manual_paste.txt' }),
         useLlm,
         llmProfileId: useLlm ? llmProfileId || undefined : undefined,
         remoteConsent: useLlm ? remoteConsent : false,
@@ -192,44 +191,19 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       setRevision(res.draft.revision);
       setDraftStatus(res.draft.status);
       setSourceSha(res.draft.source_sha256);
-      onMessage?.('已按人工原文解析集镜表，请核对后冻结。', 'success');
+      const episodes = res.draft.payload.episodes.filter((episode) => episode.shots.length > 0);
+      const shotCount = episodes.reduce((total, episode) => total + episode.shots.length, 0);
+      if (shotCount > 0) {
+        onMessage?.(`识别到 ${episodes.length} 集、${shotCount} 镜。请核对集镜表后冻结。`, 'success');
+      } else {
+        onMessage?.('未识别到镜头，请查看分镜书中的提示。', 'error');
+      }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : '解析失败';
+      const msg = error instanceof Error ? error.message : '分镜解析失败';
       setErrorText(msg);
       onMessage?.(msg, 'error');
     } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleFileUpload = async (file: File | undefined) => {
-    if (!file) return;
-    if (missingRemoteConsent) {
-      const msg = '已选择远程辅助模型，请先勾选「确认允许将分镜文本发送至远程 LLM 接口」后再导入解析。';
-      setErrorText(msg);
-      onMessage?.(msg, 'error');
-      return;
-    }
-    setBusy(true);
-    setErrorText('');
-    try {
-      const res = await importM4Storyboard(overview.project.id, {
-        file,
-        useLlm,
-        llmProfileId: useLlm ? llmProfileId || undefined : undefined,
-        remoteConsent: useLlm ? remoteConsent : false,
-      });
-      setPayload(res.draft.payload);
-      setRevision(res.draft.revision);
-      setDraftStatus(res.draft.status);
-      setSourceSha(res.draft.source_sha256);
-      onMessage?.(`已导入「${file.name}」，请核对并确认。`, 'success');
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : '导入失败';
-      setErrorText(msg);
-      onMessage?.(msg, 'error');
-    } finally {
-      setBusy(false);
+      setOperation(null);
     }
   };
 
@@ -299,7 +273,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   };
 
   const handleSaveDraft = async () => {
-    setBusy(true);
+    setOperation('save');
     setErrorText('');
     try {
       const saved = await saveM4StoryboardDraft(overview.project.id, payload, revision || undefined);
@@ -314,12 +288,12 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       onMessage?.(msg, 'error');
       return null;
     } finally {
-      setBusy(false);
+      setOperation(null);
     }
   };
 
   const handleConfirm = async () => {
-    setBusy(true);
+    setOperation('confirm');
     setErrorText('');
     try {
       const saved = await saveM4StoryboardDraft(overview.project.id, payload, revision || undefined);
@@ -336,7 +310,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       setErrorText(msg);
       onMessage?.(msg, 'error');
     } finally {
-      setBusy(false);
+      setOperation(null);
     }
   };
 
@@ -358,6 +332,13 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         <div className="m4-footer-note">原文 SHA-256：{sourceSha.slice(0, 16)}…</div>
       )}
 
+      {importing && (
+        <div className="m4-import-progress">
+          <div role="status">{operation === 'file' ? '正在导入文件并识别分镜…' : '正在识别粘贴文本中的分镜…'}</div>
+          <progress aria-label="分镜解析进度" />
+        </div>
+      )}
+
       {(errorText || (payload.ambiguities && payload.ambiguities.length > 0)) && (
         <div className="m4-blocker-box" role="status">
           {errorText && <div>• {errorText}</div>}
@@ -372,6 +353,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           className="m4-textarea"
           aria-label="粘贴分镜文本"
           value={pasteText}
+          disabled={importing}
           onChange={(e) => setPasteText(e.target.value)}
           placeholder={'例：\n第1集：雨夜重逢\n第1镜（6s）：雨夜窄巷中林晚撑伞回头。\n人物：林晚（雨衣版）\n场景：雨夜窄巷'}
         />
@@ -429,28 +411,32 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
             className="btn-secondary"
             disabled={busy || !pasteText.trim() || missingRemoteConsent}
             title={missingRemoteConsent ? '请先勾选远程 LLM 授权确认' : undefined}
-            onClick={() => void handleImportText()}
+            onClick={() => void handleImport({ text: pasteText })}
           >
             解析粘贴文本
           </button>
-          <label
+          <button
+            type="button"
             className="btn-secondary"
-            style={{
-              textAlign: 'center',
-              cursor: busy || missingRemoteConsent ? 'not-allowed' : 'pointer',
-              opacity: busy || missingRemoteConsent ? 0.6 : 1,
-            }}
+            disabled={busy || missingRemoteConsent}
             title={missingRemoteConsent ? '请先勾选远程 LLM 授权确认' : undefined}
+            onClick={() => uploadInput.current?.click()}
           >
             导入文件 (.txt/.md/.docx/.pdf)
-            <input
-              type="file"
-              accept=".txt,.md,.markdown,.json,.docx,.pdf"
-              disabled={busy || missingRemoteConsent}
-              style={{ display: 'none' }}
-              onChange={(e) => void handleFileUpload(e.target.files?.[0])}
-            />
-          </label>
+          </button>
+          <input
+            ref={uploadInput}
+            type="file"
+            aria-label="分镜文件"
+            accept=".txt,.md,.markdown,.json,.docx,.pdf"
+            disabled={busy || missingRemoteConsent}
+            hidden
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = '';
+              if (file) void handleImport({ file });
+            }}
+          />
           <button type="button" className="btn-secondary" disabled={busy} onClick={addEpisode}>
             + 手工新增一集
           </button>
@@ -463,7 +449,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           <div key={ep.episode_code} className="m4-ep-card">
             <div className="m4-ep-head">
               <strong>{ep.title}（{ep.episode_code}）· 合计 {plannedSum.toFixed(1)}s</strong>
-              <button type="button" className="btn-secondary" onClick={() => addShot(epIdx)}>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => addShot(epIdx)}>
                 + 新增镜头
               </button>
             </div>
@@ -485,6 +471,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                           className="m4-input"
                           aria-label={`镜号 ${sh.shot_code}`}
                           value={sh.shot_code}
+                          disabled={busy}
                           onChange={(e) => updateShot(epIdx, shIdx, { shot_code: e.target.value })}
                         />
                       </td>
@@ -497,6 +484,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                           step={0.5}
                           aria-label={`时长 ${sh.shot_code}`}
                           value={sh.target_seconds ?? ''}
+                          disabled={busy}
                           onChange={(e) => updateShot(epIdx, shIdx, {
                             target_seconds: e.target.value === '' ? null : Number(e.target.value),
                           })}
@@ -507,6 +495,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                           className="m4-input"
                           aria-label={`摘要 ${sh.shot_code}`}
                           value={sh.summary}
+                          disabled={busy}
                           onChange={(e) => updateShot(epIdx, shIdx, { summary: e.target.value })}
                         />
                       </td>
@@ -515,6 +504,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                           className="m4-input"
                           aria-label={`素材 ${sh.shot_code}`}
                           value={formatAssetsText(sh.requested_assets)}
+                          disabled={busy}
                           onChange={(e) => updateShot(epIdx, shIdx, { requested_assets: parseAssetsText(e.target.value) })}
                         />
                       </td>

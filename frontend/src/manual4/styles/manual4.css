@@ -237,6 +237,38 @@
   align-items: start;
 }
 
+.m4-import-progress {
+  display: grid;
+  gap: 8px;
+  color: var(--status-info-text);
+  font-size: 13px;
+}
+
+.m4-import-progress progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--ui-accent-muted), var(--ui-accent)) left center / 28% 100% no-repeat var(--ui-accent-soft);
+  animation: m4-import-sweep 1.25s ease-in-out infinite alternate;
+}
+
+.m4-import-progress progress::-webkit-progress-bar { background: transparent; }
+.m4-import-progress progress::-moz-progress-bar { background: transparent; }
+
+@keyframes m4-import-sweep {
+  to { background-position: right center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m4-import-progress progress {
+    animation: none;
+    background-position: center;
+  }
+}
+
 .m4-textarea,
 .m4-input {
   width: 100%;

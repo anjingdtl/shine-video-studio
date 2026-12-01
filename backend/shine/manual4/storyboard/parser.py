@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -59,22 +60,23 @@ class M4TextChunk:
     text: str
 
 
-_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
 
 
 def _parse_cn_or_int(token: str) -> int | None:
     raw = (token or "").strip()
-    if raw.isdigit():
-        return int(raw)
+    if raw.isdecimal():
+        try:
+            return int(raw)
+        except ValueError:
+            return None
     if raw in _CN_DIGITS:
         return _CN_DIGITS[raw]
-    if raw == "十":
-        return 10
-    if "十" in raw:
-        left, _, right = raw.partition("十")
-        tens = _CN_DIGITS.get(left, 1) if left else 1
-        ones = _CN_DIGITS.get(right, 0) if right else 0
-        return tens * 10 + ones
+    left, ten, right = raw.partition("十")
+    if ten and (not left or left in _CN_DIGITS) and (not right or right in _CN_DIGITS):
+        return _CN_DIGITS.get(left, 1) * 10 + _CN_DIGITS.get(right, 0)
     return None
 
 
@@ -98,12 +100,36 @@ def _docx_text(content: bytes) -> str:
     except ElementTree.ParseError as exc:
         raise M4ParseError("M4_DOCX_INVALID", "DOCX 文档 XML 格式损坏") from exc
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    paragraphs = []
-    for p in root.iter(f"{ns}p"):
-        line = "".join(t.text or "" for t in p.iter(f"{ns}t")).strip()
-        if line:
-            paragraphs.append(line)
-    text = "\n".join(paragraphs).strip()
+    separators = {f"{ns}br": "\n", f"{ns}cr": "\n", f"{ns}tab": "\t"}
+
+    def paragraph_text(paragraph: ElementTree.Element) -> str:
+        return "".join(
+            (node.text or "") if node.tag == f"{ns}t" else separators.get(node.tag, "")
+            for node in paragraph.iter()
+        ).strip()
+
+    def blocks(element: ElementTree.Element):
+        for node in element:
+            if node.tag == f"{ns}p":
+                yield paragraph_text(node)
+            elif node.tag == f"{ns}tbl":
+                rows = [
+                    [
+                        " ".join(paragraph_text(p) for p in cell.iter(f"{ns}p")).replace("\n", " ").replace("|", r"\|")
+                        for cell in row.findall(f"{ns}tc")
+                    ]
+                    for row in node.findall(f"{ns}tr")
+                ]
+                if rows and _table_columns(rows[0]):
+                    for cells in rows:
+                        yield "| " + " | ".join(cells) + " |"
+                    yield ""
+                else:
+                    yield from blocks(node)
+            else:
+                yield from blocks(node)
+
+    text = "\n".join(blocks(root)).strip()
     if not text:
         raise M4ParseError("M4_DOCUMENT_EMPTY", "DOCX 文件没有可提取的文本内容")
     return text
@@ -199,26 +225,131 @@ def parse_m4_document(filename: str, content: bytes) -> M4ParsedDocument:
     )
 
 
+_LINE_PREFIX = r"^\s*(?:#{1,6}\s*)?(?:(?:[-+•]|\*(?!\*))\s*|\d+[.)、]\s+)?"
+_HEADING_PREFIX = _LINE_PREFIX + r"(?:\*\*|__)?\s*"
+_HEADING_BOUNDARY = r"(?=$|[\s:：\-–—·｜|、（(\[【*_])"
+_HEADING_DELIMITERS = " \t:：-–—·｜|、"
+_NUMBER = r"(?:\d+|[零〇一二三四五六七八九十两]+)"
 _EPISODE_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:第\s*([0-9零一二三四五六七八九十两]+)\s*集|EP(?:ISODE)?\s*0*(\d+))"
-    r"(?:\s*[:：\-—·|]\s*(.+?))?"
-    r"(?:\s*[（(]\s*(?:(?:目标总时长|总时长|target)\s*[:：]?\s*)?(\d+(?:\.\d+)?)\s*(?:s|秒)\s*[)）])?\s*$",
+    rf"{_HEADING_PREFIX}(?:第\s*(?P<cn>{_NUMBER})\s*集|EP(?:ISODE)?\s*(?P<en>\d+))"
+    rf"{_HEADING_BOUNDARY}(?P<tail>.*)$",
     re.IGNORECASE,
 )
-
 _SHOT_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:第\s*([0-9零一二三四五六七八九十两]+)\s*[镜场]|(?:SHOT|S)\s*0*(\d+))"
-    r"(?:\s*[（(]\s*(?:时长\s*[:：]?\s*)?(\d+(?:\.\d+)?)\s*(?:s|sec|秒)\s*[)）])?"
-    r"(?:\s*[:：\-—]\s*(.*))?$",
+    rf"{_HEADING_PREFIX}(?:E(?:P)?\s*(?P<episode>\d+)\s*[-_]\s*S(?:HOT)?\s*(?P<combined>\d+)"
+    rf"|第\s*(?P<ordinal>{_NUMBER})\s*(?:镜头?|场)|(?:分镜|镜头?)\s*(?P<cn>{_NUMBER})"
+    rf"|S(?:HOT)?\s*(?P<en>\d+)){_HEADING_BOUNDARY}(?P<tail>.*)$",
     re.IGNORECASE,
 )
+_FIELD_RE = re.compile(rf"{_LINE_PREFIX}(?P<label>[^:：]{{1,26}})[:：]\s*(?P<value>.*)$")
+_DURATION_RE = re.compile(r"^\s*(\d+(?:[.．]\d+)?)\s*(秒钟|秒|seconds?|secs?|s)?", re.IGNORECASE)
+_DURATION_BRACKET_RE = re.compile(r"[（(\[【]([^）)\]】]+)[）)\]】]")
+_BRACKET_DURATION_LABEL_RE = re.compile(r"^(?:镜头时长|目标总时长|总时长|时长|target|duration)\s*", re.IGNORECASE)
+_TABLE_PIPE_RE = re.compile(r"(?<!\\)\|")
+_FIELD_ALIASES = {
+    "episode": ("集", "集号", "集数", "分集", "episode", "episode no", "episode no."),
+    "shot": ("镜号", "镜序", "镜头", "分镜", "分镜号", "镜头号", "镜头编号", "分镜编号", "shot", "shot no", "shot no."),
+    "duration": ("时长", "镜头时长", "目标时长", "推荐时长", "建议时长", "秒数", "duration"),
+    "episode_duration": ("总时长", "分集时长", "目标总时长", "target"),
+    "summary": ("摘要", "画面", "画面描述", "画面内容", "镜头描述", "镜头内容", "内容", "description", "summary"),
+    "character": ("人物", "角色", "出场人物", "出场角色", "character", "characters", "cast"),
+    "scene": ("场景", "地点", "scene", "location"),
+    "prop": ("道具", "物品", "prop", "props"),
+    "dialogue": ("对白", "台词", "dialogue"),
+}
+_FIELD_KEYS = {alias: key for key, aliases in _FIELD_ALIASES.items() for alias in aliases}
 
-_DURATION_FIELD_RE = re.compile(r"(?:时长|秒数|duration)\s*[:：]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)?", re.IGNORECASE)
-_INLINE_DURATION_RE = re.compile(r"[（(\[]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)\s*[)）\]]", re.IGNORECASE)
-_CAST_RE = re.compile(r"^(?:[-*•]\s*)?(?:\*\*)?(?:人物|角色|出场人物)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$")
-_SCENE_RE = re.compile(r"^(?:[-*•]\s*)?(?:\*\*)?(?:场景|地点)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$")
-_PROP_RE = re.compile(r"^(?:[-*•]\s*)?(?:\*\*)?(?:道具|物品)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$")
-_DIALOGUE_RE = re.compile(r"^(?:[-*•]\s*)?(?:\*\*)?(?:对白|台词)(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(.+)$")
+
+def match_episode_heading(line: str) -> tuple[int, str] | None:
+    match = _EPISODE_RE.match(line)
+    if match:
+        number = _parse_cn_or_int(match["cn"] or match["en"])
+        if number is not None:
+            return number, match["tail"]
+    return None
+
+
+def match_shot_heading(line: str) -> tuple[int | None, int, str] | None:
+    match = _SHOT_RE.match(line)
+    if match:
+        number = _parse_cn_or_int(match["combined"] or match["ordinal"] or match["cn"] or match["en"])
+        if number is not None:
+            return _parse_cn_or_int(match["episode"]), number, match["tail"]
+    return None
+
+
+def _field_key(label: str) -> str | None:
+    key = label.strip(" *_【】\t").casefold()
+    key = re.sub(r"\s*[（(]\s*(?:秒|s)\s*[）)]$", "", key)
+    return _FIELD_KEYS.get(key)
+
+
+def _field(line: str) -> tuple[str | None, str]:
+    match = _FIELD_RE.match(line)
+    if not match:
+        return None, line
+    label = match["label"].strip()
+    value = match["value"].strip()
+    for marker in ("**", "__"):
+        if label.startswith(marker) and not label.endswith(marker):
+            value = value.removeprefix(marker).lstrip()
+        if len(value) > 4 and value.startswith(marker) and value.endswith(marker):
+            value = value[2:-2].strip()
+    return _field_key(label), value
+
+
+def _duration(value: str, *, require_unit: bool = False) -> tuple[float | None, str]:
+    value = value.strip().removeprefix("**").removeprefix("__").lstrip()
+    match = _DURATION_RE.match(value)
+    if not match or (require_unit and not match[2]):
+        return None, value
+    tail = value[match.end():].lstrip().removeprefix("**").removeprefix("__").lstrip()
+    if tail and tail[0] not in "（(，,。；;：:·|｜":
+        return None, value
+    seconds = float(match[1].replace("．", "."))
+    return (seconds, tail) if math.isfinite(seconds) else (None, value)
+
+
+def _trim_heading(tail: str) -> str:
+    tail = tail.strip(_HEADING_DELIMITERS)
+    return tail.removeprefix("**").removeprefix("__").removesuffix("**").removesuffix("__").strip(_HEADING_DELIMITERS)
+
+
+def _heading_details(tail: str, *, episode: bool = False) -> tuple[float | None, str]:
+    tail = _trim_heading(tail)
+    duration_keys = {"duration", "episode_duration"} if episode else {"duration"}
+    for bracket in _DURATION_BRACKET_RE.finditer(tail):
+        if bracket.start() != 0 and bracket.end() != len(tail):
+            continue
+        key, value = _field(bracket[1])
+        if key is None:
+            value = _BRACKET_DURATION_LABEL_RE.sub("", value.lstrip())
+        seconds, extra = _duration(value, require_unit=key not in duration_keys)
+        if seconds is not None and not extra and (key is None or key in duration_keys):
+            return seconds, _trim_heading(tail[:bracket.start()] + tail[bracket.end():])
+    key, value = _field(tail)
+    if key in duration_keys or not episode:
+        seconds, rest = _duration(value if key in duration_keys else tail, require_unit=key not in duration_keys)
+        if seconds is not None:
+            return seconds, _trim_heading(rest)
+    return None, tail
+
+
+def _table_cells(line: str) -> list[str]:
+    if "\t" in line:
+        return [cell.strip() for cell in line.split("\t")]
+    cells = _TABLE_PIPE_RE.split(line.strip())
+    if cells and not cells[0]:
+        cells.pop(0)
+    if cells and not cells[-1]:
+        cells.pop()
+    return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+def _table_columns(cells: list[str]) -> dict[str, int]:
+    columns = {key: index for index, label in enumerate(cells) if (key := _field_key(label))}
+    return columns if "shot" in columns and len(columns.keys() - {"episode", "shot"}) > 0 else {}
+
 _QUOTE_LINE_RE = re.compile(r'^([^\s:：]{1,24})\s*[:：]\s*[「『"\u201c\u2018](.+?)[」』"\u201d\u2019]\s*$')
 _INLINE_SPEAKER_QUOTE_RE = re.compile(
     r'([^\s，。；！？、:："“”「」『』]{1,12}?)'
@@ -493,45 +624,30 @@ def normalize_requested_asset(family: str, name: str, variant: str = "") -> dict
 
 def chunk_storyboard_text(text: str, *, max_chunk_chars: int = MAX_CHUNK_CHARS) -> list[M4TextChunk]:
     """Deterministically slice long storyboard text on line/episode/shot boundaries."""
+    if max_chunk_chars < 1:
+        raise ValueError("max_chunk_chars must be positive")
     if not text or not text.strip():
         return []
     if len(text) <= max_chunk_chars:
         return [M4TextChunk(chunk_index=0, start_offset=0, end_offset=len(text), text=text)]
 
     chunks: list[M4TextChunk] = []
-    lines = list(re.finditer(r"[^\n]*\n|[^\n]+$", text))
     chunk_start = 0
-    chunk_end = 0
     last_safe_break = 0
-    idx = 0
-    for match in lines:
-        line_str = match.group()
-        if _EPISODE_RE.match(line_str.strip()) or _SHOT_RE.match(line_str.strip()):
-            if match.start() > chunk_start:
-                last_safe_break = match.start()
-        if match.end() - chunk_start > max_chunk_chars and chunk_end > chunk_start:
-            split_at = last_safe_break if last_safe_break > chunk_start else chunk_end
-            chunks.append(
-                M4TextChunk(
-                    chunk_index=idx,
-                    start_offset=chunk_start,
-                    end_offset=split_at,
-                    text=text[chunk_start:split_at],
-                )
+    for match in re.finditer(r"[^\n]*\n|[^\n]+$", text):
+        line = match.group().strip()
+        if match_shot_heading(line) or match_episode_heading(line):
+            last_safe_break = match.start()
+        while match.end() - chunk_start > max_chunk_chars:
+            limit = chunk_start + max_chunk_chars
+            split_at = next(
+                (position for position in (last_safe_break, match.start()) if chunk_start < position <= limit),
+                limit,
             )
-            idx += 1
+            chunks.append(M4TextChunk(len(chunks), chunk_start, split_at, text[chunk_start:split_at]))
             chunk_start = split_at
-            last_safe_break = split_at
-        chunk_end = match.end()
-    if chunk_end > chunk_start:
-        chunks.append(
-            M4TextChunk(
-                chunk_index=idx,
-                start_offset=chunk_start,
-                end_offset=chunk_end,
-                text=text[chunk_start:chunk_end],
-            )
-        )
+    if chunk_start < len(text):
+        chunks.append(M4TextChunk(len(chunks), chunk_start, len(text), text[chunk_start:]))
     return chunks
 
 
@@ -548,6 +664,27 @@ def _split_entity_tokens(raw: str, *, family: str = "character") -> list[dict[st
         seen.add(dedup_key)
         items.append({"name": normalized["name"], "variant": normalized["variant"]})
     return items
+
+
+def _apply_shot_field(shot: dict[str, Any], key: str | None, value: str) -> bool:
+    if key == "duration":
+        seconds, _ = _duration(value)
+        if seconds is not None:
+            if shot["target_seconds"] is None:
+                shot["target_seconds"] = seconds
+            return True
+    elif key in {"character", "scene", "prop"}:
+        shot["requested_assets"].extend({"family": key, **ent} for ent in _split_entity_tokens(value, family=key))
+        return True
+    elif key == "dialogue":
+        if value and value.casefold() not in {"无", "暂无", "无对白", "none", "-"}:
+            lines = _extract_quote_dialogue(value)
+            if not lines:
+                quoted = _BARE_QUOTES_RE.match(value)
+                lines = [{"speaker": "", "text": quoted[1].strip() if quoted else value}]
+            shot["dialogue"].extend(lines)
+        return True
+    return False
 
 
 def extract_storyboard_from_text(
@@ -635,131 +772,114 @@ def extract_storyboard_from_text(
                 }
             )
 
-    for chunk in chunks:
-        line_matches = list(re.finditer(r"[^\n]+", chunk.text))
-        for m in line_matches:
-            line = m.group().strip()
-            abs_start = chunk.start_offset + m.start()
-            abs_end = chunk.start_offset + m.end()
-            if not line:
-                continue
+    def _start_shot(
+        number: int, duration: float | None, title: str, line: str, start: int, end: int,
+    ) -> dict[str, Any]:
+        _finalize_shot(current_shot)
+        episode = _ensure_episode(current_ep_no)
+        shot_no = number or (len(episode["shots"]) + 1)
+        shot_code = f"{episode['episode_code']}-s{shot_no:02d}"
+        if shot_code in seen_shot_codes:
+            ambiguities.append(
+                {
+                    "code": "M4_AMBIGUITY_DUPLICATE_SHOT",
+                    "episode_code": episode["episode_code"],
+                    "shot_code": shot_code,
+                    "message": f"检测到重复镜号 {shot_code}，请确认是否为不同镜次并调整编号。",
+                }
+            )
+            shot_code += f"-dup{len(episode['shots']) + 1}"
+        seen_shot_codes.add(shot_code)
+        shot = {
+            "episode_code": episode["episode_code"],
+            "shot_no": shot_no,
+            "shot_code": shot_code,
+            "target_seconds": duration,
+            "summary": "",
+            "_summary_lines": [title] if title else [],
+            "dialogue": _extract_quote_dialogue(title),
+            "requested_assets": [],
+            "source_span": {
+                "document_id": document_id,
+                "source_sha256": source_sha256,
+                "start_offset": start,
+                "end_offset": end,
+                "excerpt": line[:240],
+            },
+            "aspect_ratio": "16:9",
+            "continuity_mode": "cut",
+        }
+        episode["shots"].append(shot)
+        return shot
 
-            ep_match = _EPISODE_RE.match(line)
-            if ep_match:
+    columns: dict[str, int] = {}
+    for match in re.finditer(r"[^\n]*\n|[^\n]+$", normalized):
+        raw_line = match.group().removesuffix("\n")
+        line = raw_line.strip()
+        start, end = match.start(), match.start() + len(raw_line)
+        if not line:
+            columns = {}
+            continue
+
+        if shot_heading := match_shot_heading(line):
+            episode_no, number, details = shot_heading
+            current_ep_no = episode_no or current_ep_no
+            duration, title = _heading_details(details)
+            current_shot = _start_shot(number, duration, title, line, start, end)
+            columns = {}
+            continue
+
+        if episode_heading := match_episode_heading(line):
+            _finalize_shot(current_shot)
+            current_shot = None
+            number, details = episode_heading
+            current_ep_no = number or 1
+            duration, title = _heading_details(details, episode=True)
+            _ensure_episode(current_ep_no, title, duration)
+            columns = {}
+            continue
+
+        if "|" in raw_line or "\t" in raw_line:
+            cells = _table_cells(raw_line)
+            if header := _table_columns(cells):
                 _finalize_shot(current_shot)
                 current_shot = None
-                ep_num_raw = ep_match.group(1) or ep_match.group(2)
-                ep_no = _parse_cn_or_int(ep_num_raw) or 1
-                ep_title = (ep_match.group(3) or "").strip()
-                target_total = float(ep_match.group(4)) if ep_match.group(4) else None
-                current_ep_no = ep_no
-                _ensure_episode(ep_no, ep_title, target_total)
+                columns = header
                 continue
+            if columns and len(cells) > max(columns.values()):
+                if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                    continue
+                row = {key: cells[index] for key, index in columns.items()}
+                code = row.pop("shot").strip(" *_`")
+                row_heading = match_shot_heading(code)
+                number = row_heading[1] if row_heading else _parse_cn_or_int(code)
+                if number is not None:
+                    ep_cell = row.pop("episode", "").strip(" *_`")
+                    ep_heading = match_episode_heading(ep_cell)
+                    ep_no = ep_heading[0] if ep_heading else _parse_cn_or_int(ep_cell)
+                    current_ep_no = (row_heading[0] if row_heading else None) or ep_no or current_ep_no
+                    duration, _ = _heading_details(row_heading[2]) if row_heading else (None, "")
+                    current_shot = _start_shot(number, duration, row.pop("summary", ""), line, start, end)
+                    for key, value in row.items():
+                        _apply_shot_field(current_shot, key, value)
+                    continue
+        columns = {}
 
-            shot_match = _SHOT_RE.match(line)
-            if shot_match:
-                _finalize_shot(current_shot)
-                ep_obj = _ensure_episode(current_ep_no)
-                sh_num_raw = shot_match.group(1) or shot_match.group(2)
-                shot_no = _parse_cn_or_int(sh_num_raw) or (len(ep_obj["shots"]) + 1)
-                shot_code = f"ep{current_ep_no:02d}-s{shot_no:02d}"
-                if shot_code in seen_shot_codes:
-                    ambiguities.append(
-                        {
-                            "code": "M4_AMBIGUITY_DUPLICATE_SHOT",
-                            "episode_code": ep_obj["episode_code"],
-                            "shot_code": shot_code,
-                            "message": f"检测到重复镜号 {shot_code}，请确认是否为不同镜次并调整编号。",
-                        }
-                    )
-                    shot_code = f"ep{current_ep_no:02d}-s{shot_no:02d}-dup{len(ep_obj['shots']) + 1}"
-                seen_shot_codes.add(shot_code)
-                duration_s = float(shot_match.group(3)) if shot_match.group(3) else None
-                tail = (shot_match.group(4) or "").strip()
-                if duration_s is None and tail:
-                    dur_inline = _INLINE_DURATION_RE.search(tail) or _DURATION_FIELD_RE.search(tail)
-                    if dur_inline:
-                        duration_s = float(dur_inline.group(1))
-                        tail = (tail[: dur_inline.start()] + tail[dur_inline.end() :]).strip(" -—:：")
-                tail_dialogue = _extract_quote_dialogue(tail) if tail else []
-                current_shot = {
-                    "episode_code": ep_obj["episode_code"],
-                    "shot_no": shot_no,
-                    "shot_code": shot_code,
-                    "target_seconds": duration_s,
-                    "summary": "",
-                    "_summary_lines": [tail] if tail else [],
-                    "dialogue": tail_dialogue,
-                    "requested_assets": [],
-                    "source_span": {
-                        "document_id": document_id,
-                        "source_sha256": source_sha256,
-                        "start_offset": abs_start,
-                        "end_offset": abs_end,
-                        "excerpt": line[:240],
-                    },
-                    "aspect_ratio": "16:9",
-                    "continuity_mode": "cut",
-                }
-                ep_obj["shots"].append(current_shot)
-                continue
+        key, value = _field(line)
+        if current_shot is None:
+            if key == "episode_duration" and current_ep_no in episodes_map:
+                duration, _ = _duration(value)
+                _ensure_episode(current_ep_no, target_total_s=duration)
+            continue
 
-            if current_shot is None:
-                continue
+        current_shot["source_span"]["end_offset"] = end
+        if _apply_shot_field(current_shot, key, value):
+            continue
 
-            current_shot["source_span"]["end_offset"] = abs_end
-            dur_field = _DURATION_FIELD_RE.search(line)
-            if dur_field and current_shot["target_seconds"] is None:
-                current_shot["target_seconds"] = float(dur_field.group(1))
-                continue
-
-            cast_m = _CAST_RE.match(line)
-            if cast_m:
-                for ent in _split_entity_tokens(cast_m.group(1), family="character"):
-                    current_shot["requested_assets"].append(
-                        {"family": "character", "name": ent["name"], "variant": ent["variant"]}
-                    )
-                continue
-
-            scene_m = _SCENE_RE.match(line)
-            if scene_m:
-                for ent in _split_entity_tokens(scene_m.group(1), family="scene"):
-                    current_shot["requested_assets"].append(
-                        {"family": "scene", "name": ent["name"], "variant": ent["variant"]}
-                    )
-                continue
-
-            prop_m = _PROP_RE.match(line)
-            if prop_m:
-                for ent in _split_entity_tokens(prop_m.group(1), family="prop"):
-                    current_shot["requested_assets"].append(
-                        {"family": "prop", "name": ent["name"], "variant": ent["variant"]}
-                    )
-                continue
-
-            dlg_m = _DIALOGUE_RE.match(line)
-            if dlg_m:
-                raw_dlg = dlg_m.group(1).strip()
-                if raw_dlg.lower() not in {"无", "暂无", "无对白", "none", "-"}:
-                    extracted = _extract_quote_dialogue(raw_dlg)
-                    if extracted:
-                        current_shot["dialogue"].extend(extracted)
-                    else:
-                        bm = _BARE_QUOTES_RE.match(raw_dlg)
-                        cleaned_dlg = bm.group(1).strip() if bm else raw_dlg
-                        current_shot["dialogue"].append({"speaker": "", "text": cleaned_dlg})
-                continue
-
-            if _QUOTE_LINE_RE.match(line):
-                current_shot["dialogue"].extend(_extract_quote_dialogue(line))
-                continue
-
-            for hit in _INLINE_SPEAKER_QUOTE_RE.finditer(line):
-                sp, qt = hit.group(1).strip(), hit.group(2).strip()
-                if qt:
-                    current_shot["dialogue"].append({"speaker": sp, "text": qt})
-
-            current_shot["_summary_lines"].append(line)
+        dialogue_line = re.sub(_LINE_PREFIX, "", value if key == "summary" else line)
+        current_shot["dialogue"].extend(_extract_quote_dialogue(dialogue_line))
+        if not _QUOTE_LINE_RE.match(dialogue_line) or key == "summary":
+            current_shot["_summary_lines"].append(value if key == "summary" else line)
 
     _finalize_shot(current_shot)
     episodes = [episodes_map[no] for no in sorted(episode_order)]
@@ -769,11 +889,19 @@ def extract_storyboard_from_text(
             {
                 "code": "M4_AMBIGUITY_UNSTRUCTURED_TEXT",
                 "message": (
-                    "未能从原文确定性识别标准「第X集 / 第Y镜」结构；"
-                    "可在下方集镜表直接手工编辑，或选用已配置的 LLM 抽取结构。"
+                    "原文里没有识别到带编号的镜头。可使用「第 1 镜」「镜头 1」或带镜号的表格，"
+                    "也可以手工编辑或选择已配置的辅助模型。"
                 ),
             }
         )
+    else:
+        for episode in episodes:
+            if not episode["shots"]:
+                ambiguities.append({
+                    "code": "M4_AMBIGUITY_EMPTY_EPISODE",
+                    "episode_code": episode["episode_code"],
+                    "message": f"第 {episode['episode_no']} 集未识别到镜头，请核对该集原文并补充。",
+                })
     return {
         "episodes": episodes,
         "ambiguities": ambiguities,

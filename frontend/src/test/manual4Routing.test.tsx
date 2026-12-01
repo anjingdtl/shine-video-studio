@@ -2,8 +2,9 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import type { M4SystemStatus } from '../manual4/api/client';
-import { StudioStub, SYSTEM_STATUS, jsonResponse } from './studioStub';
+import type { M4Overview, M4SystemStatus } from '../manual4/api/client';
+import { StoryboardStagePage } from '../manual4/pages/StoryboardStagePage';
+import { StudioStub, SYSTEM_STATUS, jsonResponse, type StubResponse } from './studioStub';
 
 afterEach(() => {
   cleanup();
@@ -44,6 +45,53 @@ function makeM4Overview(projectId: string, title: string) {
     recent_events: [],
   };
 }
+
+describe('四阶分镜导入进度', () => {
+  it.each(['粘贴', '文件'] as const)('%s入口在请求期间显示动态进度，结束后恢复控件', async (source) => {
+    const user = userEvent.setup();
+    let finishImport!: (response: StubResponse) => void;
+    const initialDraft = {
+      revision: 0, status: 'EMPTY', source_sha256: '', payload: { episodes: [], ambiguities: [], extractor: 'manual' },
+    };
+    const stub = new StudioStub([
+      { method: 'GET', pattern: /storyboard\/draft$/, respond: () => jsonResponse({ draft: initialDraft }) },
+      { method: 'GET', pattern: /llm-options$/, respond: () => jsonResponse([]) },
+      { method: 'POST', pattern: /storyboard\/import$/, respond: () => new Promise((resolve) => { finishImport = resolve; }) },
+    ]);
+    const onMessage = vi.fn();
+    render(<StoryboardStagePage overview={makeM4Overview('p1', '分镜进度') as M4Overview}
+      onRefresh={async () => {}} onNextStage={() => {}} onMessage={onMessage} />);
+    const pasteButton = screen.getByRole('button', { name: '解析粘贴文本' });
+    const fileButton = screen.getByRole('button', { name: /导入文件/ });
+    const sourceText = '## 镜 1 · 回廊\n**推荐时长**：**5s**';
+    if (source === '粘贴') {
+      await user.type(screen.getByRole('textbox', { name: '粘贴分镜文本' }), sourceText);
+      await user.click(pasteButton);
+    } else {
+      await user.upload(screen.getByLabelText('分镜文件'), new File([sourceText], 'storyboard.md'));
+    }
+    expect(screen.getByRole('progressbar', { name: '分镜解析进度' })).not.toHaveAttribute('value');
+    expect(screen.getByRole('status')).toHaveTextContent(source === '粘贴' ? '正在识别粘贴文本' : '正在导入文件');
+    expect(pasteButton).toBeDisabled();
+    expect(fileButton).toBeDisabled();
+    expect(stub.callsOf('POST', /storyboard\/import$/)).toHaveLength(1);
+
+    if (source === '粘贴') {
+      finishImport(jsonResponse({ draft: { ...initialDraft, revision: 1, status: 'DRAFT', payload: {
+        episodes: [{ episode_code: 'ep01', title: '第一集', shots: [{
+          shot_code: 'ep01-s01', target_seconds: 5, summary: '回廊', dialogue: [], requested_assets: [],
+        }] }], ambiguities: [], extractor: 'deterministic',
+      } } }, 201));
+      expect(await screen.findByRole('spinbutton', { name: '时长 ep01-s01' })).toHaveValue(5);
+      expect(onMessage).toHaveBeenCalledWith(expect.stringContaining('识别到 1 集、1 镜'), 'success');
+    } else {
+      finishImport(jsonResponse({ detail: { message: '辅助模型未返回可读取的分镜结构。' } }, 502));
+      expect(await screen.findByText(/辅助模型未返回可读取的分镜结构/)).toBeVisible();
+    }
+    expect(screen.queryByRole('progressbar', { name: '分镜解析进度' })).toBeNull();
+    expect(fileButton).toBeEnabled();
+  });
+});
 
 describe('P1 平台选线与四阶隔离挂载', () => {
   it('选择四阶新建作品时只调用 manual4 接口，不触发七阶 journey/assets/shots 请求', async () => {

@@ -194,6 +194,12 @@ def test_p4_shot_content_and_render_options_invalidate_frozen_prompts(tmp_path):
 def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypatch):
     import httpx
 
+    def use_llm_transport(handler):
+        monkeypatch.setattr(
+            "shine.llm.openai_compatible.build_text_client",
+            lambda *_args: httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
     app, _ = _setup_m4_client(tmp_path)
     with app.state.session_factory.begin() as sdb:
         sdb.add(
@@ -296,11 +302,10 @@ def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypat
 
         # LLM runtime failure -> 502 M4_LLM_EXTRACT_FAILED (not silent empty success)
         app.state.m4_llm_responder = None
-        monkeypatch.setattr(
-            httpx,
-            "post",
-            lambda *_a, **_kw: (_ for _ in ()).throw(httpx.ConnectError("upstream timeout")),
-        )
+        def connect_failure(_request):
+            raise httpx.ConnectError("upstream timeout")
+
+        use_llm_transport(connect_failure)
         err = client.post(
             f"/api/v1/manual4/projects/{pid}/storyboard/import",
             headers=LOCAL_ACTION_HEADERS,
@@ -339,30 +344,16 @@ def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypat
         assert by_id["llm-remote"]["is_local"] is False
         assert by_id["llm-spoof"]["is_local"] is False
 
-        # 2) Ollama root base_url (no /v1) must call /v1/chat/completions and retry transient 503 once
+        # 2) Ollama root calls /v1/chat/completions; only retry an explicit rate-limit refusal.
         import json
 
         seen_urls: list[str] = []
 
-        class _FakeResp:
-            def __init__(self, status_code: int, body: dict):
-                self.status_code = status_code
-                self._body = body
-                self.text = json.dumps(body)
-
-            def raise_for_status(self):
-                if self.status_code >= 400:
-                    req = httpx.Request("POST", seen_urls[-1])
-                    raise httpx.HTTPStatusError("err", request=req, response=self)
-
-            def json(self):
-                return self._body
-
-        def fake_post(url, **kwargs):
-            seen_urls.append(url)
+        def rate_limited_then_ok(request):
+            seen_urls.append(str(request.url))
             if len(seen_urls) == 1:
-                return _FakeResp(503, {"error": "busy"})
-            return _FakeResp(200, {
+                return httpx.Response(429, json={"error": "busy"}, headers={"Retry-After": "0.01"})
+            return httpx.Response(200, json={
                 "choices": [{
                     "message": {
                         "content": json.dumps({
@@ -381,7 +372,7 @@ def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypat
                 }]
             })
 
-        monkeypatch.setattr(httpx, "post", fake_post)
+        use_llm_transport(rate_limited_then_ok)
         retried_ok = client.post(
             f"/api/v1/manual4/projects/{pid}/storyboard/import",
             headers=LOCAL_ACTION_HEADERS,
@@ -396,6 +387,32 @@ def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypat
             "http://127.0.0.1:11434/v1/chat/completions",
             "http://127.0.0.1:11434/v1/chat/completions",
         ]
+
+        # 3) An uncertain submission or malformed response must not overwrite an existing draft.
+        draft_url = f"/api/v1/manual4/projects/{pid}/storyboard/draft"
+        before = client.get(draft_url).json()
+        invalid_responses = [
+            (503, {"error": "busy"}),
+            (200, {"choices": [None]}),
+            (200, {"choices": [{"message": {"content": '{"episodes":['}}]}),
+            (200, {"choices": [{"message": {"content": '{"episodes":[{"shots":[1]}]}'}}]}),
+        ]
+        for status, body in invalid_responses:
+            seen_urls.clear()
+
+            def upstream_failure(request, status=status, body=body):
+                seen_urls.append(str(request.url))
+                return httpx.Response(status, json=body)
+
+            use_llm_transport(upstream_failure)
+            failed = client.post(
+                f"/api/v1/manual4/projects/{pid}/storyboard/import", headers=LOCAL_ACTION_HEADERS,
+                data={"text": "布局不清晰的分镜书", "use_llm": "true", "llm_profile_id": "llm-ollama-root"},
+            )
+            assert failed.status_code == 502, failed.text
+            assert failed.json()["detail"]["code"] == "M4_LLM_EXTRACT_FAILED"
+            assert len(seen_urls) == 1
+            assert client.get(draft_url).json() == before
 
 
 def test_p4_stage2_ref2va_refuses_audio_only_and_enforces_slot_limits(tmp_path):
