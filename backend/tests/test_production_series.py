@@ -463,6 +463,11 @@ class _Keeper:
         self.renewal_stopped = True
         return {"renewal_stopped": True}
 
+    def lifecycle(self):
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     def finalize(self):
         self.calls.append("finalize")
         self.finalized = True

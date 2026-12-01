@@ -2,6 +2,7 @@
 
 import logging
 import os
+from contextlib import contextmanager
 from datetime import timedelta
 from threading import Event, RLock, Thread
 
@@ -12,8 +13,10 @@ from shine.comfy.workflow import graph_hash
 from shine.comfyops.handoff_journal import fail_handoff
 from shine.comfyops.installer import process_identity
 from shine.comfyops.models import ComfyInstance, ResourceLease
+from shine.comfyops.renderer_release import RENDERER_PREFIX, _physical_installation_id
 from shine.comfyops.resource_epoch import read_epoch
 from shine.models import AppSetting, utcnow
+from shine.runtime_orchestrator.guard import renderer_lifecycle_guard
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,16 @@ class IdleHandoffKeeper:
         self._thread, self._error, self._transferred = None, None, False
         self._released = False
 
+    @contextmanager
+    def lifecycle(self):
+        with self.factory() as db:
+            row = db.get(AppSetting, "handoff:" + self.attempt_id)
+            instance_id = (row.value.get("instance_id") if row else None) or self.attempt_id
+            startup = db.get(AppSetting, RENDERER_PREFIX + instance_id)
+            installation_id = _physical_installation_id(startup.value) if startup else instance_id
+        with renderer_lifecycle_guard(installation_id or instance_id):
+            yield
+
     def _binding(self, db):
         row = db.get(AppSetting, "handoff:" + self.attempt_id)
         value = row.value if row else {}
@@ -46,6 +59,14 @@ class IdleHandoffKeeper:
             same_worker = False
         now = utcnow()
         owner = "h3:" + str(value.get("job_id") or "")
+        if lease is not None and lease.owner == owner and lease.status == "RELEASED" and instance is not None:
+            startup = db.get(AppSetting, RENDERER_PREFIX + instance.id)
+            record = startup.value if startup else {}
+            proof = record.get("resolved_from_handoff_restart") or {}
+            if (record.get("stage") == "STOPPED" and proof.get("attempt_id") == self.attempt_id
+                    and proof.get("resource_id") == lease.id
+                    and proof.get("restarted_instance_sha256") == value.get("restarted_instance_sha256")):
+                return None
         checks = {
             "stage": value.get("stage") == "RESTARTED",
             "attempt": value.get("attempt_id") == self.attempt_id,
@@ -73,18 +94,23 @@ class IdleHandoffKeeper:
 
     def _pulse(self):
         with self.factory() as db:
-            value, payload = self._binding(db)
+            binding = self._binding(db)
+        if binding is None:
+            return False
+        value, payload = binding
         self.supervisor.verify_drained_binding(payload.get("url", ""), payload.get("process"))
         with self.factory.begin() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            current, current_payload = self._binding(db)
-            if current != value or current_payload != payload:
-                logger.error("handoff_idle_recheck_changed attempt_id=%s journal_changed=%s instance_changed=%s",
-                             self.attempt_id, current != value, current_payload != payload)
+            current = self._binding(db)
+            if current is None:
+                return False
+            if current != binding:
+                logger.error("handoff_idle_recheck_changed attempt_id=%s", self.attempt_id)
                 raise HTTPException(409, "HANDOFF_IDLE_CLAIM_LOST")
-            lease = db.get(ResourceLease, current["resource_id"])
+            lease = db.get(ResourceLease, value["resource_id"])
             now = utcnow()
             lease.heartbeat_at, lease.expires_at = now, now + timedelta(seconds=self.lease_seconds)
+        return True
 
     def _fail(self, error: BaseException | None = None):
         self._error = "HANDOFF_IDLE_RECONCILIATION_REQUIRED"
@@ -97,26 +123,37 @@ class IdleHandoffKeeper:
         fail_handoff(self.factory, self.attempt_id, self._error)
 
     def check(self):
-        with self._lock:
-            if self._error or self._stop.is_set() or self._transferred:
-                raise HTTPException(409, "HANDOFF_IDLE_RECONCILIATION_REQUIRED")
-            try:
-                self._pulse()
-            except Exception as error:
-                self._fail(error)
-                raise
+        with self.lifecycle(), self._lock:
+            return self._check_locked()
+
+    def _check_locked(self):
+        if self._released:
+            return False
+        if self._error or self._stop.is_set() or self._transferred:
+            raise HTTPException(409, "HANDOFF_IDLE_RECONCILIATION_REQUIRED")
+        try:
+            if self._pulse():
+                return True
+        except Exception as error:
+            self._fail(error)
+            raise
+        self._released = True
+        self._stop.set()
+        return False
 
     def _run(self):
         while not self._stop.wait(self.interval):
             try:
-                self.check()
+                if not self.check():
+                    return
             except Exception:
                 return
 
     def start(self):
         if self._thread is not None:
             raise ValueError("HANDOFF_IDLE_KEEPER_ALREADY_STARTED")
-        self.check()
+        if not self.check():
+            return self
         self._thread = Thread(target=self._run, name="shine-handoff-idle-heartbeat", daemon=True)
         try:
             self._thread.start()
@@ -126,8 +163,9 @@ class IdleHandoffKeeper:
         return self
 
     def _handover(self, operation):
-        with self._lock:
-            self.check()
+        with self.lifecycle(), self._lock:
+            if not self._check_locked():
+                return None
             try:
                 result = operation()
             except Exception as error:

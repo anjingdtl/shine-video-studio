@@ -20,6 +20,12 @@ class ResourceScheduler:
     def __init__(self, capacity_mb=16384):
         self.capacity_mb = capacity_mb  # ESTIMATED until a local probe supplies measured capacity.
 
+    @staticmethod
+    def is_waiting_intent(lease, now):
+        """Recognize a queue-only row with timestamps valid for this scheduler."""
+        return (lease.status == "WAITING" and lease.created_at <= now
+                and lease.heartbeat_at <= now and lease.expires_at > lease.heartbeat_at)
+
     def enqueue(self, db, owner, budget_mb, exclusive=False, priority=10):
         if not 0 < budget_mb <= self.capacity_mb:
             raise HTTPException(409, "VRAM_BUDGET_EXCEEDED")

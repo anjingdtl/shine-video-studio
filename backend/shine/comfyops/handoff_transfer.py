@@ -16,6 +16,7 @@ from shine.comfyops.installer import process_identity
 from shine.comfyops.models import ComfyInstance, ResourceLease
 from shine.comfyops.preproduction import enforce_job
 from shine.comfyops.resource_epoch import advance_epoch, read_epoch
+from shine.comfyops.scheduler import ResourceScheduler
 from shine.models import AppSetting, Job, Shot, utcnow
 from shine.services import add_audit
 
@@ -65,15 +66,25 @@ def reserve_next_handoff_job(factory, settings, boundary, job_id, instance_id):
                 or not shot or shot.revision != job.shot_revision):
             raise HTTPException(409, "HANDOFF_TRANSFER_CLAIM_INVALID")
         others = db.scalars(select(ResourceLease).where(ResourceLease.id != prior.lease_id))
+        next_owner = "h3:" + job_id
+        waiting = None
+        allocation = (old_lease.gpu, old_lease.budget_mb, True, old_lease.priority)
+        now = utcnow()
         for other in others:
-            if (other.status in {"ACTIVE", "RECONCILE_REQUIRED"} or other.owner == "h3:" + job_id
+            if ResourceScheduler.is_waiting_intent(other, now):
+                if other.owner == next_owner:
+                    if (other.gpu, other.budget_mb, other.exclusive, other.priority) != allocation:
+                        raise HTTPException(409, "HANDOFF_TRANSFER_RESOURCE_CONFLICT")
+                    waiting = other
+                continue  # Queue intent has never held the renderer.
+            if (other.status in {"ACTIVE", "RECONCILE_REQUIRED"} or other.owner == next_owner
                     or other.created_at > recorded_at or other.heartbeat_at > recorded_at):
                 raise HTTPException(409, "HANDOFF_TRANSFER_RESOURCE_CONFLICT")
         enforce_job(db, job, settings)
-        now = utcnow()
-        lease = ResourceLease(owner="h3:" + job_id, gpu=old_lease.gpu, budget_mb=old_lease.budget_mb,
-                              exclusive=True, priority=old_lease.priority, status="ACTIVE",
-                              heartbeat_at=now, expires_at=now + timedelta(seconds=60))
+        lease = waiting or ResourceLease(owner=next_owner)
+        lease.gpu, lease.budget_mb, lease.exclusive, lease.priority = allocation
+        lease.status = "ACTIVE"
+        lease.heartbeat_at, lease.expires_at = now, now + timedelta(seconds=60)
         db.add(lease)
         db.flush()
         old_lease.status = "RELEASED"

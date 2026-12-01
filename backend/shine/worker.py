@@ -817,7 +817,6 @@ def run_one(
     heartbeat(session_factory, worker_id, phase="claiming")
     scheduler = ResourceScheduler()
     resource_id, owner = None, None
-    managed_first = None
     with session_factory.begin() as resource_db:
         _promote_dependencies(resource_db)
         resource_db.flush()
@@ -830,45 +829,35 @@ def run_one(
         )
         if not candidate:
             return None
-        selected_job_id = candidate.id
-        if candidate.provider == "comfyui":
-            owner = "h3:" + candidate.id
-            lease = scheduler.enqueue(resource_db, owner, 16384, True, 100)
-            if lease.status == "RELEASED":
-                lease.status = "WAITING"  # A bounded repair attempt may reserve the same logical owner again.
-            resource_db.commit()
-            resource_id = lease.id
-            job_id = candidate.id
-            project_id = candidate.project_id
-    if resource_id:
-        with session_factory() as resource_db:
-            if not scheduler.admit(resource_db, resource_id):
-                return None
+        selected_job_id, selected_provider = candidate.id, candidate.provider
+    if selected_provider == "comfyui":
         effective_settings = settings or Settings.from_env()
-        managed_recipe = None
-        managed_error = None
+        managed_recipe, managed_error = None, None
         try:
             managed_recipe = _managed_recipe(effective_settings)
         except HTTPException as exc:
             managed_error = str(exc.detail)
-        if managed_error is None and managed_recipe is not None and not effective_settings.offline_simulation:
-            # A managed renderer is started behind its own durable intent, so the
-            # job no longer needs the conservative unowned-renderer block.
-            review_configs = _managed_review_specs(managed_recipe, semantic_reviewer, asr_reviewer)
-            with session_factory() as policy_db:
-                advisory_only = _project_policy(policy_db, project_id).advisory_model_reviews
-            if advisory_only:
-                # Advisory reviewers are evidence, never a production gate. An
-                # unavailable or slow local reviewer must not strand the render.
-                review_configs = {}
-            try:
-                managed_first = _FirstManagedContinuation(
-                    session_factory, effective_settings, job_id=job_id, lease_id=resource_id,
-                    recipe=managed_recipe["renderer"], review_configs=review_configs,
-                    history_dir=Path(effective_settings.data_dir).resolve() / "comfyops" / "handoff-history",
-                )
-            except HTTPException as exc:
-                managed_error = str(exc.detail)
+        if managed_recipe is not None and not effective_settings.offline_simulation:
+            # A shot can arrive after the tick's queue scan. Its first start
+            # still needs the same managed finalizer as the ordinary queue.
+            shots = _run_managed_loop(
+                session_factory, worker_id, settings=effective_settings, recipe=managed_recipe,
+                review_configs=_managed_review_specs(managed_recipe, semantic_reviewer, asr_reviewer),
+                max_shots=1, comfy_service=comfy_service, comfy_client=comfy_client,
+                semantic_reviewer=semantic_reviewer, asr_reviewer=asr_reviewer,
+                first_job_id=selected_job_id, exclude_series_jobs=True,
+            )
+            return shots[0] if shots else None
+        job_id = selected_job_id
+        owner = "h3:" + job_id
+        with session_factory.begin() as resource_db:
+            lease = scheduler.enqueue(resource_db, owner, 16384, True, 100)
+            if lease.status == "RELEASED":
+                lease.status = "WAITING"  # A bounded repair attempt may reserve the same logical owner again.
+            resource_id = lease.id
+        with session_factory() as resource_db:
+            if not scheduler.admit(resource_db, resource_id):
+                return None
         if managed_error is not None:
             with session_factory.begin() as resource_db:
                 resource_db.get(ResourceLease, resource_id).status = "RECONCILE_REQUIRED"
@@ -880,41 +869,40 @@ def run_one(
                               {"submitted": False, "resource_id": resource_id, "reason": managed_error},
                               project_id=blocked.project_id)
             return job_id
-        if managed_first is None:
-            if not _handoff_preflight_allowed(effective_settings, (semantic_reviewer, asr_reviewer)):
-                with session_factory.begin() as resource_db:
-                    resource_db.get(ResourceLease, resource_id).status = "RECONCILE_REQUIRED"
-                    blocked = resource_db.get(Job, job_id)
-                    if blocked and blocked.status == "QUEUED":
-                        try_transition(blocked, "NEEDS_REVIEW")
-                        blocked.failure_code = "COMFY_HANDOFF_OWNERSHIP_UNVERIFIED"
-                        add_audit(resource_db, "orchestrator", "COMFY_HANDOFF_PREFLIGHT_BLOCKED", "job", job_id,
-                                  {"submitted": False, "resource_id": resource_id}, project_id=blocked.project_id)
-                return job_id
-            release_client = comfy_client or (comfy_service.client if comfy_service else None)
-            if release_client is None and settings:
-                release_client = _renderer_client(settings, max_retries=0)
-            try:
-                if release_client is None or not hasattr(release_client, "free_models"):
-                    raise ValueError("MODEL_RELEASE_REQUIRES_LOCAL_RECONCILIATION")
-                release_client.free_models()
-            except Exception:
-                with session_factory.begin() as resource_db:
-                    resource_db.get(ResourceLease, resource_id).status = "RECONCILE_REQUIRED"
-                    blocked = resource_db.get(Job, job_id)
-                    if blocked and blocked.status == "QUEUED":
-                        try_transition(blocked, "NEEDS_REVIEW")
-                        blocked.failure_code = "MODEL_RELEASE_RECONCILIATION_REQUIRED"
-                        add_audit(
-                            resource_db,
-                            "orchestrator",
-                            "H3_PREFLIGHT_RELEASE_UNCONFIRMED",
-                            "job",
-                            job_id,
-                            {"submitted": False, "resource_id": resource_id},
-                            project_id=blocked.project_id,
-                        )
-                return job_id
+        if not _handoff_preflight_allowed(effective_settings, (semantic_reviewer, asr_reviewer)):
+            with session_factory.begin() as resource_db:
+                resource_db.get(ResourceLease, resource_id).status = "RECONCILE_REQUIRED"
+                blocked = resource_db.get(Job, job_id)
+                if blocked and blocked.status == "QUEUED":
+                    try_transition(blocked, "NEEDS_REVIEW")
+                    blocked.failure_code = "COMFY_HANDOFF_OWNERSHIP_UNVERIFIED"
+                    add_audit(resource_db, "orchestrator", "COMFY_HANDOFF_PREFLIGHT_BLOCKED", "job", job_id,
+                              {"submitted": False, "resource_id": resource_id}, project_id=blocked.project_id)
+            return job_id
+        release_client = comfy_client or (comfy_service.client if comfy_service else None)
+        if release_client is None and settings:
+            release_client = _renderer_client(settings, max_retries=0)
+        try:
+            if release_client is None or not hasattr(release_client, "free_models"):
+                raise ValueError("MODEL_RELEASE_REQUIRES_LOCAL_RECONCILIATION")
+            release_client.free_models()
+        except Exception:
+            with session_factory.begin() as resource_db:
+                resource_db.get(ResourceLease, resource_id).status = "RECONCILE_REQUIRED"
+                blocked = resource_db.get(Job, job_id)
+                if blocked and blocked.status == "QUEUED":
+                    try_transition(blocked, "NEEDS_REVIEW")
+                    blocked.failure_code = "MODEL_RELEASE_RECONCILIATION_REQUIRED"
+                    add_audit(
+                        resource_db,
+                        "orchestrator",
+                        "H3_PREFLIGHT_RELEASE_UNCONFIRMED",
+                        "job",
+                        job_id,
+                        {"submitted": False, "resource_id": resource_id},
+                        project_id=blocked.project_id,
+                    )
+            return job_id
     from shine.comfyops.scheduler import CURRENT_RESOURCE
 
     resource_token = CURRENT_RESOURCE.set(resource_id)
@@ -929,7 +917,6 @@ def run_one(
             semantic_reviewer=semantic_reviewer,
             asr_reviewer=asr_reviewer,
             expected_job_id=selected_job_id,
-            managed_continuation=managed_first,
         )
     finally:
         CURRENT_RESOURCE.reset(resource_token)
@@ -944,17 +931,10 @@ def run_one(
                     # Never turn an already-released or uncertain handoff into a
                     # release/reconcile override by touching it a second time.
                     pass
-                elif managed_first is not None and _managed_handoff_holds_lease(managed_first):
-                    # The completed managed handoff keeps its own exclusive lease
-                    # alive through the idle keeper; releasing it here would let
-                    # another model enter between two serial stages.
-                    logger.info("managed_lease_held_by_idle_keeper job=%s", job_id)
                 elif not _isolated_mock_handoff(
                     settings or Settings.from_env(), (semantic_reviewer, asr_reviewer)
                 ):
-                    # Even without a reviewer, another model cannot be admitted
-                    # solely on the renderer's self-reported unload.
-                    logger.info("managed_lease_reconcile_required_no_keeper job=%s", job_id)
+                    # Unload acknowledgement alone is never physical proof.
                     lease.status = "RECONCILE_REQUIRED"
                 elif job and (
                     job.status in {"SUBMITTING", "RUNNING"}
@@ -1378,6 +1358,10 @@ def run_managed_once(session_factory, worker_id, previous, *, settings, comfy_se
                                      review_configs=previous._review_configs,
                                      prior_releases=previous._previous_releases)
     reserved = previous.keeper.reserve(settings, boundary, job_id, previous.instance_id)
+    if reserved is None:
+        # Explicit release won the lifecycle section. The queued job has no
+        # reservation or external intent and can start normally on a later tick.
+        return None, previous
     lease_id = reserved["lease_id"]
     continuation, token = None, None
     result = None
@@ -1396,7 +1380,7 @@ def run_managed_once(session_factory, worker_id, previous, *, settings, comfy_se
                 lease, job = db.get(ResourceLease, lease_id), db.get(Job, job_id)
                 row = db.get(AppSetting, "handoff-reservation:" + job_id)
                 newer_claim = bool(job and job.lease_owner and job.lease_owner != worker_id)
-                if lease and lease.owner == "h3:" + job_id and not newer_claim:
+                if lease and lease.owner == "h3:" + job_id and lease.status == "ACTIVE" and not newer_claim:
                     lease.status = "RECONCILE_REQUIRED"
                 if row and row.value.get("stage") == "RESERVED" and not newer_claim:
                     row.value = {**row.value, "stage": "RECONCILE_REQUIRED", "reason": "MANAGED_RUN_INCOMPLETE"}
@@ -1410,7 +1394,7 @@ def release_managed_series(session_factory, settings, coordinator, *, series_id=
     """End a managed series: stop the owned renderer, then release its lease.
 
     The renderer is stopped and proved empty first, the exclusive lease is
-    released afterwards, and only then does the idle keeper stop renewing it.
+    released afterwards. The idle keeper stops renewing before that shutdown.
     A failure at any step keeps the lease for reconciliation instead of
     pretending the hardware was released.
 
@@ -1421,12 +1405,14 @@ def release_managed_series(session_factory, settings, coordinator, *, series_id=
     to hold it, and a release that already committed is idempotent instead of
     being reported as a failure.
     """
+    from sqlalchemy import text
+
     from shine.comfyops.models import ResourceLease
     from shine.comfyops.scheduler import ResourceScheduler
 
     if coordinator is None or coordinator.keeper is None or coordinator.replacement is None:
         raise HTTPException(409, "HANDOFF_COORDINATOR_INVALID")
-    supervisor = coordinator.replacement
+    supervisor, keeper = coordinator.replacement, coordinator.keeper
     lease_id = coordinator.session.lease_id
     if series_id and worker_id:
         from shine.comfyops.production_series import record_finalization_intent
@@ -1435,30 +1421,33 @@ def release_managed_series(session_factory, settings, coordinator, *, series_id=
     # Stop renewal first: the heartbeat verifies a live, drained renderer, so
     # stopping the renderer while it still renews would make the keeper fail
     # and abort the very release it is meant to complete.
-    coordinator.keeper.stop_renewal()
-    stopped = supervisor.stop_closed()
-    supervisor.check_memory(coordinator.gpu_uuid, min_ram_mb=coordinator.min_ram_mb,
-                            min_vram_mb=coordinator.min_vram_mb)
-    with session_factory.begin() as db:
-        lease = db.get(ResourceLease, lease_id)
-        if lease is not None and lease.status == "RELEASED":
-            # The previous attempt committed the release but the caller never
-            # saw the answer.  Releasing twice is not a second release.
-            coordinator.keeper.finalize()
+    keeper.stop_renewal()
+    with keeper.lifecycle():
+        with session_factory() as db:
+            lease = db.get(ResourceLease, lease_id)
+            status = lease.status if lease else None
+        stopped = None
+        if status == "ACTIVE":
+            stopped = supervisor.stop_closed()
+            supervisor.check_memory(coordinator.gpu_uuid, min_ram_mb=coordinator.min_ram_mb,
+                                    min_vram_mb=coordinator.min_vram_mb)
+        elif status != "RELEASED":
+            raise HTTPException(409, "HANDOFF_RESOURCE_LEASE_LOST")
+        with session_factory.begin() as db:
+            db.execute(text("BEGIN IMMEDIATE"))
+            lease = db.get(ResourceLease, lease_id)
+            if lease is None:
+                raise HTTPException(409, "HANDOFF_RESOURCE_LEASE_LOST")
+            if stopped is not None and lease.status in {"ACTIVE", "RECONCILE_REQUIRED"}:
+                ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
+            elif lease.status != "RELEASED":
+                raise HTTPException(409, "HANDOFF_RESOURCE_LEASE_LOST")
             if series_id and worker_id:
                 from shine.comfyops.production_series import mark_series_released
 
                 mark_series_released(db, series_id, worker_id)
-            return {"lease_id": lease_id, "stopped": stopped, "released": True, "idempotent": True}
-        if not lease or lease.status != "ACTIVE":
-            raise HTTPException(409, "HANDOFF_RESOURCE_LEASE_LOST")
-        ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
-        coordinator.keeper.finalize()
-        if series_id and worker_id:
-            from shine.comfyops.production_series import mark_series_released
-
-            mark_series_released(db, series_id, worker_id)
-    return {"lease_id": lease_id, "stopped": stopped, "released": True}
+    keeper.finalize()
+    return {"lease_id": lease_id, "stopped": stopped, "released": True, "idempotent": stopped is None}
 
 
 _QUEUE_CHOICE = object()
@@ -1587,6 +1576,8 @@ def _run_managed_loop(
                 on_shot_complete(shots[-1], coordinator)
             target = next_job_id(shots[-1]) if next_job_id is not None else _QUEUE_CHOICE
             if target is _QUEUE_CHOICE:
+                if coordinator.keeper is None:
+                    break  # Recovery owns incomplete handoffs before any new start.
                 result, coordinator = run_managed_once(session_factory, worker_id, coordinator, settings=settings,
                                                         comfy_service=comfy_service, comfy_client=comfy_client,
                                                         semantic_reviewer=semantic_reviewer,
@@ -2155,12 +2146,6 @@ def _managed_review_specs(recipe, semantic_reviewer, asr_reviewer):
     return specs
 
 
-def _managed_handoff_holds_lease(managed_first):
-    """True when a completed managed handoff keeps its own exclusive lease."""
-    coordinator = getattr(managed_first, "coordinator", None)
-    return bool(coordinator is not None and getattr(coordinator, "keeper", None) is not None)
-
-
 def _handoff_preflight_allowed(settings, reviewers):
     return _isolated_mock_handoff(settings, reviewers)
 
@@ -2172,6 +2157,7 @@ def _collect_comfy_reviews(*, request, settings, artifact_path, digest, job_id, 
         expectations=TechnicalExpectations(
             duration_s=request.expected_duration_s, expect_audio=bool(request.shot_spec.dialogue),
         ),
+        shot_spec=request.shot_spec,
     )
     transcript, transcript_findings, asr_error = _transcript_review(
         asr=asr_reviewer, artifact_path=artifact_path, spec=request.shot_spec, remote_consent=remote_consent,
@@ -3754,9 +3740,9 @@ def recover_expired_jobs(
             owner_job_id = lease.owner.removeprefix("h3:")
             job = db.get(Job, owner_job_id)
             if lease.owner.startswith("h3:"):
-                if _live_handoff_reservation(db, job, lease, utcnow()):
-                    continue
-                if not job or job.status not in ACTIVE_STATUSES or lease.expires_at <= utcnow():
+                # The lease can remain live after the shot passes, throughout
+                # keeper renewal or continuation. Only its expiry makes it stale.
+                if lease.expires_at <= utcnow():
                     if not _release_dead_renderer_lease(db, lease):
                         lease.status = "RECONCILE_REQUIRED"
                 continue  # Renderer unload alone cannot establish physical process release.

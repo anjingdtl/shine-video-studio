@@ -712,6 +712,107 @@ def test_handoff_restart_rebind_refuses_a_changed_installation_pin(api, monkeypa
     assert physical["alive"] is True
 
 
+@pytest.mark.parametrize("next_owner", ["h3:next-shot", "image:next-qwen"])
+def test_keeper_observes_concurrent_operator_release_without_reviving_the_lease(api, monkeypatch, next_owner):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from datetime import timedelta
+    from os import getpid
+    from threading import Event, RLock
+
+    from shine.comfyops.handoff_idle import IdleHandoffKeeper
+    from shine.comfyops.handoff_journal import fail_handoff
+    from shine.comfyops.renderer_supervisor import RendererSupervisor
+    from shine.comfyops.resource_epoch import read_epoch
+    from shine.comfyops.scheduler import ResourceScheduler
+    from shine.worker import recover_expired_jobs
+
+    client, _factory, settings = api
+    factory, physical, _process, _blocked, lease_id, _next_lease = _restarted_handoff_fixture(api, monkeypatch)
+    with factory.begin() as db:
+        journal = db.scalar(select(AppSetting).where(AppSetting.key.like("handoff:%")))
+        attempt_id = journal.value["attempt_id"]
+        journal.value = {**journal.value, "worker_pid": getpid(), "resource_epoch": read_epoch(db)}
+        lease = db.get(ResourceLease, lease_id)
+        lease.status, lease.expires_at = "ACTIVE", utcnow() + timedelta(seconds=60)
+        db.get(ResourceLease, _next_lease).status = "RELEASED"
+    monkeypatch.setattr("shine.comfyops.handoff_idle.process_identity", lambda _: "worker-birth-1")
+    supervisor = RendererSupervisor(object(), "http://127.0.0.1:8188", "t" * 40, "a" * 64)
+
+    def verify(*_args):
+        assert physical["alive"], "the operator already stopped this renderer"
+
+    monkeypatch.setattr(supervisor, "verify_drained_binding", verify)
+    lock, stopping, trying_pulse = RLock(), Event(), Event()
+
+    @contextmanager
+    def guard(installation_id):
+        assert installation_id == "installation-1"
+        if stopping.is_set():
+            trying_pulse.set()
+        with lock:
+            yield
+
+    monkeypatch.setattr("shine.comfyops.handoff_idle.renderer_lifecycle_guard", guard)
+    monkeypatch.setattr("shine.runtime_orchestrator.guard.renderer_lifecycle_guard", guard)
+
+    def terminate(name, *, timeout=10):
+        stopping.set()
+        assert trying_pulse.wait(5)
+        physical.update(alive=False, members=0, port_busy=False)
+        return {"job_name": name, "active_processes": 0}
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate)
+    keeper = IdleHandoffKeeper(factory, attempt_id, supervisor, interval=20).start()
+    try:
+        # Worker recovery can run while a prior terminal shot still owns a
+        # fenced renderer. The unexpired lease stays active until the close.
+        recover_expired_jobs(factory, "recovery", settings=settings)
+        with factory.begin() as db:
+            assert db.get(ResourceLease, lease_id).status == "ACTIVE"
+            waiting = ResourceScheduler().enqueue(db, next_owner, 1).id
+        with factory() as db:
+            assert not ResourceScheduler().admit(db, waiting)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            closed = executor.submit(client.post, "/api/v1/setup/managed-processes/release", json={},
+                                     headers={"X-Shine-Local-Action": "1"})
+            assert stopping.wait(5)
+            pulse = executor.submit(keeper.check)
+            response = closed.result(timeout=10)
+            assert response.status_code == 200 and response.json()["refused"] == []
+            assert pulse.result(timeout=5) is False
+        fail_handoff(factory, attempt_id, "late heartbeat")
+        with factory() as db:
+            assert db.get(ResourceLease, lease_id).status == "RELEASED"
+            assert db.get(AppSetting, "handoff:" + attempt_id).value["stage"] == "RESTARTED"
+            assert ResourceScheduler().admit(db, waiting)
+    finally:
+        keeper.close()
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_operator_release_respects_continuation_ownership_after_transfer(api, monkeypatch, unknown):
+    from shine.models import JobAttempt
+
+    factory, _physical, _process, job_id, _old_lease_id, lease_id = _restarted_handoff_fixture(api, monkeypatch)
+    with factory.begin() as db:
+        job = db.get(Job, job_id)
+        job.status = "NEEDS_REVIEW" if unknown else "QUEUED"
+        job.failure_code = "COMFY_SUBMISSION_OUTCOME_UNKNOWN" if unknown else None
+        reservation = db.get(AppSetting, "handoff-reservation:" + job_id)
+        reservation.value = {**reservation.value, "stage": "RESERVED"}
+        if unknown:
+            db.scalar(select(JobAttempt).where(JobAttempt.job_id == job_id)).reconciliation_state = "submission_unknown"
+        else:
+            db.get(ResourceLease, lease_id).status = "ACTIVE"
+    monkeypatch.setattr(release, "terminate_named_group",
+                        lambda *_a, **_kw: pytest.fail("renderer still belongs to the continuation"))
+    with factory.begin() as db:
+        report = release.release_managed_processes(db, actor="local-user", reason="test")
+    assert report["released"] == []
+    assert report["refused"][0]["outcome"] == ("unknown_outcome" if unknown else "busy")
+
+
 def test_release_waits_briefly_for_port_teardown_after_terminate(api, monkeypatch):
     client, factory, _settings = api
     physical = _owned(monkeypatch)

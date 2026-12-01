@@ -295,7 +295,8 @@ def test_listener_mismatch_refuses_drain_before_any_side_effect(server, monkeypa
     assert not (root / "history").exists()
     import httpx
 
-    result = httpx.get(url + "/shine-handoff/status", headers={"Authorization": "Bearer " + token}).json()
+    result = httpx.get(url + "/shine-handoff/status",
+                       headers={"Authorization": "Bearer " + token}, trust_env=False).json()
     assert result["status"] == "accepting"
 
 
@@ -935,6 +936,7 @@ def test_synthetic_review_release_restores_owned_renderer_without_releasing_leas
 
             from shine.comfyops.handoff_activation import activate_renderer_for_attempt
             from shine.comfyops.handoff_idle import IdleHandoffKeeper
+            from shine.comfyops.scheduler import ResourceScheduler
             from shine.models import JobAttempt, utcnow
             from tests.conftest import create_comfy_job
 
@@ -946,6 +948,17 @@ def test_synthetic_review_release_restores_owned_renderer_without_releasing_leas
                 old = db.get(Job, job_id)
                 old.status, old.lease_owner, old.lease_expires_at = "NEEDS_REVIEW", None, None
             new_job_id = create_comfy_job(api[0], project, shot)["id"]
+            # Both requests enter the existing queue while the prior keeper
+            # holds the GPU. Neither has performed any physical operation.
+            with factory.begin() as db:
+                scheduler = ResourceScheduler()
+                prior_lease = db.get(ResourceLease, lease_id)
+                next_lease = scheduler.enqueue(
+                    db, "h3:" + new_job_id, prior_lease.budget_mb, True, prior_lease.priority,
+                )
+                next_lease.gpu = prior_lease.gpu
+                next_lease_id = next_lease.id
+                image_lease_id = scheduler.enqueue(db, "image:waiting-qwen", 12000).id
             keeper = IdleHandoffKeeper(factory, attempt_id, replacement).start()
             try:
                 reserved = keeper.reserve(settings, boundary, new_job_id, instance_id)
@@ -953,7 +966,9 @@ def test_synthetic_review_release_restores_owned_renderer_without_releasing_leas
                 keeper.close()
             with factory.begin() as db:
                 assert db.get(ResourceLease, lease_id).status == "RELEASED"
+                assert reserved["lease_id"] == next_lease_id
                 assert db.get(ResourceLease, reserved["lease_id"]).status == "ACTIVE"
+                assert db.get(ResourceLease, image_lease_id).status == "WAITING"
                 new_job = db.get(Job, new_job_id)
                 assert new_job.status == "QUEUED"
                 new_job.status, new_job.lease_owner = "SUBMITTING", "worker-next"

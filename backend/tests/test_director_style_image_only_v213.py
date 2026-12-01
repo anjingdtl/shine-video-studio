@@ -276,7 +276,7 @@ def test_preview_and_execution_share_exact_bytes_sha256_and_preserve_manual_and_
     assert scene_preview.json()["prompt"] == scene_exec.prompt
     assert scene_preview.json()["negative_prompt"] == scene_exec.negative_prompt
     assert scene_preview.json()["prompt_sha256"] == scene_exec.sha256
-    assert scene_exec.template_version == image_prompts.PROMPT_TEMPLATE_VERSION == "material-image-v6-qwen21"
+    assert scene_exec.template_version == image_prompts.PROMPT_TEMPLATE_VERSION == "material-image-v7-qwen21"
     assert "warm practical source" in scene_exec.prompt.lower()
     assert "warm amber" in scene_exec.prompt.lower()
     assert "gentle optical softness" in scene_exec.prompt.lower()
@@ -437,7 +437,7 @@ def test_landed_shot_omits_director_camera_and_ambience_and_h3_213_replays_v212_
     assert shot["spec"]["director_style_technique_ids"] == []
 
     # Compiler 2.13.0+ version constants & stripping of legacy camera["director_style"].
-    assert COMPILER_VERSION == "shine-h3-compiler/2.14.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.15.0"
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION == "shine-h3-compiler/2.12.0"
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION in LEGACY_2120_VERSIONS
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS

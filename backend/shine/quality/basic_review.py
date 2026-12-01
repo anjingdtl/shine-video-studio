@@ -10,6 +10,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from statistics import median
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field
@@ -278,15 +279,18 @@ def evaluate_basic_gates(
 
 
 # --- High-SNR H3 binary/switch QC checks (P1 / v2.14) ---------------------------
-# Strictly limited to 4 high-signal deterministic checks:
+# High-signal deterministic checks:
 # 1. opening_frame_jump
-# 2. baked_in_letterbox
-# 3. orbit_loop_closure_corr (orbit_360 only)
-# 4. duplicate_face_filtered (solo shots only, score & area filtered)
+# 2. internal_hard_cut
+# 3. baked_in_letterbox
+# 4. orbit_loop_closure_corr (orbit_360 only)
+# 5. duplicate_face_filtered (solo shots only, score & area filtered)
 # No Hough tilt heuristics or global frame-diff jitter estimators.
 
 DEFAULT_OPENING_JUMP_MAX_FRAMES = 5
 DEFAULT_OPENING_JUMP_THRESHOLD = 35.0
+INTERNAL_CUT_MIN_MAD = 35.0
+INTERNAL_CUT_MAX_CORRELATION = 0.55
 DEFAULT_LETTERBOX_BLACK_LUMA = 16.0
 DEFAULT_LETTERBOX_BORDER_RATIO = 0.08
 DEFAULT_LETTERBOX_DARK_PIXEL_FRACTION = 0.96
@@ -300,7 +304,7 @@ def _frame_to_luma_grid(frame: Any) -> list[list[float]]:
     if hasattr(frame, "convert") and hasattr(frame, "getdata") and hasattr(frame, "size"):
         gray = frame.convert("L")
         width, height = gray.size
-        pixels = list(gray.getdata())
+        pixels = gray.tobytes()
         return [
             [float(pixels[r * width + c]) for c in range(width)]
             for r in range(height)
@@ -412,6 +416,47 @@ def detect_opening_frame_jump(
         measured=round(max_mad, 3),
         detail=f"opening frames smooth (max MAD={max_mad:.2f} <= {threshold:.2f})",
     )
+
+
+def detect_internal_hard_cut(frames: Sequence[Any]) -> TechnicalCheck:
+    """Find a one-frame, persistent replacement of the full shot image."""
+    name = "internal_hard_cut"
+    grids = [_frame_to_luma_grid(frame) for frame in frames]
+    first = DEFAULT_OPENING_JUMP_MAX_FRAMES - 1  # 0→1 through 3→4 belong to opening QC.
+    if len(grids) < first + 4 or any(not grid or not grid[0] for grid in grids):
+        return TechnicalCheck(name=name, status="skipped", detail="insufficient contiguous video frames")
+    diffs = [_mean_abs_diff(a, b) for a, b in zip(grids, grids[1:], strict=False)]
+    # Leave two decoded frames on each side so a flash that returns to the
+    # same image cannot be called a cut.
+    indices = range(first, len(diffs) - 2)
+    for idx in sorted(indices, key=diffs.__getitem__, reverse=True):
+        mad = diffs[idx]
+        if mad < INTERNAL_CUT_MIN_MAD:
+            break
+        neighbors = diffs[idx - 2:idx] + diffs[idx + 1:idx + 3]
+        if mad < 3 * median(neighbors):
+            continue
+        before, after = grids[idx], grids[idx + 1]
+        if _pearson_corr(before, after) > INTERNAL_CUT_MAX_CORRELATION:
+            continue  # A luminance step can leave the spatial structure intact.
+        outside_before, outside_after = grids[idx - 2], grids[idx + 3]
+        if (_mean_abs_diff(outside_before, outside_after) < INTERNAL_CUT_MIN_MAD
+                or _pearson_corr(outside_before, outside_after) > INTERNAL_CUT_MAX_CORRELATION):
+            continue
+        height, width = min(len(before), len(after)), min(len(before[0]), len(after[0]))
+        quadrants = [
+            _mean_abs_diff([line[x:x_end] for line in before[y:y_end]],
+                           [line[x:x_end] for line in after[y:y_end]])
+            for y, y_end in ((0, height // 2), (height // 2, height))
+            for x, x_end in ((0, width // 2), (width // 2, width))
+        ]
+        if min(quadrants) >= INTERNAL_CUT_MIN_MAD / 2:
+            return TechnicalCheck(name=name, status="warning", measured=round(mad, 3), detail=(
+                f"persistent full-frame discontinuity at frames {idx}→{idx + 1} (MAD={mad:.2f})"
+            ))
+    peak = max(diffs[i] for i in indices)
+    return TechnicalCheck(name=name, status="pass", measured=round(peak, 3),
+                          detail=f"no persistent full-frame discontinuity (peak adjacent MAD={peak:.2f})")
 
 
 def detect_baked_in_letterbox(
@@ -632,9 +677,10 @@ def evaluate_h3_high_snr_checks(
     duplicate_face_min_score: float = DEFAULT_DUPLICATE_FACE_MIN_SCORE,
     duplicate_face_min_area_ratio: float = DEFAULT_DUPLICATE_FACE_MIN_AREA_RATIO,
 ) -> list[TechnicalCheck]:
-    """Run all 4 high-SNR H3 binary/switch QC checks and return ``TechnicalCheck`` items."""
+    """Run high-SNR H3 checks on contiguous frames and available detections."""
     return [
         detect_opening_frame_jump(frames or (), threshold=opening_jump_threshold),
+        detect_internal_hard_cut(frames or ()),
         detect_baked_in_letterbox(frames or (), border_ratio_threshold=letterbox_ratio_threshold),
         detect_orbit_loop_closure(frames or (), camera_intent=camera_intent, min_corr=orbit_min_corr),
         detect_duplicate_face_filtered(

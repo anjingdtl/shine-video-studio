@@ -21,6 +21,8 @@ from shine.h3.compiler import (
     COMPILER_VERSION,
     KNOWN_COMPILER_VERSIONS,
     LEGACY_2130_VERSIONS,
+    LEGACY_2140_VERSIONS,
+    LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     SKILL_SHA256,
@@ -228,7 +230,9 @@ def test_camera_positive_sanitizer_rewrites_bare_negations_and_preserves_replace
 
 
 def test_compiler_214_guardrails_and_exact_213_and_earlier_replay():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.14.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.15.0"
+    assert LEGACY_ANTIPITFALL_V214_COMPILER_VERSION in LEGACY_2140_VERSIONS
+    assert LEGACY_ANTIPITFALL_V214_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
     assert LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION == "shine-h3-compiler/2.13.0"
     assert LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION in LEGACY_2130_VERSIONS
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION in LEGACY_2130_VERSIONS
@@ -309,6 +313,7 @@ def test_compiler_214_guardrails_and_exact_213_and_earlier_replay():
         manifest=manifest,
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
+        compiler_version=LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     )
 
     # 2.13.0 keeps its exact un-sanitized bytes & replays cleanly via recompile_for_provenance.
@@ -318,9 +323,9 @@ def test_compiler_214_guardrails_and_exact_213_and_earlier_replay():
     assert "**wooden table**" in c213.prompt
     assert "Director style:" not in c213.prompt
 
-    for stored, ver in ((c213, LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION), (c214, COMPILER_VERSION)):
+    for stored in (c213, c214):
         frozen = SimpleNamespace(
-            compiler_version=ver,
+            compiler_version=stored.compiler_version,
             shot_spec=spec,
             style_snapshot=STYLE,
             reference_manifest=manifest,

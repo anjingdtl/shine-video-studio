@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from shine.h3.compiler import (
+    LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     H3PromptCompiler,
 )
@@ -15,6 +16,7 @@ from shine.materialprep.contracts import MaterialImageBrief, MaterialVisualDirec
 from shine.quality.basic_review import (
     detect_baked_in_letterbox,
     detect_duplicate_face_filtered,
+    detect_internal_hard_cut,
     detect_opening_frame_jump,
     detect_orbit_loop_closure,
     evaluate_h3_high_snr_checks,
@@ -27,6 +29,7 @@ from shine.quality.gates import (
 )
 from shine.schemas import (
     GenerationMode,
+    ReferenceManifestItem,
     ReferenceUse,
     SemanticFinding,
     SemanticReviewResult,
@@ -87,6 +90,28 @@ def test_prop_image_prompt_enforces_single_state_structure_order_and_human_scale
     assert "relative scale proportioned against a standing adult human body height" in greatsword_prompt.prompt
 
 
+def test_lantern_staff_uses_a_shaft_contract_in_images_and_only_in_new_h3_prompts():
+    name = "brass lantern staff"
+    still = image_prompts.compose("prop", MaterialImageBrief(appearance=f"A {name} with a linen-wrapped grip."))
+    assert "straight, continuous shaft from its foot through the grip to its attached head" in still.prompt
+    assert "grip -> guard -> blade -> tip" not in still.prompt
+
+    spec = ShotSpec(story_beat=f"{{{{C1}}}} holds the {name} beside her.", duration_target_s=8,
+                    style_version_id="style-1", characters=["李嗣业"], character_tokens={"{{C1}}": "李嗣业"})
+    manifest = [subject_li(), ReferenceManifestItem(
+        label="<Picture 2>", asset_id="lantern", sha256="b" * 64, storage_key="assets/lantern.png",
+        content_type="image/png", use_as=ReferenceUse.PICTURE, asset_role="prop", entity_id=name,
+    )]
+    compiler = H3PromptCompiler()
+    current = compiler.compile(spec=spec, style=STYLE, manifest=manifest, mode_hint=GenerationMode.REF2VA)
+    stored = compiler.compile(spec=spec, style=STYLE, manifest=manifest, mode_hint=GenerationMode.REF2VA,
+                              compiler_version=LEGACY_ANTIPITFALL_V214_COMPILER_VERSION)
+    assert "shaft straight and at its reference length" in current.sections["subject_definitions"]
+    assert "clear gap between the prop and the performer's face" in current.sections["subject_definitions"]
+    assert "shaft straight" not in stored.prompt
+    assert current.sections["non_diegetic_music"] == stored.sections["non_diegetic_music"] == "N/A"
+
+
 def test_dual_state_prop_layout_regions_splits_into_anchored_subjects_in_v214_only():
     char_asset = SimpleNamespace(
         id="char-1",
@@ -143,6 +168,7 @@ def test_dual_state_prop_layout_regions_splits_into_anchored_subjects_in_v214_on
         manifest=manifest,
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
+        compiler_version=LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     )
     subj_defs = c214.sections["subject_definitions"]
     assert "<Subject 2> is the closed prop state shown on the LEFT of <Picture 2>" in subj_defs
@@ -323,5 +349,25 @@ def test_gates_attach_reseed_first_on_mild_h3_anomalies():
     )
     final_gate2 = next(g for g in gates2 if g.gate_name == GATE_FINAL)
     assert final_gate2.evidence["recommended_action"] == "reseed_first"
+
+
+def test_internal_cut_is_persistent_and_full_frame_and_reaches_existing_gates():
+    before = _gradient_frame(32, 32)
+    after = _gradient_frame(32, 32, invert=True)
+    clip = [before] * 24 + [after] * 24
+    warning = detect_internal_hard_cut(clip)
+    assert warning.status == "warning" and "23→24" in warning.detail
+    assert detect_opening_frame_jump(clip).status == "pass"
+    assert detect_internal_hard_cut([before] * 24 + [after] + [before] * 24).status == "pass"
+    brighter = [[value + 40 for value in row] for row in before]
+    assert detect_internal_hard_cut([before] * 24 + [brighter] * 24).status == "pass"
+    assert detect_internal_hard_cut([_gradient_frame(32, 32, offset=i) for i in range(48)]).status == "pass"
+
+    shot = ShotSpec(story_beat="A traveler walks along the path.", duration_target_s=8, style_version_id="style-1")
+    technical = TechnicalQCResult(result="passed", checks=[warning], tool="ffmpeg",
+                                  artifact_sha256="a" * 64, byte_size=1)
+    gates, _fused = evaluate_gates(policy=default_policy(), shot_spec=shot, technical=technical)
+    assert next(g for g in gates if g.gate_name == GATE_TECHNICAL).evidence["warning_checks"] == ["internal_hard_cut"]
+    assert next(g for g in gates if g.gate_name == GATE_FINAL).evidence["recommended_action"] == "reseed_first"
     # Verify reference manifest items remain clean when layout_regions is absent.
     assert [m.label for m in [subject_li(), scene_front("<Picture 2>")]] == ["<Subject 1>", "<Picture 2>"]

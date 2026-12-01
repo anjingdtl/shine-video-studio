@@ -7,6 +7,7 @@ and the series ends by stopping the owned renderer and releasing its lease.
 """
 
 import os
+from contextlib import nullcontext
 
 import pytest
 from fastapi import HTTPException
@@ -114,19 +115,34 @@ def test_release_managed_series_requires_a_live_coordinator():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects are required")
-def test_release_managed_series_keeps_the_lease_when_the_renderer_cannot_stop():
+def test_release_managed_series_keeps_the_lease_when_the_renderer_cannot_stop(api):
+    from datetime import timedelta
+
+    from shine.comfyops.models import ResourceLease
+    from shine.models import utcnow
     from shine.worker import release_managed_series
+
+    _client, factory, settings = api
+    with factory.begin() as db:
+        lease = ResourceLease(owner="h3:job", budget_mb=1, exclusive=True, priority=100,
+                              status="ACTIVE", expires_at=utcnow() + timedelta(seconds=60))
+        db.add(lease)
+        db.flush()
+        lease_id = lease.id
 
     class _Coordinator:
         keeper = type("K", (), {
             "stop_renewal": staticmethod(lambda: {"renewal_stopped": True}),
             "finalize": staticmethod(lambda: {"released": True}),
+            "lifecycle": staticmethod(nullcontext),
         })()
         replacement = RendererSupervisor(_Group(), "http://127.0.0.1:8190", "t" * 40, "a" * 64)
         gpu_uuid = "GPU-test"
         min_ram_mb = 8000
         min_vram_mb = 12000
-        session = type("S", (), {"lease_id": "lease"})()
+        session = type("S", (), {"lease_id": lease_id})()
 
     with pytest.raises(ValueError, match="COMFY_CLOSED_START_REQUIRED"):
-        release_managed_series(None, None, _Coordinator())
+        release_managed_series(factory, settings, _Coordinator())
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == "ACTIVE"

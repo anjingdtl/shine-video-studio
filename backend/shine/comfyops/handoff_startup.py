@@ -448,7 +448,11 @@ def release_orphan_agent_lease(db, lease, *, text_unloaded: bool) -> bool:
 
 def release_dead_renderer_lease(db, lease, *, text_unloaded: bool = False) -> bool:
     """Release one exclusive lease whose renderer is provably gone."""
+    from shine.comfyops.renderer_release import _lease_state
     from shine.comfyops.scheduler import ResourceScheduler
+
+    if _lease_state(db, lease.id)["unresolved_outcome"]:
+        return False
 
     # A handoff can have launched a replacement after the startup record was
     # written. Its unresolved journal must not be bypassed by the older PID.
@@ -1032,19 +1036,29 @@ def reconcile_stopped_handoffs(factory) -> list[dict]:
     release it. The job itself stays ``NEEDS_REVIEW``; this never turns an
     unreviewed render into a pass.
     """
+    from shine.comfyops.renderer_release import _lease_state, _physical_installation_id
     from shine.comfyops.scheduler import ResourceScheduler
+    from shine.runtime_orchestrator.guard import renderer_lifecycle_guard
 
     findings: list[dict] = []
     with factory() as db:
         rows = db.scalars(select(AppSetting).where(AppSetting.key.like(HANDOFF_PREFIX + "%"))).all()
-        pending = [(row.key, dict(row.value)) for row in rows
-                   if isinstance(row.value, dict) and row.value.get("stage") == "RECONCILE_REQUIRED"]
-    for key, value in pending:
+        pending = []
+        for row in rows:
+            value = row.value if isinstance(row.value, dict) else {}
+            if value.get("stage") not in {"RESTARTED", "RECONCILE_REQUIRED"}:
+                continue
+            lease = db.get(ResourceLease, value.get("resource_id")) if value.get("resource_id") else None
+            if not lease or lease.status != "RECONCILE_REQUIRED":
+                continue
+            startup = _read_startup(db, value["instance_id"]) if value.get("instance_id") else {}
+            pending.append((row.key, dict(value), _physical_installation_id(startup) or value.get("instance_id")))
+    for key, value, installation_id in pending:
         attempt_id = key.removeprefix(HANDOFF_PREFIX)
-        if value.get("last_confirmed_stage") not in STOPPED_HANDOFF_STAGES:
+        stage = value.get("last_confirmed_stage") if value["stage"] == "RECONCILE_REQUIRED" else value["stage"]
+        if stage not in STOPPED_HANDOFF_STAGES:
             continue
         port = urlsplit(value.get("instance_url") or "").port
-        stage = value.get("last_confirmed_stage")
         # An interrupted launch may have created a process before its identity
         # was journalled. It cannot be cleared from the old process alone.
         if stage in {"REVIEW_INTENT", "REVIEW_FINISHED", "RESTART_INTENT"}:
@@ -1052,14 +1066,10 @@ def reconcile_stopped_handoffs(factory) -> list[dict]:
         processes = [value.get("process")]
         if stage == "RESTARTED":
             processes.append(((value.get("evidence") or {}).get("RESTARTED") or {}).get("process"))
-        if not port or any(
-            not isinstance(process, dict) or not process.get("job_name")
-            or not renderer_is_gone({"process": process, "port": port})
-            for process in processes
-        ):
+        if not port:
             continue
         finding = {"attempt_id": attempt_id, "job_id": value.get("job_id"), "action": "released"}
-        with factory.begin() as db:
+        with renderer_lifecycle_guard(installation_id or attempt_id), factory.begin() as db:
             db.execute(text("BEGIN IMMEDIATE"))
             row = db.get(AppSetting, key)
             current = dict(row.value) if row and isinstance(row.value, dict) else {}
@@ -1067,7 +1077,10 @@ def reconcile_stopped_handoffs(factory) -> list[dict]:
                 continue
             lease = db.get(ResourceLease, current.get("resource_id"))
             if (not lease or lease.owner != "h3:" + str(current.get("job_id") or "")
-                    or lease.status != "RECONCILE_REQUIRED"):
+                    or lease.status != "RECONCILE_REQUIRED" or _lease_state(db, lease.id)["unresolved_outcome"]):
+                continue
+            if any(not isinstance(process, dict) or not process.get("job_name")
+                   or not renderer_is_gone({"process": process, "port": port}) for process in processes):
                 continue
             ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
             row.value = {**current, "stage": "RECONCILE_COMPLETE",

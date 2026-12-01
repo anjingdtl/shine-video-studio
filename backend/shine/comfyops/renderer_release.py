@@ -312,6 +312,27 @@ def _lease_state(db, lease_id: str | None) -> dict[str, Any]:
     }
 
 
+def _renderer_lease_state(db, record: dict[str, Any]) -> dict[str, Any]:
+    """Follow existing continuation reservations after the startup lease transfers."""
+    startup = _lease_state(db, record.get("lease_id"))
+    instance_id = record.get("instance_id")
+    if startup["unresolved_outcome"] or not instance_id or record.get("prefix") != RENDERER_PREFIX:
+        return startup
+    for row in db.scalars(select(AppSetting).where(
+        AppSetting.key.like("handoff-reservation:%"), AppSetting.value["instance_id"].as_string() == instance_id,
+    )):
+        reservation = row.value
+        state = _lease_state(db, reservation.get("lease_id"))
+        if state["job_id"] != row.key.removeprefix("handoff-reservation:"):
+            continue
+        if state["unresolved_outcome"] or state["in_flight"]:
+            return state
+        if (state["lease_status"] == "ACTIVE" and state["job_status"] == "QUEUED"
+                and reservation.get("stage") == "RESERVED"):
+            return {**state, "in_flight": True}
+    return startup
+
+
 def _live_facts(record: dict[str, Any]) -> dict[str, Any]:
     """What can be proven about one recorded process right now."""
     process = record.get("process") or {}
@@ -378,7 +399,7 @@ def describe_managed_processes(db) -> list[dict[str, Any]]:
     for original in managed_processes(db):
         record = _handoff_restarted_record(db, original) or original
         facts = _live_facts(record)
-        lease = _lease_state(db, record.get("lease_id"))
+        lease = _renderer_lease_state(db, record)
         described.append({
             "kind": "review" if record.get("prefix") == REVIEW_PREFIX else "renderer",
             "id": record.get("service_id") or record.get("instance_id") or record.get("key"),
@@ -434,8 +455,9 @@ def _release_lease(db, lease_id: str | None) -> str | None:
 
 def _physical_installation_id(record: dict[str, Any]) -> str | None:
     bound = (record.get("installation") or {}).get("id")
-    if record.get("purpose") == "image":
-        bound = record.get("instance_id")
+    # Legacy H3 startups without a separate installation pin lock their own
+    # instance id, the same fallback used at startup.
+    bound = bound or record.get("instance_id")
     return bound if isinstance(bound, str) and bound else None
 
 
@@ -522,13 +544,13 @@ def release_managed_processes(
         record = _handoff_restarted_record(db, original) or original
         facts = _live_facts(record)
         state = _state_of(record, facts)
-        lease = _lease_state(db, record.get("lease_id"))
+        lease = _renderer_lease_state(db, record)
         if lease.get("unresolved_outcome"):
             refused.append({
                 "id": record.get("service_id") or record.get("instance_id") or record.get("key"),
                 "outcome": "unknown_outcome",
                 "reason": "an attempt's external result is not reconciled",
-                "lease_id": record.get("lease_id"),
+                "lease_id": lease.get("lease_id"),
             })
             continue
         entry = {
@@ -538,7 +560,7 @@ def release_managed_processes(
             "state": state,
             "port": record.get("port"),
             "pid": facts["pid"],
-            "lease_id": record.get("lease_id"),
+            "lease_id": lease.get("lease_id"),
             "lease_status": lease.get("lease_status"),
         }
         if record.get("handoff_restart_proof"):

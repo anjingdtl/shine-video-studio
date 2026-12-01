@@ -169,7 +169,9 @@ LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION = "shine-h3-compiler/2.13.0"
 # flush-base + contact-shadow non-held prop grounding, descriptive environment
 # formatting, solo lateral-track exclusivity anchor, and final ``**`` stripping.
 # All <=2.13.0 historical versions stay byte-identical for provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.14.0"
+LEGACY_ANTIPITFALL_V214_COMPILER_VERSION = "shine-h3-compiler/2.14.0"
+# 2.15.0: preserve the reference shaft and visible face when holding a long prop.
+COMPILER_VERSION = "shine-h3-compiler/2.15.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -192,6 +194,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_ACTING_V211_COMPILER_VERSION,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
+    LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -283,6 +286,10 @@ LEGACY_2120_VERSIONS = (
 LEGACY_2130_VERSIONS = (
     *LEGACY_2120_VERSIONS,
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
+)
+LEGACY_2140_VERSIONS = (
+    *LEGACY_2130_VERSIONS,
+    LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -387,6 +394,7 @@ class _Context:
     #: 2.14.0+: antipitfall guardrails (positive camera wording, contact-shadow prop grounding,
     #: descriptive environment normalization, solo lateral-track exclusivity, ``**`` stripping).
     antipitfall_v214: bool = False
+    held_shaft_v215: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -2493,9 +2501,18 @@ def _subject_definitions(ctx: _Context) -> str:
                         "contact consistent when shown."
                     )
                 else:
+                    held_shaft = ""
+                    if ctx.held_shaft_v215 and ctx.spec.characters:
+                        from shine.materialprep.image_prompts import is_long_shaft_prop
+
+                        if is_long_shaft_prop(" ".join(_prop_terms_for_item(item))):
+                            held_shaft = (
+                                " While held, keep the shaft straight and at its reference length, with a steady "
+                                "grip below the head and a clear gap between the prop and the performer's face."
+                            )
                     lines.append(
                         f"{item.label} is a prop appearance reference for [Shot 1]; "
-                        "keep this object's design and details consistent when shown."
+                        "keep this object's design and details consistent when shown." + held_shaft
                     )
             elif ctx.anchored_v21 and item.asset_role == "scene":
                 role_tag = str(item.role or "")
@@ -2861,6 +2878,7 @@ class H3PromptCompiler:
             grounding_v212=grounding_v212,
             director_style_image_only_v213=director_style_image_only_v213,
             antipitfall_v214=antipitfall_v214,
+            held_shaft_v215=compiler_version not in LEGACY_2140_VERSIONS,
         )
         if language_fallback:
             ctx.warnings.append(

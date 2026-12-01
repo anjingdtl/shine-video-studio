@@ -38,10 +38,8 @@ FILM_TYPE_SCENE_INSTRUCTIONS: dict[FilmType, str] = {
         "and no cartoon or anime rendering."
     ),
     FilmType.ANIMATION: (
-        "The entire image is a 2D cel-shaded animation background plate: hand-drawn "
-        "line art with clean contours, flat color fills, hard-edged shading and "
-        "painted set architecture, with no people anywhere; no photorealistic "
-        "live-action footage, and no 3D CGI rendering."
+        "The entire image is a hand-drawn 2D cel-shaded animation background plate "
+        "with clean contours, flat color fills, crisp painted shadows and an empty, painted setting."
     ),
 }
 
@@ -53,9 +51,8 @@ FILM_TYPE_PROP_INSTRUCTIONS: dict[FilmType, str] = {
         "no cartoon or anime rendering."
     ),
     FilmType.ANIMATION: (
-        "The entire image is a 2D cel-shaded animation prop study: hand-drawn line "
-        "art with clean contours, flat color fills and hard-edged shading, with no "
-        "person or hands; no photorealistic live-action footage, and no 3D CGI rendering."
+        "The entire image is a hand-drawn 2D cel-shaded animation prop study with clean "
+        "contours, flat color fills and crisp painted shadows, showing the object on its own."
     ),
 }
 
@@ -79,4 +76,9 @@ def material_film_type_sentence(film_type: FilmType | None, family: str | None =
         return f"Film type: {FILM_TYPE_SCENE_INSTRUCTIONS[film_type]}"
     if family == "prop":
         return f"Film type: {FILM_TYPE_PROP_INSTRUCTIONS[film_type]}"
+    if family == "character" and film_type == FilmType.ANIMATION:
+        return (
+            "Film type: The entire image is a hand-drawn 2D cel-shaded animation character study "
+            "with clean ink contours, flat color fills and crisp painted shadows."
+        )
     return film_type_sentence(film_type)

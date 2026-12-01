@@ -6,6 +6,7 @@ import shutil
 import pytest
 
 from shine.agents.film_contracts import EditIntentClip, EditIntentPlan
+from shine.asset_center.models import LibraryRenderTask
 from shine.director_styles.catalog import DirectorStyleCatalog, DirectorStyleCatalogError
 from shine.director_styles.contracts import DirectorStyleProfile
 from shine.director_styles.resolver import DirectorStyleResolver
@@ -13,12 +14,16 @@ from shine.director_styles.service import bind_editing_style, camera_style_text
 from shine.h3.compiler import (
     COMPILER_VERSION,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
+    LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     REF_SECTION_ORDER,
     H3PromptCompiler,
 )
+from shine.h3.film_type import film_type_sentence
+from shine.materialprep.contracts import MaterialImageBrief
+from shine.materialprep.prompt_source import compose_requirement_prompt
 from shine.models import DirectorStyleProfileRevision, Project, StyleVersion
 from shine.schemas import GenerationMode, ReferenceManifestItem, ReferenceUse, ShotSpec, StyleBible
-from tests.conftest import create_project
+from tests.conftest import create_project, style_payload
 
 pytestmark = pytest.mark.integration
 
@@ -218,7 +223,7 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_legacy)
     assert all("director style" in item.sections["detailed_description"].lower() for item in compiled_legacy)
     assert len({item.prompt_sha256 for item in compiled_legacy}) == 6
-    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.14.0" for item in compiled_current)
+    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.15.0" for item in compiled_current)
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_current)
     assert all("director style:" not in item.sections["detailed_description"].lower() for item in compiled_current)
 
@@ -500,7 +505,8 @@ def test_film_type_catalog_is_the_two_fixed_h3_contracts(api):
     assert "no 3D CGI rendering" in animation["instruction_en"]
 
 
-def test_adopting_a_director_template_keeps_the_chosen_film_type(studio):
+@pytest.mark.parametrize("selected_film_type", ["animation", "live_action"])
+def test_adopting_a_director_template_keeps_the_chosen_film_type(studio, selected_film_type):
     """The film type is a project-level H3 contract, not a template dimension.
 
     Adopting a director template rebuilt the draft from the template's seven
@@ -513,10 +519,10 @@ def test_adopting_a_director_template_keeps_the_chosen_film_type(studio):
     draft = client.put(f"/api/v1/projects/{project_id}/style/draft", json={
         "photography_language": "旧摄影", "shot_blocking": "旧调度", "color_palette": "旧色彩",
         "lighting_tone": "旧灯光", "lens_texture": "旧质感", "editing_rhythm": "旧剪辑",
-        "sound_performance": "旧声音", "film_type": "animation",
+        "sound_performance": "旧声音", "film_type": selected_film_type,
     })
     assert draft.status_code == 200, draft.text
-    entry = DirectorStyleCatalog().get("mamoru-oshii")
+    entry = DirectorStyleCatalog().get("hayao-miyazaki")
     state = client.get(f"/api/v1/projects/{project_id}/director-style").json()
     applied = client.post(
         f"/api/v1/projects/{project_id}/director-style/apply-draft",
@@ -524,5 +530,60 @@ def test_adopting_a_director_template_keeps_the_chosen_film_type(studio):
     )
     assert applied.status_code == 200, applied.text
     body = applied.json()["style_draft"]
-    assert body["film_type"] == "animation"
+    assert body["film_type"] == selected_film_type
     assert body["photography_language"] != "旧摄影", "the seven dimensions come from the template"
+
+
+def test_builtin_animation_defaults_the_frozen_medium_for_images_and_h3(studio):
+    client, factory, _root, _settings = studio
+    project_id = create_project(client, "动画风格默认影片类型")
+    project_url = f"/api/v1/projects/{project_id}"
+    entry = DirectorStyleCatalog().get("hayao-miyazaki")
+    state = client.get(f"{project_url}/director-style").json()
+    applied = client.post(f"{project_url}/director-style/apply-draft", json=_style_request(
+        entry, expected_draft_sha256=state["draft_sha256"],
+    ))
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["style_draft"]["film_type"] == "animation"
+    frozen = client.post(f"{project_url}/style/freeze", json={})
+    assert frozen.status_code == 201, frozen.text
+    with factory() as db:
+        snapshot = dict(db.get(StyleVersion, frozen.json()["id"]).snapshot)
+    assert snapshot["film_type"] == "animation"
+
+    for family, description in (
+        ("character", "A traveler in a blue coat."),
+        ("scene", "A meadow on a windy cliff."),
+        ("prop", "A brass lantern."),
+    ):
+        job = client.post("/api/v1/asset-center/image-jobs", json={
+            "idempotency_key": f"builtin-animation-{family}", "mode": "T2I", "category": family,
+            "prompt": description, "project_id": project_id,
+        })
+        assert job.status_code == 202, job.text
+        with factory() as db:
+            payload = db.get(LibraryRenderTask, job.json()["items"][0]["id"]).payload
+        prepared = compose_requirement_prompt(
+            family=family, brief=MaterialImageBrief(appearance=description),
+            visual_direction=None, style_snapshot=snapshot,
+        )
+        assert payload["project_visual_facts"]["style_version_id"] == frozen.json()["id"]
+        for positive, negative in ((payload["prompt"], payload["negative_prompt"]),
+                                   (prepared.prompt, prepared.negative_prompt)):
+            assert "hand-drawn 2D cel-shaded animation" in positive
+            assert "photorealistic" not in positive
+            assert "photorealistic" in negative and "3D CGI rendering" in negative
+
+    style = StyleBible.model_validate({**style_payload(), "film_type": snapshot["film_type"]})
+    for version in (LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION, COMPILER_VERSION):
+        result = H3PromptCompiler().compile(
+            spec=ShotSpec(story_beat="A traveler pauses.", duration_target_s=8,
+                          style_version_id=frozen.json()["id"], camera={"director_style": "Soft open daylight."}),
+            style=style, manifest=[ReferenceManifestItem(
+                label="<Picture 1>", asset_id="still", sha256="a" * 64,
+                storage_key="assets/still", content_type="image/png", use_as=ReferenceUse.PICTURE,
+            )], project_language="English", mode_hint=GenerationMode.REF2VA, compiler_version=version,
+        )
+        assert film_type_sentence(style.film_type) in result.sections["detailed_description"]
+        assert "Director style:" not in result.sections["detailed_description"]
+        assert result.sections["non_diegetic_music"] == "N/A"

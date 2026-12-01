@@ -203,14 +203,14 @@ def apply_director_style_draft(
     _check_selection(entry, body.profile_version, body.profile_sha256)
     _check_persisted_revision(db, entry)
     current = _current_style(db, project) or {}
-    carried_film_type = current.get("film_type")
+    requested_film_type = body.style_overrides.film_type if body.style_overrides else None
+    film_type = current.get("film_type") or requested_film_type
+    if film_type is None and entry.source == "builtin" and "animation" in entry.profile.categories:
+        film_type = FilmType.ANIMATION
     style = body.style_overrides or entry.profile.style_bible.model_copy(update={
         "dialogue_ratio_percent": current.get("dialogue_ratio_percent"),
-        # The film type is a project-level H3 contract, not one of the seven
-        # dimensions a director template governs.  Adopting a template must never
-        # silently turn an animation project back into the model's default look.
-        "film_type": FilmType(carried_film_type) if carried_film_type else None,
     })
+    style = style.model_copy(update={"film_type": FilmType(film_type) if film_type else None})
     try:
         register_profile_revision(db, entry)
         update_style_draft(db, project, style, preserve_director_style=False)

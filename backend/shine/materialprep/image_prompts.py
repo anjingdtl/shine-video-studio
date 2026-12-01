@@ -40,8 +40,10 @@ from shine.materialprep.contracts import (
     MaterialVisualDirection,
 )
 
-PROMPT_TEMPLATE_VERSION = "material-image-v6-qwen21"
+PROMPT_TEMPLATE_VERSION = "material-image-v7-qwen21"
 """Bump when a composition rule changes; readiness evidence is bound to it.
+
+V7 uses family-specific animation drawing instructions and keeps shafts distinct from blades.
 
 V6 places the subject and immutable script traits before composition and
 medium. Producer prose carries translated era details. Scene and prop
@@ -86,8 +88,12 @@ COMPOSITION_RULES: dict[MaterialFamily, str] = {
 """The family's fixed composition, written as the sentence the standard asks for."""
 
 _HANDHELD_LONGBLADE_PROP_RE = re.compile(
-    r"\b(?:sword|greatsword|blade|sabre|saber|katana|dagger|knife|spear|lance|halberd|polearm|"
-    r"modao|staff|axe|hammer|wand|cane|stick|weapon|longblade)\b",
+    r"\b(?:sword|longsword|greatsword|blade|sabre|saber|katana|dagger|knife|modao|longblade)\b",
+    flags=re.IGNORECASE,
+)
+_LONG_SHAFT_PROP_RE = re.compile(
+    r"\b(?:staff|cane|pole|polearm|spear|lance|halberd|long[- ]shaft(?:ed)?|long[- ]handled)\b"
+    r"|长[杆柄矛枪]|[灯手法]杖",
     flags=re.IGNORECASE,
 )
 _LARGE_APPENDAGE_PROP_RE = re.compile(
@@ -97,11 +103,20 @@ _LARGE_APPENDAGE_PROP_RE = re.compile(
 )
 
 
+def is_long_shaft_prop(text: str) -> bool:
+    return bool(_LONG_SHAFT_PROP_RE.search(text))
+
+
 def _prop_structure_guidance(subject: str, appearance: str, must_keep: list[str]) -> str:
     """Emit deterministic prop structural order & relative human-scale clauses when applicable."""
     text = " ".join([subject, appearance, *must_keep])
     clauses: list[str] = []
-    if _HANDHELD_LONGBLADE_PROP_RE.search(text):
+    if is_long_shaft_prop(text):
+        clauses.append(
+            "Show the entire straight, continuous shaft from its foot through the grip to its attached head, "
+            "with the shaft length and proportions described above"
+        )
+    elif _HANDHELD_LONGBLADE_PROP_RE.search(text):
         clauses.append(
             "Present the handheld structure in strict continuous order from grip -> guard -> blade -> tip "
             "along one aligned axis with unmistakable top-to-bottom orientation"
@@ -289,18 +304,18 @@ def compose(
             extra.setdefault(key, item.rstrip("."))
     extra_sentence = "Fixed identity and design details include " + ", ".join(extra.values()) if extra else ""
 
-    # Enforce family-safe film medium prose even if a caller passes the video
-    # shot sentence ("real human performers...") for an empty scene or prop.
     effective_film_style = film_style.strip()
-    if family in ("scene", "prop") and effective_film_style:
+    if effective_film_style:
         from shine.h3.film_type import material_film_type_sentence
         from shine.schemas import FilmType
 
         lowered_style = effective_film_style.casefold()
-        if "real human performers" in lowered_style or "live-action footage" in lowered_style:
-            effective_film_style = material_film_type_sentence(FilmType.LIVE_ACTION, family)
-        elif "2d cel-shaded animation" in lowered_style and "photorealistic skin" in lowered_style:
+        if "2d cel-shaded animation" in lowered_style and "photorealistic skin" in lowered_style:
             effective_film_style = material_film_type_sentence(FilmType.ANIMATION, family)
+        elif family in ("scene", "prop") and (
+            "real human performers" in lowered_style or "live-action footage" in lowered_style
+        ):
+            effective_film_style = material_film_type_sentence(FilmType.LIVE_ACTION, family)
 
     # Producer-composed scene/prop stills already translate era and architecture
     # into English ``appearance`` prose; injecting a raw CJK plot summary here

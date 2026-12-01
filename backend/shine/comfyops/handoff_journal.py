@@ -370,12 +370,16 @@ def fail_handoff(factory, attempt_id, reason):
         if not row:
             raise HTTPException(409, "HANDOFF_INTENT_MISSING")
         value = row.value
+        lease = db.get(ResourceLease, value["resource_id"])
+        if value["stage"] == "RECONCILE_COMPLETE" or (
+            lease is not None and lease.owner == "h3:" + value["job_id"] and lease.status == "RELEASED"
+        ):
+            return  # A late keeper failure cannot resurrect a released or transferred lease.
         if value["stage"] == "RECONCILE_REQUIRED":
             _mark_claim_for_reconciliation(db.get(Job, value["job_id"]), value)
             return
         if value["stage"] == "COMPLETE":
             raise HTTPException(409, "HANDOFF_ALREADY_COMPLETE")
-        lease = db.get(ResourceLease, value["resource_id"])
         if not lease or lease.owner != "h3:" + value["job_id"]:
             raise HTTPException(409, "HANDOFF_RESOURCE_OWNER_CHANGED")
         lease.status = "RECONCILE_REQUIRED"

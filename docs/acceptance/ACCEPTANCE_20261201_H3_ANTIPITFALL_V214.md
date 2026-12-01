@@ -119,10 +119,58 @@
   4. **P1 道具结构与单态母图生效**：3 组道具母图均为干净单一状态白底图，B 组玄铁长剑的缠柄—护手—暗铁直刃结构清晰；B1/B2 持械与挥劈—木屑飞溅—木柱断裂—落水溅花因果链路完整；3 组场景母图均严格无人。
 - **实测暴露的问题与如实记录**：
   1. **组 C（`hayao-miyazaki`）全组呈写实/写实 CG 质感而非 2D 赛璐璐动画**：核查隔离库冻结的 `StyleBible` 快照确认 `film_type = None`（测试脚本仅调用了 `director-style/apply-draft`，未显式将 `StyleBible.film_type` 设为 `"animation"`），因此未触发 `h3/film_type.py` 动画合同与 2D 赛璐璐介质描述，Qwen-Image 生成了日光写实参考图，H3 按 Ref2VA 参考图最高霸权忠实复现了写实质感。
-  2. **单镜局部物理/结构瑕疵**：`B2` 末帧木柱断口上段短暂悬停画面顶部且剑身略变细；`C1` 长杆铜灯变形为弯钩挂灯；`C2` 首帧灯头局部遮挡人脸且长杆缩短；`C3` 第 1→2 帧区间出现硬切跳景（但后续横移单人连贯）。
+  2. **单镜局部物理/结构瑕疵**：`B2` 末帧木柱断口上段短暂悬停画面顶部且剑身略变细；`C1` 长杆铜灯变形为弯钩挂灯；`C2` 首帧灯头局部遮挡人脸且长杆缩短。`C3` 当时根据稀疏抽帧记录为疑似硬切，随后完成连续帧分析与密集抽帧复核，见 §5.2。
   3. **运行时生命周期现象**：在组 B 结束释放与 `handoff_idle` 之间、以及 `C1` 完成后，隔离栈先后出现 2 次已停/空闲渲染器租约转入 `RECONCILE_REQUIRED` 阻滞后续排队，通过官方 `POST /api/v1/setup/managed-processes/release` 对账释放后恢复（非本轮 P0–P2 改动引起，属既有 `handoff_idle` 并发竞态，已如实记档）。
 
 ### 4.3 停服与留档状态
 
 - 隔离测试栈（API / Worker / Web / Supervisor）与受管 ComfyUI 已通过官方 `managed-processes/release` 与 `scripts/stop_shine.py --data-dir ...` 优雅停止，GPU 显存回落至 `1,769 / 16,303 MiB`，仓库 `.env` SHA-256 核验与开工基线完全一致。
 - 按用户要求，本轮 `<测试根>\acceptance\20261201-h3-antipitfall-9shot\` 下全部 9 份实测素材 PNG、9 条实测 MP4 视频及对比拼图均**原样保留，未作清理**，待用户审看后再行处理。
+
+## 5. `ef62b37` 真机问题收尾复验
+
+本轮使用本地 `main` 工作树。隔离数据落在 `<测试根>\acceptance\20261201-h3-antipitfall-followup\data`，运行配置写入该目录的 `runtime.env`。旧九镜通过只读样本与冻结请求复核。
+
+### 5.1 修复与离线证据
+
+- `apply-draft` 在影片类型为空时，为内置动画模板补上 `animation`，已选的 `live_action` 或 `animation` 保持有效。角色、空场景和独立道具共用冻结类型，出图合同采用 `material-image-v7-qwen21`。长杆母图描述完整直杆、握位与杆头，刀剑保留柄、护手、刃和尖的结构。
+- 前序 B 组最后一镜的日志显示租约已经 `RELEASED`，迟到的空闲心跳再次写入待对账。C1 的日志显示普通单镜备用执行路径留下了空闲 keeper，下一轮恢复把已过质检的 Job 当成孤儿租约。备用路径现复用普通受管循环与收尾。同一安装生命周期锁串行化释放、心跳和交接，已有停机回执与租约共同约束收敛。有效的 `WAITING` 排队意图可等待或参与交接，冲突、占口和真实未知结果仍保留保护。
+- 既有技术质检从实际 MP4 读取连续帧。`internal_hard_cut` 只对高幅度、全画幅、持续的相邻帧结构突变发出 `warning`，现有质检门提供 `reseed_first` 建议。`orbit_loop_closure_corr` 用 `ShotSpec.camera.move` 限定到 `orbit_360`。H3 `2.15.0` 才追加持握长杆时的长度、握位和面部可见约束，22 个历史版本 × 11 套输入及前序 9 条 `2.14.0` 冻结请求均逐字节一致。
+- 后端最终快照在 `<测试根>\shards-20261201-231801-259\` 留档。345 个文件，8 分片全部退出 0，4244 项通过、3 项按原条件跳过，零失败。定向 H3、出图、工作区卫生、质检及离线闭环 92 项通过，另有并发释放、单镜交接和未知结果的专项测试。前端 103 个文件、543 项通过，TypeScript、Vite、独立库 Alembic 迁移与全后端 Ruff 通过。两个 Copilot 官方生成器完成重新生成并通过 `--check`，生成文件内容与基线相同。
+
+### 5.2 旧九镜硬切复核
+
+前序 C3 的硬切描述由稀疏抽帧提出。对全部 192 帧做连续帧分析，并对 `0.15s–2.7s` 内的石阶、铜灯、人物位置和取景高度做密集抽帧目检，均为连续变化。最大相邻帧亮度 MAD `10.612` 出现在约 `1.75s`。B1 闪光的 MAD 达 `37.152`，对应相邻帧结构相关系数约 `0.952`。九镜均完整解码，`internal_hard_cut` 告警为零。
+
+将旧 A1 与 C1 的前两秒做成诊断对照后，检测在第 `47→48` 帧发出持续全画幅硬切告警，MAD `79.355`。A1 与 B3 拼接的较低差异对照在 MAD `38.464` 时未触发，记录了该检测的保守边界。
+
+- [C3 连续抽帧](../evidence/20261201-h3-antipitfall-v214/followup_prior_C3_frames.jpg)
+- [九镜逐帧指标](../evidence/20261201-h3-antipitfall-v214/followup_archived_nine_qc.json)
+- [硬切诊断对照指标](../evidence/20261201-h3-antipitfall-v214/followup_hard_cut_controls.json)
+
+同一 `duplicate_face_filtered` 判定另用已安装的 `face_yolov8m.pt` 做本机 CPU 诊断。前序单人母图保留 1 个置信度 `0.902` 的人脸并通过。将同一母图并置成双脸正对照后，置信度约 `0.889` 和 `0.888` 的 2 个检测框触发告警。该证据来自独立诊断，成片 Worker 中缺少脸框输入时仍按实记录 `skipped`。 [双脸诊断结果](../evidence/20261201-h3-antipitfall-v214/followup_duplicate_face_detections.json)
+
+### 5.3 真机 2D 动画复验与 6 镜实测（`shine-h3-compiler/2.15.0`）
+
+隔离栈（独立 `<测试根>\acceptance\20261201-h3-antipitfall-followup\data` 与专用端口）在 NVIDIA RTX 5080（16,303 MiB）上按固定真机口径（`0.7x` = `928×544`、8s、24fps、192 帧、无二采、无 2X、`pdd8`、`Ref2VA`）连续完成 3 张 `Qwen-Image` 动画母图（`1024×1024` 角色/道具、`1024×576` 空场景）与 6 条真机视频（`ORBIT`、`C1`、`C2`、`C3`、`LAYOUT`、`C2_R2`），共计 **9 次连续真实 GPU 生产**。
+
+| 镜号 | 验证重点 | 规格 / 帧数 | 技术状态 | 音频 mean / max (dB) | 耗时 | 关键门禁与指标 | 视觉复核结论（实事求是） |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| `C1` | 动画画风 + 长杆直度 | `928×544` / 192 | `PASSED` (`pending_review`) | `-47.6 / -32.9` | `218.4s` | `opening=0.962`, `hard_cut=2.441`, `letterbox=0.0` | **通过**：纯正 2D 赛璐璐质感，长杆全程保持刚性直杆未弯钩，画面连贯（背景风车相对母图偏右） |
+| `C2` | 动画画风 + 奇观四拍（同前序 spec） | `928×544` / 192 | `PASSED` (`pending_review`) | `-35.5 / -18.7` | `207.4s` | `opening=1.151`, `hard_cut=12.449`, `letterbox=0.0` | **局部不通过**：画风与四拍光环清晰，但首帧（0–0.21s）灯头仍正中遮挡人脸、举高后下段杆身视觉偏短 |
+| `C2_R2` | 同一逻辑镜显式左右三分位构图修订（不覆写 `C2`） | `928×544` / 192 | `PASSED` (`pending_review`) | `-37.6 / -21.0` | `216.2s` | `opening=2.132`, `hard_cut=14.064`, `letterbox=0.0` | **通过**：纯正 2D 赛璐璐，0–0.21s 人物左三分之一五官完整清晰、铜灯右三分之一分离，长杆笔直连续落地，四拍光环自然收敛 |
+| `C3` | 动画画风 + 道具接地接触影 + 单人横移 | `928×544` / 192 | `PASSED` (`pending_review`) | `-52.1 / -28.9` | `218.6s` | `opening=6.169`, `hard_cut=6.644`, `letterbox=0.0` | **局部不通过**：画风、无硬切、单人横移与石凳接触影均成立，但首帧长杆灯在石凳上分裂为独立铜灯与独立木杆两件 |
+| `ORBIT` | `orbit_360` 环绕 + 闭环相关度门禁 | `928×544` / 192 | `PASSED` (`pending_review`) | `-47.9 / -33.2` | `215.4s` | `orbit_loop_closure_corr=0.2419` (`warning`) → `recommended_action=reseed_first` | **门禁精准命中**：2D 画风成立且完成约 360° 环绕，但中段山坡刷出路人且末帧景别大幅拉远、背景回跳未闭合，质检门禁准确告警并建议先换种重跑 |
+| `LAYOUT` | `layout_regions` 左右双态折扇拆分（`<Subject 2>`/`<Subject 3>`） | `928×544` / 192 | `PASSED` (`pending_review`) | `-46.8 / -13.6` | 后台完成 | `opening=0.853`, `hard_cut=3.766`, `letterbox=0.0` | **通过**：纯正 2D 赛璐璐，折扇清晰完成“合拢（0.5–2.0s）→ 半开过渡（3.5s）→ 全展开蓝金半圆（5.0–7.96s）”无变形（0.00s 首帧尚未举扇入画） |
+
+- **租约与并发零故障核验**：9 次连续 GPU 生产全程**未出现任何 `RECONCILE_REQUIRED` 租约滞留**，收官审计 `open = []`，`COMFY_HANDOFF_RECONCILE_REQUIRED` 事件数为 `0`。
+- **素材核验**：`C_character.png`、`C_scene.png`（严格无人）、`C_prop.png`（浅白底单态笔直长杆灯）均冻结 `film_type = "animation"` 且呈现纯正 2D 手绘赛璐璐画风；全部 6 条视频均满足 `compiler_version == "shine-h3-compiler/2.15.0"`、`non_diegetic_music == "N/A"`、视频提示词不含 `"Director style:"`。
+- **审片与校准诚实声明**：本轮改动触及 `worker.py` 与 `handoff_*`，且本机未执行真实 VLM/ASR 正负校准，所有任务的 `semantic` / `audio` 审片门禁均如实记为 `unavailable`，`final` 记为 `needs_review`、`acceptance_status = "pending_review"`；绝不复用旧校准证据，技术通过不代表艺术终审通过。
+- **停服与证据归档**：已通过官方 `POST /api/v1/setup/managed-processes/release`（`outcome=RELEASED`, `refused=[]`）与 `scripts/stop_shine.py --data-dir ...` 优雅停止隔离栈，GPU 显存回落至 `1,507 / 16,303 MiB`（`0%`），仓库 `.env` SHA-256 核验与基线一致。前序 `<测试根>\acceptance\20261201-h3-antipitfall-9shot\` 与本轮 `<测试根>\acceptance\20261201-h3-antipitfall-followup\` 下的原始素材与视频均**原样保留供审看**；脱敏后的拼图与 JSON 证据已入库：
+  - [复验素材四联图](../evidence/20261201-h3-antipitfall-v214/followup_materials_grid.jpg)
+  - [复验组 C（C1–C3）抽帧](../evidence/20261201-h3-antipitfall-v214/followup_group_C_frames.jpg)
+  - [复验 C2_R2 左右三分位修订抽帧](../evidence/20261201-h3-antipitfall-v214/followup_c2_r2_frames.jpg)
+  - [复验 ORBIT 抽帧](../evidence/20261201-h3-antipitfall-v214/followup_orbit_frames.jpg)
+  - [复验 LAYOUT 双态折扇抽帧](../evidence/20261201-h3-antipitfall-v214/followup_layout_frames.jpg)
+  - [复验汇总指标 JSON](../evidence/20261201-h3-antipitfall-v214/followup_metrics.json)
+  - [复验租约与交接审计 JSON](../evidence/20261201-h3-antipitfall-v214/followup_lease_audit.json)

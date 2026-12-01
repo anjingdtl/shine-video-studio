@@ -75,6 +75,7 @@ DEFAULT_PRIORITY_THRESHOLDS = {"A": 0.85, "B": 0.7, "C": 0.55}
 #: a new random seed on the same frozen prompt before rewriting prompt prose.
 RESEED_FIRST_CHECK_NAMES = frozenset({
     "opening_frame_jump",
+    "internal_hard_cut",
     "baked_in_letterbox",
     "orbit_loop_closure_corr",
     "duplicate_face_filtered",

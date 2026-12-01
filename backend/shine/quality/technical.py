@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shine.media.probe import MediaInfo, probe_file
-from shine.schemas import TechnicalCheck, TechnicalQCResult
+from shine.schemas import ShotSpec, TechnicalCheck, TechnicalQCResult
 from shine.security import sha256_bytes
 
 
@@ -95,6 +95,26 @@ def _full_decode_check(path: Path, ffmpeg_path: str) -> TechnicalCheck:
     return _check("decode", "pass", "Every frame was decoded without error")
 
 
+def _h3_luma_frames(path: Path, ffmpeg_path: str) -> list:
+    """Decode the primary video stream in order, with bounded per-frame size."""
+    from PIL import Image
+
+    width, height = 64, 36
+    size = width * height
+    try:
+        decoded = subprocess.run([
+            ffmpeg_path, "-hide_banner", "-v", "error", "-i", str(path), "-map", "0:v:0", "-an",
+            "-vf", f"scale={width}:{height}:flags=area,format=gray", "-fps_mode", "passthrough",
+            "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if decoded.returncode or len(decoded.stdout) % size:
+        return []
+    return [Image.frombytes("L", (width, height), decoded.stdout[i:i + size])
+            for i in range(0, len(decoded.stdout), size)]
+
+
 class TechnicalQC:
     """Deterministic checks. A fallback container parse never claims codec decoding."""
 
@@ -102,7 +122,8 @@ class TechnicalQC:
         self.ffprobe_path = ffprobe_path
         self.ffmpeg_path = ffmpeg_path
 
-    def check(self, path: Path, *, expectations: TechnicalExpectations | None = None) -> TechnicalQCResult:
+    def check(self, path: Path, *, expectations: TechnicalExpectations | None = None,
+              shot_spec: ShotSpec | None = None) -> TechnicalQCResult:
         expectations = expectations or TechnicalExpectations()
         checks: list[TechnicalCheck] = []
         if not path.exists() or not path.is_file():
@@ -190,7 +211,16 @@ class TechnicalQC:
             else:
                 checks.append(_check("audio_track", "pass", "Audio is not required for this shot"))
         checks.append(_silence_check(path, self.ffmpeg_path))
-        checks.append(_full_decode_check(path, self.ffmpeg_path))
+        decode = _full_decode_check(path, self.ffmpeg_path)
+        checks.append(decode)
+        if shot_spec is not None:
+            from shine.quality.basic_review import evaluate_h3_high_snr_checks
+
+            checks.extend(evaluate_h3_high_snr_checks(
+                frames=_h3_luma_frames(path, self.ffmpeg_path) if decode.status == "pass" else (),
+                camera_intent=shot_spec.camera.get("move"),
+                expected_subject_count=len(shot_spec.characters),
+            ))
 
         if any(check.status == "fail" for check in checks):
             result = "failed"

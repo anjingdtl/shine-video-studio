@@ -39,6 +39,7 @@ class ReviewReleaseBoundary:
 
     def verify(self, factory, settings, instance_id, current_attempt_id, current_lease_id):
         from shine.comfyops.resource_epoch import read_epoch
+        from shine.comfyops.scheduler import ResourceScheduler
         from shine.quality.review_release import verify_cold_review_fence, verify_review_release
 
         session = self._session
@@ -74,7 +75,10 @@ class ReviewReleaseBoundary:
             if not (same_lease or newly_admitted):
                 raise HTTPException(409, "COMFY_PHYSICAL_RELEASE_UNVERIFIED")
             leases = db.scalars(select(ResourceLease).where(ResourceLease.id != current_lease_id))
+            now = utcnow()
             for other in leases:
+                if ResourceScheduler.is_waiting_intent(other, now):
+                    continue
                 if other.status in {"ACTIVE", "RECONCILE_REQUIRED"}:
                     raise HTTPException(409, "COMFY_PHYSICAL_RELEASE_UNVERIFIED")
                 if (other.id != previous_lease_id and
