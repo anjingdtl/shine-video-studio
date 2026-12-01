@@ -18,10 +18,11 @@ tool calling.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
-from shine.llm.tool_calls import FALLBACK_SCHEMA, ToolCall, ToolTurn
+from shine.llm.tool_calls import ToolCall, ToolTurn
 
 HEADERS = {"x-shine-local-action": "1"}
 

@@ -420,12 +420,17 @@ def suggest_episode_cuts(
             prev_shot_id = episode.shot_ids[position - 1] if position > 0 else None
             prev_job = passed.get(prev_shot_id) if prev_shot_id else None
             prev_art = (
-                (relay_artifact_for_job(db, prev_job.id) or (db.get(MediaArtifact, prev_job.artifact_id) if prev_job.artifact_id else None))
+                (
+                    relay_artifact_for_job(db, prev_job.id)
+                    or (db.get(MediaArtifact, prev_job.artifact_id) if prev_job.artifact_id else None)
+                )
                 if prev_job is not None
                 else None
             )
             prev_path = safe_asset_path(asset_root, prev_art.storage_path) if prev_art else None
-            shot_cont_mode = str((((shot.spec or {}) if shot is not None else {}).get("continuity") or {}).get("mode") or "cut").lower()
+            shot_cont_mode = str(
+                (((shot.spec or {}) if shot is not None else {}).get("continuity") or {}).get("mode") or "cut"
+            ).lower()
             seam_note = None
             if shot_cont_mode == "last_frame" and prev_path is not None and prev_path.is_file():
                 from shine.media.seam import analyze_continuity_seam

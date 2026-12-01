@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from shine.models import Project, WorkflowProfile, utcnow
-from shine.support import capability_catalog, contracts, project_knowledge
+from shine.support import capability_catalog, project_knowledge
 from shine.support.models import SupportAction, SupportSession
 from tests.conftest import create_project
 
@@ -334,9 +334,10 @@ def test_p1_single_project_ledger_resolves_this_project(api):
 
 
 def test_p1_two_projects_stay_ambiguous(api):
+    import pytest
+
     from shine.copilot import read_tools
     from shine.copilot import task_grant as grant_contract
-    import pytest
 
     client, factory, settings = api
     first = create_project(client, "项目甲")
@@ -406,7 +407,10 @@ def test_p1_delegation_creates_the_project_then_stops(api):
     """V4: retired /plans/delegate stays 404; single-step action creates the project once and stops."""
     client, _, _ = api
     session = _session(client)
-    assert client.post("/api/v1/support/plans/delegate", json={"session_id": session["id"]}, headers=HEADERS).status_code == 404
+    assert (
+        client.post("/api/v1/support/plans/delegate", json={"session_id": session["id"]}, headers=HEADERS).status_code
+        == 404
+    )
     preview = _preview(client, "project_create", {"title": "雾港回声"}, session_id=session["id"])
     assert preview.status_code == 200, preview.text
     approved = _approve(client, preview.json()["action"])

@@ -30,7 +30,12 @@ def _material_run_readback(db, settings, row) -> None:
         db.commit()
         return
     status = str(run.status or "")
-    row.verification = {**(row.verification or {}), "run_id": run.id, "run_status": status, "checked_at": utcnow().isoformat()}
+    row.verification = {
+        **(row.verification or {}),
+        "run_id": run.id,
+        "run_status": status,
+        "checked_at": utcnow().isoformat(),
+    }
     if status == "COMPLETED":
         row.status = "SUCCEEDED"
         row.verification["outcome"] = "VERIFIED"
@@ -52,7 +57,9 @@ def _material_run_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _derive_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _derive_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director.models import DirectorEpisodePlan
     from shine.models import Project
 
@@ -60,7 +67,10 @@ def _derive_target_facts(db, settings, params: dict[str, Any], project_id: str |
     if db.get(Project, pid) is None:
         return {}, "PROJECT_NOT_FOUND"
     latest_plan = db.scalar(
-        select(DirectorEpisodePlan).where(DirectorEpisodePlan.project_id == pid).order_by(DirectorEpisodePlan.version.desc()).limit(1)
+        select(DirectorEpisodePlan)
+        .where(DirectorEpisodePlan.project_id == pid)
+        .order_by(DirectorEpisodePlan.version.desc())
+        .limit(1)
     )
     return {
         "project_id": pid,
@@ -106,7 +116,9 @@ def _derive_execute(db, settings, session_factory, row, params, declaration, spe
 # ---------------------------------------------------------------------------
 
 
-def _prefs_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _prefs_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.materialprep.service import get_material_preferences
     from shine.models import Project
 
@@ -129,7 +141,10 @@ def _prefs_preflight(db, settings, params: dict[str, Any], common: dict[str, Any
     next_mode = bool(params.get("character_sheet_mode"))
     return {
         **common,
-        "summary": f"切换项目素材生成模式：character_sheet_mode -> {'开启（16:9 五视图定妆照）' if next_mode else '关闭（标准角色生成）'}。",
+        "summary": (
+            "切换项目素材生成模式：character_sheet_mode -> "
+            f"{'开启（16:9 五视图定妆照）' if next_mode else '关闭（标准角色生成）'}。"
+        ),
         "parameter_diff": [
             {"key": "character_sheet_mode", "before": bool(current.get("character_sheet_mode")), "after": next_mode}
         ],
@@ -164,7 +179,9 @@ def _prefs_execute(db, settings, session_factory, row, params, declaration, spec
 # ---------------------------------------------------------------------------
 
 
-def _generate_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _generate_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.materialprep.service import plan_progress
     from shine.media.output_layout import output_root
     from shine.models import Project
@@ -204,7 +221,10 @@ def _generate_preflight(db, settings, params: dict[str, Any], common: dict[str, 
         "character_sheet_mode": bool(params.get("character_sheet_mode")),
         "will_start_gpu": True,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "确认后提交到统一素材队列并占用 GPU 依次生图，只产出 CandidateAsset 候选，不自动覆盖主资产。",
+        "authorization_summary": (
+            "确认后提交到统一素材队列并占用 GPU 依次生图，"
+            "只产出 CandidateAsset 候选，不自动覆盖主资产。"
+        ),
     }
 
 
@@ -270,7 +290,9 @@ def _queue_confirmed_batch(db, settings, row, params, cid, chash, state):
     image_style: dict[str, Any] = {}
     if params.get("style_preset") or params.get("style_loras"):
         try:
-            image_style = freeze_image_lora_style(db, settings, params.get("style_loras") or [], params.get("style_preset"))
+            image_style = freeze_image_lora_style(
+                db, settings, params.get("style_loras") or [], params.get("style_preset")
+            )
         except StyleLoraError as exc:
             raise ActionBlocked(exc.code, exc.message) from exc
     csm = params.get("character_sheet_mode")
@@ -298,7 +320,9 @@ def _queue_confirmed_batch(db, settings, row, params, cid, chash, state):
 # ---------------------------------------------------------------------------
 
 
-def _regen_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _regen_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfyops.models import AssetRequirement
 
     pid = str(project_id or params.get("project_id") or "")
@@ -316,13 +340,19 @@ def _regen_preflight(db, settings, params: dict[str, Any], common: dict[str, Any
         raise ActionInvalid("找不到对应的素材需求。")
     return {
         **common,
-        "summary": f"为素材需求「{(req.payload or {}).get('entity_id') or req.id}」排队新版本生图，保留旧候选图以供对比。",
+        "summary": (
+            f"为素材需求「{(req.payload or {}).get('entity_id') or req.id}」"
+            "排队新版本生图，保留旧候选图以供对比。"
+        ),
         "requirement_id": req.id,
         "seed": params.get("seed", 0),
         "character_sheet_mode": params.get("character_sheet_mode"),
         "will_start_gpu": True,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "调用既有 regenerate_material_requirement；产出的仍是 CandidateAsset 候选，不直接晋升为主资产。",
+        "authorization_summary": (
+            "调用既有 regenerate_material_requirement；"
+            "产出的仍是 CandidateAsset 候选，不直接晋升为主资产。"
+        ),
     }
 
 
@@ -362,7 +392,9 @@ def _regen_execute(db, settings, session_factory, row, params, declaration, spec
 # ---------------------------------------------------------------------------
 
 
-def _promote_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _promote_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfyops.models import CandidateAsset
 
     pid = str(project_id or params.get("project_id") or "")
@@ -428,7 +460,9 @@ def _promote_execute(db, settings, session_factory, row, params, declaration, sp
 # ---------------------------------------------------------------------------
 
 
-def _swap_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _swap_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Asset, Shot
 
     pid = str(project_id or params.get("project_id") or "")
@@ -521,9 +555,37 @@ def _swap_execute(db, settings, session_factory, row, params, declaration, spec,
     }
 
 
-register_handler("material_derive", ActionHandler(target_facts=_derive_target_facts, preflight=_derive_preflight, execute=_derive_execute))
-register_handler("material_preferences_update", ActionHandler(target_facts=_prefs_target_facts, preflight=_prefs_preflight, execute=_prefs_execute))
-register_handler("material_generate", ActionHandler(target_facts=_generate_target_facts, preflight=_generate_preflight, execute=_generate_execute, readback=_material_run_readback))
-register_handler("material_regenerate", ActionHandler(target_facts=_regen_target_facts, preflight=_regen_preflight, execute=_regen_execute, readback=_material_run_readback))
-register_handler("material_promote", ActionHandler(target_facts=_promote_target_facts, preflight=_promote_preflight, execute=_promote_execute))
-register_handler("shot_swap_material_binding", ActionHandler(target_facts=_swap_target_facts, preflight=_swap_preflight, execute=_swap_execute))
+register_handler(
+    "material_derive",
+    ActionHandler(target_facts=_derive_target_facts, preflight=_derive_preflight, execute=_derive_execute),
+)
+register_handler(
+    "material_preferences_update",
+    ActionHandler(target_facts=_prefs_target_facts, preflight=_prefs_preflight, execute=_prefs_execute),
+)
+register_handler(
+    "material_generate",
+    ActionHandler(
+        target_facts=_generate_target_facts,
+        preflight=_generate_preflight,
+        execute=_generate_execute,
+        readback=_material_run_readback,
+    ),
+)
+register_handler(
+    "material_regenerate",
+    ActionHandler(
+        target_facts=_regen_target_facts,
+        preflight=_regen_preflight,
+        execute=_regen_execute,
+        readback=_material_run_readback,
+    ),
+)
+register_handler(
+    "material_promote",
+    ActionHandler(target_facts=_promote_target_facts, preflight=_promote_preflight, execute=_promote_execute),
+)
+register_handler(
+    "shot_swap_material_binding",
+    ActionHandler(target_facts=_swap_target_facts, preflight=_swap_preflight, execute=_swap_execute),
+)

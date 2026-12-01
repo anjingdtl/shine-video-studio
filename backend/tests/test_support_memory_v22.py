@@ -663,7 +663,7 @@ def test_natural_language_cannot_delete_or_edit_memory(api):
     client, factory, _ = api
     # V4: the model may only *propose*; a proposal that names an undeclared
     # memory action is refused and nothing touches the memory ledger.
-    calls = _enable_mock_llm(
+    _enable_mock_llm(
         client, factory,
         _chat_responder([
             {"action": "call_tool", "tool": "propose_action",

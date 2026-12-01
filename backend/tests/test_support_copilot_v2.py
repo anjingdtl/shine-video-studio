@@ -332,7 +332,12 @@ def test_v223_v224_human_confirmations_stay_human(api, monkeypatch):
         }
 
     monkeypatch.setattr("shine.director.overview.build_overview", fake_overview)
-    assert client.post("/api/v1/support/plans/preview", json={"request": "帮我把第一集准备好"}, headers=HEADERS).status_code == 404
+    assert (
+        client.post(
+            "/api/v1/support/plans/preview", json={"request": "帮我把第一集准备好"}, headers=HEADERS
+        ).status_code
+        == 404
+    )
     health = client.get("/api/v1/support/health-check", params={"project_id": project_id})
     assert health.status_code == 200, health.text
     storyboard = next(g for g in health.json()["groups"] if g["key"] == "storyboard")

@@ -940,7 +940,9 @@ def _grant_text_preview(db, gateway, project, script_text: str | None) -> dict |
     document = db.get(ProjectDocument, project.current_document_id) if project.current_document_id else None
     if script_text is None and document is None:
         return None
-    document_hash = hashlib.sha256(script_text.encode("utf-8")).hexdigest() if script_text is not None else document.sha256
+    document_hash = (
+        hashlib.sha256(script_text.encode("utf-8")).hexdigest() if script_text is not None else document.sha256
+    )
     pinned = document if document is not None and document.sha256 == document_hash else None
     roles = [
         {"role": role, "provider": profile.name, "model": profile.model,

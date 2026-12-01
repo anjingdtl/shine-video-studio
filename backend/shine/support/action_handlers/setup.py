@@ -354,7 +354,11 @@ def _setup_execute(db, settings, session_factory, row, params, declaration, spec
         if resolved.get("choice_required") and not params.get("installation_path"):
             raise ActionBlocked("INSTALLATION_SELECTION_REQUIRED", "检索发现多套 ComfyUI，请先明确指定安装路径。")
         adopt = bool(params.get("adopt"))
-        port = resolve_setup_port(db, settings, selected, params.get("port")) if adopt else (params.get("port") or selected.get("port"))
+        port = (
+            resolve_setup_port(db, settings, selected, params.get("port"))
+            if adopt
+            else (params.get("port") or selected.get("port"))
+        )
         sig = inspect.signature(enqueue)
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         call_kwargs: dict[str, Any] = {
@@ -457,7 +461,12 @@ def _setup_readback(db, settings, row) -> None:
             if params.get("adopt") and not layers["instance_bound"]:
                 verification["outcome"] = "NOT_VERIFIED"
                 verification["target_satisfied"] = False
-        row.verification = {**(row.verification or {}), **verification, "task_id": row.original_task_id, "executor_status": executor_status}
+        row.verification = {
+            **(row.verification or {}),
+            **verification,
+            "task_id": row.original_task_id,
+            "executor_status": executor_status,
+        }
         if executor_status in EXECUTOR_FAILED:
             row.status = "FAILED"
             row.last_error = f"原执行器状态 {executor_status}，本次恢复未成功。"
@@ -499,7 +508,9 @@ def _setup_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _resource_plan_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _resource_plan_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfyops.resource_resolver import resolve_resources
     from shine.strategy import GenerationStrategy
 
@@ -513,7 +524,12 @@ def _resource_plan_target_facts(db, settings, params: dict[str, Any], project_id
     preview = resolve_resources(db, settings, strategy)
     components = sorted(
         (
-            {"component_id": item.get("component_id"), "kind": item.get("kind"), "bytes": item.get("bytes"), "present": item.get("present")}
+            {
+                "component_id": item.get("component_id"),
+                "kind": item.get("kind"),
+                "bytes": item.get("bytes"),
+                "present": item.get("present"),
+            }
             for item in preview.get("components") or []
         ),
         key=lambda item: str(item.get("component_id")),
@@ -526,7 +542,10 @@ def _resource_plan_target_facts(db, settings, params: dict[str, Any], project_id
         "download_eligible": bool(preview.get("download_eligible")),
         "strategy_sha256": strategy.strategy_sha256(),
         "components": components,
-        "requested": {"instance_id": params.get("instance_id"), "source_preference": params.get("source_preference") or "AUTO"},
+        "requested": {
+            "instance_id": params.get("instance_id"),
+            "source_preference": params.get("source_preference") or "AUTO",
+        },
     }, None
 
 
@@ -544,7 +563,12 @@ def _resource_plan_preflight(db, settings, params: dict[str, Any], common: dict[
         raise ActionInvalid(f"策略合同不符合既有定义：{str(exc)[:160]}") from exc
     preview = resolve_resources(db, settings, strategy)
     components = [
-        {"component_id": item.get("component_id"), "kind": item.get("kind"), "bytes": item.get("bytes"), "present": bool(item.get("present"))}
+        {
+            "component_id": item.get("component_id"),
+            "kind": item.get("kind"),
+            "bytes": item.get("bytes"),
+            "present": bool(item.get("present")),
+        }
         for item in preview.get("components") or []
     ]
     missing = [item for item in components if not item["present"]]
@@ -558,7 +582,10 @@ def _resource_plan_preflight(db, settings, params: dict[str, Any], common: dict[
         "download_eligible": bool(preview.get("download_eligible")),
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "只冻结计划并登记组件；下载与安装仍由原安装计划、原 Installer 与 Setup Worker 执行，不会写入节点源码。",
+        "authorization_summary": (
+            "只冻结计划并登记组件；下载与安装仍由原安装计划、"
+            "原 Installer 与 Setup Worker 执行，不会写入节点源码。"
+        ),
     }
 
 
@@ -593,7 +620,12 @@ def _resource_plan_readback(db, settings, row) -> None:
     if plan is None:
         row.status = "NEEDS_REVIEW"
         row.last_error = "安装计划记录已不存在，无法确认这一步的结果。"
-        row.verification = {**(row.verification or {}), "outcome": "UNKNOWN", "installation_plan_id": plan_id, "checked_at": utcnow().isoformat()}
+        row.verification = {
+            **(row.verification or {}),
+            "outcome": "UNKNOWN",
+            "installation_plan_id": plan_id,
+            "checked_at": utcnow().isoformat(),
+        }
         db.commit()
         return
     row.verification = {
@@ -612,7 +644,9 @@ def _resource_plan_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _release_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _release_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfyops.renderer_release import _record_key, describe_managed_processes
 
     only = set(params.get("only") or []) or None
@@ -658,7 +692,10 @@ def _release_preflight(db, settings, params: dict[str, Any], common: dict[str, A
         "idle_leases": occupancy.get("idle_leases") or [],
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "不会强停外部 ComfyUI；提交中、生成中、审片中、结果待核对或无法证明归属的服务保持不变，底层租约释放合同原样复用。",
+        "authorization_summary": (
+            "不会强停外部 ComfyUI；提交中、生成中、审片中、结果待核对或无法证明归属的服务保持不变，"
+            "底层租约释放合同原样复用。"
+        ),
     }
 
 
@@ -726,7 +763,9 @@ def _release_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _web_search_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _web_search_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.support.agent import web_search_enabled
 
     return {"current": bool(web_search_enabled(db))}, None
@@ -766,7 +805,9 @@ def _web_search_execute(db, settings, session_factory, row, params, declaration,
 # ---------------------------------------------------------------------------
 
 
-def _image_validate_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _image_validate_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.materialprep import runtime
     from shine.models import Project
 
@@ -861,9 +902,46 @@ def _image_validate_readback(db, settings, row) -> None:
 # Registration
 # ---------------------------------------------------------------------------
 
-register_handler("setup_repair", ActionHandler(target_facts=setup_target_facts, preflight=_setup_preflight, execute=_setup_execute, readback=_setup_readback))
-register_handler("setup_reconcile", ActionHandler(target_facts=setup_target_facts, preflight=_setup_preflight, execute=_setup_execute, readback=_setup_readback))
-register_handler("resource_install_plan", ActionHandler(target_facts=_resource_plan_target_facts, preflight=_resource_plan_preflight, execute=_resource_plan_execute, readback=_resource_plan_readback))
-register_handler("managed_release", ActionHandler(target_facts=_release_target_facts, preflight=_release_preflight, execute=_release_execute, readback=_release_readback))
-register_handler("support_web_search_update", ActionHandler(target_facts=_web_search_target_facts, preflight=_web_search_preflight, execute=_web_search_execute))
-register_handler("image_runtime_validate", ActionHandler(target_facts=_image_validate_target_facts, preflight=_image_validate_preflight, execute=_image_validate_execute, readback=_image_validate_readback))
+register_handler(
+    "setup_repair",
+    ActionHandler(
+        target_facts=setup_target_facts, preflight=_setup_preflight, execute=_setup_execute, readback=_setup_readback
+    ),
+)
+register_handler(
+    "setup_reconcile",
+    ActionHandler(
+        target_facts=setup_target_facts, preflight=_setup_preflight, execute=_setup_execute, readback=_setup_readback
+    ),
+)
+register_handler(
+    "resource_install_plan",
+    ActionHandler(
+        target_facts=_resource_plan_target_facts,
+        preflight=_resource_plan_preflight,
+        execute=_resource_plan_execute,
+        readback=_resource_plan_readback,
+    ),
+)
+register_handler(
+    "managed_release",
+    ActionHandler(
+        target_facts=_release_target_facts,
+        preflight=_release_preflight,
+        execute=_release_execute,
+        readback=_release_readback,
+    ),
+)
+register_handler(
+    "support_web_search_update",
+    ActionHandler(target_facts=_web_search_target_facts, preflight=_web_search_preflight, execute=_web_search_execute),
+)
+register_handler(
+    "image_runtime_validate",
+    ActionHandler(
+        target_facts=_image_validate_target_facts,
+        preflight=_image_validate_preflight,
+        execute=_image_validate_execute,
+        readback=_image_validate_readback,
+    ),
+)

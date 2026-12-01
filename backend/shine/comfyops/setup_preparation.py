@@ -1125,8 +1125,10 @@ def _step_image_edit_samples(factory, settings, task) -> dict[str, Any]:
             return {"status": "FAILED", "code": _code_of(exc),
                     "detail": "图生图/局部改图验证未能排队：" + _message_of(exc)}
         if not edit_tasks:
-            return {"status": "DONE",
-                    "detail": "出图 5 种模式均已真实验证（I2I、INPAINT、MULTIREF、WARDROBE、RGBA），素材中心可直接使用。"}
+            return {
+                "status": "DONE",
+                "detail": "出图 5 种模式均已真实验证（I2I、INPAINT、MULTIREF、WARDROBE、RGBA），素材中心可直接使用。",
+            }
         result["image_edit_validation"] = edit_tasks
         task["result"] = result
         return {"status": "PENDING", "detail": "图生图/局部改图/多图合成/人物穿戴/透明背景验证样例已排队。"}

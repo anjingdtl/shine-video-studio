@@ -49,7 +49,9 @@ def _image_job_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ac_image_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _ac_image_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     return {
         "project_id": project_id or params.get("project_id"),
         "mode": params.get("mode") or ("I2I" if params.get("character_sheet") else "T2I"),
@@ -135,13 +137,20 @@ def _ac_image_execute(db, settings, session_factory, row, params, declaration, s
 # ---------------------------------------------------------------------------
 
 
-def _ac_promote_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _ac_promote_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.asset_center.models import LibraryVersion
 
     row = db.get(LibraryVersion, str(params.get("version_id") or ""))
     if row is None:
         return {}, "LIBRARY_VERSION_NOT_FOUND"
-    return {"version_id": row.id, "status": row.status, "sha256": row.content_sha256, "is_mock": bool(row.is_mock)}, None
+    return {
+        "version_id": row.id,
+        "status": row.status,
+        "sha256": row.content_sha256,
+        "is_mock": bool(row.is_mock),
+    }, None
 
 
 def _ac_promote_preflight(db, settings, params: dict[str, Any], common: dict[str, Any]) -> dict[str, Any]:
@@ -157,7 +166,9 @@ def _ac_promote_preflight(db, settings, params: dict[str, Any], common: dict[str
         "version_id": row.id,
         "version_status": row.status,
         "blocked": bool(common["occupancy"]["busy"] or blocked),
-        "blocked_code": common["occupancy"]["code"] if common["occupancy"]["busy"] else ("LIBRARY_VERSION_NOT_REVIEWABLE" if blocked else None),
+        "blocked_code": common["occupancy"]["code"]
+        if common["occupancy"]["busy"]
+        else ("LIBRARY_VERSION_NOT_REVIEWABLE" if blocked else None),
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
         "authorization_summary": "经过单次签发、非模拟校验、版权核验与字节哈希验证。",
@@ -191,7 +202,9 @@ def _ac_promote_execute(db, settings, session_factory, row, params, declaration,
 # ---------------------------------------------------------------------------
 
 
-def _ac_assign_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _ac_assign_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.asset_center.models import LibraryVersion
     from shine.models import Project
 
@@ -255,7 +268,9 @@ def _ac_assign_execute(db, settings, session_factory, row, params, declaration, 
 # ---------------------------------------------------------------------------
 
 
-def _lora_import_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _lora_import_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     return {
         "local_path": str(params.get("local_path") or "").strip(),
         "base_model": params.get("base_model") or "minimax_h3",
@@ -265,7 +280,10 @@ def _lora_import_target_facts(db, settings, params: dict[str, Any], project_id: 
 def _lora_import_preflight(db, settings, params: dict[str, Any], common: dict[str, Any]) -> dict[str, Any]:
     return {
         **common,
-        "summary": f"从本地导入风格 LoRA：{params.get('local_path')}（基底 {params.get('base_model', 'minimax_h3')}）。",
+        "summary": (
+            f"从本地导入风格 LoRA：{params.get('local_path')}"
+            f"（基底 {params.get('base_model', 'minimax_h3')}）。"
+        ),
         "local_path": params.get("local_path"),
         "base_model": params.get("base_model") or "minimax_h3",
         "will_start_gpu": False,
@@ -304,7 +322,9 @@ def _lora_import_execute(db, settings, session_factory, row, params, declaration
     }
 
 
-def _lora_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _lora_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfyops.loras import StyleLoraAsset
 
     asset = db.get(StyleLoraAsset, str(params.get("lora_id") or ""))
@@ -387,10 +407,43 @@ def _lora_delete_execute(db, settings, session_factory, row, params, declaration
     }
 
 
-register_handler("asset_center_image_generate", ActionHandler(target_facts=_ac_image_target_facts, preflight=_ac_image_preflight, execute=_ac_image_execute, readback=_image_job_readback))
-register_handler("asset_center_character_sheet_generate", ActionHandler(target_facts=_ac_image_target_facts, preflight=_ac_image_preflight, execute=_ac_image_execute, readback=_image_job_readback))
-register_handler("asset_center_version_promote", ActionHandler(target_facts=_ac_promote_target_facts, preflight=_ac_promote_preflight, execute=_ac_promote_execute))
-register_handler("asset_center_assign_to_project", ActionHandler(target_facts=_ac_assign_target_facts, preflight=_ac_assign_preflight, execute=_ac_assign_execute))
-register_handler("lora_import_local", ActionHandler(target_facts=_lora_import_target_facts, preflight=_lora_import_preflight, execute=_lora_import_execute))
-register_handler("lora_update", ActionHandler(target_facts=_lora_target_facts, preflight=_lora_update_preflight, execute=_lora_update_execute))
-register_handler("lora_delete", ActionHandler(target_facts=_lora_target_facts, preflight=_lora_delete_preflight, execute=_lora_delete_execute))
+register_handler(
+    "asset_center_image_generate",
+    ActionHandler(
+        target_facts=_ac_image_target_facts,
+        preflight=_ac_image_preflight,
+        execute=_ac_image_execute,
+        readback=_image_job_readback,
+    ),
+)
+register_handler(
+    "asset_center_character_sheet_generate",
+    ActionHandler(
+        target_facts=_ac_image_target_facts,
+        preflight=_ac_image_preflight,
+        execute=_ac_image_execute,
+        readback=_image_job_readback,
+    ),
+)
+register_handler(
+    "asset_center_version_promote",
+    ActionHandler(target_facts=_ac_promote_target_facts, preflight=_ac_promote_preflight, execute=_ac_promote_execute),
+)
+register_handler(
+    "asset_center_assign_to_project",
+    ActionHandler(target_facts=_ac_assign_target_facts, preflight=_ac_assign_preflight, execute=_ac_assign_execute),
+)
+register_handler(
+    "lora_import_local",
+    ActionHandler(
+        target_facts=_lora_import_target_facts, preflight=_lora_import_preflight, execute=_lora_import_execute
+    ),
+)
+register_handler(
+    "lora_update",
+    ActionHandler(target_facts=_lora_target_facts, preflight=_lora_update_preflight, execute=_lora_update_execute),
+)
+register_handler(
+    "lora_delete",
+    ActionHandler(target_facts=_lora_target_facts, preflight=_lora_delete_preflight, execute=_lora_delete_execute),
+)

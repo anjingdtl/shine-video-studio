@@ -509,7 +509,12 @@ def test_image_samples_runs_at_machine_level_without_project(env, monkeypatch):
     assert done["status"] == "DONE"
 
     # A fresh task on the already-verified machine completes immediately with 0 new tasks.
-    fresh_task = {"task_id": "setup-machine-img-2", "project_id": None, "request": {"capabilities": ["image"]}, "result": {}}
+    fresh_task = {
+        "task_id": "setup-machine-img-2",
+        "project_id": None,
+        "request": {"capabilities": ["image"]},
+        "result": {},
+    }
     immediate = setup_preparation._step_image_samples(factory, settings, fresh_task)
     assert immediate["status"] == "DONE"
     with factory() as db:

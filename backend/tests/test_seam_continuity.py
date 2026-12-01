@@ -55,7 +55,8 @@ def test_seam_rule_a_skips_duplicated_anchored_opening_frames(tmp_path: Path):
 def test_seam_rule_b_trims_backtrack_overlap_and_respects_dialogue_and_locks(tmp_path: Path):
     prev_mp4 = tmp_path / "prev.mp4"
     curr_mp4 = tmp_path / "curr.mp4"
-    # prev ends at (210, 210, 210); curr starts backtracked at dark (30, 30, 30) for 10 frames then reaches (210, 210, 210)
+    # prev ends at (210, 210, 210).
+    # curr starts backtracked at dark (30, 30, 30) for 10 frames then reaches (210, 210, 210).
     prev_colors = [(30, 30, 30)] * 48 + [(210, 210, 210)] * 24
     curr_colors = [(30, 30, 30)] * 10 + [(210, 210, 210)] * 14 + [(160, 160, 160)] * 48
     _make_color_clip(prev_mp4, prev_colors)

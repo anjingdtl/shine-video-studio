@@ -1810,7 +1810,10 @@ def test_copilot_answers_workflow_image_limit_with_llm_and_offline_without_irrel
                 text="",
                 parsed={
                     "action": "finish",
-                    "final": f"当前 H3 Ref2VA 动态工作流单镜头支持 1～{max_img} 张参考图（内置基线含 2 图与 6 图模板）。",
+                    "final": (
+                        f"当前 H3 Ref2VA 动态工作流单镜头支持 1～{max_img} 张参考图"
+                        "（内置基线含 2 图与 6 图模板）。"
+                    ),
                 },
                 model="qwen-local",
                 latency_ms=42,

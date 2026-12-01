@@ -86,7 +86,9 @@ def test_preview_and_authorize_bind_budget_and_review_policy(studio):
     session = _session_row(factory, project_id=project_id)
     payload = {"session_id": session.id, "objective": "完成材料并交付", "capability_groups": ["inspect", "production"]}
     url = "/api/v1/support/task-grants"
-    invalid = client.post(f"{url}/preview", json={**payload, "allow_gpu": False, "limits": {"max_gpu_minutes": 721}}, headers=HEADERS)
+    invalid = client.post(
+        f"{url}/preview", json={**payload, "allow_gpu": False, "limits": {"max_gpu_minutes": 721}}, headers=HEADERS
+    )
     assert invalid.json()["detail"]["code"] == "LIMIT_ABOVE_CEILING"
     standard = client.post(f"{url}/preview", json=payload, headers=HEADERS).json()
     full = client.post(f"{url}/preview", json={**payload, "budget_preset": "full_production"}, headers=HEADERS).json()
@@ -178,7 +180,9 @@ def test_material_readback_pauses_before_any_new_model_call_and_resumes_same_gra
     assert refused.status_code == 409
     new_review = client.get(url).json()["material_review"]
     assert [row["candidate_id"] for row in new_review["candidates"]] == [replacement_id]
-    granted = client.post(f"{url}/run", json={**resumed, "material_review_digest": new_review["digest"]}, headers=HEADERS)
+    granted = client.post(
+        f"{url}/run", json={**resumed, "material_review_digest": new_review["digest"]}, headers=HEADERS
+    )
     assert granted.status_code == 200, granted.text
     assert granted.json()["grant_id"] == grant_id and granted.json()["status"] == "RUNNING"
     with factory() as db:
@@ -210,10 +214,17 @@ def test_grant_binds_only_the_previewed_document_and_text_route(studio):
         db.add(AgentRoute(role="scriptwriter", provider_profile_id=profile.id))
         db.commit()
     url = "/api/v1/support/task-grants"
-    result = client.post(f"{url}/preview", headers=HEADERS, json={
-        "session_id": session.id, "objective": "导入刚提供的原文并生成大纲", "capability_groups": ["inspect", "literary"],
-        "script_text": script, "allow_remote_text": True,
-    })
+    result = client.post(
+        f"{url}/preview",
+        headers=HEADERS,
+        json={
+            "session_id": session.id,
+            "objective": "导入刚提供的原文并生成大纲",
+            "capability_groups": ["inspect", "literary"],
+            "script_text": script,
+            "allow_remote_text": True,
+        },
+    )
     assert result.status_code == 200, result.text
     preview = result.json()
     assert preview["text_consent"]["roles"][0]["model"] == "test-model"

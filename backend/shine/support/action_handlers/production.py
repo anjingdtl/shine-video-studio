@@ -34,7 +34,9 @@ def _workflow_copy_resolve_project(db, params: dict[str, Any], canonical: str | 
     return source.project_id or canonical
 
 
-def _workflow_copy_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _workflow_copy_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfy.workflow import graph_hash
     from shine.models import WorkflowProfile
 
@@ -95,7 +97,10 @@ def _workflow_copy_preflight(db, settings, params: dict[str, Any], common: dict[
         "will_modify_builtin_template": False,
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "只新增副本并调用既有工作流校验；源合同和内置模板不会被修改，可在执行后回滚删除该副本。",
+        "authorization_summary": (
+            "只新增副本并调用既有工作流校验；"
+            "源合同和内置模板不会被修改，可在执行后回滚删除该副本。"
+        ),
     }
 
 
@@ -149,7 +154,9 @@ def _workflow_copy_rollback(db, settings, row, actor: str) -> None:
     if profile is not None and row.project_id and profile.project_id != row.project_id:
         raise ActionBlocked("CROSS_PROJECT_ROLLBACK", "该副本不属于本次授权动作的项目，不能删除。")
     jobs = db.scalar(select(func.count(Job.id)).where(Job.workflow_profile_id == created_id))
-    series = db.scalar(select(func.count(ProductionSeries.id)).where(ProductionSeries.workflow_profile_id == created_id))
+    series = db.scalar(
+        select(func.count(ProductionSeries.id)).where(ProductionSeries.workflow_profile_id == created_id)
+    )
     if jobs or series:
         raise ActionBlocked(
             "PROFILE_IN_USE",
@@ -173,7 +180,9 @@ def _workflow_copy_rollback(db, settings, row, actor: str) -> None:
     db.commit()
 
 
-def _workflow_graph_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _workflow_graph_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.comfy.workflow import graph_hash
     from shine.models import WorkflowProfile
 
@@ -184,7 +193,11 @@ def _workflow_graph_target_facts(db, settings, params: dict[str, Any], project_i
     if not name:
         return {}, "WORKFLOW_NAME_MISSING"
     scoped = select(WorkflowProfile).where(WorkflowProfile.name == name)
-    scoped = scoped.where(WorkflowProfile.project_id == project_id) if project_id else scoped.where(WorkflowProfile.project_id.is_(None))
+    scoped = (
+        scoped.where(WorkflowProfile.project_id == project_id)
+        if project_id
+        else scoped.where(WorkflowProfile.project_id.is_(None))
+    )
     existing = db.scalar(scoped)
     return {
         "graph_sha256": graph_hash(graph),
@@ -217,7 +230,11 @@ def _workflow_graph_preflight(db, settings, params: dict[str, Any], common: dict
     target_project = params.get("project_id")
     name = str(params.get("name") or "")
     scoped = select(WorkflowProfile).where(WorkflowProfile.name == name)
-    scoped = scoped.where(WorkflowProfile.project_id == target_project) if target_project else scoped.where(WorkflowProfile.project_id.is_(None))
+    scoped = (
+        scoped.where(WorkflowProfile.project_id == target_project)
+        if target_project
+        else scoped.where(WorkflowProfile.project_id.is_(None))
+    )
     existing = db.scalar(scoped)
     same_graph = bool(existing is not None and existing.graph_sha256 == graph_hash(graph))
     return {
@@ -236,7 +253,10 @@ def _workflow_graph_preflight(db, settings, params: dict[str, Any], common: dict
         "will_modify_builtin_template": False,
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "只新增一条用户级工作流合同并调用原注册与节点校验；内置模板与节点源码不变。登记成功不等于可生产，仍需原 validate 与小样任务。",
+        "authorization_summary": (
+            "只新增一条用户级工作流合同并调用原注册与节点校验；内置模板与节点源码不变。"
+            "登记成功不等于可生产，仍需原 validate 与小样任务。"
+        ),
     }
 
 
@@ -270,7 +290,12 @@ def _workflow_graph_readback(db, settings, row) -> None:
     if profile is None:
         row.status = "NEEDS_REVIEW"
         row.last_error = "注册出来的工作流合同已不存在，无法确认这一步的结果。"
-        row.verification = {**(row.verification or {}), "outcome": "UNKNOWN", "created_profile_id": profile_id, "checked_at": utcnow().isoformat()}
+        row.verification = {
+            **(row.verification or {}),
+            "outcome": "UNKNOWN",
+            "created_profile_id": profile_id,
+            "checked_at": utcnow().isoformat(),
+        }
         db.commit()
         return
     validated = profile.validated_against or None
@@ -297,7 +322,9 @@ def _workflow_graph_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _package_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _package_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Project
 
     pid = str(project_id or params.get("project_id") or "")
@@ -346,8 +373,17 @@ def _package_execute(db, settings, session_factory, row, params, declaration, sp
     except HTTPException as exc:
         raise blocked_from_executor(exc) from exc
     add_audit(
-        db, actor, "DIRECTOR_PACKAGE_CREATED", "director_package", package.id,
-        {"revision": package.revision, "scope_digest": package.scope_digest, "episodes": package.episode_count, "shots": package.shot_count},
+        db,
+        actor,
+        "DIRECTOR_PACKAGE_CREATED",
+        "director_package",
+        package.id,
+        {
+            "revision": package.revision,
+            "scope_digest": package.scope_digest,
+            "episodes": package.episode_count,
+            "shots": package.shot_count,
+        },
         project_id=pid,
     )
     row.original_task_id = package.id
@@ -394,7 +430,9 @@ def _production_start_validate_scope(db, params: dict[str, Any], target_project:
         raise ActionInvalid("生产策略与静态生成方案不能同时指定。")
 
 
-def _production_start_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _production_start_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director.overview import build_overview
     from shine.models import Project, WorkflowProfile
     from shine.strategy import GenerationStrategy
@@ -404,17 +442,26 @@ def _production_start_target_facts(db, settings, params: dict[str, Any], project
     if project is None:
         return {}, "PROJECT_NOT_FOUND"
     overview = build_overview(db, project)
-    selected = [row for row in (overview.get("episodes") or []) if row.get("episode_id") in set(params.get("episode_ids") or [])]
+    selected = [
+        row for row in (overview.get("episodes") or []) if row.get("episode_id") in set(params.get("episode_ids") or [])
+    ]
     if not selected:
         return {}, "EPISODE_NOT_IN_PLAN"
-    strategy_sha = GenerationStrategy.model_validate(params["strategy"]).strategy_sha256() if params.get("strategy") else None
+    strategy_sha = (
+        GenerationStrategy.model_validate(params["strategy"]).strategy_sha256() if params.get("strategy") else None
+    )
     profile_facts = None
     profile_id = params.get("workflow_profile_id")
     if profile_id:
         profile = db.get(WorkflowProfile, str(profile_id))
         if profile is None:
             return {}, "WORKFLOW_PROFILE_NOT_FOUND"
-        profile_facts = {"id": profile.id, "graph_sha256": profile.graph_sha256, "validated_against": profile.validated_against, "checkpoint_id": profile.checkpoint_id}
+        profile_facts = {
+            "id": profile.id,
+            "graph_sha256": profile.graph_sha256,
+            "validated_against": profile.validated_against,
+            "checkpoint_id": profile.checkpoint_id,
+        }
     return {
         "episodes": sorted(
             (
@@ -449,7 +496,9 @@ def _production_start_preflight(db, settings, params: dict[str, Any], common: di
     if project is None:
         raise ActionInvalid("目标项目不存在。")
     overview = build_overview(db, project)
-    selected = [row for row in (overview.get("episodes") or []) if row.get("episode_id") in set(params.get("episode_ids") or [])]
+    selected = [
+        row for row in (overview.get("episodes") or []) if row.get("episode_id") in set(params.get("episode_ids") or [])
+    ]
     blocked_episodes = [
         {
             "episode_id": row["episode_id"],
@@ -480,7 +529,9 @@ def _production_start_preflight(db, settings, params: dict[str, Any], common: di
             for row in selected
         ],
         "blocked": bool(occupancy["busy"] or blocked_episodes),
-        "blocked_code": occupancy["code"] if occupancy["busy"] else ("EPISODE_NOT_SHOOTABLE" if blocked_episodes else None),
+        "blocked_code": occupancy["code"]
+        if occupancy["busy"]
+        else ("EPISODE_NOT_SHOOTABLE" if blocked_episodes else None),
         "blocked_episodes": blocked_episodes,
         "strategy": params.get("strategy"),
         "output": params.get("output"),
@@ -502,12 +553,23 @@ def _production_start_execute(db, settings, session_factory, row, params, declar
     if project is None:
         raise ActionBlocked("PROJECT_NOT_FOUND", "目标项目不存在，请重新预览。")
     overview = build_overview(db, project)
-    selected = [row_view for row_view in (overview.get("episodes") or []) if row_view.get("episode_id") in set(params.get("episode_ids") or [])]
-    not_shootable = [item for item in selected if item.get("state") not in {"READY_TO_SHOOT", "READY_TO_PACKAGE", "SHOOTING", "REVIEW_READY", "DELIVERED"}]
+    selected = [
+        row_view
+        for row_view in (overview.get("episodes") or [])
+        if row_view.get("episode_id") in set(params.get("episode_ids") or [])
+    ]
+    not_shootable = [
+        item
+        for item in selected
+        if item.get("state") not in {"READY_TO_SHOOT", "READY_TO_PACKAGE", "SHOOTING", "REVIEW_READY", "DELIVERED"}
+    ]
     if not selected:
         raise ActionBlocked("EPISODE_NOT_IN_PLAN", "选择的集不在当前分集方案里，请重新预览。")
     if not_shootable:
-        detail = "；".join(f"{item.get('title') or item['episode_id']}：{item.get('state_label') or item.get('state')}" for item in not_shootable[:4])
+        detail = "；".join(
+            f"{item.get('title') or item['episode_id']}：{item.get('state_label') or item.get('state')}"
+            for item in not_shootable[:4]
+        )
         raise ActionBlocked("EPISODE_NOT_SHOOTABLE", f"选中的集还没准备好（{detail}）；先处理这些集，其它集不受影响。")
     try:
         value = start_director_production(
@@ -536,8 +598,15 @@ def _production_start_execute(db, settings, session_factory, row, params, declar
         "checked_at": utcnow().isoformat(),
     }
     if run_id:
-        add_audit(db, actor, "SUPPORT_ACTION_TASK_BOUND", "support_action", row.id,
-                  {"kind": row.kind, "task_id": run_id, "run_status": value.get("run_status")}, project_id=row.project_id)
+        add_audit(
+            db,
+            actor,
+            "SUPPORT_ACTION_TASK_BOUND",
+            "support_action",
+            row.id,
+            {"kind": row.kind, "task_id": run_id, "run_status": value.get("run_status")},
+            project_id=row.project_id,
+        )
 
 
 def _production_start_readback(db, settings, row) -> None:
@@ -549,7 +618,13 @@ def _production_start_readback(db, settings, row) -> None:
     if run is None:
         row.status = "NEEDS_REVIEW"
         row.last_error = "找不到这次生产运行的记录，无法确认结果；请核对后再操作。"
-        row.verification = {**(row.verification or {}), "outcome": "UNKNOWN", "attributed": False, "authority": "GET /api/v1/production-runs/{run_id}", "checked_at": utcnow().isoformat()}
+        row.verification = {
+            **(row.verification or {}),
+            "outcome": "UNKNOWN",
+            "attributed": False,
+            "authority": "GET /api/v1/production-runs/{run_id}",
+            "checked_at": utcnow().isoformat(),
+        }
         db.commit()
         return
     episodes = list(db.scalars(select(ProductionRunEpisode).where(ProductionRunEpisode.run_id == run.id)).all())
@@ -592,7 +667,9 @@ def _production_control_resolve_project(db, params: dict[str, Any], canonical: s
     return run.project_id
 
 
-def _production_control_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _production_control_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.production.models import ProductionRun
 
     run = db.get(ProductionRun, str(params.get("run_id") or ""))
@@ -610,7 +687,12 @@ def _production_control_preflight(db, settings, params: dict[str, Any], common: 
     return {
         **common,
         "summary": "暂停、继续或取消这次真实生产任务；只操作这一个已存在的 run。",
-        "run": {"id": run.id, "status": run.status, "state_version": run.state_version, "episode_ids": list(run.episode_ids or [])},
+        "run": {
+            "id": run.id,
+            "status": run.status,
+            "state_version": run.state_version,
+            "episode_ids": list(run.episode_ids or []),
+        },
         "operation": params.get("operation"),
         "will_start_gpu": True,
         "will_modify_user_comfyui": False,
@@ -659,7 +741,9 @@ def _production_control_execute(db, settings, session_factory, row, params, decl
 # ---------------------------------------------------------------------------
 
 
-def _rerender_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _rerender_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Job, Shot
 
     pid = str(project_id or params.get("project_id") or "")
@@ -686,7 +770,10 @@ def _rerender_preflight(db, settings, params: dict[str, Any], common: dict[str, 
         "source_job_id": params.get("source_job_id"),
         "will_start_gpu": True,
         "will_modify_user_comfyui": True,
-        "authorization_summary": "经过原 generation-segments/regenerate 校验与非重提交对账，保留旧已过版本，不覆盖既有产物。",
+        "authorization_summary": (
+            "经过原 generation-segments/regenerate 校验与非重提交对账，"
+            "保留旧已过版本，不覆盖既有产物。"
+        ),
     }
 
 
@@ -755,7 +842,9 @@ def _rerender_readback(db, settings, row) -> None:
     db.commit()
 
 
-def _delivery_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _delivery_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import ProductionSeries
 
     pid = str(project_id or params.get("project_id") or "")
@@ -779,7 +868,9 @@ def _delivery_preflight(db, settings, params: dict[str, Any], common: dict[str, 
         "series_id": series.id,
         "series_status": series.status,
         "blocked": bool(occupancy["busy"] or not_done),
-        "blocked_code": occupancy["code"] if occupancy["busy"] else ("PRODUCTION_SERIES_NOT_COMPLETED" if not_done else None),
+        "blocked_code": occupancy["code"]
+        if occupancy["busy"]
+        else ("PRODUCTION_SERIES_NOT_COMPLETED" if not_done else None),
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
         "authorization_summary": "调用既有 assemble_completed_series，acceptance_status 始终保持待人工签收。",
@@ -850,7 +941,9 @@ def _reconcile_resolve_project(db, params: dict[str, Any], canonical: str | None
     return canonical
 
 
-def _reconcile_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _reconcile_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     if params.get("run_id"):
         from shine.production.models import ProductionRun
 
@@ -923,7 +1016,9 @@ def _stale_recover_resolve_project(db, params: dict[str, Any], canonical: str | 
     return run.project_id
 
 
-def _stale_recover_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _stale_recover_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.production.models import ProductionRun
 
     run = db.get(ProductionRun, str(params.get("run_id") or ""))
@@ -987,7 +1082,10 @@ register_handler(
         readback=_workflow_graph_readback,
     ),
 )
-register_handler("director_package_create", ActionHandler(target_facts=_package_target_facts, preflight=_package_preflight, execute=_package_execute))
+register_handler(
+    "director_package_create",
+    ActionHandler(target_facts=_package_target_facts, preflight=_package_preflight, execute=_package_execute),
+)
 register_handler(
     "production_start",
     ActionHandler(
@@ -1007,7 +1105,39 @@ register_handler(
         resolve_project=_production_control_resolve_project,
     ),
 )
-register_handler("shot_rerender", ActionHandler(target_facts=_rerender_target_facts, preflight=_rerender_preflight, execute=_rerender_execute, readback=_rerender_readback))
-register_handler("episode_delivery_assemble", ActionHandler(target_facts=_delivery_target_facts, preflight=_delivery_preflight, execute=_delivery_execute, readback=_delivery_readback))
-register_handler("task_reconcile", ActionHandler(target_facts=_reconcile_target_facts, preflight=_reconcile_preflight, execute=_reconcile_execute, resolve_project=_reconcile_resolve_project))
-register_handler("stale_run_recover", ActionHandler(target_facts=_stale_recover_target_facts, preflight=_stale_recover_preflight, execute=_stale_recover_execute, resolve_project=_stale_recover_resolve_project))
+register_handler(
+    "shot_rerender",
+    ActionHandler(
+        target_facts=_rerender_target_facts,
+        preflight=_rerender_preflight,
+        execute=_rerender_execute,
+        readback=_rerender_readback,
+    ),
+)
+register_handler(
+    "episode_delivery_assemble",
+    ActionHandler(
+        target_facts=_delivery_target_facts,
+        preflight=_delivery_preflight,
+        execute=_delivery_execute,
+        readback=_delivery_readback,
+    ),
+)
+register_handler(
+    "task_reconcile",
+    ActionHandler(
+        target_facts=_reconcile_target_facts,
+        preflight=_reconcile_preflight,
+        execute=_reconcile_execute,
+        resolve_project=_reconcile_resolve_project,
+    ),
+)
+register_handler(
+    "stale_run_recover",
+    ActionHandler(
+        target_facts=_stale_recover_target_facts,
+        preflight=_stale_recover_preflight,
+        execute=_stale_recover_execute,
+        resolve_project=_stale_recover_resolve_project,
+    ),
+)

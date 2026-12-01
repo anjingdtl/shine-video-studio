@@ -48,34 +48,66 @@ PROPOSAL_TOOLS: dict[str, tuple[str, dict[str, Any]]] = {
     "propose_action": (
         "向用户提出一个单步操作建议（不会执行）。只在用户明确要求改动、或修复某个已查清的问题时使用；"
         "action_id 必须是已声明的能力名。params 中的项目、分镜及资源 ID 必须来自只读工具返回的事实。",
-        {"type": "object", "additionalProperties": False,
-         "properties": {
-             "action_id": {"type": "string", "maxLength": 48,
-                           "description": "已声明的写动作名，例如 shot_swap_material_binding / material_preferences_update / shot_revise"},
-             "params": {"type": "object", "description": "该动作的参数，使用只读工具里看到的真实 ID"},
-             "reason": {"type": "string", "maxLength": 400, "description": "为什么要做这一步（引用查到的证据）"},
-             "summary": {"type": "string", "maxLength": 200, "description": "给用户看的一句话说明"},
-         },
-         "required": ["action_id", "params", "reason"]},
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action_id": {
+                    "type": "string",
+                    "maxLength": 48,
+                    "description": (
+                        "已声明的写动作名，例如 shot_swap_material_binding / "
+                        "material_preferences_update / shot_revise"
+                    ),
+                },
+                "params": {"type": "object", "description": "该动作的参数，使用只读工具里看到的真实 ID"},
+                "reason": {"type": "string", "maxLength": 400, "description": "为什么要做这一步（引用查到的证据）"},
+                "summary": {"type": "string", "maxLength": 200, "description": "给用户看的一句话说明"},
+            },
+            "required": ["action_id", "params", "reason"],
+        },
     ),
     "propose_project_grant": (
         "向用户提出「当前项目全链路自主执行」授权草案（不会执行）。只在任务需要多个写操作串联、"
         "且用户已表达希望 AI 自主完成时使用；授权范围由用户在卡片上一键确认或拒绝。",
-        {"type": "object", "additionalProperties": False,
-         "properties": {
-             "objective": {"type": "string", "minLength": 2, "maxLength": 2000,
-                           "description": "这次自主任务的目标（具体、可核验）"},
-             "capability_groups": {"type": "array", "items": {"type": "string"},
-                                   "description": "需要的能力分组，可选 inspect / literary / materials / production / workflows / resources / nodes / runtime / test"},
-             "budget_preset": {"type": "string", "enum": list(grant_contract.BUDGET_PRESETS),
-                               "description": "整备或单阶段选 standard，从文本或素材到成片交付选 full_production"},
-             "pause_before_production": {"type": "boolean", "default": True,
-                                         "description": "素材生图完成后等用户审片再拍。仅在用户明确要求无人值守或跳过审片时设为 false"},
-             "script_text": {"type": "string", "minLength": 1, "maxLength": 4000,
-                             "description": "用户本轮提供并要求导入的短剧本，逐字保留原换行。仅传剧本正文，不含本轮操作指令"},
-             "reason": {"type": "string", "maxLength": 400},
-         },
-         "required": ["objective"]},
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "objective": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 2000,
+                    "description": "这次自主任务的目标（具体、可核验）",
+                },
+                "capability_groups": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "需要的能力分组，可选 inspect / literary / materials / production / "
+                        "workflows / resources / nodes / runtime / test"
+                    ),
+                },
+                "budget_preset": {
+                    "type": "string",
+                    "enum": list(grant_contract.BUDGET_PRESETS),
+                    "description": "整备或单阶段选 standard，从文本或素材到成片交付选 full_production",
+                },
+                "pause_before_production": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "素材生图完成后等用户审片再拍。仅在用户明确要求无人值守或跳过审片时设为 false",
+                },
+                "script_text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000,
+                    "description": "用户本轮提供并要求导入的短剧本，逐字保留原换行。仅传剧本正文，不含本轮操作指令",
+                },
+                "reason": {"type": "string", "maxLength": 400},
+            },
+            "required": ["objective"],
+        },
     ),
 }
 

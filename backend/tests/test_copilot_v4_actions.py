@@ -49,7 +49,9 @@ def _open_session(client, project_id: str | None = None) -> dict:
     return resp.json()["session"]
 
 
-def _preview_and_approve(client, kind: str, params: dict, *, session_id: str | None = None, project_id: str | None = None):
+def _preview_and_approve(
+    client, kind: str, params: dict, *, session_id: str | None = None, project_id: str | None = None
+):
     prev = client.post(
         "/api/v1/support/actions/preview",
         json={"kind": kind, "params": params, "session_id": session_id, "project_id": project_id},
@@ -154,7 +156,9 @@ def test_v4_literary_shot_revise_enforces_dialogue_guard_and_appends_receipt(api
     fetched = client.get(f"/api/v1/support/sessions/{session['id']}")
     assert fetched.status_code == 200
     receipt_msgs = [m for m in fetched.json()["messages"] if m.get("kind") == "action_receipt"]
-    assert any((m.get("payload") or {}).get("action_receipt", {}).get("action_id") == action["id"] for m in receipt_msgs)
+    assert any(
+        (m.get("payload") or {}).get("action_receipt", {}).get("action_id") == action["id"] for m in receipt_msgs
+    )
 
 
 def test_v4_materials_preferences_and_d12_shot_swap(api):
@@ -316,7 +320,20 @@ def test_v4_reconcile_never_resubmits_unknown_and_cross_project_rejected(api):
         ))
         db.flush()
         run_id = new_id()
-        db.add(ProductionRun(id=run_id, project_id=project_a, package_id=pkg_id, package_revision=1, status="NEEDS_REVIEW", scope_digest="d" * 64, manifest_sha256="m" * 64, policy_hash="p" * 64, idempotency_key=f"idem:{run_id}", request_hash="r" * 64))
+        db.add(
+            ProductionRun(
+                id=run_id,
+                project_id=project_a,
+                package_id=pkg_id,
+                package_revision=1,
+                status="NEEDS_REVIEW",
+                scope_digest="d" * 64,
+                manifest_sha256="m" * 64,
+                policy_hash="p" * 64,
+                idempotency_key=f"idem:{run_id}",
+                request_hash="r" * 64,
+            )
+        )
         before_jobs = db.query(Job).count()
         db.commit()
 
@@ -391,19 +408,33 @@ def test_v4_project_grant_tool_loop_multistep_and_gpu_off_guard(api):
         assert refused["error_code"] == "GRANT_PERMISSION_NOT_GRANTED"
 
     # Drive multi-step tool_loop across two domains inside one project grant.
-    gw = ScriptedGateway([
-        ToolTurn(
-            text="step 1",
-            tool_calls=[ToolCall(id="tc-step-1", name="material_preferences_update", arguments={"project_id": project_id, "character_sheet_mode": True})],
-            native=False,
-        ),
-        ToolTurn(
-            text="step 2",
-            tool_calls=[ToolCall(id="tc-step-2", name="shot_revise", arguments={"project_id": project_id, "shot_id": shot_id, "duration_target_s": 7.5})],
-            native=False,
-        ),
-        ToolTurn(text="已完成两项项目操作：五视图已开启，镜头修订为 7.5 秒。", tool_calls=[], native=False),
-    ])
+    gw = ScriptedGateway(
+        [
+            ToolTurn(
+                text="step 1",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-step-1",
+                        name="material_preferences_update",
+                        arguments={"project_id": project_id, "character_sheet_mode": True},
+                    )
+                ],
+                native=False,
+            ),
+            ToolTurn(
+                text="step 2",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-step-2",
+                        name="shot_revise",
+                        arguments={"project_id": project_id, "shot_id": shot_id, "duration_target_s": 7.5},
+                    )
+                ],
+                native=False,
+            ),
+            ToolTurn(text="已完成两项项目操作：五视图已开启，镜头修订为 7.5 秒。", tool_calls=[], native=False),
+        ]
+    )
     with factory() as db:
         loaded = grant_service.load(db, grant_id)
         res = tool_loop.advance(

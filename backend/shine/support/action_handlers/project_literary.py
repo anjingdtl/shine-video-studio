@@ -23,7 +23,9 @@ from shine.support.action_handlers import (
 # ---------------------------------------------------------------------------
 
 
-def _project_create_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _project_create_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     return {"title": params.get("title"), "language": params.get("language") or "Chinese"}, None
 
 
@@ -66,7 +68,9 @@ def _project_create_execute(db, settings, session_factory, row, params, declarat
     }
 
 
-def _project_settings_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _project_settings_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Project
 
     pid = project_id or params.get("project_id")
@@ -139,7 +143,9 @@ def _project_settings_execute(db, settings, session_factory, row, params, declar
 # ---------------------------------------------------------------------------
 
 
-def _document_import_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _document_import_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Project, ProjectDocument
 
     pid = str(project_id or params.get("project_id") or "")
@@ -153,7 +159,9 @@ def _document_import_target_facts(db, settings, params: dict[str, Any], project_
     return {
         "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "project": {"id": project.id, "current_document_id": project.current_document_id, "language": project.language},
-        "documents": sorted([{"id": item.id, "sha256": item.sha256} for item in documents], key=lambda item: item["id"]),
+        "documents": sorted(
+            [{"id": item.id, "sha256": item.sha256} for item in documents], key=lambda item: item["id"]
+        ),
     }, None
 
 
@@ -228,7 +236,9 @@ def _document_import_execute(db, settings, session_factory, row, params, declara
     }
 
 
-def _document_switch_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _document_switch_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Project, ProjectDocument
 
     project = db.get(Project, str(params.get("project_id") or project_id or ""))
@@ -294,7 +304,9 @@ def _document_switch_execute(db, settings, session_factory, row, params, declara
 # ---------------------------------------------------------------------------
 
 
-def _outline_gen_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _outline_gen_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.materialprep import story
     from shine.models import AgentRoute, Project, ProjectDocument, ProviderProfile
 
@@ -315,7 +327,9 @@ def _outline_gen_target_facts(db, settings, params: dict[str, Any], project_id: 
     profile = db.get(ProviderProfile, route.provider_profile_id) if route is not None else None
     return {
         "document": {"id": document.id, "sha256": document.sha256, "text_length": len(document.text)},
-        "latest_task": {"id": latest.id, "status": latest.status, "input_hash": latest.input_hash} if latest is not None else None,
+        "latest_task": {"id": latest.id, "status": latest.status, "input_hash": latest.input_hash}
+        if latest is not None
+        else None,
         "llm_role": {
             "configured": bool(profile is not None and profile.enabled),
             "profile_id": profile.id if profile is not None else None,
@@ -332,7 +346,11 @@ def _outline_gen_target_facts(db, settings, params: dict[str, Any], project_id: 
 def _outline_gen_preflight(db, settings, params: dict[str, Any], common: dict[str, Any]) -> dict[str, Any]:
     facts, reason = _outline_gen_target_facts(db, settings, params, str(params.get("project_id") or ""))
     if reason:
-        raise ActionInvalid({"SCRIPT_DOCUMENT_MISSING": "项目还没有可用的原文底稿。", "PROJECT_NOT_FOUND": "目标项目不存在。"}.get(reason, reason))
+        raise ActionInvalid(
+            {"SCRIPT_DOCUMENT_MISSING": "项目还没有可用的原文底稿。", "PROJECT_NOT_FOUND": "目标项目不存在。"}.get(
+                reason, reason
+            )
+        )
     route = facts.get("llm_role") or {}
     return {
         **common,
@@ -357,7 +375,9 @@ def _outline_gen_execute(db, settings, session_factory, row, params, declaration
     from shine.services import add_audit
 
     if gateway is None:
-        raise ActionBlocked("TEXT_ROLE_NOT_READY", "生成大纲需要「故事大纲」这一个文本角色已配置；其它角色不影响当前操作。")
+        raise ActionBlocked(
+            "TEXT_ROLE_NOT_READY", "生成大纲需要「故事大纲」这一个文本角色已配置；其它角色不影响当前操作。"
+        )
     project = db.get(Project, str(row.project_id or ""))
     if project is None:
         raise ActionBlocked("PROJECT_NOT_FOUND", "目标项目不存在，请重新预览。")
@@ -369,13 +389,20 @@ def _outline_gen_execute(db, settings, session_factory, row, params, declaration
         raise ActionBlocked("STORY_DOCUMENT_EMPTY", "原文底稿是空的，无法整理大纲。")
     try:
         task = story.queue_outline(
-            db, project.id, document, gateway,
+            db,
+            project.id,
+            document,
+            gateway,
             list(params.get("locked_facts") or []),
             params.get("pacing") or "balanced",
-            **routed_kwargs(declaration, params, story.queue_outline, handled={"document_id", "locked_facts", "pacing"}),
+            **routed_kwargs(
+                declaration, params, story.queue_outline, handled={"document_id", "locked_facts", "pacing"}
+            ),
         )
     except LLMError as exc:
-        raise ActionBlocked("TEXT_ROLE_NOT_READY", f"生成大纲需要「故事大纲」角色就绪（{getattr(exc, 'code', type(exc).__name__)}）。") from exc
+        raise ActionBlocked(
+            "TEXT_ROLE_NOT_READY", f"生成大纲需要「故事大纲」角色就绪（{getattr(exc, 'code', type(exc).__name__)}）。"
+        ) from exc
     except HTTPException as exc:
         raise blocked_from_executor(exc) from exc
     except ParamError as exc:
@@ -405,7 +432,12 @@ def _outline_gen_readback(db, settings, row) -> None:
     if task is None:
         row.status = "NEEDS_REVIEW"
         row.last_error = "找不到这次大纲执行任务的记录，无法确认结果；请重新预览。"
-        row.verification = {**(row.verification or {}), "outcome": "UNKNOWN", "attributed": False, "checked_at": utcnow().isoformat()}
+        row.verification = {
+            **(row.verification or {}),
+            "outcome": "UNKNOWN",
+            "attributed": False,
+            "checked_at": utcnow().isoformat(),
+        }
     else:
         status = str(task.status or "UNKNOWN")
         row.verification = {
@@ -431,7 +463,9 @@ def _outline_gen_readback(db, settings, row) -> None:
     db.commit()
 
 
-def _outline_confirm_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _outline_confirm_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import AgentArtifact
 
     pid = str(project_id or params.get("project_id") or "")
@@ -536,13 +570,16 @@ def _book_draft_execute(db, settings, session_factory, row, params, declaration,
     }
 
 
-def _book_confirm_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _book_confirm_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director.models import DirectorEpisodePlan
 
     pid = str(project_id or params.get("project_id") or "")
     plan = db.scalar(
-        select(DirectorEpisodePlan)
-        .where(DirectorEpisodePlan.project_id == pid, DirectorEpisodePlan.version == int(params.get("plan_version") or 0))
+        select(DirectorEpisodePlan).where(
+            DirectorEpisodePlan.project_id == pid, DirectorEpisodePlan.version == int(params.get("plan_version") or 0)
+        )
     )
     if plan is None:
         return {}, "STORYBOARD_BOOK_NOT_FOUND"
@@ -559,8 +596,9 @@ def _book_confirm_preflight(db, settings, params: dict[str, Any], common: dict[s
 
     pid = str(params.get("project_id") or "")
     plan = db.scalar(
-        select(DirectorEpisodePlan)
-        .where(DirectorEpisodePlan.project_id == pid, DirectorEpisodePlan.version == int(params.get("plan_version") or 0))
+        select(DirectorEpisodePlan).where(
+            DirectorEpisodePlan.project_id == pid, DirectorEpisodePlan.version == int(params.get("plan_version") or 0)
+        )
     )
     if plan is None:
         raise ActionInvalid("找不到指定版本的分镜书。")
@@ -616,7 +654,9 @@ def _book_confirm_execute(db, settings, session_factory, row, params, declaratio
 # ---------------------------------------------------------------------------
 
 
-def _literary_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _literary_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director import pipeline
     from shine.models import Project
 
@@ -628,7 +668,11 @@ def _literary_target_facts(db, settings, params: dict[str, Any], project_id: str
     if plan is None:
         return {}, "PIPELINE_VOLUME_PLAN_NOT_CONFIRMED"
     volume = next(
-        (item for item in (plan.payload_json or {}).get("volumes") or [] if item.get("volume_id") == params.get("volume_id")),
+        (
+            item
+            for item in (plan.payload_json or {}).get("volumes") or []
+            if item.get("volume_id") == params.get("volume_id")
+        ),
         None,
     )
     if volume is None:
@@ -659,7 +703,11 @@ def _literary_preflight(db, settings, params: dict[str, Any], common: dict[str, 
             "authorization_summary": "先生成并确认分集方案，再回来生成剧本。",
         }
     volume = next(
-        (item for item in (plan.payload_json or {}).get("volumes") or [] if item.get("volume_id") == params.get("volume_id")),
+        (
+            item
+            for item in (plan.payload_json or {}).get("volumes") or []
+            if item.get("volume_id") == params.get("volume_id")
+        ),
         None,
     )
     if volume is None:
@@ -667,7 +715,11 @@ def _literary_preflight(db, settings, params: dict[str, Any], common: dict[str, 
     return {
         **common,
         "summary": "为这一卷里还没有确认剧本的分节排队文学剧本任务；不会覆盖已确认剧本。",
-        "volume": {"volume_id": volume.get("volume_id"), "title": volume.get("title"), "section_count": len(volume.get("sections") or [])},
+        "volume": {
+            "volume_id": volume.get("volume_id"),
+            "title": volume.get("title"),
+            "section_count": len(volume.get("sections") or []),
+        },
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
         "paid": True,
@@ -706,7 +758,12 @@ def _literary_readback(db, settings, row) -> None:
     task_ids = [str(item) for item in (row.verification or {}).get("task_ids") or []]
     tasks = list(db.scalars(select(AgentTaskRecord).where(AgentTaskRecord.id.in_(task_ids))).all()) if task_ids else []
     statuses = [str(task.status) for task in tasks]
-    row.verification = {**(row.verification or {}), "task_ids": task_ids, "task_statuses": statuses, "checked_at": utcnow().isoformat()}
+    row.verification = {
+        **(row.verification or {}),
+        "task_ids": task_ids,
+        "task_statuses": statuses,
+        "checked_at": utcnow().isoformat(),
+    }
     if not task_ids or len(tasks) != len(task_ids):
         row.status = "NEEDS_REVIEW"
         row.last_error = "分集剧本任务记录缺失，无法确认本次授权的结果，不能自动重试。"
@@ -733,7 +790,9 @@ def _literary_readback(db, settings, row) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _storyboard_gen_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _storyboard_gen_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director.models import DirectorEpisodePlan
     from shine.models import AgentTaskRecord, Project, WorkflowProfile
 
@@ -754,14 +813,21 @@ def _storyboard_gen_target_facts(db, settings, params: dict[str, Any], project_i
     return {
         "project": {"id": project.id, "frozen_style_version_id": project.frozen_style_version_id},
         "plan": (
-            {"id": plan.id, "version": plan.version, "status": plan.status, "payload_sha256": json_sha256(plan.payload or {})}
+            {
+                "id": plan.id,
+                "version": plan.version,
+                "status": plan.status,
+                "payload_sha256": json_sha256(plan.payload or {}),
+            }
             if plan is not None
             else None
         ),
         "latest_storyboard_task": {"id": latest.id, "status": latest.status} if latest is not None else None,
         "workflow_profiles": sorted(
-            ({"id": item.id, "name": item.name, "graph_sha256": item.graph_sha256}
-             for item in db.scalars(select(WorkflowProfile).where(WorkflowProfile.project_id == pid)).all()),
+            (
+                {"id": item.id, "name": item.name, "graph_sha256": item.graph_sha256}
+                for item in db.scalars(select(WorkflowProfile).where(WorkflowProfile.project_id == pid)).all()
+            ),
             key=lambda item: item["id"],
         ),
     }, None
@@ -821,7 +887,15 @@ def _storyboard_gen_execute(db, settings, session_factory, row, params, declarat
         "checked_at": utcnow().isoformat(),
     }
     if task_id:
-        add_audit(db, actor, "SUPPORT_ACTION_TASK_BOUND", "support_action", row.id, {"kind": row.kind, "task_id": task_id}, project_id=row.project_id)
+        add_audit(
+            db,
+            actor,
+            "SUPPORT_ACTION_TASK_BOUND",
+            "support_action",
+            row.id,
+            {"kind": row.kind, "task_id": task_id},
+            project_id=row.project_id,
+        )
 
 
 def _storyboard_gen_readback(db, settings, row) -> None:
@@ -836,7 +910,14 @@ def _storyboard_gen_readback(db, settings, row) -> None:
     if not row.original_task_id or str(state.get("task_id") or "") != str(row.original_task_id):
         row.status = "NEEDS_REVIEW"
         row.last_error = "分镜记录已被新的任务取代或无法归属，本次授权不能借用它的结果。"
-        row.verification = {**(row.verification or {}), "outcome": "UNKNOWN", "attributed": False, "task_id": row.original_task_id, "current_task_id": state.get("task_id"), "checked_at": utcnow().isoformat()}
+        row.verification = {
+            **(row.verification or {}),
+            "outcome": "UNKNOWN",
+            "attributed": False,
+            "task_id": row.original_task_id,
+            "current_task_id": state.get("task_id"),
+            "checked_at": utcnow().isoformat(),
+        }
     else:
         status = str(state.get("status") or "UNKNOWN")
         episodes = state.get("episodes") or []
@@ -846,7 +927,9 @@ def _storyboard_gen_readback(db, settings, row) -> None:
             "task_id": state.get("task_id"),
             "task_status": status,
             "episode_count": len(episodes),
-            "blocked_episodes": [{"episode_id": item.get("episode_id"), "blocker": item.get("blocker")} for item in blocked[:5]],
+            "blocked_episodes": [
+                {"episode_id": item.get("episode_id"), "blocker": item.get("blocker")} for item in blocked[:5]
+            ],
             "checked_at": utcnow().isoformat(),
         }
         if status in {"SUCCEEDED", "COMPLETED"} and not blocked:
@@ -865,7 +948,9 @@ def _storyboard_gen_readback(db, settings, row) -> None:
     db.commit()
 
 
-def _storyboard_confirm_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _storyboard_confirm_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.director.streamline import episode_shot_table
 
     pid = str(project_id or params.get("project_id") or "")
@@ -916,7 +1001,9 @@ def _storyboard_confirm_execute(db, settings, session_factory, row, params, decl
     }
 
 
-def _shot_revise_target_facts(db, settings, params: dict[str, Any], project_id: str | None) -> tuple[dict[str, Any], str | None]:
+def _shot_revise_target_facts(
+    db, settings, params: dict[str, Any], project_id: str | None
+) -> tuple[dict[str, Any], str | None]:
     from shine.models import Shot
 
     pid = str(project_id or params.get("project_id") or "")
@@ -950,7 +1037,10 @@ def _shot_revise_preflight(db, settings, params: dict[str, Any], common: dict[st
         },
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "经过 check_continuation_opening 接拍连续性校验与台词时长检验；旧已过镜历史版本不会被覆盖。",
+        "authorization_summary": (
+            "经过 check_continuation_opening 接拍连续性校验与台词时长检验；"
+            "旧已过镜历史版本不会被覆盖。"
+        ),
     }
 
 
@@ -989,17 +1079,91 @@ def _shot_revise_execute(db, settings, session_factory, row, params, declaration
     }
 
 
-register_handler("project_create", ActionHandler(target_facts=_project_create_target_facts, preflight=_project_create_preflight, execute=_project_create_execute))
-register_handler("project_settings_update", ActionHandler(target_facts=_project_settings_target_facts, preflight=_project_settings_preflight, execute=_project_settings_execute))
-register_handler("document_import_text", ActionHandler(target_facts=_document_import_target_facts, preflight=_document_import_preflight, execute=_document_import_execute))
-register_handler("document_switch_basis", ActionHandler(target_facts=_document_switch_target_facts, preflight=_document_switch_preflight, execute=_document_switch_execute))
-register_handler("story_outline_generate", ActionHandler(target_facts=_outline_gen_target_facts, preflight=_outline_gen_preflight, execute=_outline_gen_execute, readback=_outline_gen_readback))
-register_handler("story_outline_confirm", ActionHandler(target_facts=_outline_confirm_target_facts, preflight=_outline_confirm_preflight, execute=_outline_confirm_execute))
+register_handler(
+    "project_create",
+    ActionHandler(
+        target_facts=_project_create_target_facts, preflight=_project_create_preflight, execute=_project_create_execute
+    ),
+)
+register_handler(
+    "project_settings_update",
+    ActionHandler(
+        target_facts=_project_settings_target_facts,
+        preflight=_project_settings_preflight,
+        execute=_project_settings_execute,
+    ),
+)
+register_handler(
+    "document_import_text",
+    ActionHandler(
+        target_facts=_document_import_target_facts,
+        preflight=_document_import_preflight,
+        execute=_document_import_execute,
+    ),
+)
+register_handler(
+    "document_switch_basis",
+    ActionHandler(
+        target_facts=_document_switch_target_facts,
+        preflight=_document_switch_preflight,
+        execute=_document_switch_execute,
+    ),
+)
+register_handler(
+    "story_outline_generate",
+    ActionHandler(
+        target_facts=_outline_gen_target_facts,
+        preflight=_outline_gen_preflight,
+        execute=_outline_gen_execute,
+        readback=_outline_gen_readback,
+    ),
+)
+register_handler(
+    "story_outline_confirm",
+    ActionHandler(
+        target_facts=_outline_confirm_target_facts,
+        preflight=_outline_confirm_preflight,
+        execute=_outline_confirm_execute,
+    ),
+)
 register_handler("storyboard_book_generate", ActionHandler(
     target_facts=_book_draft_target_facts, preflight=_book_draft_preflight, execute=_book_draft_execute,
 ))
-register_handler("storyboard_book_confirm", ActionHandler(target_facts=_book_confirm_target_facts, preflight=_book_confirm_preflight, execute=_book_confirm_execute))
-register_handler("literary_scripts_generate", ActionHandler(target_facts=_literary_target_facts, preflight=_literary_preflight, execute=_literary_execute, readback=_literary_readback))
-register_handler("storyboard_generate", ActionHandler(target_facts=_storyboard_gen_target_facts, preflight=_storyboard_gen_preflight, execute=_storyboard_gen_execute, readback=_storyboard_gen_readback))
-register_handler("storyboard_confirm", ActionHandler(target_facts=_storyboard_confirm_target_facts, preflight=_storyboard_confirm_preflight, execute=_storyboard_confirm_execute))
-register_handler("shot_revise", ActionHandler(target_facts=_shot_revise_target_facts, preflight=_shot_revise_preflight, execute=_shot_revise_execute))
+register_handler(
+    "storyboard_book_confirm",
+    ActionHandler(
+        target_facts=_book_confirm_target_facts, preflight=_book_confirm_preflight, execute=_book_confirm_execute
+    ),
+)
+register_handler(
+    "literary_scripts_generate",
+    ActionHandler(
+        target_facts=_literary_target_facts,
+        preflight=_literary_preflight,
+        execute=_literary_execute,
+        readback=_literary_readback,
+    ),
+)
+register_handler(
+    "storyboard_generate",
+    ActionHandler(
+        target_facts=_storyboard_gen_target_facts,
+        preflight=_storyboard_gen_preflight,
+        execute=_storyboard_gen_execute,
+        readback=_storyboard_gen_readback,
+    ),
+)
+register_handler(
+    "storyboard_confirm",
+    ActionHandler(
+        target_facts=_storyboard_confirm_target_facts,
+        preflight=_storyboard_confirm_preflight,
+        execute=_storyboard_confirm_execute,
+    ),
+)
+register_handler(
+    "shot_revise",
+    ActionHandler(
+        target_facts=_shot_revise_target_facts, preflight=_shot_revise_preflight, execute=_shot_revise_execute
+    ),
+)

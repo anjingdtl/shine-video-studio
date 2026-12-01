@@ -379,7 +379,9 @@ def _public(row: SupportAction) -> dict[str, Any]:
         "original_task_id": row.original_task_id,
         "verification": row.verification,
         "last_error": row.last_error,
-        "failure_context": _failure_context(row) if row.last_error or row.status in {"FAILED", "REFUSED", "NEEDS_REVIEW"} else None,
+        "failure_context": _failure_context(row)
+        if row.last_error or row.status in {"FAILED", "REFUSED", "NEEDS_REVIEW"}
+        else None,
         "actor": row.actor,
         "approved_at": row.approved_at.isoformat() if row.approved_at else None,
         "created_at": row.created_at.isoformat() if row.created_at else None,
