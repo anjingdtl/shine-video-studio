@@ -279,6 +279,59 @@ def resolve_frozen_binding(
     )
 
 
+IMAGE_STYLE_ALLOWED_TARGETS: dict[str, tuple[str, ...]] = {
+    "scene": ("lighting", "color", "texture"),
+    "character": ("color", "texture"),
+    "prop": ("color", "texture"),
+}
+
+
+def image_style_projection(
+    binding: dict[str, Any] | None,
+    *,
+    family: str,
+) -> dict[str, Any] | None:
+    """Project a frozen director style binding onto static visual dimensions for one material family.
+
+    Reuses ``resolve_frozen_binding`` (single adjudicator respecting ``strength``),
+    drops video-dynamic targets (camera, editing, sound), and withholds lighting
+    from character/prop stills so neutral #E8EAED studio lighting stays intact.
+    """
+    if not isinstance(binding, dict) or not binding:
+        return None
+    allowed_targets = IMAGE_STYLE_ALLOWED_TARGETS.get(family)
+    if not allowed_targets:
+        return None
+    resolution = resolve_frozen_binding(binding)
+    lighting = ""
+    color = ""
+    texture = ""
+    applied_targets: list[str] = []
+    for target in allowed_targets:
+        instructions = resolution.constraints.get(target) or []
+        if not instructions:
+            continue
+        text = str(instructions[0] or "").strip().rstrip(".")
+        if not text:
+            continue
+        if target == "lighting":
+            lighting = text
+        elif target == "color":
+            color = text
+        elif target == "texture":
+            texture = text
+        applied_targets.append(target)
+    return {
+        "profile_id": resolution.profile_id,
+        "strength": resolution.strength,
+        "resolution_sha256": resolution.resolution_sha256,
+        "lighting": lighting,
+        "color": color,
+        "texture": texture,
+        "applied_targets": applied_targets,
+    }
+
+
 def camera_style_text(resolution: StyleResolution) -> str:
     return " ".join(
         instruction

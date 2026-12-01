@@ -1147,6 +1147,7 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
         payload["project_visual_facts"] = {
             "film_style": facts["film_style"], "film_type": facts["film_type"],
             "world": facts["world"], "style_version_id": facts["style_version_id"],
+            "director_style_summary": facts.get("director_style_summary"),
         }
     elif image_style or body.negative_prompt:
         from shine.materialprep.prompt_source import apply_image_lora_prompts

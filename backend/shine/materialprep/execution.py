@@ -244,6 +244,7 @@ def _load_context(factory, item_id: str) -> dict[str, Any]:
             "project_title": project.title if project else "",
             "film_style": facts["film_style"],
             "style_snapshot": facts["snapshot"],
+            "director_style_binding": facts.get("director_style_binding"),
             "world": facts["world"],
             "world_source": facts.get("world_source") or "",
         }
@@ -445,6 +446,7 @@ def _compose_prompt(context: dict[str, Any]) -> image_prompts.ImagePrompt:
             world_note=str(context.get("world") or ""),
             world_source=str(context.get("world_source") or ""),
             style_snapshot=context.get("style_snapshot"),
+            director_style_binding=context.get("director_style_binding"),
             image_style=image_style_payload(payload),
         )
     except PromptSourceError as exc:

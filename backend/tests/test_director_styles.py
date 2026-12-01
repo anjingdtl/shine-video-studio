@@ -10,7 +10,12 @@ from shine.director_styles.catalog import DirectorStyleCatalog, DirectorStyleCat
 from shine.director_styles.contracts import DirectorStyleProfile
 from shine.director_styles.resolver import DirectorStyleResolver
 from shine.director_styles.service import bind_editing_style, camera_style_text
-from shine.h3.compiler import REF_SECTION_ORDER, H3PromptCompiler
+from shine.h3.compiler import (
+    COMPILER_VERSION,
+    LEGACY_GROUNDING_V212_COMPILER_VERSION,
+    REF_SECTION_ORDER,
+    H3PromptCompiler,
+)
 from shine.models import DirectorStyleProfileRevision, Project, StyleVersion
 from shine.schemas import GenerationMode, ReferenceManifestItem, ReferenceUse, ShotSpec, StyleBible
 from tests.conftest import create_project
@@ -166,7 +171,8 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
         sound_performance="Preserve the original language.",
     )
     compiler = H3PromptCompiler()
-    compiled = []
+    compiled_legacy = []
+    compiled_current = []
     camera_texts = set()
     editing_texts = set()
     for entry in entries:
@@ -198,15 +204,23 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
             label="<Picture 1>", asset_id="still-1", sha256="a" * 64,
             storage_key="assets/still-1", content_type="image/png", use_as=ReferenceUse.PICTURE,
         )]
-        result = compiler.compile(
+        legacy_result = compiler.compile(
+            spec=shot, style=style, manifest=manifest, project_language="English", mode_hint=GenerationMode.REF2VA,
+            compiler_version=LEGACY_GROUNDING_V212_COMPILER_VERSION,
+        )
+        current_result = compiler.compile(
             spec=shot, style=style, manifest=manifest, project_language="English", mode_hint=GenerationMode.REF2VA,
         )
-        compiled.append(result)
+        compiled_legacy.append(legacy_result)
+        compiled_current.append(current_result)
     assert len(camera_texts) == 6
     assert len(editing_texts) == 6
-    assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled)
-    assert all("director style" in item.sections["detailed_description"].lower() for item in compiled)
-    assert len({item.prompt_sha256 for item in compiled}) == 6
+    assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_legacy)
+    assert all("director style" in item.sections["detailed_description"].lower() for item in compiled_legacy)
+    assert len({item.prompt_sha256 for item in compiled_legacy}) == 6
+    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.13.0" for item in compiled_current)
+    assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_current)
+    assert all("director style:" not in item.sections["detailed_description"].lower() for item in compiled_current)
 
 
 def test_project_api_preview_apply_cas_freeze_and_legacy_style_compatibility(studio):
@@ -331,9 +345,9 @@ def test_frozen_style_reaches_camera_spec_h3_prompt_and_edit_intent(studio):
     shot = next(
         item for item in client.get(f"/api/v1/projects/{project_id}/shots").json() if item["id"] == shot_id
     )
-    assert shot["spec"]["director_style_technique_ids"]
-    assert shot["spec"]["director_style_resolution_sha256"]
-    assert "Frame the subject through a layered foreground" in shot["spec"]["camera"]["director_style"]
+    assert shot["spec"]["director_style_technique_ids"] == []
+    assert shot["spec"]["director_style_resolution_sha256"] is None
+    assert "director_style" not in shot["spec"]["camera"]
     assert shot["spec"]["characters"] == ["Lin"]
     assert shot["spec"]["dialogue"][0]["text"] == LINE["text"]
     assert shot["spec"]["duration_target_s"] == 6
@@ -347,7 +361,8 @@ def test_frozen_style_reaches_camera_spec_h3_prompt_and_edit_intent(studio):
     compiled = client.post(f"/api/v1/shots/{shot_id}/compile")
     assert compiled.status_code == 200, compiled.text
     assert compiled.json()["rule_version"] == "h3-prompt-writing@d21241f0a4b3"
-    assert "Frame the subject through a layered foreground" in compiled.json()["sections"]["detailed_description"]
+    assert "Director style:" not in compiled.json()["sections"]["detailed_description"]
+    assert "Frame the subject through a layered foreground" not in compiled.json()["sections"]["detailed_description"]
 
     from shine.media.delivery_engine import _edit_intent
     from shine.models import ProductionSeries

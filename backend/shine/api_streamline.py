@@ -769,6 +769,7 @@ def _composed_requirement_prompt(db, requirement, *, image_style: dict | None = 
             world_note=facts["world"],
             world_source=str(facts.get("world_source") or ""),
             style_snapshot=facts.get("snapshot"),
+            director_style_binding=facts.get("director_style_binding"),
         )
         base = compose_requirement_prompt(**args, image_style=style, include_triggers=False)
         composed = apply_image_style(base, style)

@@ -131,6 +131,44 @@ def world_note_for_family(
     return text
 
 
+def _merge_visual_clause(existing: str, addition: str) -> str:
+    base = str(existing or "").strip().rstrip(" .;,")
+    extra = str(addition or "").strip().rstrip(" .;,")
+    if not extra:
+        return base
+    if not base:
+        return extra
+    if extra.casefold() in base.casefold():
+        return base
+    if base.casefold() in extra.casefold():
+        return extra
+    return f"{base}; {extra}"
+
+
+def _merge_director_visual_direction(
+    direction: MaterialVisualDirection | None,
+    projection: Mapping[str, Any] | None,
+    *,
+    family: str,
+) -> MaterialVisualDirection:
+    """Merge static director style projection into MaterialVisualDirection by family whitelist."""
+    base = direction if direction is not None else MaterialVisualDirection()
+    if not projection:
+        return base
+    updates: dict[str, str] = {}
+    if family == "scene":
+        merged_lighting = _merge_visual_clause(base.lighting, str(projection.get("lighting") or ""))
+        if merged_lighting != base.lighting:
+            updates["lighting"] = merged_lighting
+    merged_palette = _merge_visual_clause(base.palette, str(projection.get("color") or ""))
+    if merged_palette != base.palette:
+        updates["palette"] = merged_palette
+    merged_texture = _merge_visual_clause(base.texture, str(projection.get("texture") or ""))
+    if merged_texture != base.texture:
+        updates["texture"] = merged_texture
+    return base.model_copy(update=updates) if updates else base
+
+
 def compose_requirement_prompt(
     *,
     family: str,
@@ -144,6 +182,7 @@ def compose_requirement_prompt(
     world_note: str = "",
     world_source: str = "",
     style_snapshot: dict[str, Any] | None = None,
+    director_style_binding: dict[str, Any] | None = None,
     image_style: Mapping[str, Any] | None = None,
     include_triggers: bool = True,
 ) -> image_prompts.ImagePrompt:
@@ -180,11 +219,15 @@ def compose_requirement_prompt(
     resolved_world = world_note_for_family(
         family, world_note, world_source=world_source, user_text=False
     )
+    from shine.director_styles.service import image_style_projection
+
+    projection = image_style_projection(director_style_binding, family=family)
+    merged_direction = _merge_director_visual_direction(visual_direction, projection, family=family)
     try:
         return apply_image_style(image_prompts.compose(
             family,
             brief,
-            visual_direction=visual_direction or MaterialVisualDirection(),
+            visual_direction=merged_direction,
             requirement_name=requirement_name,
             carrier=carrier,
             film_style=resolved_film_style,
@@ -220,6 +263,7 @@ def project_visual_facts(db: Any, project_id: str, *, document_id: str | None = 
     from sqlalchemy import select
 
     from shine.director.pipeline import current_bible
+    from shine.director_styles.service import binding_summary
     from shine.materialprep.story import approved_outline_for
     from shine.models import AgentArtifact, StyleVersion
 
@@ -229,6 +273,11 @@ def project_visual_facts(db: Any, project_id: str, *, document_id: str | None = 
         .order_by(StyleVersion.version.desc())
     )
     snapshot = dict((style.snapshot or {}) if style else {})
+    director_binding = (
+        dict(style.director_style_binding)
+        if style is not None and isinstance(style.director_style_binding, dict)
+        else None
+    )
     bible = current_bible(db, project_id) or db.scalar(
         select(AgentArtifact)
         .where(AgentArtifact.project_id == project_id,
@@ -256,6 +305,8 @@ def project_visual_facts(db: Any, project_id: str, *, document_id: str | None = 
         "snapshot": snapshot,
         "world": world,
         "world_source": world_source,
+        "director_style_binding": director_binding,
+        "director_style_summary": binding_summary(director_binding),
     }
 
 
@@ -288,11 +339,23 @@ def compose_user_image_prompt(
         world_source=str(facts.get("world_source") or ""),
         user_text=True,
     )
+    from shine.director_styles.service import image_style_projection
+
+    director_binding = facts.get("director_style_binding")
+    projection = image_style_projection(
+        director_binding if isinstance(director_binding, dict) else None,
+        family=family,
+    )
+    merged_direction = (
+        _merge_director_visual_direction(None, projection, family=family)
+        if projection
+        else None
+    )
     try:
         return apply_image_style(image_prompts.compose(
             family,
             brief,
-            visual_direction=None,
+            visual_direction=merged_direction,
             requirement_name="",
             carrier=carrier,
             film_style=resolved_film_style,

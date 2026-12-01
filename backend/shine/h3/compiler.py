@@ -158,7 +158,11 @@ LEGACY_ACTING_V211_COMPILER_VERSION = "shine-h3-compiler/2.11.0"
 # 2.12.0: anchor non-held prop <Picture k> references to explicit physical
 # support surfaces in subject_definitions and [Shot 1] to prevent mid-air
 # floating props.  All <=2.11.0 historical versions stay byte-identical.
-COMPILER_VERSION = "shine-h3-compiler/2.12.0"
+LEGACY_GROUNDING_V212_COMPILER_VERSION = "shine-h3-compiler/2.12.0"
+# 2.13.0: director style converges to image generation only; skip emitting
+# legacy ``camera["director_style"]`` prose in ``_camera_narrative()`` while
+# keeping all <=2.12.0 historical versions byte-identical.
+COMPILER_VERSION = "shine-h3-compiler/2.13.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -179,6 +183,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION,
     LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
     LEGACY_ACTING_V211_COMPILER_VERSION,
+    LEGACY_GROUNDING_V212_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -262,6 +267,10 @@ LEGACY_2100_VERSIONS = (
 LEGACY_2110_VERSIONS = (
     *LEGACY_2100_VERSIONS,
     LEGACY_ACTING_V211_COMPILER_VERSION,
+)
+LEGACY_2120_VERSIONS = (
+    *LEGACY_2110_VERSIONS,
+    LEGACY_GROUNDING_V212_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -361,6 +370,8 @@ class _Context:
     acting_v211: bool = False
     #: 2.12.0+: anchor non-held prop <Picture k> references to physical support surfaces.
     grounding_v212: bool = False
+    #: 2.13.0+: director style is image-only; omit legacy camera["director_style"] prose.
+    director_style_image_only_v213: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -951,6 +962,7 @@ def _camera_narrative(
     *,
     scene_angle_v27: bool = False,
     camera_world_v210: bool = False,
+    director_style_image_only_v213: bool = False,
     ctx: _Context | None = None,
 ) -> str:
     """Natural camera prose for 1.4.0+ (plan P0-D.4 / R3; 2.7.0 height & parallax; 2.10.0 setup).
@@ -997,11 +1009,12 @@ def _camera_narrative(
         text = str(value or "").strip().rstrip(".")
         if text:
             prose.append(text)
-    style = str(camera.get("director_style") or "").strip().rstrip(".")
-    if style:
-        # The frozen director-style constraint keeps its label so the shot states
-        # which style rules bind it; the camera prose itself stays natural.
-        prose.append(f"Director style: {style}")
+    if not director_style_image_only_v213:
+        style = str(camera.get("director_style") or "").strip().rstrip(".")
+        if style:
+            # The frozen director-style constraint keeps its label so the shot states
+            # which style rules bind it; the camera prose itself stays natural.
+            prose.append(f"Director style: {style}")
     if not prose:
         return ""
     return ". ".join(prose) + "."
@@ -1689,6 +1702,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             spec,
             scene_angle_v27=ctx.scene_angle_v27,
             camera_world_v210=ctx.camera_world_v210,
+            director_style_image_only_v213=ctx.director_style_image_only_v213,
             ctx=ctx,
         ),
         ctx,
@@ -2633,6 +2647,7 @@ class H3PromptCompiler:
         camera_world_v210 = compiler_version not in LEGACY_290_VERSIONS
         acting_v211 = compiler_version not in LEGACY_2100_VERSIONS
         grounding_v212 = compiler_version not in LEGACY_2110_VERSIONS
+        director_style_image_only_v213 = compiler_version not in LEGACY_2120_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -2672,6 +2687,7 @@ class H3PromptCompiler:
             camera_world_v210=camera_world_v210,
             acting_v211=acting_v211,
             grounding_v212=grounding_v212,
+            director_style_image_only_v213=director_style_image_only_v213,
         )
         if language_fallback:
             ctx.warnings.append(

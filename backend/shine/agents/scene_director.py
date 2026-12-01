@@ -499,9 +499,9 @@ def resolve_cached_translations(
             prompt_style = dict(raw_style)
     if prompt_style is None and isinstance(style_snapshot, dict) and style_snapshot:
         if any(_CJK_TEXT_RE.search(str(v)) for v in style_snapshot.values() if isinstance(v, str)):
-            from shine.director_styles.service import default_english_style_bible, english_style_bible
+            from shine.director_styles.service import default_english_style_bible
 
-            projected = english_style_bible(director_style_binding) or default_english_style_bible(style_snapshot)
+            projected = default_english_style_bible(style_snapshot)
             if projected is not None:
                 dumped = projected.model_dump(mode="json")
                 dumped.pop("film_type", None)

@@ -26,7 +26,6 @@ from shine.agents.film_contracts import CameraPlan, FilmAgentRegistry, FilmRunRe
 from shine.api_common import DBSession, llm_gateway
 from shine.api_operator import Operator
 from shine.asset_identity import resolve_character_asset, split_character_names
-from shine.director_styles.service import camera_style_text, resolve_frozen_binding, sound_style_text
 from shine.h3.compiler import non_vocal_ambience_text
 from shine.h3.narrator import is_narrator_speaker
 from shine.h3.rulebook import PACK_ID, H3RulebookRegistry, RuleValidationReport, digest
@@ -627,36 +626,12 @@ def _land_shot(
     bindings = complete_prop_bindings(db, project_id, prop_cues, bindings)
     camera_out = dict(camera_fields)
     sound_out = dict(sound_fields)
-    style_resolution = None
-    if director_binding:
-        style_resolution = resolve_frozen_binding(
-            director_binding,
-            scene_tags=scene_tags,
-            blocked_constraints=blocked_style_constraints,
-        )
-        if style_resolution.warnings:
-            style_warnings.extend(
-                {"shot_intent_id": shot_key, "warning": warning}
-                for warning in style_resolution.warnings
-            )
-        visual_rules = camera_style_text(style_resolution)
-        if visual_rules:
-            camera_out["director_style"] = visual_rules
-        sound_rules = sound_style_text(style_resolution)
-        if sound_rules:
-            if not dialogue:
-                sound_rules = non_vocal_ambience_text(sound_rules)
-            if sound_rules:
-                existing_ambience = str(sound_out.get("ambience") or "").strip()
-                sound_out["ambience"] = (
-                    f"{existing_ambience.rstrip('.')}. {sound_rules}" if existing_ambience else sound_rules
-                )
     spec = ShotSpec(
         story_beat=visual,
         duration_target_s=duration_s,
         style_version_id=project.frozen_style_version_id,
-        director_style_resolution_sha256=(style_resolution.resolution_sha256 if style_resolution else None),
-        director_style_technique_ids=(style_resolution.selected_technique_ids if style_resolution else []),
+        director_style_resolution_sha256=None,
+        director_style_technique_ids=[],
         required_asset_ids=[binding.asset_id for binding in bindings],
         characters=cast,
         dialogue=dialogue,
