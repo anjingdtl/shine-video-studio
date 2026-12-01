@@ -373,8 +373,19 @@ $buildInfo = [ordered]@{
 # Bind the copilot's project knowledge to this exact package build.  The source
 # commit is the commit the knowledge was generated from; the runtime compares it
 # with BUILD_INFO.json, so the manifest never has to contain its own commit.
+$contractData = Join-Path $OutDir ('.contract-data-' + [Guid]::NewGuid().ToString('N'))
+$contractEnv = @{
+    SHINE_DATA_DIR = $contractData
+    SHINE_DATABASE_URL = 'sqlite:///:memory:'
+    SHINE_MANUAL4_DATABASE_URL = 'sqlite:///:memory:'
+}
+$originalContractEnv = @{}
 Push-Location (Join-Path $staging 'backend')
 try {
+    foreach ($setting in $contractEnv.GetEnumerator()) {
+        $originalContractEnv[$setting.Key] = [Environment]::GetEnvironmentVariable($setting.Key, 'Process')
+        [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value, 'Process')
+    }
     # The generator imports the real FastAPI app, so it needs the project's own
     # interpreter. A PATH `python` has none of the backend dependencies and would
     # fail the build for the wrong reason; the build machine already has
@@ -389,6 +400,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "copilot contract verification failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
+    foreach ($setting in $originalContractEnv.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value, 'Process')
+    }
+    if (Test-Path -LiteralPath $contractData) {
+        $scratch = Get-Item -LiteralPath $contractData -Force
+        $outputPrefix = $OutDir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        if (-not $scratch.FullName.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Contract scratch directory escaped the package output: $contractData"
+        }
+        Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+    }
 }
 
 # The manifest never describes itself: a file that lists its own hash can never
