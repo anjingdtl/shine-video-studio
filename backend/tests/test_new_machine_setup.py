@@ -70,7 +70,7 @@ def test_catalog_rejects_unsafe_relative_path(tmp_path, monkeypatch):
 
 
 @pytest.mark.windows_only
-def test_install_plan_via_setup_endpoint(prep):
+def test_install_plan_via_setup_endpoint(prep, monkeypatch):
     client, factory, settings = prep
     project = create_project(client)
     body = {
@@ -95,7 +95,10 @@ def test_install_plan_via_setup_endpoint(prep):
     if os.name != "nt":
         pytest.skip("the local package executor only runs on the authorized Windows host")
     from unittest import mock
-    with mock.patch.dict("os.environ", {"SHINE_ENABLE_LOCAL_EXECUTION": "1"}):
+    # Restore only this key. Rebuilding os.environ drops inherited empty values
+    # from the Windows process environment, including Git's injected config.
+    with monkeypatch.context() as local_execution:
+        local_execution.setenv("SHINE_ENABLE_LOCAL_EXECUTION", "1")
         exec_result = post(client, f"/comfyops/install-plans/{plan_id}/execute",
                            {"plan_hash": plan["sha256"], "executor": "local"}, operator=True,
                            expected=(200, 202))
