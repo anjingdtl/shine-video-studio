@@ -36,6 +36,7 @@ from shine.manual4.storyboard.parser import (
     parse_m4_document,
     unify_storyboard_entity_variants,
 )
+from shine.manual4.storyboard.prompt_extractor import extract_storyboard_from_prompts
 from shine.platform_projects import LLMError, complete_platform_llm_json
 
 
@@ -95,20 +96,33 @@ def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     continue
                 seen_assets.add(dedup_key)
                 assets.append(norm)
-            shots.append(
-                {
-                    "episode_code": ep_code,
-                    "shot_no": sh_no,
-                    "shot_code": sh_code,
-                    "target_seconds": dur,
-                    "summary": str(sh.get("summary") or "").strip(),
-                    "dialogue": list(sh.get("dialogue") or []),
-                    "requested_assets": assets,
-                    "source_span": dict(sh.get("source_span") or {}),
-                    "aspect_ratio": str(sh.get("aspect_ratio") or "16:9"),
-                    "continuity_mode": str(sh.get("continuity_mode") or "cut"),
-                }
-            )
+            shot_entry: dict[str, Any] = {
+                "episode_code": ep_code,
+                "shot_no": sh_no,
+                "shot_code": sh_code,
+                "target_seconds": dur,
+                "summary": str(sh.get("summary") or "").strip(),
+                "dialogue": list(sh.get("dialogue") or []),
+                "requested_assets": assets,
+                "source_span": dict(sh.get("source_span") or {}),
+                "aspect_ratio": str(sh.get("aspect_ratio") or "16:9"),
+                "continuity_mode": str(sh.get("continuity_mode") or "cut"),
+            }
+            raw_src_prompt = sh.get("source_prompt_text")
+            if isinstance(raw_src_prompt, str) and raw_src_prompt.strip():
+                shot_entry["source_prompt_text"] = raw_src_prompt.strip()
+                ps_raw = sh.get("source_prompt_parsed_seconds")
+                shot_entry["source_prompt_parsed_seconds"] = (
+                    float(ps_raw) if ps_raw not in (None, "") else None
+                )
+                dur_src = str(sh.get("source_prompt_duration_source") or "none").strip().lower()
+                shot_entry["source_prompt_duration_source"] = (
+                    dur_src if dur_src in {"header", "timeline", "none"} else "none"
+                )
+                shot_entry["source_prompt_verbatim_verified"] = bool(
+                    sh.get("source_prompt_verbatim_verified", True)
+                )
+            shots.append(shot_entry)
         episodes.append(
             {
                 "episode_no": ep_no,
@@ -124,7 +138,10 @@ def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
     for (fam, key), note in unify_storyboard_entity_variants(episodes).items():
         if note:
             unified_descriptions.setdefault(f"{fam}::{key}", note)
+    raw_import_mode = str(payload.get("import_mode") or "storyboard").strip().lower()
+    import_mode = raw_import_mode if raw_import_mode in {"storyboard", "prompts"} else "storyboard"
     result_payload: dict[str, Any] = {
+        "import_mode": import_mode,
         "episodes": episodes,
         "ambiguities": list(payload.get("ambiguities") or []),
         "extractor": str(payload.get("extractor") or "manual"),
@@ -467,6 +484,7 @@ def import_storyboard_source(
     actor: str,
     filename: str,
     content: bytes,
+    import_mode: Literal["storyboard", "prompts"] = "storyboard",
     use_llm: bool = False,
     llm_connection: dict[str, Any] | None = None,
     mock_responder: Any = None,
@@ -479,43 +497,54 @@ def import_storyboard_source(
     source_filename = safe_m4_filename(parsed.filename)
     doc_id = m4_new_id()
     digest = parsed.sha256
-    extracted = extract_storyboard_from_text(parsed.text, source_sha256=digest, document_id=doc_id)
-    if use_llm and (llm_connection or mock_responder) and (
-        not extracted["episodes"] or any(not ep["shots"] for ep in extracted["episodes"])
-    ):
-        local_shots = any(ep["shots"] for ep in extracted["episodes"])
-        try:
-            assisted = _llm_extract_unstructured(
-                parsed.text, llm_connection=llm_connection, mock_responder=mock_responder,
-                source_sha256=digest, document_id=doc_id,
-            )
-        except HTTPException as exc:
-            if not local_shots:
-                raise
-            extracted["ambiguities"].append({"code": exc.detail["code"], "message": exc.detail["message"]})
-        else:
-            if assisted:
-                if not extracted["episodes"]:
-                    extracted.update(assisted, extractor="llm_assisted")
-                else:
-                    by_episode = {episode["episode_no"]: episode["shots"] for episode in assisted["episodes"]}
-                    filled = set()
-                    for episode in extracted["episodes"]:
-                        if not episode["shots"] and (shots := by_episode.get(episode["episode_no"])):
-                            episode["shots"] = shots
-                            filled.add(episode["episode_code"])
-                    if filled:
-                        extracted["extractor"] = "llm_assisted"
-                        extracted["ambiguities"] = [
-                            note for note in extracted["ambiguities"]
-                            if note["code"] != "M4_AMBIGUITY_UNSTRUCTURED_TEXT"
-                            and not (
-                                note["code"] == "M4_AMBIGUITY_EMPTY_EPISODE" and note.get("episode_code") in filled
+    if import_mode == "prompts":
+        extracted = extract_storyboard_from_prompts(
+            parsed,
+            source_sha256=digest,
+            document_id=doc_id,
+            use_llm=use_llm,
+            llm_connection=llm_connection,
+            mock_responder=mock_responder,
+        )
+    else:
+        extracted = extract_storyboard_from_text(parsed.text, source_sha256=digest, document_id=doc_id)
+        if use_llm and (llm_connection or mock_responder) and (
+            not extracted["episodes"] or any(not ep["shots"] for ep in extracted["episodes"])
+        ):
+            local_shots = any(ep["shots"] for ep in extracted["episodes"])
+            try:
+                assisted = _llm_extract_unstructured(
+                    parsed.text, llm_connection=llm_connection, mock_responder=mock_responder,
+                    source_sha256=digest, document_id=doc_id,
+                )
+            except HTTPException as exc:
+                if not local_shots:
+                    raise
+                extracted["ambiguities"].append({"code": exc.detail["code"], "message": exc.detail["message"]})
+            else:
+                if assisted:
+                    if not extracted["episodes"]:
+                        extracted.update(assisted, extractor="llm_assisted")
+                    else:
+                        by_episode = {episode["episode_no"]: episode["shots"] for episode in assisted["episodes"]}
+                        filled = set()
+                        for episode in extracted["episodes"]:
+                            if not episode["shots"] and (shots := by_episode.get(episode["episode_no"])):
+                                episode["shots"] = shots
+                                filled.add(episode["episode_code"])
+                        if filled:
+                            extracted["extractor"] = "llm_assisted"
+                            extracted["ambiguities"] = [
+                                note for note in extracted["ambiguities"]
+                                if note["code"] != "M4_AMBIGUITY_UNSTRUCTURED_TEXT"
+                                and not (
+                                    note["code"] == "M4_AMBIGUITY_EMPTY_EPISODE"
+                                    and note.get("episode_code") in filled
+                                )
+                            ]
+                            extracted["ambiguities"].extend(
+                                note for note in assisted["ambiguities"] if note.get("episode_code") in filled
                             )
-                        ]
-                        extracted["ambiguities"].extend(
-                            note for note in assisted["ambiguities"] if note.get("episode_code") in filled
-                        )
 
     # Model latency must never hold the SQLite writer or leave a half-imported draft.
     doc = M4SourceDocument(
@@ -554,6 +583,7 @@ def import_storyboard_source(
             payload={
                 "filename": doc.filename,
                 "source_sha256": digest,
+                "import_mode": import_mode,
                 "extractor": extracted.get("extractor"),
                 "episodes": len(extracted.get("episodes") or []),
             },
@@ -578,6 +608,7 @@ def confirm_storyboard_plan(
     actor: str,
     expected_revision: int | None = None,
     acknowledge_duration_mismatch: bool = False,
+    prefill_prompt_drafts: bool = True,
 ) -> dict[str, Any]:
     draft = db.scalar(
         select(M4StoryboardRevision)
@@ -704,6 +735,7 @@ def confirm_storyboard_plan(
 
     merged_reqs: dict[tuple[str, str], dict[str, Any]] = {}
     invalidated_prompts: list[str] = []
+    created_shots: list[tuple[M4Shot, dict[str, Any]]] = []
 
     for ep in episodes:
         planned_total = round(sum(float(s["target_seconds"]) for s in ep["shots"]), 2)
@@ -782,9 +814,10 @@ def confirm_storyboard_plan(
             )
             db.add(sh_row)
             db.flush()
+            created_shots.append((sh_row, sh))
 
             # Carry forward bindings, and preserve FROZEN only when shot semantics/options are unchanged;
-            # otherwise preserve the prior text as INVALIDATED with explicit reason so history isn't lost.
+            # preserve user-edited DRAFT and prior FROZEN/INVALIDATED prompt text so history isn't lost.
             if old_sh is not None:
                 for old_link in db.scalars(
                     select(M4ShotAssetBinding)
@@ -805,21 +838,22 @@ def confirm_storyboard_plan(
                     select(M4ManualPromptRevision)
                     .where(
                         M4ManualPromptRevision.shot_id == old_sh.id,
-                        M4ManualPromptRevision.status.in_(["FROZEN", "INVALIDATED"]),
+                        M4ManualPromptRevision.status.in_(["FROZEN", "DRAFT", "INVALIDATED"]),
                     )
                     .order_by(M4ManualPromptRevision.revision.desc())
                     .limit(1)
                 )
                 if old_prompt is not None:
+                    keep_frozen = not changed and old_prompt.status == "FROZEN"
                     db.add(
                         M4ManualPromptRevision(
                             project_id=project.id,
                             shot_id=sh_row.id,
                             revision=1,
-                            status="FROZEN" if (not changed and old_prompt.status == "FROZEN") else "DRAFT",
+                            status="FROZEN" if keep_frozen else "DRAFT",
                             invalidated_reason=(
                                 None
-                                if (not changed and old_prompt.status == "FROZEN")
+                                if keep_frozen
                                 else (invalidation_reason or old_prompt.invalidated_reason)
                             ),
                             prompt_text=old_prompt.prompt_text,
@@ -830,8 +864,8 @@ def confirm_storyboard_plan(
                             reference_manifest=old_prompt.reference_manifest,
                             reference_manifest_sha256=old_prompt.reference_manifest_sha256,
                             warnings=old_prompt.warnings,
-                            frozen_by=old_prompt.frozen_by,
-                            frozen_at=old_prompt.frozen_at,
+                            frozen_by=old_prompt.frozen_by if keep_frozen else None,
+                            frozen_at=old_prompt.frozen_at if keep_frozen else None,
                         )
                     )
 
@@ -878,6 +912,58 @@ def confirm_storyboard_plan(
             )
         )
 
+    prefilled_prompts: list[str] = []
+    prefill_skipped: list[dict[str, str]] = []
+    if prefill_prompt_drafts:
+        db.flush()
+        from shine.manual4.prompts.service import save_prompt_draft
+
+        for sh_row, sh in created_shots:
+            src_prompt = str(sh.get("source_prompt_text") or "").strip()
+            if not src_prompt:
+                continue
+            existing_prompt = db.scalar(
+                select(M4ManualPromptRevision)
+                .where(
+                    M4ManualPromptRevision.shot_id == sh_row.id,
+                    M4ManualPromptRevision.status.in_(["DRAFT", "FROZEN"]),
+                )
+                .limit(1)
+            )
+            if existing_prompt is not None:
+                prefill_skipped.append(
+                    {
+                        "shot_code": sh_row.shot_code,
+                        "reason": "existing_prompt_preserved",
+                    }
+                )
+                continue
+            save_prompt_draft(
+                db,
+                project,
+                sh_row.id,
+                actor=actor,
+                prompt_text=src_prompt,
+            )
+            prefilled_prompts.append(sh_row.shot_code)
+
+    if prefilled_prompts:
+        db.add(
+            M4AuditEvent(
+                project_id=project.id,
+                actor=actor,
+                stage="prompts",
+                event_type="M4_PROMPT_PREFILLED_FROM_STORYBOARD",
+                entity_type="m4_storyboard_revision",
+                entity_id=draft.id,
+                payload={
+                    "revision": draft.revision,
+                    "prefilled_prompts": prefilled_prompts,
+                    "prefill_skipped": prefill_skipped,
+                },
+            )
+        )
+
     db.add(
         M4AuditEvent(
             project_id=project.id,
@@ -892,11 +978,15 @@ def confirm_storyboard_plan(
                 "episodes": len(episodes),
                 "requirements": len(merged_reqs),
                 "invalidated_prompts": invalidated_prompts,
+                "prefilled_prompts": prefilled_prompts,
+                "prefill_skipped": prefill_skipped,
             },
         )
     )
     return {
         "confirmed": _revision_public(draft, project),
         "invalidated_prompts": invalidated_prompts,
+        "prefilled_prompts": prefilled_prompts,
+        "prefill_skipped": prefill_skipped,
         "requirements_count": len(merged_reqs),
     }

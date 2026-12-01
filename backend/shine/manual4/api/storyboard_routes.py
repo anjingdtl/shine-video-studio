@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -50,6 +50,7 @@ class M4ConfirmStoryboardBody(BaseModel):
 
     expected_revision: int | None = None
     acknowledge_duration_mismatch: bool = False
+    prefill_prompt_drafts: bool = True
 
 
 @storyboard_router.get("/projects/{project_id}/llm-options")
@@ -114,6 +115,7 @@ def m4_import_storyboard(
     file: Annotated[UploadFile | None, File()] = None,
     text: Annotated[str | None, Form()] = None,
     filename: Annotated[str | None, Form()] = None,
+    import_mode: Annotated[Literal["storyboard", "prompts"], Form()] = "storyboard",
     use_llm: Annotated[bool, Form()] = False,
     llm_profile_id: Annotated[str | None, Form()] = None,
     remote_consent: Annotated[bool, Form()] = False,
@@ -149,6 +151,7 @@ def m4_import_storyboard(
         actor=actor,
         filename=raw_name,
         content=raw_bytes,
+        import_mode=import_mode,
         use_llm=use_llm,
         llm_connection=llm_conn,
         mock_responder=getattr(request.app.state, "m4_llm_responder", None),
@@ -172,6 +175,7 @@ def m4_confirm_storyboard(
         actor=actor,
         expected_revision=body.expected_revision,
         acknowledge_duration_mismatch=body.acknowledge_duration_mismatch,
+        prefill_prompt_drafts=body.prefill_prompt_drafts,
     )
     m4_db.commit()
     return result

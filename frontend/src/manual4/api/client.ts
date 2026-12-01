@@ -137,6 +137,10 @@ export type M4DraftShot = {
   source_span?: Record<string, unknown>;
   aspect_ratio?: string;
   continuity_mode?: string;
+  source_prompt_text?: string;
+  source_prompt_parsed_seconds?: number | null;
+  source_prompt_duration_source?: 'header' | 'timeline' | 'none';
+  source_prompt_verbatim_verified?: boolean;
 };
 
 export type M4DraftEpisode = {
@@ -148,8 +152,9 @@ export type M4DraftEpisode = {
 };
 
 export type M4StoryboardPayload = {
+  import_mode?: 'storyboard' | 'prompts';
   episodes: M4DraftEpisode[];
-  ambiguities: Array<{ code: string; message: string; episode_code?: string; shot_code?: string }>;
+  ambiguities: Array<{ code: string; severity?: string; message: string; episode_code?: string; shot_code?: string }>;
   extractor: string;
 };
 
@@ -178,12 +183,21 @@ export function fetchM4StoryboardDraft(projectId: string): Promise<M4StoryboardS
 
 export function importM4Storyboard(
   projectId: string,
-  input: { file?: File; text?: string; filename?: string; useLlm?: boolean; llmProfileId?: string; remoteConsent?: boolean },
+  input: {
+    file?: File;
+    text?: string;
+    filename?: string;
+    importMode?: 'storyboard' | 'prompts';
+    useLlm?: boolean;
+    llmProfileId?: string;
+    remoteConsent?: boolean;
+  },
 ): Promise<{ document: Record<string, unknown>; draft: M4StoryboardState['draft'] }> {
   const form = new FormData();
   if (input.file) form.append('file', input.file);
   if (input.text !== undefined) form.append('text', input.text);
   if (input.filename) form.append('filename', input.filename);
+  if (input.importMode) form.append('import_mode', input.importMode);
   if (input.useLlm) form.append('use_llm', 'true');
   if (input.llmProfileId) form.append('llm_profile_id', input.llmProfileId);
   if (input.remoteConsent) form.append('remote_consent', 'true');
@@ -204,14 +218,21 @@ export function saveM4StoryboardDraft(
 
 export function confirmM4Storyboard(
   projectId: string,
-  opts: { expectedRevision?: number; acknowledgeDurationMismatch?: boolean },
-): Promise<{ confirmed: M4StoryboardState['draft']; invalidated_prompts: string[]; requirements_count: number }> {
+  opts: { expectedRevision?: number; acknowledgeDurationMismatch?: boolean; prefillPromptDrafts?: boolean },
+): Promise<{
+  confirmed: M4StoryboardState['draft'];
+  invalidated_prompts: string[];
+  prefilled_prompts?: string[];
+  prefill_skipped?: Array<{ shot_code: string; reason: string }>;
+  requirements_count: number;
+}> {
   return m4Request(`/manual4/projects/${projectId}/storyboard/confirm`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       expected_revision: opts.expectedRevision ?? null,
       acknowledge_duration_mismatch: Boolean(opts.acknowledgeDurationMismatch),
+      prefill_prompt_drafts: opts.prefillPromptDrafts ?? true,
     }),
   });
 }
@@ -702,7 +723,7 @@ export type M4BulkPromptParseResult = {
   source_filename: string;
   segments: M4BulkPromptSegment[];
   summary: {
-    extractor: 'deterministic' | 'llm_assisted';
+    extractor: 'deterministic' | 'llm_assisted' | 'structured_json';
     total_segments: number;
     matched_count: number;
     unmatched_count: number;

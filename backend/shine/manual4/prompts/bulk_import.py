@@ -25,6 +25,7 @@ from shine.manual4.storage.models import (
 )
 from shine.manual4.storyboard.parser import (
     MAX_CHUNK_CHARS,
+    M4ParsedDocument,
     M4ParseError,
     chunk_storyboard_text,
     match_episode_heading,
@@ -424,6 +425,76 @@ def _llm_split_text(
     return merged
 
 
+def split_prompt_document(
+    parsed: M4ParsedDocument,
+    *,
+    use_llm: bool = False,
+    force_llm: bool = False,
+    llm_connection: dict[str, Any] | None = None,
+    mock_responder: Any = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Return (segments, extractor_name) without modifying prompt text.
+
+    extractor_name in {"structured_json", "deterministic", "llm_assisted"}.
+    Each segment contains:
+      index, episode_no, shot_no, shot_code, shot_code_hint, parsed_seconds,
+      prompt_text, verbatim_verified
+    """
+    extractor = "deterministic"
+    raw_segments = split_prompts_deterministic(parsed.text)
+    if not raw_segments and parsed.parsed:
+        raw_segments = _extract_structured_json_segments(parsed.parsed)
+        if raw_segments:
+            extractor = "structured_json"
+
+    if use_llm and (force_llm or not raw_segments):
+        if llm_connection is None and mock_responder is None:
+            raise HTTPException(
+                422,
+                {"code": "M4_LLM_PROFILE_REQUIRED", "message": "启用 LLM 辅助切段时请选择一个可用模型配置。"},
+            )
+        llm_segments = _llm_split_text(
+            parsed.text,
+            llm_connection=llm_connection,
+            mock_responder=mock_responder,
+        )
+        if llm_segments or force_llm:
+            raw_segments = llm_segments
+            extractor = "llm_assisted"
+
+    segments: list[dict[str, Any]] = []
+    for seg in raw_segments:
+        prompt_text = str(seg.get("prompt_text") or "").strip()
+        if not prompt_text:
+            continue
+        ep_raw = seg.get("episode_no")
+        sh_raw = seg.get("shot_no")
+        ep_no = int(ep_raw) if ep_raw is not None else None
+        sh_no = int(sh_raw) if sh_raw is not None else None
+        shot_code_hint = str(seg.get("shot_code_hint") or "").strip() or None
+        shot_code = shot_code_hint
+        if not shot_code and ep_no is not None and sh_no is not None:
+            shot_code = f"ep{ep_no:02d}-s{sh_no:02d}"
+        verbatim_ok = (
+            True
+            if extractor == "structured_json"
+            else verify_prompt_verbatim(prompt_text, parsed.text)
+        )
+        segments.append(
+            {
+                "index": len(segments),
+                "episode_no": ep_no,
+                "shot_no": sh_no,
+                "shot_code": shot_code,
+                "shot_code_hint": shot_code_hint,
+                "parsed_seconds": seg.get("parsed_seconds"),
+                "prompt_text": prompt_text,
+                "verbatim_verified": verbatim_ok,
+            }
+        )
+    return segments, extractor
+
+
 def parse_bulk_prompts_for_project(
     m4_db: Session,
     project: M4Project,
@@ -482,25 +553,13 @@ def parse_bulk_prompts_for_project(
     except M4ParseError as exc:
         raise HTTPException(422, {"code": exc.code, "message": exc.message}) from exc
 
-    extractor = "deterministic"
-    segments = split_prompts_deterministic(parsed_doc.text)
-    if not segments and parsed_doc.parsed:
-        segments = _extract_structured_json_segments(parsed_doc.parsed)
-
-    if use_llm and (force_llm or not segments):
-        if llm_connection is None and mock_responder is None:
-            raise HTTPException(
-                422,
-                {"code": "M4_LLM_PROFILE_REQUIRED", "message": "启用 LLM 辅助切段时请选择一个可用模型配置。"},
-            )
-        llm_segments = _llm_split_text(
-            parsed_doc.text,
-            llm_connection=llm_connection,
-            mock_responder=mock_responder,
-        )
-        if llm_segments or force_llm:
-            segments = llm_segments
-            extractor = "llm_assisted"
+    segments, extractor = split_prompt_document(
+        parsed_doc,
+        use_llm=use_llm,
+        force_llm=force_llm,
+        llm_connection=llm_connection,
+        mock_responder=mock_responder,
+    )
 
     # Load active prompt status per target shot (read-only)
     target_shot_ids = [sh.id for _, sh in target_shots]
@@ -575,7 +634,7 @@ def parse_bulk_prompts_for_project(
         prompt_text = str(seg.get("prompt_text") or "").strip()
         parsed_seconds = seg.get("parsed_seconds")
         shot, match_mode = assignments.get(idx, (None, "unmatched"))
-        verbatim_ok = verify_prompt_verbatim(prompt_text, parsed_doc.text)
+        verbatim_ok = bool(seg.get("verbatim_verified"))
 
         if shot is not None:
             planned_seconds: float | None = float(shot.target_seconds)

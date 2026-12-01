@@ -11,6 +11,27 @@
 
 **Current status: M1 hardened; M2/M3 offline foundations implemented and tested; the offline production loop is closed and reproducible.** The backend, SQLite migrations, React workbench, per-shot asset bindings, frozen style versions, concurrency-safe worker, project audit, worker health, independent LLM gateway, Agent planning runtime, official-format H3 prompt compiler, ComfyUI HTTP adapter with strict reference-media transfer, Fake ComfyUI server, five named quality gates, request-revision repair engine, automatic recovery of finished external tasks, and the Offline Production E2E all run without a GPU. Mock and fake-HTTP evidence never counts as real MiniMax-H3 validation. See [`docs/OFFLINE_FINAL_ACCEPTANCE_REPORT.md`](docs/OFFLINE_FINAL_ACCEPTANCE_REPORT.md).
 
+## 2026-12-01 更新 · Manual4 独立四阶生产线（提示词直导 + 自动预填）与双线演进
+
+本轮在保持七阶导演主线零侵入的前提下，持续完善 **Manual4（H3 自主四阶）独立生产线** 并同步推进七阶主线与工程底座：
+
+- **Manual4 阶段①提示词直导逆向解析分镜 + 确认自动预填阶段③草稿**（规格书见 [docs/plan_20261201_manual4_prompt_to_storyboard.md](docs/plan_20261201_manual4_prompt_to_storyboard.md)）：
+  - ① 阶段支持「分镜书导入」与「提示词直导（逆向建分镜）」双模式切换，与 ③ 阶段共享 `split_prompt_document` 保真切段入口，**绝不改写、润色或翻译用户提示词原文**（经 `verify_prompt_verbatim` 逐字核验）。
+  - 单镜时长执行三级裁决：头部显式秒数（`header`）→ 正文显式时间轴区间/时码最大尾秒（`timeline` + 黄色核对提示 `M4_DURATION_INFERRED_FROM_TIMELINE`）→ 均缺失严格留空（`M4_MISSING_EXPLICIT_DURATION`，禁止 LLM 猜测秒数）；手改时长与原提示词秒数偏差超 ±2s 时行内标黄提醒。
+  - 可选 LLM 仅做只读结构抽取（画面摘要、角色/场景/道具需求、对白说话人补全），非环回模型强制校验 `remote_consent=True`（`409 M4_REMOTE_LLM_CONSENT_REQUIRED`），环回调用固定 `trust_env=False`，长文本按批抽取不静默截断。
+  - 确认分镜时默认在同一事务内逐镜委派唯一执行者 `save_prompt_draft` 自动预填 ③ 阶段草稿，并无缝衔接 `batch-freeze`；重确认时若镜头已存在 `DRAFT` 或 `FROZEN` 提示词则自动跳过保留，绝不覆盖用户修改。
+- **Manual4 阶段③整份提示词批量导入与 ±2s 时长门禁**：支持一次性导入多镜 H3 提示词、按镜号/顺序匹配、逐镜保真校验及超 ±2s 时长偏差拦截。
+- **平台与七阶主线演进**：
+  - 项目管理页支持清单式批量删除作品（定向释放受管后台栈、仅按台账引用删文件、进行中/未知结果作品具名保护）。
+  - H3 提示词编译器升级至 `2.12`（跨镜姿态延续、道具接地、节拍感知与正向表演），文学/分镜板推进 V5.1 并行分镜与 L0 门禁，Shine AI Copilot 推进至 V4。
+
+**本轮验证边界**：Manual4 提示词直导与自动预填已完成离线单测（`backend/tests/manual4` 12 模块 62 用例含静态隔离守卫）、Ruff、Copilot 契约 `--check`、前端 Vitest 与 `tsc -b && vite build` 构建验证；**未执行**本机真实 LLM 浏览器实测、干净新机 60.8 GB 全量下载及 W6A8 低显存真机试镜，上述边界仍维持历史口径不变。
+
+### 发布包构建（2026-12-01 · `v0.1.0-test.20261201`）
+
+- 由 `pwsh -File scripts\build_test_package.ps1 -OutDir releases -Verify` 从已提交干净树产出 `ShineVideoStudio-20261201-<short>-win64.zip` 与同名 `.sha256`（`TEST_BUILD / PARTIAL`，逐文件 SHA-256 校验）。
+- 包内**不含**模型权重、数据库、密钥、生成视频与验收证据；仍沿用单入口 `一键安装并启动.cmd`（乱码回退 `SETUP.cmd`）。
+
 ## 2026-11-17 三原则收口 · 真实六镜出片（导演模式穿测）
 
 本轮以「一套事实 / 一个裁决 / 一个执行者」收口导演模式③→④→⑤→⑥→⑦链路，并在本机

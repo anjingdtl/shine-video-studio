@@ -125,22 +125,30 @@ function parseAssetsText(raw: string): M4RequestedAsset[] {
 }
 
 export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, onMessage }: Props) {
+  const [importMode, setImportMode] = useState<'storyboard' | 'prompts'>('storyboard');
   const [pasteText, setPasteText] = useState('');
   const [payload, setPayload] = useState<M4StoryboardPayload>({ episodes: [], ambiguities: [], extractor: 'manual' });
   const [revision, setRevision] = useState(0);
   const [draftStatus, setDraftStatus] = useState('EMPTY');
   const [sourceSha, setSourceSha] = useState('');
   const [ackDeviation, setAckDeviation] = useState(false);
+  const [prefillPromptDrafts, setPrefillPromptDrafts] = useState(true);
+  const [prefillFeedback, setPrefillFeedback] = useState('');
+  const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [operation, setOperation] = useState<'paste' | 'file' | 'save' | 'confirm' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
   const [useLlm, setUseLlm] = useState(false);
   const [llmProfileId, setLlmProfileId] = useState('');
   const [remoteConsent, setRemoteConsent] = useState(false);
+  const userToggledLlm = useRef(false);
   const uploadInput = useRef<HTMLInputElement>(null);
 
   const busy = operation !== null;
   const importing = operation === 'paste' || operation === 'file';
+  const hasSourcePrompts = payload.episodes.some((ep) =>
+    ep.shots.some((sh) => Boolean(sh.source_prompt_text && sh.source_prompt_text.trim())),
+  );
 
   const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
   const needsRemoteConsent = Boolean(
@@ -176,13 +184,29 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     void loadDraft();
   }, [loadDraft]);
 
+  useEffect(() => {
+    if (importMode === 'prompts' && llmOptions.length > 0 && !userToggledLlm.current) {
+      setUseLlm(true);
+    }
+  }, [importMode, llmOptions.length]);
+
+  const handleSwitchImportMode = (mode: 'storyboard' | 'prompts') => {
+    setImportMode(mode);
+    setErrorText('');
+    if (mode === 'prompts' && llmOptions.length > 0 && !userToggledLlm.current) {
+      setUseLlm(true);
+    }
+  };
+
   const handleImport = async (source: ImportSource) => {
     if (busy || missingRemoteConsent || ('text' in source && !source.text.trim())) return;
     setOperation('file' in source ? 'file' : 'paste');
     setErrorText('');
+    setPrefillFeedback('');
     try {
       const res = await importM4Storyboard(overview.project.id, {
-        ...('file' in source ? source : { text: source.text, filename: 'manual_paste.txt' }),
+        ...('file' in source ? source : { text: source.text, filename: importMode === 'prompts' ? 'manual_prompts.txt' : 'manual_paste.txt' }),
+        importMode,
         useLlm,
         llmProfileId: useLlm ? llmProfileId || undefined : undefined,
         remoteConsent: useLlm ? remoteConsent : false,
@@ -191,12 +215,23 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       setRevision(res.draft.revision);
       setDraftStatus(res.draft.status);
       setSourceSha(res.draft.source_sha256);
+      setExpandedPrompts({});
       const episodes = res.draft.payload.episodes.filter((episode) => episode.shots.length > 0);
       const shotCount = episodes.reduce((total, episode) => total + episode.shots.length, 0);
       if (shotCount > 0) {
-        onMessage?.(`识别到 ${episodes.length} 集、${shotCount} 镜。请核对集镜表后冻结。`, 'success');
+        onMessage?.(
+          importMode === 'prompts'
+            ? `已从提示词原文逆向识别到 ${episodes.length} 集、${shotCount} 镜（原文未改写）。请核对时长与素材后冻结。`
+            : `识别到 ${episodes.length} 集、${shotCount} 镜。请核对集镜表后冻结。`,
+          'success',
+        );
       } else {
-        onMessage?.('未识别到镜头，请查看分镜书中的提示。', 'error');
+        onMessage?.(
+          importMode === 'prompts'
+            ? '未从提示词中识别到带镜号的分段，请查看下方提示。'
+            : '未识别到镜头，请查看分镜书中的提示。',
+          'error',
+        );
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : '分镜解析失败';
@@ -295,16 +330,26 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const handleConfirm = async () => {
     setOperation('confirm');
     setErrorText('');
+    setPrefillFeedback('');
     try {
       const saved = await saveM4StoryboardDraft(overview.project.id, payload, revision || undefined);
       const res = await confirmM4Storyboard(overview.project.id, {
         expectedRevision: saved.draft.revision,
         acknowledgeDurationMismatch: ackDeviation,
+        prefillPromptDrafts: hasSourcePrompts ? prefillPromptDrafts : true,
       });
       setRevision(res.confirmed.revision);
       setDraftStatus(res.confirmed.status);
       await onRefresh();
-      onMessage?.(`分镜计划第 ${res.confirmed.revision} 版已确认并冻结。`, 'success');
+      const prefilledCount = res.prefilled_prompts?.length ?? 0;
+      const skippedCount = res.prefill_skipped?.length ?? 0;
+      if (prefilledCount > 0 || skippedCount > 0) {
+        const summary = `已自动预填 ${prefilledCount} 镜提示词草稿（跳过 ${skippedCount} 镜已有内容）。`;
+        setPrefillFeedback(summary);
+        onMessage?.(`分镜计划第 ${res.confirmed.revision} 版已确认并冻结；${summary}`, 'success');
+      } else {
+        onMessage?.(`分镜计划第 ${res.confirmed.revision} 版已确认并冻结。`, 'success');
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : '确认冻结失败';
       setErrorText(msg);
@@ -348,14 +393,51 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         </div>
       )}
 
+      {prefillFeedback && (
+        <div className="m4-badge ok" role="status">
+          {prefillFeedback}
+        </div>
+      )}
+
+      <div className="m4-mode-tabs" role="group" aria-label="导入模式">
+        <button
+          type="button"
+          className={`m4-mode-tab ${importMode === 'storyboard' ? 'active' : ''}`}
+          aria-pressed={importMode === 'storyboard'}
+          disabled={busy}
+          onClick={() => handleSwitchImportMode('storyboard')}
+        >
+          分镜书导入
+        </button>
+        <button
+          type="button"
+          className={`m4-mode-tab ${importMode === 'prompts' ? 'active' : ''}`}
+          aria-pressed={importMode === 'prompts'}
+          disabled={busy}
+          onClick={() => handleSwitchImportMode('prompts')}
+        >
+          提示词直导（逆向建分镜）
+        </button>
+      </div>
+
+      {importMode === 'prompts' && (
+        <div className="m4-footer-note">
+          系统不会改写你的提示词原文，仅做保真切段与逆向提取分镜/素材，并在确认分镜后自动预填至 ③ 阶段草稿。
+        </div>
+      )}
+
       <div className="m4-import-grid">
         <textarea
           className="m4-textarea"
-          aria-label="粘贴分镜文本"
+          aria-label={importMode === 'prompts' ? '粘贴整份提示词文本' : '粘贴分镜文本'}
           value={pasteText}
           disabled={importing}
           onChange={(e) => setPasteText(e.target.value)}
-          placeholder={'例：\n第1集：雨夜重逢\n第1镜（6s）：雨夜窄巷中林晚撑伞回头。\n人物：林晚（雨衣版）\n场景：雨夜窄巷'}
+          placeholder={
+            importMode === 'prompts'
+              ? '例：\n第1镜（6s）\nsubject_definitions:\n<Subject 1>: 林晚（雨衣版）\ndetailed_description:\n[0-3s] 雨夜窄巷中 <Subject 1> 撑伞回头，低声说：<d>你怎么才来？</d>\n[3-6s] 镜头缓慢推近特写。'
+              : '例：\n第1集：雨夜重逢\n第1镜（6s）：雨夜窄巷中林晚撑伞回头。\n人物：林晚（雨衣版）\n场景：雨夜窄巷'
+          }
         />
         <div className="m4-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
           <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -363,9 +445,12 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
               type="checkbox"
               checked={useLlm}
               disabled={busy}
-              onChange={(e) => setUseLlm(e.target.checked)}
+              onChange={(e) => {
+                userToggledLlm.current = true;
+                setUseLlm(e.target.checked);
+              }}
             />
-            使用辅助模型解析非结构化文本
+            {importMode === 'prompts' ? '启用辅助模型抽取角色/场景/道具' : '使用辅助模型解析非结构化文本'}
           </label>
           {useLlm && (
             <>
@@ -395,7 +480,9 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                       disabled={busy}
                       onChange={(e) => setRemoteConsent(e.target.checked)}
                     />
-                    确认允许将分镜文本发送至远程 LLM 接口
+                    {importMode === 'prompts'
+                      ? '确认允许将提示词文本发送至远程 LLM 接口'
+                      : '确认允许将分镜文本发送至远程 LLM 接口'}
                   </label>
                   {missingRemoteConsent && (
                     <div className="m4-blocker-box" role="status">
@@ -464,52 +551,97 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                   </tr>
                 </thead>
                 <tbody>
-                  {ep.shots.map((sh, shIdx) => (
-                    <tr key={sh.shot_code}>
-                      <td style={{ width: 110 }}>
-                        <input
-                          className="m4-input"
-                          aria-label={`镜号 ${sh.shot_code}`}
-                          value={sh.shot_code}
-                          disabled={busy}
-                          onChange={(e) => updateShot(epIdx, shIdx, { shot_code: e.target.value })}
-                        />
-                      </td>
-                      <td style={{ width: 90 }}>
-                        <input
-                          className="m4-input"
-                          type="number"
-                          min={4}
-                          max={overview.project.max_shot_seconds}
-                          step={0.5}
-                          aria-label={`时长 ${sh.shot_code}`}
-                          value={sh.target_seconds ?? ''}
-                          disabled={busy}
-                          onChange={(e) => updateShot(epIdx, shIdx, {
-                            target_seconds: e.target.value === '' ? null : Number(e.target.value),
-                          })}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          className="m4-input"
-                          aria-label={`摘要 ${sh.shot_code}`}
-                          value={sh.summary}
-                          disabled={busy}
-                          onChange={(e) => updateShot(epIdx, shIdx, { summary: e.target.value })}
-                        />
-                      </td>
-                      <td style={{ width: 240 }}>
-                        <input
-                          className="m4-input"
-                          aria-label={`素材 ${sh.shot_code}`}
-                          value={formatAssetsText(sh.requested_assets)}
-                          disabled={busy}
-                          onChange={(e) => updateShot(epIdx, shIdx, { requested_assets: parseAssetsText(e.target.value) })}
-                        />
-                      </td>
-                    </tr>
-                  ))}
+                  {ep.shots.map((sh, shIdx) => {
+                    const hasDurationDrift =
+                      Boolean(sh.source_prompt_text) &&
+                      sh.source_prompt_parsed_seconds != null &&
+                      sh.target_seconds != null &&
+                      Math.abs(Number(sh.target_seconds) - Number(sh.source_prompt_parsed_seconds)) > 2.0 + 1e-6;
+                    const promptExpanded = Boolean(expandedPrompts[sh.shot_code]);
+                    return (
+                      <tr key={sh.shot_code}>
+                        <td style={{ width: 110 }}>
+                          <input
+                            className="m4-input"
+                            aria-label={`镜号 ${sh.shot_code}`}
+                            value={sh.shot_code}
+                            disabled={busy}
+                            onChange={(e) => updateShot(epIdx, shIdx, { shot_code: e.target.value })}
+                          />
+                        </td>
+                        <td style={{ width: 150 }}>
+                          <input
+                            className="m4-input"
+                            type="number"
+                            min={4}
+                            max={overview.project.max_shot_seconds}
+                            step={0.5}
+                            aria-label={`时长 ${sh.shot_code}`}
+                            value={sh.target_seconds ?? ''}
+                            disabled={busy}
+                            onChange={(e) => updateShot(epIdx, shIdx, {
+                              target_seconds: e.target.value === '' ? null : Number(e.target.value),
+                            })}
+                          />
+                          {sh.source_prompt_duration_source === 'timeline' && (
+                            <div className="m4-badge warn m4-inline-hint">时间轴尾秒推导，请核对</div>
+                          )}
+                          {hasDurationDrift && (
+                            <div className="m4-badge warn m4-inline-hint">
+                              与原提示词秒数（{sh.source_prompt_parsed_seconds}s）偏差超 ±2s
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <input
+                            className="m4-input"
+                            aria-label={`摘要 ${sh.shot_code}`}
+                            value={sh.summary}
+                            disabled={busy}
+                            onChange={(e) => updateShot(epIdx, shIdx, { summary: e.target.value })}
+                          />
+                          {sh.source_prompt_text && (
+                            <div className="m4-source-prompt-box">
+                              <div className="m4-source-prompt-head">
+                                <button
+                                  type="button"
+                                  className="m4-link-btn"
+                                  aria-expanded={promptExpanded}
+                                  onClick={() =>
+                                    setExpandedPrompts((prev) => ({
+                                      ...prev,
+                                      [sh.shot_code]: !prev[sh.shot_code],
+                                    }))
+                                  }
+                                >
+                                  {promptExpanded ? '收起原文提示词（只读）' : '查看原文提示词（只读）'}
+                                </button>
+                                <span
+                                  className={`m4-badge ${sh.source_prompt_verbatim_verified === false ? 'warn' : 'ok'}`}
+                                >
+                                  {sh.source_prompt_verbatim_verified === false ? '原文待核对' : '原文逐字保真'}
+                                </span>
+                              </div>
+                              {promptExpanded && (
+                                <pre className="m4-source-prompt-pre" aria-label={`原文提示词 ${sh.shot_code}`}>
+                                  {sh.source_prompt_text}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ width: 240 }}>
+                          <input
+                            className="m4-input"
+                            aria-label={`素材 ${sh.shot_code}`}
+                            value={formatAssetsText(sh.requested_assets)}
+                            disabled={busy}
+                            onChange={(e) => updateShot(epIdx, shIdx, { requested_assets: parseAssetsText(e.target.value) })}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -518,9 +650,22 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       })}
 
       <div className="m4-footer-bar">
-        <label className="m4-footer-note">
-          <input type="checkbox" checked={ackDeviation} onChange={(e) => setAckDeviation(e.target.checked)} /> 如有分集总时长偏差，按各镜实际时长之和冻结
-        </label>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <label className="m4-footer-note">
+            <input type="checkbox" checked={ackDeviation} onChange={(e) => setAckDeviation(e.target.checked)} /> 如有分集总时长偏差，按各镜实际时长之和冻结
+          </label>
+          {hasSourcePrompts && (
+            <label className="m4-footer-note">
+              <input
+                type="checkbox"
+                checked={prefillPromptDrafts}
+                disabled={busy}
+                onChange={(e) => setPrefillPromptDrafts(e.target.checked)}
+              />{' '}
+              确认后自动将原文提示词预填至 ③ 阶段草稿（不覆盖已有内容）
+            </label>
+          )}
+        </div>
         <div className="m4-toolbar">
           <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleSaveDraft()}>
             保存草稿
