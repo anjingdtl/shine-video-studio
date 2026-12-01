@@ -285,6 +285,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
           stage={stageByKey.production}
           onRefresh={refresh}
           onNextStage={() => selectStage('delivery')}
+          onGoToStoryboard={() => selectStage('storyboard')}
           onMessage={onMessage}
         />
       )}

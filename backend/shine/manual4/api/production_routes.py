@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +17,7 @@ from shine.manual4.api.deps import (
 from shine.manual4.api.deps import (
     require_m4_project as _project,
 )
+from shine.manual4.comfy.client import is_loopback_url
 from shine.manual4.production.service import (
     control_production_run,
     create_production_run,
@@ -25,7 +26,9 @@ from shine.manual4.production.service import (
     preview_execution_snapshot,
     reconcile_m4_job,
 )
+from shine.manual4.prompts.bulk_import import parse_bulk_prompts_for_project
 from shine.manual4.prompts.service import (
+    apply_bulk_prompt_import,
     batch_freeze_prompts,
     freeze_prompt,
     save_prompt_draft,
@@ -33,6 +36,7 @@ from shine.manual4.prompts.service import (
 )
 from shine.manual4.storage.files import safe_m4_path
 from shine.manual4.storage.models import M4Job
+from shine.platform_projects import resolve_platform_llm_connection
 
 production_router = APIRouter()
 
@@ -67,6 +71,21 @@ class M4BatchPromptFreezeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[M4BatchPromptFreezeItem] = Field(default_factory=list)
+
+
+class M4BulkPromptApplyItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shot_id: str
+    prompt_text: str
+    parsed_seconds: float | None = None
+
+
+class M4BulkPromptApplyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[M4BulkPromptApplyItem] = Field(default_factory=list)
+    extractor: str | None = None
 
 
 class M4SecondPassBody(BaseModel):
@@ -193,6 +212,84 @@ def m4_batch_freeze_prompts(
         project,
         actor=actor,
         items=[item.model_dump() for item in body.items],
+    )
+    m4_db.commit()
+    settings = getattr(request.app.state, "settings", None)
+    return {**result, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}
+
+
+@production_router.post("/projects/{project_id}/prompts/bulk-parse")
+async def m4_bulk_parse_prompts(
+    project_id: str,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+    file: Annotated[UploadFile | None, File()] = None,
+    text: Annotated[str | None, Form()] = None,
+    filename: Annotated[str | None, Form()] = None,
+    episode_id: Annotated[str | None, Form()] = None,
+    use_llm: Annotated[bool, Form()] = False,
+    force_llm: Annotated[bool, Form()] = False,
+    llm_profile_id: Annotated[str | None, Form()] = None,
+    remote_consent: Annotated[bool, Form()] = False,
+) -> dict[str, Any]:
+    _ = actor
+    project = _project(project_id, platform_db, m4_db)
+    if file is not None:
+        raw_name = file.filename or "prompts.txt"
+        raw_bytes = await file.read(20 * 1024 * 1024 + 1)
+    elif text is not None:
+        raw_name = (filename or "pasted_prompts.txt").strip() or "pasted_prompts.txt"
+        raw_bytes = text.encode("utf-8")
+    else:
+        raise HTTPException(
+            422,
+            {"code": "M4_IMPORT_INPUT_REQUIRED", "message": "请上传提示词文件或粘贴整份提示词文本。"},
+        )
+
+    llm_conn = None
+    if use_llm and llm_profile_id:
+        llm_conn = resolve_platform_llm_connection(platform_db, request.app.state.settings, llm_profile_id)
+        base_url = str(llm_conn.get("base_url") or "")
+        if not is_loopback_url(base_url) and not remote_consent:
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_REMOTE_LLM_CONSENT_REQUIRED",
+                    "message": "使用远端大模型辅助切段识别需要您明确勾选授权。",
+                },
+            )
+
+    return parse_bulk_prompts_for_project(
+        m4_db,
+        project,
+        filename=raw_name,
+        content=raw_bytes,
+        episode_id=(episode_id or "").strip() or None,
+        use_llm=use_llm,
+        force_llm=force_llm,
+        llm_connection=llm_conn,
+        mock_responder=getattr(request.app.state, "m4_llm_responder", None),
+    )
+
+
+@production_router.post("/projects/{project_id}/prompts/bulk-apply")
+def m4_bulk_apply_prompts(
+    project_id: str,
+    body: M4BulkPromptApplyBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = apply_bulk_prompt_import(
+        m4_db,
+        project,
+        actor=actor,
+        items=[item.model_dump() for item in body.items],
+        extractor=body.extractor,
     )
     m4_db.commit()
     settings = getattr(request.app.state, "settings", None)

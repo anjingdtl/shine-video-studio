@@ -675,6 +675,104 @@ export function batchFreezeM4Prompts(
   });
 }
 
+export type M4BulkPromptDurationCheck = {
+  status: 'unlabeled' | 'exact' | 'within_tolerance' | 'mismatch';
+  delta_seconds: number | null;
+  blocking: boolean;
+  code: string | null;
+  message: string;
+};
+
+export type M4BulkPromptSegment = {
+  segment_index: number;
+  matched_shot_id: string | null;
+  matched_shot_code: string | null;
+  match_mode: 'shot_code' | 'shot_no' | 'positional' | 'unmatched';
+  planned_seconds: number | null;
+  parsed_seconds: number | null;
+  duration_check: M4BulkPromptDurationCheck | null;
+  prompt_text: string;
+  existing_prompt_status: string | null;
+  will_overwrite_existing: boolean;
+  verbatim_verified: boolean;
+  h3_warnings: Array<{ code: string; severity: string; field?: string; message: string }>;
+};
+
+export type M4BulkPromptParseResult = {
+  source_filename: string;
+  segments: M4BulkPromptSegment[];
+  summary: {
+    extractor: 'deterministic' | 'llm_assisted';
+    total_segments: number;
+    matched_count: number;
+    unmatched_count: number;
+    mismatch_count: number;
+    missing_shot_codes: string[];
+  };
+};
+
+export type M4BulkPromptApplyItem = {
+  shot_id: string;
+  prompt_text: string;
+  parsed_seconds?: number | null;
+};
+
+export type M4BulkPromptApplyResult = {
+  applied_shot_ids: string[];
+  blocked: Array<{
+    shot_id: string;
+    shot_code: string;
+    code: string;
+    message: string;
+    parsed_seconds: number | null;
+    planned_seconds: number;
+    delta_seconds: number | null;
+  }>;
+  skipped: Array<{ shot_id: string; shot_code: string; code?: string; reason: string }>;
+  errors: Array<{ shot_id: string; shot_code: string; code?: string; message: string }>;
+  state: M4ProductionState;
+};
+
+export function parseM4BulkPrompts(
+  projectId: string,
+  input: {
+    file?: File;
+    text?: string;
+    filename?: string;
+    episodeId?: string;
+    useLlm?: boolean;
+    forceLlm?: boolean;
+    llmProfileId?: string;
+    remoteConsent?: boolean;
+  },
+): Promise<M4BulkPromptParseResult> {
+  const form = new FormData();
+  if (input.file) form.append('file', input.file);
+  if (input.text !== undefined) form.append('text', input.text);
+  if (input.filename) form.append('filename', input.filename);
+  if (input.episodeId) form.append('episode_id', input.episodeId);
+  if (input.useLlm) form.append('use_llm', 'true');
+  if (input.forceLlm) form.append('force_llm', 'true');
+  if (input.llmProfileId) form.append('llm_profile_id', input.llmProfileId);
+  if (input.remoteConsent) form.append('remote_consent', 'true');
+  return m4Request<M4BulkPromptParseResult>(`/manual4/projects/${projectId}/prompts/bulk-parse`, {
+    method: 'POST',
+    body: form,
+  });
+}
+
+export function applyM4BulkPrompts(
+  projectId: string,
+  items: M4BulkPromptApplyItem[],
+  extractor?: string,
+): Promise<M4BulkPromptApplyResult> {
+  return m4Request<M4BulkPromptApplyResult>(`/manual4/projects/${projectId}/prompts/bulk-apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, extractor: extractor ?? null }),
+  });
+}
+
 export function previewM4Snapshot(
   projectId: string,
   config: M4RunConfigInput,

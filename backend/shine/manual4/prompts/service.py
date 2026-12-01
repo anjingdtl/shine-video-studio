@@ -521,6 +521,149 @@ def batch_freeze_prompts(
     }
 
 
+def apply_bulk_prompt_import(
+    m4_db: Session,
+    project: M4Project,
+    *,
+    actor: str,
+    items: list[dict[str, Any]],
+    extractor: str | None = None,
+) -> dict[str, Any]:
+    """Single authoritative bulk prompt importer: re-checks ±2s mismatch and delegates to save_prompt_draft."""
+    from shine.manual4.prompts.bulk_import import evaluate_prompt_duration_mismatch
+
+    if not items:
+        raise HTTPException(
+            422,
+            {"code": "M4_PROMPT_BATCH_EMPTY", "message": "当前没有可批量导入的提示词项。"},
+        )
+
+    confirmed = m4_db.scalar(
+        select(M4StoryboardRevision)
+        .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
+        .order_by(M4StoryboardRevision.revision.desc())
+        .limit(1)
+    )
+    if confirmed is None:
+        raise HTTPException(
+            409,
+            {"code": "M4_STORYBOARD_NOT_CONFIRMED", "message": "请先确认①人工分镜计划。"},
+        )
+
+    deduped: list[tuple[str, str, float | None]] = []
+    seen_ids: set[str] = set()
+    for item in items:
+        sid = str(item.get("shot_id") or "").strip()
+        if not sid or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        raw_text = str(item.get("prompt_text") or "")
+        ps_raw = item.get("parsed_seconds")
+        parsed_seconds = float(ps_raw) if ps_raw not in (None, "") else None
+        deduped.append((sid, raw_text, parsed_seconds))
+
+    if not deduped:
+        raise HTTPException(
+            422,
+            {"code": "M4_PROMPT_BATCH_EMPTY", "message": "当前没有可批量导入的提示词项。"},
+        )
+
+    shots_by_id = {
+        s.id: s
+        for s in m4_db.scalars(
+            select(M4Shot).where(
+                M4Shot.project_id == project.id,
+                M4Shot.storyboard_revision_id == confirmed.id,
+                M4Shot.id.in_(list(seen_ids)),
+            )
+        ).all()
+    }
+
+    applied_shot_ids: list[str] = []
+    blocked: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for shot_id, prompt_text, parsed_seconds in deduped:
+        shot_row = shots_by_id.get(shot_id)
+        if shot_row is None:
+            errors.append(
+                {
+                    "shot_id": shot_id,
+                    "shot_code": shot_id[:8],
+                    "code": "M4_SHOT_NOT_FOUND",
+                    "message": "当前分镜版本中未找到该镜头。",
+                }
+            )
+            continue
+
+        if not prompt_text.strip():
+            skipped.append(
+                {
+                    "shot_id": shot_id,
+                    "shot_code": shot_row.shot_code,
+                    "code": "M4_PROMPT_EMPTY",
+                    "reason": "提示词为空，已跳过。",
+                }
+            )
+            continue
+
+        duration_check = evaluate_prompt_duration_mismatch(parsed_seconds, float(shot_row.target_seconds))
+        if duration_check["blocking"]:
+            blocked.append(
+                {
+                    "shot_id": shot_id,
+                    "shot_code": shot_row.shot_code,
+                    "code": duration_check["code"],
+                    "message": duration_check["message"],
+                    "parsed_seconds": parsed_seconds,
+                    "planned_seconds": float(shot_row.target_seconds),
+                    "delta_seconds": duration_check["delta_seconds"],
+                }
+            )
+            continue
+
+        try:
+            with m4_db.begin_nested():
+                save_prompt_draft(m4_db, project, shot_id, actor=actor, prompt_text=prompt_text)
+            applied_shot_ids.append(shot_id)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            errors.append(
+                {
+                    "shot_id": shot_id,
+                    "shot_code": shot_row.shot_code,
+                    "code": str(detail.get("code") or "M4_PROMPT_BULK_ERROR"),
+                    "message": str(detail.get("message") or str(exc.detail)),
+                }
+            )
+
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="production",
+            event_type="M4_PROMPT_BULK_IMPORTED",
+            entity_type="m4_project",
+            entity_id=project.id,
+            payload={
+                "requested": len(deduped),
+                "applied": len(applied_shot_ids),
+                "blocked": len(blocked),
+                "skipped": len(skipped),
+                "errors": len(errors),
+                "extractor": extractor or "deterministic",
+            },
+        )
+    )
+    return {
+        "applied_shot_ids": applied_shot_ids,
+        "blocked": blocked,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 def update_shot_render_options(
     m4_db: Session,
     project: M4Project,
