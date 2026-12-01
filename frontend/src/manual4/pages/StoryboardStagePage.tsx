@@ -12,6 +12,7 @@ import {
   type M4RequestedAsset,
   type M4StageSummary,
   type M4StoryboardPayload,
+  type M4StoryboardState,
 } from '../api/client';
 
 type Props = {
@@ -151,15 +152,15 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   );
 
   const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
-  const needsRemoteConsent = Boolean(
-    useLlm &&
-      selectedLlm &&
-      (selectedLlm.is_local === false ||
-        (selectedLlm.is_local !== true &&
-          (!selectedLlm.base_url ||
-            !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(selectedLlm.base_url)))),
-  );
+  const needsRemoteConsent = Boolean(useLlm && selectedLlm && selectedLlm.is_local !== true);
   const missingRemoteConsent = needsRemoteConsent && !remoteConsent;
+
+  const showDraft = useCallback((draft: M4StoryboardState['draft']) => {
+    setPayload(draft.payload);
+    setRevision(draft.revision);
+    setDraftStatus(draft.status);
+    setSourceSha(draft.source_sha256);
+  }, []);
 
   const loadDraft = useCallback(async () => {
     try {
@@ -167,10 +168,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         fetchM4StoryboardDraft(overview.project.id),
         fetchM4LlmOptions(overview.project.id).catch(() => [] as M4LlmOption[]),
       ]);
-      setPayload(state.draft.payload);
-      setRevision(state.draft.revision);
-      setDraftStatus(state.draft.status);
-      setSourceSha(state.draft.source_sha256);
+      showDraft(state.draft);
       setLlmOptions(options);
       if (options.length > 0) {
         setLlmProfileId((prev) => prev || options[0].id);
@@ -178,7 +176,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     } catch (error) {
       setErrorText(error instanceof Error ? error.message : '读取分镜草稿失败');
     }
-  }, [overview.project.id]);
+  }, [overview.project.id, showDraft]);
 
   useEffect(() => {
     void loadDraft();
@@ -191,6 +189,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   }, [importMode, llmOptions.length]);
 
   const handleSwitchImportMode = (mode: 'storyboard' | 'prompts') => {
+    if (mode !== importMode) setRemoteConsent(false);
     setImportMode(mode);
     setErrorText('');
     if (mode === 'prompts' && llmOptions.length > 0 && !userToggledLlm.current) {
@@ -211,17 +210,19 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         llmProfileId: useLlm ? llmProfileId || undefined : undefined,
         remoteConsent: useLlm ? remoteConsent : false,
       });
-      setPayload(res.draft.payload);
-      setRevision(res.draft.revision);
-      setDraftStatus(res.draft.status);
-      setSourceSha(res.draft.source_sha256);
+      showDraft(res.draft);
       setExpandedPrompts({});
       const episodes = res.draft.payload.episodes.filter((episode) => episode.shots.length > 0);
       const shotCount = episodes.reduce((total, episode) => total + episode.shots.length, 0);
+      const unverifiedCount = episodes.flatMap((episode) => episode.shots)
+        .filter((shot) => shot.source_prompt_verbatim_verified === false).length;
       if (shotCount > 0) {
         onMessage?.(
           importMode === 'prompts'
-            ? `已从提示词原文逆向识别到 ${episodes.length} 集、${shotCount} 镜（原文未改写）。请核对时长与素材后冻结。`
+            ? `已识别 ${episodes.length} 集、${shotCount} 镜。`
+              + (unverifiedCount > 0
+                ? `${unverifiedCount} 镜的分段原文待核对。请核对正文、时长与素材。`
+                : '请核对时长与素材后冻结。')
             : `识别到 ${episodes.length} 集、${shotCount} 镜。请核对集镜表后冻结。`,
           'success',
         );
@@ -261,7 +262,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   };
 
   const addEpisode = () => {
-    const nextNo = payload.episodes.length + 1;
+    const nextNo = payload.episodes.reduce((maxNo, episode) => Math.max(maxNo, episode.episode_no), 0) + 1;
     const epCode = `ep${String(nextNo).padStart(2, '0')}`;
     setPayload((prev) => ({
       ...prev,
@@ -290,7 +291,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
 
   const addShot = (epIdx: number) => {
     const ep = payload.episodes[epIdx];
-    const nextNo = ep.shots.length + 1;
+    const nextNo = ep.shots.reduce((maxNo, shot) => Math.max(maxNo, shot.shot_no), 0) + 1;
     updateEpisode(epIdx, {
       shots: [
         ...ep.shots,
@@ -312,9 +313,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     setErrorText('');
     try {
       const saved = await saveM4StoryboardDraft(overview.project.id, payload, revision || undefined);
-      setPayload(saved.draft.payload);
-      setRevision(saved.draft.revision);
-      setDraftStatus(saved.draft.status);
+      showDraft(saved.draft);
       onMessage?.(`草稿已保存（第 ${saved.draft.revision} 版）。`, 'success');
       return saved.draft.revision;
     } catch (error) {
@@ -333,18 +332,23 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     setPrefillFeedback('');
     try {
       const saved = await saveM4StoryboardDraft(overview.project.id, payload, revision || undefined);
+      showDraft(saved.draft);
       const res = await confirmM4Storyboard(overview.project.id, {
         expectedRevision: saved.draft.revision,
+        expectedSummarySha256: saved.draft.summary_sha256,
         acknowledgeDurationMismatch: ackDeviation,
         prefillPromptDrafts: hasSourcePrompts ? prefillPromptDrafts : true,
       });
-      setRevision(res.confirmed.revision);
-      setDraftStatus(res.confirmed.status);
+      showDraft(res.confirmed);
       await onRefresh();
       const prefilledCount = res.prefilled_prompts?.length ?? 0;
-      const skippedCount = res.prefill_skipped?.length ?? 0;
-      if (prefilledCount > 0 || skippedCount > 0) {
-        const summary = `已自动预填 ${prefilledCount} 镜提示词草稿（跳过 ${skippedCount} 镜已有内容）。`;
+      const skippedExisting = (res.prefill_skipped ?? []).filter((item) => item.reason === 'existing_prompt_preserved');
+      const skippedUnverified = (res.prefill_skipped ?? []).filter((item) => item.reason === 'verbatim_unverified');
+      if (prefilledCount > 0 || skippedExisting.length > 0 || skippedUnverified.length > 0) {
+        const summary = `已自动预填 ${prefilledCount} 镜提示词草稿（跳过 ${skippedExisting.length} 镜已有内容）。`
+          + (skippedUnverified.length > 0
+            ? ` ${skippedUnverified.map((item) => item.shot_code).join('、')} 的原文待核对，请在③填写。`
+            : '');
         setPrefillFeedback(summary);
         onMessage?.(`分镜计划第 ${res.confirmed.revision} 版已确认并冻结；${summary}`, 'success');
       } else {
@@ -422,7 +426,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
 
       {importMode === 'prompts' && (
         <div className="m4-footer-note">
-          系统不会改写你的提示词原文，仅做保真切段与逆向提取分镜/素材，并在确认分镜后自动预填至 ③ 阶段草稿。
+          系统切分提示词并提取分镜与素材需求。确认分镜后，可将通过原文核对的分段预填至 ③ 阶段草稿。
         </div>
       )}
 
@@ -459,7 +463,10 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                 aria-label="辅助模型配置"
                 value={llmProfileId}
                 disabled={busy || llmOptions.length === 0}
-                onChange={(e) => setLlmProfileId(e.target.value)}
+                onChange={(e) => {
+                  setLlmProfileId(e.target.value);
+                  setRemoteConsent(false);
+                }}
               >
                 {llmOptions.length === 0 ? (
                   <option value="">暂无可用 LLM 配置</option>
@@ -559,7 +566,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                       Math.abs(Number(sh.target_seconds) - Number(sh.source_prompt_parsed_seconds)) > 2.0 + 1e-6;
                     const promptExpanded = Boolean(expandedPrompts[sh.shot_code]);
                     return (
-                      <tr key={sh.shot_code}>
+                    <tr key={shIdx}>
                         <td style={{ width: 110 }}>
                           <input
                             className="m4-input"

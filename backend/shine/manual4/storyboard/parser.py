@@ -310,6 +310,15 @@ def _duration(value: str, *, require_unit: bool = False) -> tuple[float | None, 
     return (seconds, tail) if math.isfinite(seconds) else (None, value)
 
 
+def parse_shot_duration_field(line: str) -> float | None:
+    key, value = _field(line)
+    if key == "duration":
+        seconds, tail = _duration(value)
+        if not tail:
+            return seconds
+    return None
+
+
 def _trim_heading(tail: str) -> str:
     tail = tail.strip(_HEADING_DELIMITERS)
     return tail.removeprefix("**").removeprefix("__").removesuffix("**").removesuffix("__").strip(_HEADING_DELIMITERS)

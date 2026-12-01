@@ -12,17 +12,13 @@ Durations follow a strict three-tier adjudication:
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
-import time
 from typing import Any, Literal
 
-import httpx
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
-from shine.manual4.comfy.client import is_loopback_url
 from shine.manual4.prompts.bulk_import import split_prompt_document
 from shine.manual4.storyboard.parser import (
     M4ParsedDocument,
@@ -31,7 +27,7 @@ from shine.manual4.storyboard.parser import (
     normalize_requested_asset,
     unify_storyboard_entity_variants,
 )
-from shine.platform_projects import chat_completions_url
+from shine.platform_projects import LLMError, complete_platform_llm_json
 
 MAX_LLM_BATCH_SHOTS = 6
 MAX_LLM_BATCH_CHARS = 4000
@@ -121,7 +117,7 @@ class _ReverseShot(BaseModel):
 class _ReverseBatch(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    shots: list[_ReverseShot] = []
+    shots: list[_ReverseShot]
 
 
 def extract_prompt_shot_duration(
@@ -137,7 +133,7 @@ def extract_prompt_shot_duration(
         if math.isfinite(val) and val > 0:
             return round(val, 2), "header"
 
-    text = prompt_text or ""
+    text = _D_TAG_RE.sub("", prompt_text or "")
     range_ends: list[float] = []
 
     for m in _TIMELINE_CLOCK_RANGE_RE.finditer(text):
@@ -206,7 +202,7 @@ def extract_dialogue_from_prompt(prompt_text: str) -> tuple[list[dict[str, str]]
                     cand = m_pre.group(1).strip()
                     if cand and cand not in _NON_SPEAKER_TOKENS and not cand.startswith("<"):
                         speaker = cand
-            _add(speaker, line)
+            items.append({"speaker": speaker, "text": line})
         return items, True
 
     for raw_line in text.splitlines():
@@ -282,90 +278,6 @@ _REVERSE_EXTRACT_SYSTEM_PROMPT = (
 )
 
 
-def _request_llm_reverse_batch(batch_payload: str, llm_connection: dict[str, Any]) -> str | None:
-    logger = logging.getLogger("shine.manual4.storyboard")
-    base_url = str(llm_connection.get("base_url") or "").rstrip("/")
-    model = str(llm_connection.get("model") or "")
-    api_key = llm_connection.get("api_key") or ""
-    timeout_s = float(llm_connection.get("timeout_s") or 60)
-    if not base_url or not model:
-        return None
-    endpoint = str(llm_connection.get("chat_url") or chat_completions_url(base_url))
-    trust_env = not is_loopback_url(endpoint)
-
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "messages": [
-            {"role": "system", "content": _REVERSE_EXTRACT_SYSTEM_PROMPT},
-            {"role": "user", "content": batch_payload},
-        ],
-    }
-
-    resp = None
-    last_exc: httpx.HTTPError | None = None
-    for attempt in range(2):
-        try:
-            resp = httpx.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=timeout_s,
-                trust_env=trust_env,
-            )
-            if resp.status_code in {429, 502, 503} and attempt == 0:
-                logger.warning(
-                    "M4 prompt reverse extract transient status=%s endpoint=%s; retrying once",
-                    resp.status_code,
-                    endpoint,
-                )
-                time.sleep(0.5)
-                continue
-            resp.raise_for_status()
-            last_exc = None
-            break
-        except httpx.HTTPError as exc:
-            last_exc = exc
-            if isinstance(exc, httpx.TransportError) and attempt == 0:
-                logger.warning(
-                    "M4 prompt reverse extract transport error=%s endpoint=%s; retrying once",
-                    type(exc).__name__,
-                    endpoint,
-                )
-                time.sleep(0.5)
-                continue
-            status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-            detail_label = f"{type(exc).__name__} (HTTP {status_code})" if status_code else type(exc).__name__
-            raise HTTPException(
-                502,
-                {
-                    "code": "M4_LLM_EXTRACT_FAILED",
-                    "message": f"辅助模型逆向抽取分镜失败：{detail_label}",
-                    "status_code": status_code,
-                },
-            ) from exc
-
-    if last_exc is not None or resp is None:  # pragma: no cover - defensive guard
-        raise HTTPException(
-            502,
-            {"code": "M4_LLM_EXTRACT_FAILED", "message": "辅助模型逆向抽取分镜失败"},
-        )
-    try:
-        data = resp.json()
-        return str(data["choices"][0]["message"]["content"] or "")
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise HTTPException(
-            502,
-            {
-                "code": "M4_LLM_EXTRACT_FAILED",
-                "message": "辅助模型逆向抽取返回了无法解析的响应格式，请重试或关闭辅助模型。",
-            },
-        ) from exc
-
-
 def _llm_reverse_extract_batch(
     batch: list[dict[str, Any]],
     *,
@@ -388,27 +300,28 @@ def _llm_reverse_extract_batch(
     try:
         if mock_responder is not None:
             raw = mock_responder(batch_input)
-        elif llm_connection is not None:
-            raw = _request_llm_reverse_batch(batch_input, llm_connection)
         else:
-            return {}
-        if raw is None:
-            return {}
+            raw = complete_platform_llm_json(llm_connection or {}, _REVERSE_EXTRACT_SYSTEM_PROMPT, batch_input)
         if isinstance(raw, str):
-            start, end = raw.find("{"), raw.rfind("}")
-            json_slice = raw[start : end + 1] if 0 <= start < end else raw
-            raw = json.loads(json_slice)
+            raw = json.loads(raw)
         validated = _ReverseBatch.model_validate(raw)
-    except (json.JSONDecodeError, ValidationError, TypeError) as exc:
+    except (LLMError, ValueError) as exc:
+        if isinstance(exc, LLMError) and exc.details.get("external_outcome") == "UNKNOWN":
+            message = "辅助模型逆向抽取结果暂无法确认。可关闭辅助模型后从原文解析。"
+        elif isinstance(exc, LLMError) and exc.code != "LLM_FORMAT":
+            status = exc.details.get("status")
+            message = f"辅助模型逆向抽取失败（HTTP {status}）。请检查模型配置。" if status else (
+                "无法连接辅助模型。请检查模型配置或关闭辅助模型。"
+            )
+        else:
+            message = "辅助模型逆向抽取返回了无法解析的 JSON，请重试或关闭辅助模型。"
         raise HTTPException(
             502,
-            {
-                "code": "M4_LLM_EXTRACT_FAILED",
-                "message": "辅助模型逆向抽取返回了无法解析的 JSON，请重试或关闭辅助模型。",
-            },
-        ) from exc
+            {"code": "M4_LLM_EXTRACT_FAILED", "message": message},
+        ) from None
 
-    return {item.segment_index: item for item in validated.shots}
+    batch_indexes = {seg["index"] for seg in batch}
+    return {item.segment_index: item for item in validated.shots if item.segment_index in batch_indexes}
 
 
 def _merge_dialogue(
@@ -416,23 +329,22 @@ def _merge_dialogue(
     *,
     from_d_tags: bool,
     llm_dialogue: list[_ReverseDialogue],
+    prompt_text: str,
 ) -> list[dict[str, str]]:
     if from_d_tags:
         # Keep verbatim <d> lines untouched; only backfill missing speaker from LLM
-        llm_by_text = {
-            " ".join(d.text.split()).casefold(): d.speaker.strip()
-            for d in llm_dialogue
-            if d.text.strip() and d.speaker.strip()
-        }
+        speakers_by_text: dict[str, set[str]] = {}
+        for line in llm_dialogue:
+            if line.text.strip() and line.speaker.strip():
+                key = " ".join(line.text.split())
+                speakers_by_text.setdefault(key, set()).add(line.speaker.strip())
         merged: list[dict[str, str]] = []
-        for idx, item in enumerate(det_dialogue):
+        for item in det_dialogue:
             speaker = item["speaker"]
             if not speaker:
-                norm_tx = " ".join(item["text"].split()).casefold()
-                if norm_tx in llm_by_text:
-                    speaker = llm_by_text[norm_tx]
-                elif len(llm_dialogue) == len(det_dialogue) and llm_dialogue[idx].speaker.strip():
-                    speaker = llm_dialogue[idx].speaker.strip()
+                candidates = speakers_by_text.get(" ".join(item["text"].split()), set())
+                if len(candidates) == 1:
+                    speaker = next(iter(candidates))
             merged.append({"speaker": speaker, "text": item["text"]})
         return merged
 
@@ -441,7 +353,7 @@ def _merge_dialogue(
         seen: set[tuple[str, str]] = set()
         for d in llm_dialogue:
             tx = d.text.strip()
-            if not tx:
+            if not tx or tx not in prompt_text:
                 continue
             sp = d.speaker.strip()
             key = (sp.casefold(), tx)
@@ -503,11 +415,10 @@ def extract_storyboard_from_prompts(
                 llm_by_index.update(batch_res)
 
     episodes_map: dict[int, dict[str, Any]] = {}
-    episode_order: list[int] = []
+    next_shot_no_by_episode: dict[int, int] = {}
     seen_shot_codes: set[str] = set()
     ambiguities: list[dict[str, Any]] = []
     current_ep_no = 1
-    search_cursor = 0
 
     for seg in segments:
         seg_idx = int(seg["index"])
@@ -524,10 +435,11 @@ def extract_storyboard_from_prompts(
                 "target_total_seconds": None,
                 "shots": [],
             }
-            episode_order.append(ep_no)
         ep_bucket = episodes_map[ep_no]
 
-        shot_no = int(seg["shot_no"]) if seg.get("shot_no") is not None else (len(ep_bucket["shots"]) + 1)
+        next_shot_no = next_shot_no_by_episode.get(ep_no, 1)
+        shot_no = seg.get("shot_no") or next_shot_no
+        next_shot_no_by_episode[ep_no] = max(next_shot_no, shot_no + 1)
         shot_code = f"{ep_code}-s{shot_no:02d}"
         if shot_code in seen_shot_codes:
             ambiguities.append(
@@ -594,6 +506,7 @@ def extract_storyboard_from_prompts(
             det_dialogue,
             from_d_tags=from_d_tags,
             llm_dialogue=llm_shot.dialogue if llm_shot is not None else [],
+            prompt_text=prompt_text,
         )
 
         requested_assets: list[dict[str, str]] = []
@@ -609,17 +522,14 @@ def extract_storyboard_from_prompts(
                 seen_assets.add(dedup_key)
                 requested_assets.append(norm)
 
-        pos = parsed.text.find(prompt_text, search_cursor)
-        if pos == -1:
-            pos = parsed.text.find(prompt_text)
+        pos = seg.get("source_start_offset")
         source_span: dict[str, Any] = {
             "document_id": document_id,
             "source_sha256": source_sha256,
         }
-        if pos != -1:
+        if pos is not None:
             source_span["start_offset"] = pos
             source_span["end_offset"] = pos + len(prompt_text)
-            search_cursor = pos + len(prompt_text)
 
         ep_bucket["shots"].append(
             {
@@ -640,7 +550,7 @@ def extract_storyboard_from_prompts(
             }
         )
 
-    episodes = [episodes_map[no] for no in sorted(episode_order)]
+    episodes = [episodes_map[no] for no in sorted(episodes_map)]
     unified_descriptions = unify_storyboard_entity_variants(episodes)
     effective_extractor = "llm_assisted" if (split_extractor == "llm_assisted" or used_llm_reverse) else split_extractor
 

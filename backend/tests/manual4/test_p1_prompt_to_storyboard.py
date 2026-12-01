@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
+from shine.http_env import build_text_client
 from shine.main import create_app
 from shine.manual4.prompts.bulk_import import split_prompt_document
 from shine.manual4.storage.models import (
@@ -72,7 +73,7 @@ def test_split_prompt_document_and_three_tier_duration_adjudication():
         {
             "prompts": [
                 {"episode_no": 1, "shot_no": 1, "parsed_seconds": 6, "prompt_text": "Shot 1 body\nline 2"},
-                {"episode_no": 1, "shot_no": 2, "prompt_text": "[0-4s] intro [4-8.5s] ending"},
+                {"shot_code": "ep02-s07", "prompt_text": "[0-4s] intro [4-8.5s] ending"},
             ]
         },
         ensure_ascii=False,
@@ -84,12 +85,21 @@ def test_split_prompt_document_and_three_tier_duration_adjudication():
     assert segs[0]["shot_code"] == "ep01-s01"
     assert segs[0]["verbatim_verified"] is True
     assert segs[1]["parsed_seconds"] is None
+    assert (segs[1]["episode_no"], segs[1]["shot_no"]) == (2, 7)
+
+    formatted = parse_m4_document(
+        "prompts.md", "## 第1镜\n**推荐时长**：**8s**\n描述一  \n  描述二".encode(),
+    )
+    formatted_shots, _ = split_prompt_document(formatted)
+    assert formatted_shots[0]["parsed_seconds"] == 8.0
+    assert formatted_shots[0]["prompt_text"] == "描述一  \n  描述二"
 
     # Three-tier duration adjudication
     assert extract_prompt_shot_duration(6.0, "[0-9s] body") == (6.0, "header")
     assert extract_prompt_shot_duration(None, "[0-4s] walks [4-8.5s] turns") == (8.5, "timeline")
     assert extract_prompt_shot_duration(None, "0:00-0:07 steady pan") == (7.0, "timeline")
     assert extract_prompt_shot_duration(None, "walks for 10s in rain") == (None, "none")
+    assert extract_prompt_shot_duration(None, "<d>请等5-10秒</d>") == (None, "none")
 
     # Deterministic <d> dialogue extraction
     d_lines, from_d = extract_dialogue_from_prompt(
@@ -100,6 +110,7 @@ def test_split_prompt_document_and_three_tier_duration_adjudication():
         {"speaker": "林晚", "text": "你怎么才来？"},
         {"speaker": "陈默", "text": "快走吧！"},
     ]
+    assert len(extract_dialogue_from_prompt("<d>快走！</d> [cut] <d>快走！</d>")[0]) == 2
 
 
 def test_prompt_to_storyboard_header_seconds_llm_reverse_and_verbatim_isolation(tmp_path):
@@ -376,6 +387,13 @@ def test_reconfirm_preserves_existing_draft_and_frozen_prompts_without_overwriti
             json={"prompt_text": frozen_text},
         )
         assert r_freeze.status_code == 200
+        newer_draft_text = "New draft for shot 1 after freezing."
+        newer_draft = client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1_id}/prompt/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": newer_draft_text},
+        )
+        assert newer_draft.status_code == 200
         r_draft = client.put(
             f"/api/v1/manual4/projects/{pid}/shots/{s2_id}/prompt/draft",
             headers=LOCAL_ACTION_HEADERS,
@@ -412,6 +430,7 @@ def test_reconfirm_preserves_existing_draft_and_frozen_prompts_without_overwriti
         )
         assert conf2.status_code == 200, conf2.text
         c2 = conf2.json()
+        assert c2["confirmed"]["source_sha256"] == imp["source_sha256"]
         assert c2["prefilled_prompts"] == ["ep01-s03"]
         assert c2["prefill_skipped"] == [
             {"shot_code": "ep01-s01", "reason": "existing_prompt_preserved"},
@@ -422,6 +441,8 @@ def test_reconfirm_preserves_existing_draft_and_frozen_prompts_without_overwriti
         prod_shots = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()["episodes"][0]["shots"]
         by_code = {s["shot_code"]: s for s in prod_shots}
         assert by_code["ep01-s01"]["frozen_prompt"]["prompt_text"] == frozen_text
+        assert by_code["ep01-s01"]["draft_prompt"]["prompt_text"] == newer_draft_text
+        assert by_code["ep01-s01"]["prompt_valid_for_run"] is True
         assert by_code["ep01-s02"]["draft_prompt"]["prompt_text"] == edited_draft_text
         assert by_code["ep01-s03"]["draft_prompt"]["prompt_text"] == "Brand new shot 3 prompt."
 
@@ -472,10 +493,10 @@ def test_prompt_import_remote_consent_loopback_trust_env_batching_and_malformed_
         )
         observed_calls: list[dict] = []
 
-        def fake_httpx_post(url, **kwargs):
-            body = kwargs.get("json") or {}
+        def complete_batch(request):
+            body = json.loads(request.content)
             user_msg = json.loads(body["messages"][1]["content"])
-            observed_calls.append({"trust_env": kwargs.get("trust_env"), "count": len(user_msg["segments"])})
+            observed_calls.append({"count": len(user_msg["segments"])})
             shots_out = [
                 {
                     "segment_index": seg["segment_index"],
@@ -487,11 +508,17 @@ def test_prompt_import_remote_consent_loopback_trust_env_batching_and_malformed_
             ]
             return httpx.Response(
                 200,
-                request=httpx.Request("POST", url),
                 json={"choices": [{"message": {"content": json.dumps({"shots": shots_out})}}]},
             )
 
-        monkeypatch.setattr(httpx, "post", fake_httpx_post)
+        observed_trust_env: list[bool] = []
+
+        def mock_client(url, timeout, **options):
+            client = build_text_client(url, timeout, transport=httpx.MockTransport(complete_batch), **options)
+            observed_trust_env.append(client.trust_env)
+            return client
+
+        monkeypatch.setattr("shine.llm.openai_compatible.build_text_client", mock_client)
         ok_local = client.post(
             f"/api/v1/manual4/projects/{pid}/storyboard/import",
             headers=LOCAL_ACTION_HEADERS,
@@ -504,19 +531,23 @@ def test_prompt_import_remote_consent_loopback_trust_env_batching_and_malformed_
         )
         assert ok_local.status_code == 201, ok_local.text
         assert len(observed_calls) == 2  # 6 + 2 batched, zero silent truncation
-        assert all(c["trust_env"] is False for c in observed_calls)
+        assert observed_trust_env == [False, False]
         assert sum(c["count"] for c in observed_calls) == 8
-        assert len(ok_local.json()["draft"]["payload"]["episodes"][0]["shots"]) == 8
+        shots = ok_local.json()["draft"]["payload"]["episodes"][0]["shots"]
+        assert [shot["target_seconds"] for shot in shots] == [5.0] * 8
+        assert shots[-1]["source_prompt_text"] == "Shot 8 cinematic alley scene with character walking."
 
         # 3. Malformed LLM JSON -> 502 M4_LLM_EXTRACT_FAILED
-        def fake_bad_json_post(url, **_kwargs):
+        def bad_completion(_request):
             return httpx.Response(
                 200,
-                request=httpx.Request("POST", url),
                 json={"choices": [{"message": {"content": '{"shots": [broken'}}]},
             )
 
-        monkeypatch.setattr(httpx, "post", fake_bad_json_post)
+        monkeypatch.setattr(
+            "shine.llm.openai_compatible.build_text_client",
+            lambda *_args, **options: httpx.Client(transport=httpx.MockTransport(bad_completion), **options),
+        )
         bad_resp = client.post(
             f"/api/v1/manual4/projects/{pid}/storyboard/import",
             headers=LOCAL_ACTION_HEADERS,
@@ -529,3 +560,56 @@ def test_prompt_import_remote_consent_loopback_trust_env_batching_and_malformed_
         )
         assert bad_resp.status_code == 502
         assert bad_resp.json()["detail"]["code"] == "M4_LLM_EXTRACT_FAILED"
+
+
+def test_unverified_llm_segment_is_not_prefilled_and_failed_import_preserves_draft(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    source_body = "The camera holds on a window and then follows the shadow. " * 5
+    source_body = source_body.strip()
+    altered_prompt = source_body + "\nNew line!"
+
+    def responder(text):
+        if text.startswith('{"segments"'):
+            return {"shots": []}
+        return {"segments": [{"prompt_text": altered_prompt, "parsed_seconds": 6.0}]}
+
+    app.state.m4_llm_responder = responder
+    with TestClient(app) as client:
+        pid = _create_m4_project(client)
+        root = f"/api/v1/manual4/projects/{pid}/storyboard"
+        imported = client.post(f"{root}/import", headers=LOCAL_ACTION_HEADERS, data={
+            "text": source_body, "import_mode": "prompts", "use_llm": "true",
+        })
+        assert imported.status_code == 201, imported.text
+        draft = imported.json()["draft"]
+        shot = draft["payload"]["episodes"][0]["shots"][0]
+        assert shot["target_seconds"] is None
+        assert shot["source_prompt_verbatim_verified"] is False
+
+        for data in (
+            {"text": "无法识别的输入"},
+            {"text": '{"prompts":[{"shot_no":"错","prompt_text":"镜头"}]}', "filename": "broken.json"},
+            {"text": '{"prompts":[{"parsed_seconds":1e999,"prompt_text":"镜头","shot_no":1}]}',
+             "filename": "wrong.json"},
+        ):
+            rejected = client.post(f"{root}/import", headers=LOCAL_ACTION_HEADERS, data={
+                **data, "import_mode": "prompts",
+            })
+            assert rejected.status_code == 422, rejected.text
+            assert client.get(f"{root}/draft").json()["draft"] == draft
+
+        shot["target_seconds"] = 6
+        saved = client.put(f"{root}/draft", headers=LOCAL_ACTION_HEADERS, json={
+            "payload": draft["payload"], "expected_revision": draft["revision"],
+        }).json()["draft"]
+        stale = client.post(f"{root}/confirm", headers=LOCAL_ACTION_HEADERS, json={
+            "expected_revision": draft["revision"], "expected_summary_sha256": draft["summary_sha256"],
+        })
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "M4_STORYBOARD_REVISION_CONFLICT"
+        confirmed = client.post(f"{root}/confirm", headers=LOCAL_ACTION_HEADERS, json={
+            "expected_revision": saved["revision"], "expected_summary_sha256": saved["summary_sha256"],
+        })
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["prefilled_prompts"] == []
+        assert confirmed.json()["prefill_skipped"] == [{"shot_code": "ep01-s01", "reason": "verbatim_unverified"}]

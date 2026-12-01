@@ -146,11 +146,18 @@ def list_platform_llm_profiles(db: Session, settings: Settings) -> list[dict[str
     ]
 
 
-def resolve_platform_llm_connection(db: Session, settings: Settings, profile_id: str) -> dict[str, Any]:
+def resolve_platform_llm_connection(
+    db: Session, settings: Settings, profile_id: str, *, remote_consent: bool = False,
+) -> dict[str, Any]:
     """Load one enabled provider connection + decrypted secret for server-side calls only."""
     row = db.get(ProviderProfile, profile_id)
     if row is None or not row.enabled:
         raise HTTPException(404, "LLM_PROFILE_NOT_FOUND")
+    if not is_loopback_url(row.base_url) and not remote_consent:
+        raise HTTPException(409, {
+            "code": "M4_REMOTE_LLM_CONSENT_REQUIRED",
+            "message": "使用远端模型辅助解析需要您明确授权发送这份文本。",
+        })
     secrets = SecretStore(settings.secret_store_dir or (settings.data_dir / "secrets"))
     api_key = secrets.load(row.api_key_ref) if row.api_key_ref else None
     return {
@@ -180,7 +187,7 @@ def complete_platform_llm_json(connection: dict[str, Any], system_prompt: str, s
         rate_limit_retry_attempts=1,
         temperature=0,
         generation_options=connection.get("generation_options") or {},
-    ))
+    ), follow_redirects=False)
     try:
         result = provider.complete([ChatMessage("system", system_prompt), ChatMessage("user", source_text)])
     except (AttributeError, IndexError, KeyError, TypeError, UnicodeError) as exc:

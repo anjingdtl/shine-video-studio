@@ -32,6 +32,7 @@ from shine.manual4.storyboard.parser import (
     chunk_storyboard_text,
     coalesce_broken_bracket_assets,
     extract_storyboard_from_text,
+    match_shot_heading,
     normalize_requested_asset,
     parse_m4_document,
     unify_storyboard_entity_variants,
@@ -79,6 +80,8 @@ def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
         for sh_idx, sh in enumerate(raw_shots, start=1):
             sh_no = int(sh.get("shot_no") or sh_idx)
             sh_code = str(sh.get("shot_code") or f"{ep_code}-s{sh_no:02d}").strip()
+            if (heading := match_shot_heading(sh_code)) and not heading[2]:
+                sh_no = heading[1]
             dur_raw = sh.get("target_seconds")
             dur = float(dur_raw) if dur_raw not in (None, "") else None
             assets = []
@@ -281,16 +284,17 @@ def save_storyboard_draft(
         .order_by(M4StoryboardRevision.revision.desc())
         .limit(1)
     )
+    latest_conf = None
+    if draft is None:
+        latest_conf = db.scalar(
+            select(M4StoryboardRevision)
+            .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
+            .order_by(M4StoryboardRevision.revision.desc())
+            .limit(1)
+        )
     if expected_revision is not None:
-        current_rev = draft.revision if draft is not None else 0
-        if current_rev == 0:
-            latest_conf = db.scalar(
-                select(M4StoryboardRevision)
-                .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
-                .order_by(M4StoryboardRevision.revision.desc())
-                .limit(1)
-            )
-            current_rev = latest_conf.revision if latest_conf is not None else 0
+        current = draft or latest_conf
+        current_rev = current.revision if current is not None else 0
         if expected_revision != current_rev:
             raise HTTPException(
                 409,
@@ -304,6 +308,9 @@ def save_storyboard_draft(
 
     summary_sha = canonical_digest(normalized)
     if draft is None:
+        if source_document_id is None and latest_conf is not None:
+            source_document_id = latest_conf.source_document_id
+            source_sha256 = latest_conf.source_sha256
         draft = M4StoryboardRevision(
             project_id=project.id,
             revision=_next_revision_no(db, project.id),
@@ -506,6 +513,8 @@ def import_storyboard_source(
             llm_connection=llm_connection,
             mock_responder=mock_responder,
         )
+        if not extracted["episodes"]:
+            raise HTTPException(422, extracted["ambiguities"][0])
     else:
         extracted = extract_storyboard_from_text(parsed.text, source_sha256=digest, document_id=doc_id)
         if use_llm and (llm_connection or mock_responder) and (
@@ -607,6 +616,7 @@ def confirm_storyboard_plan(
     *,
     actor: str,
     expected_revision: int | None = None,
+    expected_summary_sha256: str | None = None,
     acknowledge_duration_mismatch: bool = False,
     prefill_prompt_drafts: bool = True,
 ) -> dict[str, Any]:
@@ -621,12 +631,15 @@ def confirm_storyboard_plan(
             409,
             {"code": "M4_STORYBOARD_DRAFT_MISSING", "message": "没有可确认的分镜草稿，请先导入或编辑分镜表。"},
         )
-    if expected_revision is not None and draft.revision != expected_revision:
+    if (
+        (expected_revision is not None and draft.revision != expected_revision)
+        or (expected_summary_sha256 is not None and draft.summary_sha256 != expected_summary_sha256)
+    ):
         raise HTTPException(
             409,
             {
                 "code": "M4_STORYBOARD_REVISION_CONFLICT",
-                "message": "分镜草稿版本号已变化，请刷新后再确认。",
+                "message": "分镜草稿已更新，请刷新核对后再确认。",
                 "expected_revision": expected_revision,
                 "current_revision": draft.revision,
             },
@@ -656,10 +669,12 @@ def confirm_storyboard_plan(
                 {"code": "M4_EPISODE_HAS_NO_SHOTS", "message": f"{ep['title']} 至少需要 1 个镜头。"},
             )
         ep_sum = 0.0
+        seen_shot_numbers: set[int] = set()
         for sh in ep["shots"]:
-            if sh["shot_code"] in seen_shot_codes:
+            if sh["shot_code"] in seen_shot_codes or sh["shot_no"] in seen_shot_numbers:
                 raise HTTPException(422, {"code": "M4_SHOT_CODE_DUPLICATE", "message": f"镜号重复：{sh['shot_code']}"})
             seen_shot_codes.add(sh["shot_code"])
+            seen_shot_numbers.add(sh["shot_no"])
             dur = sh["target_seconds"]
             if dur is None:
                 raise HTTPException(
@@ -834,22 +849,27 @@ def confirm_storyboard_plan(
                             ordinal=old_link.ordinal,
                         )
                     )
-                old_prompt = db.scalar(
+                old_prompts = db.scalars(
                     select(M4ManualPromptRevision)
                     .where(
                         M4ManualPromptRevision.shot_id == old_sh.id,
                         M4ManualPromptRevision.status.in_(["FROZEN", "DRAFT", "INVALIDATED"]),
                     )
                     .order_by(M4ManualPromptRevision.revision.desc())
-                    .limit(1)
-                )
-                if old_prompt is not None:
+                ).all()
+                carry_prompts = list(old_prompts[:1])
+                if not changed:
+                    latest_by_status = {prompt.status: prompt for prompt in reversed(old_prompts)}
+                    carry_prompts = [
+                        latest_by_status[status] for status in ("FROZEN", "DRAFT") if status in latest_by_status
+                    ] or carry_prompts
+                for prompt_revision, old_prompt in enumerate(carry_prompts, start=1):
                     keep_frozen = not changed and old_prompt.status == "FROZEN"
                     db.add(
                         M4ManualPromptRevision(
                             project_id=project.id,
                             shot_id=sh_row.id,
-                            revision=1,
+                            revision=prompt_revision,
                             status="FROZEN" if keep_frozen else "DRAFT",
                             invalidated_reason=(
                                 None
@@ -937,6 +957,9 @@ def confirm_storyboard_plan(
                         "reason": "existing_prompt_preserved",
                     }
                 )
+                continue
+            if not sh["source_prompt_verbatim_verified"]:
+                prefill_skipped.append({"shot_code": sh_row.shot_code, "reason": "verbatim_unverified"})
                 continue
             save_prompt_draft(
                 db,

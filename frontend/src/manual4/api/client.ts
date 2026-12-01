@@ -218,7 +218,12 @@ export function saveM4StoryboardDraft(
 
 export function confirmM4Storyboard(
   projectId: string,
-  opts: { expectedRevision?: number; acknowledgeDurationMismatch?: boolean; prefillPromptDrafts?: boolean },
+  opts: {
+    expectedRevision?: number;
+    expectedSummarySha256?: string;
+    acknowledgeDurationMismatch?: boolean;
+    prefillPromptDrafts?: boolean;
+  },
 ): Promise<{
   confirmed: M4StoryboardState['draft'];
   invalidated_prompts: string[];
@@ -231,6 +236,7 @@ export function confirmM4Storyboard(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       expected_revision: opts.expectedRevision ?? null,
+      expected_summary_sha256: opts.expectedSummarySha256,
       acknowledge_duration_mismatch: Boolean(opts.acknowledgeDurationMismatch),
       prefill_prompt_drafts: opts.prefillPromptDrafts ?? true,
     }),
@@ -748,6 +754,7 @@ export type M4BulkPromptApplyResult = {
     parsed_seconds: number | null;
     planned_seconds: number;
     delta_seconds: number | null;
+    duration_check: M4BulkPromptDurationCheck;
   }>;
   skipped: Array<{ shot_id: string; shot_code: string; code?: string; reason: string }>;
   errors: Array<{ shot_id: string; shot_code: string; code?: string; message: string }>;

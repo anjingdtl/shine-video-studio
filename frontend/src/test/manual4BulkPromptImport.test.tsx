@@ -187,7 +187,13 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
                 updated_at: '',
               };
               sh.draft_prompt = rev;
-              sh.active_prompt = rev;
+              if (sh.id === 'shot-1') {
+                sh.frozen_prompt = { ...rev, id: 'previous-freeze', status: 'FROZEN', prompt_text: '上一个冻结版' };
+                sh.active_prompt = sh.frozen_prompt;
+                sh.prompt_valid_for_run = true;
+              } else {
+                sh.active_prompt = rev;
+              }
             }
           }
           currentState = nextState;
@@ -203,14 +209,15 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
     ]);
 
     const onGoToStoryboard = vi.fn();
-    render(
+    const page = (
       <ScheduleProduceStagePage
         overview={{ project: { id: 'p1' }, worker_online: true, gpu: { busy: false } } as unknown as M4Overview}
         onRefresh={async () => {}}
         onNextStage={() => {}}
         onGoToStoryboard={onGoToStoryboard}
-      />,
+      />
     );
+    const view = render(page);
 
     const openBtn = await screen.findByRole('button', { name: '整份提示词导入' });
     await user.click(openBtn);
@@ -293,6 +300,14 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
     const mainTextareas = screen.getAllByPlaceholderText(/填写这一镜提交给 MiniMax-H3/);
     expect(mainTextareas[0]).toHaveValue('detailed_description:\nShot 1 original prompt');
     expect(mainTextareas[1]).toHaveValue(adjustedPrompt);
+    expect(screen.getByRole('button', { name: /批量冻结已输入提示词（2 镜）/ })).toBeEnabled();
+
+    view.unmount();
+    render(page);
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText(/填写这一镜提交给 MiniMax-H3/)[0])
+        .toHaveValue('detailed_description:\nShot 1 original prompt');
+    });
     expect(screen.getByRole('button', { name: /批量冻结已输入提示词（2 镜）/ })).toBeEnabled();
   });
 });

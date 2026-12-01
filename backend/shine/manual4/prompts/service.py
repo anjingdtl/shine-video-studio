@@ -577,6 +577,18 @@ def apply_bulk_prompt_import(
     blocked: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    audit = M4AuditEvent(
+        project_id=project.id,
+        actor=actor,
+        stage="production",
+        event_type="M4_PROMPT_BULK_IMPORTED",
+        entity_type="m4_project",
+        entity_id=project.id,
+        payload={},
+    )
+    # The first write starts the outer SQLite transaction before any per-shot savepoint.
+    m4_db.add(audit)
+    m4_db.flush()
 
     seen_ids: set[str] = set()
     for shot_id, item in requested_items:
@@ -628,6 +640,7 @@ def apply_bulk_prompt_import(
                     "parsed_seconds": parsed_seconds,
                     "planned_seconds": float(shot_row.target_seconds),
                     "delta_seconds": duration_check["delta_seconds"],
+                    "duration_check": duration_check,
                 }
             )
             continue
@@ -647,24 +660,14 @@ def apply_bulk_prompt_import(
                 }
             )
 
-    m4_db.add(
-        M4AuditEvent(
-            project_id=project.id,
-            actor=actor,
-            stage="production",
-            event_type="M4_PROMPT_BULK_IMPORTED",
-            entity_type="m4_project",
-            entity_id=project.id,
-            payload={
-                "requested": len(requested_items),
-                "applied": len(applied_shot_ids),
-                "blocked": len(blocked),
-                "skipped": len(skipped),
-                "errors": len(errors),
-                "extractor": extractor or "deterministic",
-            },
-        )
-    )
+    audit.payload = {
+        "requested": len(requested_items),
+        "applied": len(applied_shot_ids),
+        "blocked": len(blocked),
+        "skipped": len(skipped),
+        "errors": len(errors),
+        "extractor": extractor or "deterministic",
+    }
     return {
         "applied_shot_ids": applied_shot_ids,
         "blocked": blocked,

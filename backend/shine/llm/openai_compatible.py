@@ -149,8 +149,14 @@ def _format_failure_details(status: int, finish_reason: str | None, usage: dict[
 class OpenAICompatibleProvider:
     """OpenAI-compatible chat completions with retries, timeouts, and JSON validation."""
 
-    def __init__(self, config: ProviderConfig):
+    def __init__(self, config: ProviderConfig, *, follow_redirects: bool = True):
         self.config = config
+        self._follow_redirects = follow_redirects
+
+    def _client(self, url: str, timeout: float | httpx.Timeout) -> httpx.Client:
+        if not self._follow_redirects:
+            return build_text_client(url, timeout, follow_redirects=False)
+        return build_text_client(url, timeout)
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -164,7 +170,7 @@ class OpenAICompatibleProvider:
         for attempt in range(attempts):
             wait_for_rate_limit(self.config.base_url)
             try:
-                client = build_text_client(url, self.config.timeout_s)
+                client = self._client(url, self.config.timeout_s)
             except Exception as exc:  # noqa: BLE001 - construction precedes any socket
                 # The client was never built, so no connection was opened and the
                 # request provably never left this machine.  httpx.InvalidURL is
@@ -210,7 +216,7 @@ class OpenAICompatibleProvider:
                              "external_outcome": "UNKNOWN"},
                 ) from None
             else:
-                if response.status_code < 400:
+                if response.status_code < 400 and (self._follow_redirects or not response.is_redirect):
                     return response
                 last_error = self._classify(response)
                 if isinstance(last_error, LLMRateLimit):
@@ -266,7 +272,7 @@ class OpenAICompatibleProvider:
         # fails at this ceiling and stays UNKNOWN.
         stream_read_s = max(policy.first_event_s, policy.idle_s)
         try:
-            client = build_text_client(url, httpx.Timeout(
+            client = self._client(url, httpx.Timeout(
                 connect=policy.connect_s, read=stream_read_s,
                 write=stream_read_s, pool=policy.connect_s))
         except Exception:
@@ -276,7 +282,7 @@ class OpenAICompatibleProvider:
                 with client.stream("POST", url, headers={**self._headers(),
                                                          "Accept": "text/event-stream"},
                                    json=body) as response:
-                    if response.status_code >= 400:
+                    if response.status_code >= 400 or (response.is_redirect and not self._follow_redirects):
                         # A shape refusal (400/422) means the provider does not
                         # accept the streaming shape: one plain fallback cannot
                         # buy a second answer.  Any other refusal (429/5xx) is

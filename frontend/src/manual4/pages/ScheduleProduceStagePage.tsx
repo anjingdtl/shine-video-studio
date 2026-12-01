@@ -15,7 +15,6 @@ import {
   retakeM4Shot,
   saveM4PromptDraft,
   updateM4ShotOptions,
-  type M4BulkPromptDurationCheck,
   type M4BulkPromptParseResult,
   type M4BulkPromptSegment,
   type M4Job,
@@ -44,51 +43,6 @@ type BulkPreviewRow = M4BulkPromptSegment & {
 
 function normalizePromptWhitespace(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
-}
-
-function buildReboundDurationCheck(
-  parsedSeconds: number | null,
-  plannedSeconds: number | null,
-): M4BulkPromptDurationCheck | null {
-  if (plannedSeconds === null) return null;
-  if (parsedSeconds === null) {
-    return {
-      status: 'unlabeled',
-      delta_seconds: null,
-      blocking: false,
-      code: null,
-      message: `提示词未标注时长，沿用预订时长 ${plannedSeconds}s。`,
-    };
-  }
-  const delta = Math.round((parsedSeconds - plannedSeconds) * 100) / 100;
-  const absDelta = Math.abs(parsedSeconds - plannedSeconds);
-  if (absDelta <= 1e-6) {
-    return {
-      status: 'exact',
-      delta_seconds: 0,
-      blocking: false,
-      code: null,
-      message: `提示词时长 ${parsedSeconds}s 与预订时长 ${plannedSeconds}s 一致。`,
-    };
-  }
-  if (absDelta <= 2.0 + 1e-6) {
-    const sign = delta > 0 ? '+' : '';
-    return {
-      status: 'within_tolerance',
-      delta_seconds: delta,
-      blocking: false,
-      code: null,
-      message: `提示词标注 ${parsedSeconds}s，与预订 ${plannedSeconds}s 偏差 ${sign}${delta}s（在 ±2s 容差内，允许填入）。`,
-    };
-  }
-  const sign = delta > 0 ? '+' : '';
-  return {
-    status: 'mismatch',
-    delta_seconds: delta,
-    blocking: true,
-    code: 'M4_PROMPT_DURATION_MISMATCH',
-    message: `设置与提示词不符：提示词标注 ${parsedSeconds}s 与预订时长 ${plannedSeconds}s 不符（偏差 ${sign}${delta}s，超过 ±2s），请回 ① 人工分镜调整该镜时长，或手动修改本镜提示词。`,
-  };
 }
 
 type M4ScheduleConfigSnapshot = {
@@ -288,17 +242,6 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       if (data.options.second_pass && !data.options.second_pass.supported) {
         setSecondPassEnabled(false);
       }
-      setDraftTexts((prev) => {
-        const next = { ...prev };
-        for (const ep of data.episodes) {
-          for (const sh of ep.shots) {
-            if (next[sh.id] === undefined && sh.active_prompt?.prompt_text) {
-              next[sh.id] = sh.active_prompt.prompt_text;
-            }
-          }
-        }
-        return next;
-      });
       if (data.episodes.length > 0) {
         setSelectedEpId((prev) => (prev && data.episodes.some((e) => e.id === prev) ? prev : data.episodes[0].id));
       }
@@ -354,10 +297,22 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     await onRefresh();
   };
 
-  const handleSaveDraft = async (shotId: string) => {
-    setBusyKey(`draft:${shotId}`);
+  const promptTextForShot = (shot: M4ProductionShot) =>
+    draftTexts[shot.id] ?? (shot.draft_prompt ?? shot.active_prompt)?.prompt_text ?? '';
+
+  const clearDraftEdits = (shotIds: string[]) => {
+    setDraftTexts((prev) => {
+      const next = { ...prev };
+      for (const id of shotIds) delete next[id];
+      return next;
+    });
+  };
+
+  const handleSaveDraft = async (shot: M4ProductionShot) => {
+    setBusyKey(`draft:${shot.id}`);
     try {
-      const res = await saveM4PromptDraft(projectId, shotId, draftTexts[shotId] ?? '');
+      const res = await saveM4PromptDraft(projectId, shot.id, promptTextForShot(shot));
+      clearDraftEdits([shot.id]);
       await applyState(res.state);
       onMessage?.(`已保存 H3 提示词草稿（版本 ${res.prompt.revision}）。`);
     } catch (err) {
@@ -367,10 +322,11 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     }
   };
 
-  const handleFreezePrompt = async (shotId: string) => {
-    setBusyKey(`freeze:${shotId}`);
+  const handleFreezePrompt = async (shot: M4ProductionShot) => {
+    setBusyKey(`freeze:${shot.id}`);
     try {
-      const res = await freezeM4Prompt(projectId, shotId, draftTexts[shotId] ?? '');
+      const res = await freezeM4Prompt(projectId, shot.id, promptTextForShot(shot));
+      clearDraftEdits([shot.id]);
       await applyState(res.state);
       onMessage?.(`已冻结 H3 原文提示词（版本 ${res.prompt.revision}）。`);
     } catch (err) {
@@ -382,7 +338,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
 
   const batchFreezeTargets = (state?.episodes ?? []).flatMap((ep) =>
     ep.shots.flatMap((sh) => {
-      const text = (draftTexts[sh.id] ?? sh.active_prompt?.prompt_text ?? '').trim();
+      const text = promptTextForShot(sh).trim();
       if (!text) return [];
       const frozenText = (sh.frozen_prompt?.prompt_text ?? '').trim();
       if (sh.prompt_valid_for_run && text === frozenText) return [];
@@ -396,6 +352,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     setBatchNotice(null);
     try {
       const res = await batchFreezeM4Prompts(projectId, batchFreezeTargets);
+      clearDraftEdits(res.frozen_shot_ids);
       await applyState(res.state);
       const parts: string[] = [];
       if (res.frozen_shot_ids.length > 0) parts.push(`已冻结 ${res.frozen_shot_ids.length} 镜`);
@@ -420,14 +377,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   };
 
   const selectedBulkLlm = bulkLlmOptions.find((o) => o.id === bulkLlmProfileId) ?? null;
-  const bulkNeedsRemoteConsent = Boolean(
-    bulkUseLlm &&
-      selectedBulkLlm &&
-      (selectedBulkLlm.is_local === false ||
-        (selectedBulkLlm.is_local !== true &&
-          (!selectedBulkLlm.base_url ||
-            !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(selectedBulkLlm.base_url)))),
-  );
+  const bulkNeedsRemoteConsent = Boolean(bulkUseLlm && selectedBulkLlm && selectedBulkLlm.is_local !== true);
   const bulkMissingRemoteConsent = bulkNeedsRemoteConsent && !bulkRemoteConsent;
 
   const bulkScopeShots: M4ProductionShot[] = (state?.episodes ?? [])
@@ -440,6 +390,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     setBulkError('');
     setBulkParseResult(null);
     setBulkRows([]);
+    setBulkRemoteConsent(false);
     setBulkOpen(true);
     void fetchM4LlmOptions(projectId)
       .then((opts) => {
@@ -477,7 +428,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       setBulkRows(
         result.segments.map((seg) => ({
           ...seg,
-          selected: Boolean(seg.matched_shot_id) && !seg.duration_check?.blocking,
+          selected: Boolean(seg.matched_shot_id) && seg.verbatim_verified && !seg.duration_check?.blocking,
           textEdited: false,
         })),
       );
@@ -507,7 +458,12 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
             selected: false,
           };
         }
-        const nextCheck = buildReboundDurationCheck(row.parsed_seconds, target.target_seconds);
+        const original = bulkParseResult?.segments.find((segment) => segment.segment_index === segIndex);
+        const nextCheck = original?.matched_shot_id === target.id &&
+          original.parsed_seconds === row.parsed_seconds && original.planned_seconds === target.target_seconds
+          ? original.duration_check
+          : null;
+        const existing = target.draft_prompt ?? target.active_prompt;
         return {
           ...row,
           matched_shot_id: target.id,
@@ -515,9 +471,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           match_mode: 'shot_code',
           planned_seconds: target.target_seconds,
           duration_check: nextCheck,
-          existing_prompt_status: target.active_prompt?.status ?? null,
-          will_overwrite_existing: Boolean(target.active_prompt),
-          selected: !nextCheck?.blocking,
+          h3_warnings: original?.matched_shot_id === target.id ? original.h3_warnings : [],
+          existing_prompt_status: existing?.status ?? null,
+          will_overwrite_existing: existing?.status === 'DRAFT',
+          selected: row.verbatim_verified && !nextCheck?.blocking,
         };
       }),
     );
@@ -532,7 +489,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       prev.map((row) => {
         if (row.segment_index !== segIndex) return row;
         if (!textEdited && row.parsed_seconds !== original.parsed_seconds) {
-          const durationCheck = buildReboundDurationCheck(original.parsed_seconds, row.planned_seconds);
+          const durationCheck = original.matched_shot_id === row.matched_shot_id &&
+            original.planned_seconds === row.planned_seconds
+            ? original.duration_check
+            : null;
           return {
             ...row,
             prompt_text: promptText,
@@ -551,11 +511,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     setBulkRows((prev) =>
       prev.map((row) => {
         if (row.segment_index !== segIndex || !row.textEdited) return row;
-        const nextCheck = buildReboundDurationCheck(null, row.planned_seconds);
         return {
           ...row,
           parsed_seconds: null,
-          duration_check: nextCheck,
+          duration_check: null,
           selected: Boolean(row.matched_shot_id),
         };
       }),
@@ -587,27 +546,28 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         parsed_seconds: row.parsed_seconds,
       }));
       const res = await applyM4BulkPrompts(projectId, items, bulkParseResult?.summary.extractor);
-      setDraftTexts((prev) => {
-        const next = { ...prev };
-        const appliedSet = new Set(res.applied_shot_ids);
-        for (const ep of res.state.episodes) {
-          for (const sh of ep.shots) {
-            if (!appliedSet.has(sh.id)) continue;
-            const serverDraft = sh.draft_prompt?.prompt_text ?? sh.active_prompt?.prompt_text;
-            next[sh.id] = serverDraft ?? firstBulkPromptByShot.get(sh.id) ?? '';
-          }
-        }
-        return next;
-      });
+      clearDraftEdits(res.applied_shot_ids);
       await applyState(res.state);
       const parts = [`已填入 ${res.applied_shot_ids.length} 镜草稿`];
       if (res.blocked.length > 0) parts.push(`阻断 ${res.blocked.length} 镜（${res.blocked[0]?.message ?? ''}）`);
       if (res.skipped.length > 0) parts.push(`跳过 ${res.skipped.length} 项`);
-      if (res.errors.length > 0) parts.push(`失败 ${res.errors.length} 镜`);
-      const summaryMsg = `${parts.join('，')}。核对后可直接点击「批量冻结已输入提示词」。`;
-      setBatchNotice({ kind: res.blocked.length > 0 || res.errors.length > 0 ? 'error' : 'success', text: summaryMsg });
-      onMessage?.(summaryMsg, res.blocked.length > 0 || res.errors.length > 0 ? 'error' : 'success');
-      setBulkOpen(false);
+      if (res.errors.length > 0) parts.push(`失败 ${res.errors.length} 镜（${res.errors[0].message}）`);
+      const partial = res.blocked.length > 0 || res.errors.length > 0;
+      const summaryMsg = `${parts.join('，')}。`;
+      setBatchNotice({ kind: partial ? 'error' : 'success', text: summaryMsg });
+      onMessage?.(summaryMsg, partial ? 'error' : 'success');
+      if (partial) {
+        setBulkError(summaryMsg);
+        const applied = new Set(res.applied_shot_ids);
+        const blocked = new Map(res.blocked.map((item) => [item.shot_id, item]));
+        setBulkRows((rows) => rows.filter((row) => !applied.has(row.matched_shot_id ?? '')).map((row) => {
+          const failure = blocked.get(row.matched_shot_id ?? '');
+          if (!failure) return row;
+          return { ...row, planned_seconds: failure.planned_seconds, duration_check: failure.duration_check, selected: false };
+        }));
+      } else {
+        setBulkOpen(false);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setBulkError(`填入草稿失败：${msg}`);
@@ -697,13 +657,15 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     }
   };
 
-  const handleRetakeShot = async (shotId: string, opts?: { freezeFirst?: boolean }) => {
-    setBusyKey(`retake:${shotId}`);
+  const handleRetakeShot = async (shot: M4ProductionShot, opts?: { freezeFirst?: boolean }) => {
+    setBusyKey(`retake:${shot.id}`);
     try {
       if (opts?.freezeFirst) {
-        await freezeM4Prompt(projectId, shotId, draftTexts[shotId] ?? '');
+        const res = await freezeM4Prompt(projectId, shot.id, promptTextForShot(shot));
+        setState(res.state);
+        clearDraftEdits([shot.id]);
       }
-      const res = await retakeM4Shot(projectId, shotId, buildConfig('shot', [shotId]));
+      const res = await retakeM4Shot(projectId, shot.id, buildConfig('shot', [shot.id]));
       setRetakeConfirmShotId(null);
       await applyState(res.state);
       onMessage?.('已建立单镜重拍任务，历史成片产物均完整保留。');
@@ -1031,7 +993,8 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
 
             {ep.shots.map((sh) => {
               const lj = sh.latest_job;
-              const currentText = draftTexts[sh.id] ?? sh.active_prompt?.prompt_text ?? '';
+              const currentText = promptTextForShot(sh);
+              const editingPrompt = sh.draft_prompt ?? sh.active_prompt;
               const frozenText = sh.frozen_prompt?.prompt_text ?? '';
               const hasUnfrozenEdits = currentText.trim() !== frozenText.trim();
               const isRetake = lj !== null;
@@ -1046,7 +1009,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     </div>
                     <div className="m4-toolbar">
                       <span className={`m4-badge ${sh.prompt_valid_for_run ? 'ok' : 'warn'}`}>
-                        {sh.prompt_valid_for_run ? 'H3 已冻结' : `待冻结（${sh.prompt_invalid_reason ?? '未冻结'}）`}
+                        {sh.prompt_valid_for_run
+                          ? `H3 已冻结${hasUnfrozenEdits ? ' · 有未冻结的改动' : ''}`
+                          : `待冻结（${sh.prompt_invalid_reason ?? '未冻结'}）`}
                       </span>
                       {lj && (
                         <span className={`m4-badge ${lj.status === 'PASSED' ? 'ok' : lj.status === 'FAILED' ? 'warn' : 'busy'}`}>
@@ -1111,13 +1076,14 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     className="m4-textarea"
                     placeholder="填写这一镜提交给 MiniMax-H3 的人工原文提示词（如 subject_definitions / detailed_description 等）"
                     value={currentText}
+                    disabled={busyKey !== null || bulkBusy}
                     onChange={(e) => setDraftTexts((prev) => ({ ...prev, [sh.id]: e.target.value }))}
                   />
 
-                  {sh.active_prompt && sh.active_prompt.warnings.length > 0 && (
+                  {editingPrompt && editingPrompt.warnings.length > 0 && (
                     <div className="m4-footer-note">
                       格式参考建议（不阻塞提交）：
-                      {sh.active_prompt.warnings.map((w) => w.message).join('；')}
+                      {editingPrompt.warnings.map((w) => w.message).join('；')}
                     </div>
                   )}
 
@@ -1126,7 +1092,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       type="button"
                       className="btn-secondary"
                       disabled={busyKey !== null}
-                      onClick={() => void handleSaveDraft(sh.id)}
+                      onClick={() => void handleSaveDraft(sh)}
                     >
                       保存草稿
                     </button>
@@ -1134,7 +1100,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       type="button"
                       className="btn-primary"
                       disabled={busyKey !== null}
-                      onClick={() => void handleFreezePrompt(sh.id)}
+                      onClick={() => void handleFreezePrompt(sh)}
                     >
                       冻结当前提示词
                     </button>
@@ -1147,7 +1113,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                           if (isRetake || hasUnfrozenEdits) {
                             setRetakeConfirmShotId(sh.id);
                           } else {
-                            void handleRetakeShot(sh.id);
+                            void handleRetakeShot(sh);
                           }
                         }}
                       >
@@ -1200,7 +1166,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                             type="button"
                             className="btn-primary"
                             disabled={busyKey !== null || !currentText.trim()}
-                            onClick={() => void handleRetakeShot(sh.id, { freezeFirst: true })}
+                            onClick={() => void handleRetakeShot(sh, { freezeFirst: true })}
                           >
                             冻结修改并重拍
                           </button>
@@ -1209,7 +1175,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                           type="button"
                           className={hasUnfrozenEdits ? 'btn-secondary' : 'btn-primary'}
                           disabled={busyKey !== null}
-                          onClick={() => void handleRetakeShot(sh.id)}
+                          onClick={() => void handleRetakeShot(sh)}
                         >
                           {hasUnfrozenEdits ? '按原冻结版本重拍' : '无需调整，继续重拍'}
                         </button>
@@ -1452,7 +1418,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                           aria-label="批量导入辅助模型配置"
                           value={bulkLlmProfileId}
                           disabled={bulkBusy || bulkLlmOptions.length === 0}
-                          onChange={(e) => setBulkLlmProfileId(e.target.value)}
+                          onChange={(e) => {
+                            setBulkLlmProfileId(e.target.value);
+                            setBulkRemoteConsent(false);
+                          }}
                         >
                           {bulkLlmOptions.length === 0 ? (
                             <option value="">暂无可用 LLM 配置</option>
@@ -1524,7 +1493,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                   return (
                     <div className="m4-batch-bar">
                       <span className="m4-badge busy">
-                        {bulkParseResult?.summary.extractor === 'llm_assisted' ? 'LLM 辅助切段' : '规则切段'}
+                        {bulkParseResult?.summary.extractor === 'llm_assisted'
+                          ? 'LLM 辅助切段'
+                          : bulkParseResult?.summary.extractor === 'structured_json' ? 'JSON 导入' : '规则切段'}
                       </span>
                       <span>
                         共 {bulkRows.length} 段 · 已匹配 {matchedCount} 镜 · 未匹配 {unmatchedCount} 段
@@ -1605,10 +1576,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                               {row.match_mode === 'positional' && (
                                 <span className="m4-badge warn">按顺序位置匹配，请核对</span>
                               )}
-                              {row.will_overwrite_existing && (
-                                <span className="m4-badge warn">
-                                  将覆盖现有{row.existing_prompt_status === 'FROZEN' ? '冻结' : '草稿'}
-                                </span>
+                              {row.will_overwrite_existing && <span className="m4-badge warn">将覆盖现有草稿</span>}
+                              {row.existing_prompt_status === 'FROZEN' && (
+                                <span className="m4-badge warn">已有冻结版，本次填入草稿</span>
                               )}
                               {!row.verbatim_verified && (
                                 <span className="m4-badge warn">原文保真待核对</span>
@@ -1628,7 +1598,11 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                                 </span>
                               ) : (
                                 <span className="m4-badge warn">
-                                  {row.parsed_seconds !== null ? `提示词标注 ${row.parsed_seconds}s · 未绑定镜头` : '未绑定镜头'}
+                                  {row.planned_seconds !== null
+                                    ? row.parsed_seconds !== null
+                                      ? `提示词 ${row.parsed_seconds}s / 预订 ${row.planned_seconds}s（提交时核对）`
+                                      : `沿用预订 ${row.planned_seconds}s`
+                                    : '未绑定镜头'}
                                 </span>
                               )}
                             </div>
@@ -1672,7 +1646,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                             onChange={(e) => handleBulkRowTextChange(row.segment_index, e.target.value)}
                           />
 
-                          {row.h3_warnings.length > 0 && (
+                          {!row.textEdited && row.h3_warnings.length > 0 && (
                             <div className="m4-footer-note">
                               格式预检建议：{row.h3_warnings.map((w) => w.message).join('；')}
                             </div>

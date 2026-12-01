@@ -15,7 +15,6 @@ from shine.manual4.api.deps import (
 from shine.manual4.api.deps import (
     require_m4_project as _project,
 )
-from shine.manual4.comfy.client import is_loopback_url
 from shine.manual4.storage.models import m4_utcnow
 from shine.manual4.storyboard.parser import MAX_DOCUMENT_BYTES
 from shine.manual4.storyboard.service import (
@@ -49,6 +48,7 @@ class M4ConfirmStoryboardBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int | None = None
+    expected_summary_sha256: str | None = None
     acknowledge_duration_mismatch: bool = False
     prefill_prompt_drafts: bool = True
 
@@ -132,17 +132,9 @@ def m4_import_storyboard(
 
     llm_conn = None
     if use_llm and llm_profile_id:
-        llm_conn = resolve_platform_llm_connection(platform_db, request.app.state.settings, llm_profile_id)
-        base_url = str(llm_conn.get("base_url") or "")
-        is_local = is_loopback_url(base_url)
-        if not is_local and not remote_consent:
-            raise HTTPException(
-                409,
-                {
-                    "code": "M4_REMOTE_LLM_CONSENT_REQUIRED",
-                    "message": "使用远端大模型辅助解析分镜文本需要您明确勾选授权。",
-                },
-            )
+        llm_conn = resolve_platform_llm_connection(
+            platform_db, request.app.state.settings, llm_profile_id, remote_consent=remote_consent,
+        )
 
     result = import_storyboard_source(
         m4_db,
@@ -174,6 +166,7 @@ def m4_confirm_storyboard(
         project,
         actor=actor,
         expected_revision=body.expected_revision,
+        expected_summary_sha256=body.expected_summary_sha256,
         acknowledge_duration_mismatch=body.acknowledge_duration_mismatch,
         prefill_prompt_drafts=body.prefill_prompt_drafts,
     )

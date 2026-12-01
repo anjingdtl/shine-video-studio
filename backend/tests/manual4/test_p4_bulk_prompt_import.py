@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import struct
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import httpx
 import pytest
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
+from shine.http_env import build_text_client
 from shine.main import create_app
 from shine.manual4.prompts.bulk_import import (
     M4_PROMPT_DURATION_TOLERANCE_S,
@@ -425,44 +428,22 @@ def test_bulk_parse_llm_chunking_remote_consent_and_loopback_trust_env(tmp_path,
         assert res_data["segments"][0]["verbatim_verified"] is True
         assert res_data["segments"][1]["verbatim_verified"] is False
 
-        # Loopback call must pass trust_env=False to httpx.post
         app.state.m4_llm_responder = None
-        observed_trust_env: list[bool | None] = []
+        observed_trust_env: list[bool] = []
 
-        class _FakeResp:
-            status_code = 200
+        def completed(_request):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps({
+                    "segments": [{"shot_code_hint": "ep01-s01", "prompt_text": "Unstructured prompt body."}],
+                })}}],
+            })
 
-            def raise_for_status(self):
-                return None
+        def mock_client(url, timeout, **options):
+            client = build_text_client(url, timeout, transport=httpx.MockTransport(completed), **options)
+            observed_trust_env.append(client.trust_env)
+            return client
 
-            def json(self):
-                return {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(
-                                    {
-                                        "segments": [
-                                            {
-                                                "shot_code_hint": "ep01-s01",
-                                                "episode_no": 1,
-                                                "shot_no": 1,
-                                                "parsed_seconds": None,
-                                                "prompt_text": "Unstructured prompt body.",
-                                            }
-                                        ]
-                                    }
-                                )
-                            }
-                        }
-                    ]
-                }
-
-        def fake_httpx_post(*_args, **kwargs):
-            observed_trust_env.append(kwargs.get("trust_env"))
-            return _FakeResp()
-
-        monkeypatch.setattr(httpx, "post", fake_httpx_post)
+        monkeypatch.setattr("shine.llm.openai_compatible.build_text_client", mock_client)
         local_ok = client.post(
             f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
             headers=LOCAL_ACTION_HEADERS,
@@ -498,14 +479,16 @@ def test_bulk_parse_returns_502_for_malformed_llm_json(tmp_path, monkeypatch, co
                 )
             )
 
-        def fake_httpx_post(url, **_kwargs):
+        def malformed(_request):
             return httpx.Response(
                 200,
-                request=httpx.Request("POST", url),
                 json={"choices": [{"message": {"content": content}}]},
             )
 
-        monkeypatch.setattr(httpx, "post", fake_httpx_post)
+        monkeypatch.setattr(
+            "shine.llm.openai_compatible.build_text_client",
+            lambda *_args, **options: httpx.Client(transport=httpx.MockTransport(malformed), **options),
+        )
         response = client.post(
             f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
             headers=LOCAL_ACTION_HEADERS,
@@ -521,3 +504,70 @@ def test_bulk_parse_returns_502_for_malformed_llm_json(tmp_path, monkeypatch, co
             "code": "M4_LLM_EXTRACT_FAILED",
             "message": "辅助切段模型返回了无法解析的 JSON，请重试或改用规则切段。",
         }
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "unavailable", "redirect", "invalid_segment"])
+def test_bulk_parse_does_not_repost_failed_or_redirected_request(tmp_path, monkeypatch, outcome):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        pid, _ = _prepare_three_shots_materials_ready(client)
+        with app.state.session_factory.begin() as db:
+            db.add(ProviderProfile(
+                id="local-transport-test", name="Test", kind="openai_compatible",
+                model="test", base_url="http://localhost.localdomain:11434",
+            ))
+
+        calls = []
+
+        def answer(request):
+            calls.append(str(request.url))
+            if outcome == "timeout":
+                raise httpx.ReadTimeout("test timeout", request=request)
+            if outcome == "unavailable":
+                return httpx.Response(503, json={"error": "unavailable"})
+            if outcome == "redirect":
+                return httpx.Response(307, headers={"Location": "https://example.invalid/v1/chat/completions"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "segments": [{"shot_no": "not-an-integer", "prompt_text": "Test prompt"}],
+            })}}]})
+
+        def mock_client(url, timeout, **options):
+            transport = build_text_client(url, timeout, transport=httpx.MockTransport(answer), **options)
+            assert transport.trust_env is False
+            return transport
+
+        monkeypatch.setattr("shine.llm.openai_compatible.build_text_client", mock_client)
+        result = client.post(
+            f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": "Test prompt", "use_llm": "true", "llm_profile_id": "local-transport-test"},
+        )
+        assert result.status_code == 502, result.text
+        assert result.json()["detail"]["code"] == "M4_LLM_EXTRACT_FAILED"
+        assert calls == ["http://localhost.localdomain:11434/v1/chat/completions"]
+
+
+def test_bulk_parse_keeps_health_responsive_during_provider_call(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    started, release = Event(), Event()
+
+    def pending_provider(source_text):
+        started.set()
+        assert release.wait(timeout=8)
+        return {"segments": [{"prompt_text": source_text}]}
+
+    app.state.m4_llm_responder = pending_provider
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as callers:
+        pid, _ = _prepare_three_shots_materials_ready(client)
+        parse = callers.submit(
+            client.post, f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
+            headers=LOCAL_ACTION_HEADERS, data={"text": "Test prompt", "use_llm": "true"},
+        )
+        try:
+            assert started.wait(timeout=4)
+            health = callers.submit(client.get, "/health").result(timeout=3)
+            assert health.status_code == 200
+            assert not parse.done()
+        finally:
+            release.set()
+        assert parse.result(timeout=4).status_code == 200

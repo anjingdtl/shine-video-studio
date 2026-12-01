@@ -197,7 +197,7 @@ def test_p4_chunked_llm_extraction_and_strict_loopback_guard(tmp_path, monkeypat
     def use_llm_transport(handler):
         monkeypatch.setattr(
             "shine.llm.openai_compatible.build_text_client",
-            lambda *_args: httpx.Client(transport=httpx.MockTransport(handler)),
+            lambda *_args, **options: httpx.Client(transport=httpx.MockTransport(handler), **options),
         )
 
     app, _ = _setup_m4_client(tmp_path)

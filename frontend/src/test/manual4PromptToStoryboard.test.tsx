@@ -50,6 +50,8 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
     const user = userEvent.setup();
     let capturedFormData: FormData | null = null;
     let capturedConfirmBody: Record<string, unknown> | null = null;
+    let confirmCalls = 0;
+    let currentDraftRevision = 1;
 
     const importedDraft = {
       revision_id: 'rev-1',
@@ -164,6 +166,10 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
         pattern: /storyboard\/draft$/,
         respond: (_url, init) => {
           const parsed = JSON.parse(String(init?.body ?? '{}'));
+          if (parsed.expected_revision !== currentDraftRevision) {
+            return jsonResponse({ detail: { message: '分镜草稿已在别处更新' } }, 409);
+          }
+          currentDraftRevision = 2;
           return jsonResponse({
             draft: {
               ...importedDraft,
@@ -178,6 +184,13 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
         pattern: /storyboard\/confirm$/,
         respond: (_url, init) => {
           capturedConfirmBody = JSON.parse(String(init?.body ?? '{}'));
+          confirmCalls += 1;
+          if (confirmCalls === 1) {
+            return jsonResponse({ detail: {
+              code: 'M4_EPISODE_DURATION_DEVIATION',
+              message: '请确认以实际镜头时长之和为准',
+            } }, 409);
+          }
           return jsonResponse({
             confirmed: { ...importedDraft, revision: 2, status: 'CONFIRMED' },
             invalidated_prompts: [],
@@ -244,12 +257,19 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
 
     await user.click(screen.getByRole('button', { name: '确认并冻结分镜计划' }));
 
+    expect(await screen.findByText(/请确认以实际镜头时长之和为准/)).toBeVisible();
+    expect(screen.getByText('草稿第 2 版')).toBeVisible();
+    await user.click(screen.getByLabelText(/如有分集总时长偏差/));
+    await user.click(screen.getByRole('button', { name: '确认并冻结分镜计划' }));
+
     await waitFor(() => expect(capturedConfirmBody).not.toBeNull());
     expect(capturedConfirmBody).toMatchObject({
       expected_revision: 2,
+      expected_summary_sha256: importedDraft.summary_sha256,
       prefill_prompt_drafts: true,
     });
     expect(await screen.findByText(/已自动预填 1 镜提示词草稿（跳过 1 镜已有内容）/)).toBeVisible();
+    expect(confirmCalls).toBe(2);
     expect(onMessage).toHaveBeenCalledWith(
       expect.stringContaining('已自动预填 1 镜提示词草稿（跳过 1 镜已有内容）'),
       'success',

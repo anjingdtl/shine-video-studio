@@ -14,12 +14,10 @@ host, so dropping the brackets preserves the meaning.
 from __future__ import annotations
 
 import os
-from urllib.parse import urlparse
 
 import httpx
 
-#: Host names that always mean "this machine".
-_LOCAL_HOSTS = {"localhost", "::1", "[::1]"}
+from shine.security import is_loopback_url
 
 _NO_PROXY_KEYS = ("NO_PROXY", "no_proxy")
 _no_proxy_sanitized = False
@@ -45,12 +43,9 @@ def sanitize_no_proxy() -> None:
 def is_local_endpoint(url: str) -> bool:
     """True when the URL points at this machine."""
     try:
-        host = (urlparse(url).hostname or "").lower()
+        return is_loopback_url(url)
     except ValueError:
         return False
-    if host in _LOCAL_HOSTS:
-        return True
-    return host.startswith("127.")
 
 
 def build_client(url: str, timeout: float, **kwargs) -> httpx.Client:
@@ -72,11 +67,7 @@ def proxy_is_loopback() -> bool:
         value = os.environ.get(key)
         if not value:
             continue
-        try:
-            host = (urlparse(value).hostname or "").lower()
-        except ValueError:
-            continue
-        if host in _LOCAL_HOSTS or host.startswith("127."):
+        if is_local_endpoint(value):
             return True
     return False
 

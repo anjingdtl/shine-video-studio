@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
 from shine.foundation.h3 import MAX_STYLE_LORAS, StyleLoraConfig
 from shine.manual4.api.deps import (
@@ -17,7 +17,6 @@ from shine.manual4.api.deps import (
 from shine.manual4.api.deps import (
     require_m4_project as _project,
 )
-from shine.manual4.comfy.client import is_loopback_url
 from shine.manual4.production.service import (
     control_production_run,
     create_production_run,
@@ -36,6 +35,7 @@ from shine.manual4.prompts.service import (
 )
 from shine.manual4.storage.files import safe_m4_path
 from shine.manual4.storage.models import M4Job
+from shine.manual4.storyboard.parser import MAX_DOCUMENT_BYTES
 from shine.platform_projects import resolve_platform_llm_connection
 
 production_router = APIRouter()
@@ -78,7 +78,7 @@ class M4BulkPromptApplyItem(BaseModel):
 
     shot_id: str
     prompt_text: str
-    parsed_seconds: float | None = None
+    parsed_seconds: FiniteFloat | None = None
 
 
 class M4BulkPromptApplyBody(BaseModel):
@@ -219,7 +219,7 @@ def m4_batch_freeze_prompts(
 
 
 @production_router.post("/projects/{project_id}/prompts/bulk-parse")
-async def m4_bulk_parse_prompts(
+def m4_bulk_parse_prompts(
     project_id: str,
     request: Request,
     actor: M4Operator,
@@ -238,7 +238,7 @@ async def m4_bulk_parse_prompts(
     project = _project(project_id, platform_db, m4_db)
     if file is not None:
         raw_name = file.filename or "prompts.txt"
-        raw_bytes = await file.read(20 * 1024 * 1024 + 1)
+        raw_bytes = file.file.read(MAX_DOCUMENT_BYTES + 1)
     elif text is not None:
         raw_name = (filename or "pasted_prompts.txt").strip() or "pasted_prompts.txt"
         raw_bytes = text.encode("utf-8")
@@ -250,16 +250,9 @@ async def m4_bulk_parse_prompts(
 
     llm_conn = None
     if use_llm and llm_profile_id:
-        llm_conn = resolve_platform_llm_connection(platform_db, request.app.state.settings, llm_profile_id)
-        base_url = str(llm_conn.get("base_url") or "")
-        if not is_loopback_url(base_url) and not remote_consent:
-            raise HTTPException(
-                409,
-                {
-                    "code": "M4_REMOTE_LLM_CONSENT_REQUIRED",
-                    "message": "使用远端大模型辅助切段识别需要您明确勾选授权。",
-                },
-            )
+        llm_conn = resolve_platform_llm_connection(
+            platform_db, request.app.state.settings, llm_profile_id, remote_consent=remote_consent,
+        )
 
     return parse_bulk_prompts_for_project(
         m4_db,
