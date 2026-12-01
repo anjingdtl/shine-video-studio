@@ -39,7 +39,12 @@ type Props = {
 
 type BulkPreviewRow = M4BulkPromptSegment & {
   selected: boolean;
+  textEdited: boolean;
 };
+
+function normalizePromptWhitespace(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
 
 function buildReboundDurationCheck(
   parsedSeconds: number | null,
@@ -473,6 +478,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         result.segments.map((seg) => ({
           ...seg,
           selected: Boolean(seg.matched_shot_id) && !seg.duration_check?.blocking,
+          textEdited: false,
         })),
       );
       setBulkStep(2);
@@ -517,10 +523,34 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     );
   };
 
-  const handleBulkMarkManualEdited = (segIndex: number) => {
+  const handleBulkRowTextChange = (segIndex: number, promptText: string) => {
+    const original = bulkParseResult?.segments.find((segment) => segment.segment_index === segIndex);
+    if (!original) return;
+    const normalizedText = normalizePromptWhitespace(promptText);
+    const textEdited = Boolean(normalizedText) && normalizedText !== normalizePromptWhitespace(original.prompt_text);
     setBulkRows((prev) =>
       prev.map((row) => {
         if (row.segment_index !== segIndex) return row;
+        if (!textEdited && row.parsed_seconds !== original.parsed_seconds) {
+          const durationCheck = buildReboundDurationCheck(original.parsed_seconds, row.planned_seconds);
+          return {
+            ...row,
+            prompt_text: promptText,
+            textEdited,
+            parsed_seconds: original.parsed_seconds,
+            duration_check: durationCheck,
+            selected: row.selected && !durationCheck?.blocking,
+          };
+        }
+        return { ...row, prompt_text: promptText, textEdited };
+      }),
+    );
+  };
+
+  const handleBulkMarkManualEdited = (segIndex: number) => {
+    setBulkRows((prev) =>
+      prev.map((row) => {
+        if (row.segment_index !== segIndex || !row.textEdited) return row;
         const nextCheck = buildReboundDurationCheck(null, row.planned_seconds);
         return {
           ...row,
@@ -533,8 +563,18 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   };
 
   const selectedBulkRows = bulkRows.filter(
-    (row) => row.selected && row.matched_shot_id && !row.duration_check?.blocking && row.prompt_text.trim(),
+    (row): row is BulkPreviewRow & { matched_shot_id: string } =>
+      row.selected && Boolean(row.matched_shot_id && !row.duration_check?.blocking && row.prompt_text.trim()),
   );
+  const firstBulkPromptByShot = new Map<string, string>();
+  const duplicateBulkRowIndexes = new Set<number>();
+  for (const row of selectedBulkRows) {
+    if (firstBulkPromptByShot.has(row.matched_shot_id)) {
+      duplicateBulkRowIndexes.add(row.segment_index);
+    } else {
+      firstBulkPromptByShot.set(row.matched_shot_id, row.prompt_text);
+    }
+  }
 
   const handleBulkApply = async () => {
     if (selectedBulkRows.length === 0) return;
@@ -542,12 +582,11 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     setBulkError('');
     try {
       const items = selectedBulkRows.map((row) => ({
-        shot_id: row.matched_shot_id as string,
+        shot_id: row.matched_shot_id,
         prompt_text: row.prompt_text,
         parsed_seconds: row.parsed_seconds,
       }));
       const res = await applyM4BulkPrompts(projectId, items, bulkParseResult?.summary.extractor);
-      const submittedByShot = new Map(items.map((it) => [it.shot_id, it.prompt_text]));
       setDraftTexts((prev) => {
         const next = { ...prev };
         const appliedSet = new Set(res.applied_shot_ids);
@@ -555,7 +594,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           for (const sh of ep.shots) {
             if (!appliedSet.has(sh.id)) continue;
             const serverDraft = sh.draft_prompt?.prompt_text ?? sh.active_prompt?.prompt_text;
-            next[sh.id] = serverDraft !== undefined ? serverDraft : (submittedByShot.get(sh.id) ?? '');
+            next[sh.id] = serverDraft ?? firstBulkPromptByShot.get(sh.id) ?? '';
           }
         }
         return next;
@@ -563,7 +602,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       await applyState(res.state);
       const parts = [`已填入 ${res.applied_shot_ids.length} 镜草稿`];
       if (res.blocked.length > 0) parts.push(`阻断 ${res.blocked.length} 镜（${res.blocked[0]?.message ?? ''}）`);
-      if (res.skipped.length > 0) parts.push(`跳过 ${res.skipped.length} 镜`);
+      if (res.skipped.length > 0) parts.push(`跳过 ${res.skipped.length} 项`);
       if (res.errors.length > 0) parts.push(`失败 ${res.errors.length} 镜`);
       const summaryMsg = `${parts.join('，')}。核对后可直接点击「批量冻结已输入提示词」。`;
       setBatchNotice({ kind: res.blocked.length > 0 || res.errors.length > 0 ? 'error' : 'success', text: summaryMsg });
@@ -1509,6 +1548,8 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     {bulkRows.map((row) => {
                       const dc = row.duration_check;
                       const isBlocking = Boolean(dc?.blocking);
+                      const isDuplicate = duplicateBulkRowIndexes.has(row.segment_index);
+                      const rowStatus = isBlocking ? 'is-mismatch' : isDuplicate ? 'is-duplicate' : '';
                       const durBadgeClass =
                         dc?.status === 'mismatch'
                           ? 'error'
@@ -1520,7 +1561,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       return (
                         <div
                           key={row.segment_index}
-                          className={`m4-bulk-row ${isBlocking ? 'is-mismatch' : ''}`}
+                          className={`m4-bulk-row ${rowStatus}`}
                         >
                           <div className="m4-ep-head">
                             <div className="m4-toolbar">
@@ -1558,6 +1599,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                                   </option>
                                 ))}
                               </select>
+                              {isDuplicate && (
+                                <span className="m4-badge warn">目标镜头重复，提交时仅保留首条</span>
+                              )}
                               {row.match_mode === 'positional' && (
                                 <span className="m4-badge warn">按顺序位置匹配，请核对</span>
                               )}
@@ -1597,7 +1641,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                                 <button
                                   type="button"
                                   className="btn-secondary"
-                                  disabled={bulkBusy}
+                                  disabled={bulkBusy || !row.textEdited}
                                   onClick={() => handleBulkMarkManualEdited(row.segment_index)}
                                 >
                                   标记已手动修改提示词
@@ -1616,6 +1660,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                                   </button>
                                 )}
                               </div>
+                              {!row.textEdited && <div>请先修改下方提示词后再解除冲突</div>}
                             </div>
                           )}
 
@@ -1624,16 +1669,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                             aria-label={`第 ${row.segment_index + 1} 段提示词内容`}
                             value={row.prompt_text}
                             disabled={bulkBusy}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setBulkRows((prev) =>
-                                prev.map((item) =>
-                                  item.segment_index === row.segment_index
-                                    ? { ...item, prompt_text: nextVal }
-                                    : item,
-                                ),
-                              );
-                            }}
+                            onChange={(e) => handleBulkRowTextChange(row.segment_index, e.target.value)}
                           />
 
                           {row.h3_warnings.length > 0 && (
@@ -1644,6 +1680,14 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {duplicateBulkRowIndexes.size > 0 && (
+                  <div className="m4-batch-bar" role="status">
+                    <span className="m4-badge warn">
+                      已选项中有 {duplicateBulkRowIndexes.size} 段重复绑定，提交时每个镜头仅保留首条。
+                    </span>
                   </div>
                 )}
 
@@ -1674,7 +1718,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       disabled={bulkBusy || selectedBulkRows.length === 0}
                       onClick={() => void handleBulkApply()}
                     >
-                      {bulkBusy ? '写入草稿中...' : `确认填入已选镜头草稿（${selectedBulkRows.length} 镜）`}
+                      {bulkBusy ? '写入草稿中...' : `确认填入已选镜头草稿（${firstBulkPromptByShot.size} 镜）`}
                     </button>
                   </div>
                 </div>

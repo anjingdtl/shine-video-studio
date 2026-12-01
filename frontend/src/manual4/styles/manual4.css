@@ -537,6 +537,11 @@
   background: var(--status-error-bg, rgba(239, 68, 68, 0.08));
 }
 
+.m4-bulk-row.is-duplicate {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-bg);
+}
+
 .m4-error-box {
   border: 1px solid var(--status-error-border, rgba(239, 68, 68, 0.55));
   background: var(--status-error-bg, rgba(239, 68, 68, 0.12));

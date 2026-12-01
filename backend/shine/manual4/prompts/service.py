@@ -550,19 +550,13 @@ def apply_bulk_prompt_import(
             {"code": "M4_STORYBOARD_NOT_CONFIRMED", "message": "请先确认①人工分镜计划。"},
         )
 
-    deduped: list[tuple[str, str, float | None]] = []
-    seen_ids: set[str] = set()
+    requested_items: list[tuple[str, dict[str, Any]]] = []
     for item in items:
-        sid = str(item.get("shot_id") or "").strip()
-        if not sid or sid in seen_ids:
-            continue
-        seen_ids.add(sid)
-        raw_text = str(item.get("prompt_text") or "")
-        ps_raw = item.get("parsed_seconds")
-        parsed_seconds = float(ps_raw) if ps_raw not in (None, "") else None
-        deduped.append((sid, raw_text, parsed_seconds))
+        shot_id = str(item.get("shot_id") or "").strip()
+        if shot_id:
+            requested_items.append((shot_id, item))
 
-    if not deduped:
+    if not requested_items:
         raise HTTPException(
             422,
             {"code": "M4_PROMPT_BATCH_EMPTY", "message": "当前没有可批量导入的提示词项。"},
@@ -574,7 +568,7 @@ def apply_bulk_prompt_import(
             select(M4Shot).where(
                 M4Shot.project_id == project.id,
                 M4Shot.storyboard_revision_id == confirmed.id,
-                M4Shot.id.in_(list(seen_ids)),
+                M4Shot.id.in_({shot_id for shot_id, _ in requested_items}),
             )
         ).all()
     }
@@ -584,8 +578,20 @@ def apply_bulk_prompt_import(
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    for shot_id, prompt_text, parsed_seconds in deduped:
+    seen_ids: set[str] = set()
+    for shot_id, item in requested_items:
         shot_row = shots_by_id.get(shot_id)
+        if shot_id in seen_ids:
+            skipped.append(
+                {
+                    "shot_id": shot_id,
+                    "shot_code": shot_row.shot_code if shot_row is not None else shot_id[:8],
+                    "code": "M4_PROMPT_DUPLICATE_SHOT",
+                    "reason": "同一批次中存在重复目标镜头，已保留首条并跳过此项。",
+                }
+            )
+            continue
+        seen_ids.add(shot_id)
         if shot_row is None:
             errors.append(
                 {
@@ -597,6 +603,7 @@ def apply_bulk_prompt_import(
             )
             continue
 
+        prompt_text = str(item.get("prompt_text") or "")
         if not prompt_text.strip():
             skipped.append(
                 {
@@ -608,6 +615,8 @@ def apply_bulk_prompt_import(
             )
             continue
 
+        seconds = item.get("parsed_seconds")
+        parsed_seconds = float(seconds) if seconds not in (None, "") else None
         duration_check = evaluate_prompt_duration_mismatch(parsed_seconds, float(shot_row.target_seconds))
         if duration_check["blocking"]:
             blocked.append(
@@ -647,7 +656,7 @@ def apply_bulk_prompt_import(
             entity_type="m4_project",
             entity_id=project.id,
             payload={
-                "requested": len(deduped),
+                "requested": len(requested_items),
                 "applied": len(applied_shot_ids),
                 "blocked": len(blocked),
                 "skipped": len(skipped),

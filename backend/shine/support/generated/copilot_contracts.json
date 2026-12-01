@@ -9179,7 +9179,7 @@
   ],
   "digests": {
     "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
-    "api_schema": "d15fff270c0e6861d281559eeed3fd38ba1d0c2c65668c2511196dbe95edba90",
+    "api_schema": "c691a3e67acc407bf2abb25948fdcef7f9d0c76a2ee5687c719afbadf96fd58c",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [
@@ -10765,6 +10765,18 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/prompts/batch-freeze",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/prompts/bulk-apply",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/prompts/bulk-parse",
       "status": "DISCOVERED"
     },
     {

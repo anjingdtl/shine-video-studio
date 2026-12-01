@@ -317,24 +317,39 @@ def _llm_split_chunk(
     llm_connection: dict[str, Any] | None,
     mock_responder: Any = None,
 ) -> list[dict[str, Any]]:
-    if mock_responder is not None:
-        raw = mock_responder(chunk_text)
+    try:
+        if mock_responder is not None:
+            raw = mock_responder(chunk_text)
+        elif llm_connection is not None:
+            raw = _request_llm_split_content(chunk_text, llm_connection)
+        else:
+            return []
         if isinstance(raw, str):
-            raw = json.loads(raw)
-        if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
-            return list(raw["segments"])
-        return []
+            start, end = raw.find("{"), raw.rfind("}")
+            json_slice = raw[start : end + 1] if 0 <= start < end else raw
+            raw = json.loads(json_slice)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            502,
+            {
+                "code": "M4_LLM_EXTRACT_FAILED",
+                "message": "辅助切段模型返回了无法解析的 JSON，请重试或改用规则切段。",
+            },
+        ) from exc
 
-    if llm_connection is None:
-        return []
+    if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
+        return list(raw["segments"])
+    return []
 
+
+def _request_llm_split_content(chunk_text: str, llm_connection: dict[str, Any]) -> str | None:
     logger = logging.getLogger("shine.manual4.prompts")
     base_url = str(llm_connection.get("base_url") or "").rstrip("/")
     model = str(llm_connection.get("model") or "")
     api_key = llm_connection.get("api_key") or ""
     timeout_s = float(llm_connection.get("timeout_s") or 60)
     if not base_url or not model:
-        return []
+        return None
     endpoint = str(llm_connection.get("chat_url") or chat_completions_url(base_url))
     trust_env = not is_loopback_url(endpoint)
 
@@ -409,14 +424,7 @@ def _llm_split_chunk(
             502,
             {"code": "M4_LLM_EXTRACT_FAILED", "message": "辅助切段模型调用失败"},
         )
-    content = str(resp.json()["choices"][0]["message"]["content"] or "")
-    json_slice = content[content.find("{") : content.rfind("}") + 1] if "{" in content else ""
-    if not json_slice:
-        return []
-    parsed = json.loads(json_slice)
-    if isinstance(parsed, dict) and isinstance(parsed.get("segments"), list):
-        return list(parsed["segments"])
-    return []
+    return str(resp.json()["choices"][0]["message"]["content"] or "")
 
 
 def _llm_split_text(

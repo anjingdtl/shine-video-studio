@@ -293,6 +293,42 @@ def test_bulk_parse_and_apply_preserves_storyboard_truth_and_blocks_over_2s(tmp_
         assert frozen.json()["frozen_shot_ids"] == [s1["id"], s3["id"]]
 
 
+def test_bulk_apply_reports_duplicate_target_and_keeps_first_prompt(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        pid, shots = _prepare_three_shots_materials_ready(client)
+        shot = shots[0]
+        first_prompt = "detailed_description:\nThe first prompt stays."
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/prompts/bulk-apply",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "items": [
+                    {"shot_id": shot["id"], "prompt_text": first_prompt},
+                    {"shot_id": shot["id"], "prompt_text": "detailed_description:\nA duplicate prompt."},
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        result = response.json()
+        assert result["applied_shot_ids"] == [shot["id"]]
+        assert result["skipped"] == [
+            {
+                "shot_id": shot["id"],
+                "shot_code": shot["shot_code"],
+                "code": "M4_PROMPT_DUPLICATE_SHOT",
+                "reason": "同一批次中存在重复目标镜头，已保留首条并跳过此项。",
+            }
+        ]
+        with app.state.m4_session_factory() as mdb:
+            draft = mdb.query(M4ManualPromptRevision).filter_by(shot_id=shot["id"]).one()
+            assert draft.prompt_text == first_prompt
+            audit = mdb.query(M4AuditEvent).filter_by(project_id=pid, event_type="M4_PROMPT_BULK_IMPORTED").one()
+            assert audit.payload["requested"] == 2
+            assert audit.payload["skipped"] == 1
+
+
 def test_bulk_parse_llm_chunking_remote_consent_and_loopback_trust_env(tmp_path, monkeypatch):
     app, _ = _setup_m4_client(tmp_path)
     with TestClient(app) as client:
@@ -438,3 +474,50 @@ def test_bulk_parse_llm_chunking_remote_consent_and_loopback_trust_env(tmp_path,
         )
         assert local_ok.status_code == 200
         assert observed_trust_env == [False]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param('{"segments": [', id="truncated"),
+        pytest.param('{"segments": [invalid]}', id="invalid"),
+    ],
+)
+def test_bulk_parse_returns_502_for_malformed_llm_json(tmp_path, monkeypatch, content):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        pid, _ = _prepare_three_shots_materials_ready(client)
+        with app.state.session_factory.begin() as sdb:
+            sdb.add(
+                ProviderProfile(
+                    id="llm-malformed-json",
+                    name="Mock local LLM",
+                    kind="ollama",
+                    model="test-model",
+                    base_url="http://127.0.0.1:11434",
+                )
+            )
+
+        def fake_httpx_post(url, **_kwargs):
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={"choices": [{"message": {"content": content}}]},
+            )
+
+        monkeypatch.setattr(httpx, "post", fake_httpx_post)
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
+            headers=LOCAL_ACTION_HEADERS,
+            data={
+                "text": "Unstructured prompt body.",
+                "use_llm": "true",
+                "llm_profile_id": "llm-malformed-json",
+            },
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == {
+            "code": "M4_LLM_EXTRACT_FAILED",
+            "message": "辅助切段模型返回了无法解析的 JSON，请重试或改用规则切段。",
+        }

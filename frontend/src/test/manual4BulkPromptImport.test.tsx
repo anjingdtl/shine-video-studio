@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { M4Overview, M4ProductionState } from '../manual4/api/client';
@@ -237,16 +237,43 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
     expect(within(dialog).getByText(/超 ±2s 冲突 1 镜/)).toBeInTheDocument();
     expect(within(dialog).getByText(/设置与提示词不符：提示词标注 12s 与预订时长 8s 不符/)).toBeInTheDocument();
 
-    // Edit segment 2 prompt text manually and mark as manually edited -> unblocks & selects
     const seg2Textarea = within(dialog).getByLabelText('第 2 段提示词内容');
+    const originalPrompt = 'detailed_description:\nShot 2 too long 12s prompt';
+    const adjustedPrompt = 'detailed_description:\nShot 2 adjusted to 8s';
+    const markEditedButton = () => within(dialog).getByRole('button', { name: '标记已手动修改提示词' });
+    expect(markEditedButton()).toBeDisabled();
+    expect(within(dialog).getByText('请先修改下方提示词后再解除冲突')).toBeInTheDocument();
+    fireEvent.change(seg2Textarea, { target: { value: originalPrompt.replace('Shot 2', 'Shot  2') } });
+    expect(markEditedButton()).toBeDisabled();
+
     await user.clear(seg2Textarea);
-    await user.type(seg2Textarea, 'detailed_description:\nShot 2 adjusted to 8s');
-    await user.click(within(dialog).getByRole('button', { name: '标记已手动修改提示词' }));
+    expect(markEditedButton()).toBeDisabled();
+    await user.type(seg2Textarea, adjustedPrompt);
+    expect(markEditedButton()).toBeEnabled();
+    await user.click(markEditedButton());
 
     await waitFor(() => {
       expect(cb2).toBeEnabled();
       expect(cb2).toBeChecked();
     });
+
+    fireEvent.change(seg2Textarea, { target: { value: originalPrompt } });
+    expect(cb2).toBeDisabled();
+    expect(markEditedButton()).toBeDisabled();
+    fireEvent.change(seg2Textarea, { target: { value: adjustedPrompt } });
+    await user.click(markEditedButton());
+
+    const target = within(dialog).getByLabelText('第 2 段目标镜头');
+    const duplicateWarning = '目标镜头重复，提交时仅保留首条';
+    const duplicateSummary = '已选项中有 1 段重复绑定，提交时每个镜头仅保留首条。';
+    await user.selectOptions(target, 'shot-1');
+    expect(cb2.closest('.m4-bulk-row')).toHaveClass('is-duplicate');
+    expect(within(dialog).getByText(duplicateWarning)).toBeInTheDocument();
+    expect(within(dialog).getByText(duplicateSummary)).toBeInTheDocument();
+    await user.click(cb2);
+    expect(within(dialog).queryByText(duplicateWarning)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(duplicateSummary)).not.toBeInTheDocument();
+    await user.selectOptions(target, 'shot-2');
 
     const applyBtn = within(dialog).getByRole('button', { name: '确认填入已选镜头草稿（2 镜）' });
     await user.click(applyBtn);
@@ -255,7 +282,7 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
     expect(activeStub.callsOf('POST', /prompts\/bulk-apply$/)[0].body).toMatchObject({
       items: [
         { shot_id: 'shot-1', prompt_text: 'detailed_description:\nShot 1 original prompt', parsed_seconds: 6 },
-        { shot_id: 'shot-2', prompt_text: 'detailed_description:\nShot 2 adjusted to 8s', parsed_seconds: null },
+        { shot_id: 'shot-2', prompt_text: adjustedPrompt, parsed_seconds: null },
       ],
     });
 
@@ -265,7 +292,7 @@ describe('Manual4 整份提示词批量导入与 ±2s 阻断', () => {
     });
     const mainTextareas = screen.getAllByPlaceholderText(/填写这一镜提交给 MiniMax-H3/);
     expect(mainTextareas[0]).toHaveValue('detailed_description:\nShot 1 original prompt');
-    expect(mainTextareas[1]).toHaveValue('detailed_description:\nShot 2 adjusted to 8s');
+    expect(mainTextareas[1]).toHaveValue(adjustedPrompt);
     expect(screen.getByRole('button', { name: /批量冻结已输入提示词（2 镜）/ })).toBeEnabled();
   });
 });
