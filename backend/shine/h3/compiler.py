@@ -9,9 +9,11 @@ from shine.asset_identity import character_reference_matches
 from shine.foundation.h3_audio import (
     DIEGETIC_SOUNDSCAPE_CONTRACT,
     sanitize_foley_sfx_text,
+    sanitize_h3_camera_and_motion_text,
     sanitize_h3_dialogue_text,
     sanitize_non_vocal_style_text,
     sanitize_positive_performance_text,
+    strip_h3_markdown_formatting,
 )
 from shine.h3.film_type import film_type_sentence
 from shine.h3.narrator import is_narrator_speaker, narrator_sentence
@@ -162,7 +164,12 @@ LEGACY_GROUNDING_V212_COMPILER_VERSION = "shine-h3-compiler/2.12.0"
 # 2.13.0: director style converges to image generation only; skip emitting
 # legacy ``camera["director_style"]`` prose in ``_camera_narrative()`` while
 # keeping all <=2.12.0 historical versions byte-identical.
-COMPILER_VERSION = "shine-h3-compiler/2.13.0"
+LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION = "shine-h3-compiler/2.13.0"
+# 2.14.0: H3 antipitfall guardrails — positive camera/motion sanitization,
+# flush-base + contact-shadow non-held prop grounding, descriptive environment
+# formatting, solo lateral-track exclusivity anchor, and final ``**`` stripping.
+# All <=2.13.0 historical versions stay byte-identical for provenance replay.
+COMPILER_VERSION = "shine-h3-compiler/2.14.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -184,6 +191,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
     LEGACY_ACTING_V211_COMPILER_VERSION,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
+    LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -271,6 +279,10 @@ LEGACY_2110_VERSIONS = (
 LEGACY_2120_VERSIONS = (
     *LEGACY_2110_VERSIONS,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
+)
+LEGACY_2130_VERSIONS = (
+    *LEGACY_2120_VERSIONS,
+    LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -372,6 +384,9 @@ class _Context:
     grounding_v212: bool = False
     #: 2.13.0+: director style is image-only; omit legacy camera["director_style"] prose.
     director_style_image_only_v213: bool = False
+    #: 2.14.0+: antipitfall guardrails (positive camera wording, contact-shadow prop grounding,
+    #: descriptive environment normalization, solo lateral-track exclusivity, ``**`` stripping).
+    antipitfall_v214: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -467,6 +482,42 @@ def _format_timestamp(seconds: float) -> str:
     minutes = int(seconds // 60)
     remainder = seconds - minutes * 60
     return f"{minutes:02d}:{remainder:06.3f}"
+
+
+def apply_motion_context_offset(
+    timestamp_s: float,
+    *,
+    segment_index: int,
+    overlap_frames: int = 22,
+    fps: float = 24.0,
+    motion_context_enabled: bool = True,
+) -> float:
+    """Shift a shot timestamp by the motion-context frame overlap for continuation segments.
+
+    Segment 0 (first segment) returns the timestamp unchanged (0.0s offset).
+    Segments >= 1 add ``overlap_frames / fps`` (default ``22 / 24 ≈ 0.917s``)
+    when ``motion_context_enabled`` is True, bounded by ``MAX_MEDIA_DURATION_S`` (15.0s).
+    """
+    ts = float(timestamp_s)
+    if ts < 0.0:
+        raise ValueError("timestamp_s must be non-negative")
+    if segment_index < 0:
+        raise ValueError("segment_index must be non-negative")
+    if overlap_frames < 0:
+        raise ValueError("overlap_frames must be non-negative")
+    if fps <= 0.0:
+        raise ValueError("fps must be positive")
+    if not motion_context_enabled or segment_index == 0:
+        shifted = round(ts, 3)
+    else:
+        shifted = round(ts + (float(overlap_frames) / float(fps)), 3)
+    if shifted > MAX_MEDIA_DURATION_S + 1e-9:
+        raise PromptCompilationError(
+            "H3_MOTION_CONTEXT_TIMING",
+            f"Shifted motion-context timestamp {shifted:.3f}s exceeds {MAX_MEDIA_DURATION_S:.1f}s limit",
+            {"timestamp_s": ts, "shifted_s": shifted, "segment_index": segment_index},
+        )
+    return shifted
 
 
 def validate_reference_manifest(manifest: list[ReferenceManifestItem]) -> None:
@@ -753,14 +804,17 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
     return sentence
 
 
-def _camera_sentence(spec: ShotSpec) -> str:
+def _camera_sentence(spec: ShotSpec, *, antipitfall_v214: bool = False) -> str:
     camera = spec.camera or {}
     if not camera:
         return ""
     preferred = ("shot_size", "movement", "angle", "axis_rule", "lens")
     parts = [f"{key.replace('_', ' ')}: {camera[key]}" for key in preferred if camera.get(key)]
     parts.extend(f"{key.replace('_', ' ')}: {value}" for key, value in camera.items() if key not in preferred)
-    return "Camera: " + "; ".join(parts) + "." if parts else ""
+    if not parts:
+        return ""
+    sentence = "Camera: " + "; ".join(parts) + "."
+    return sanitize_h3_camera_and_motion_text(sentence) if antipitfall_v214 else sentence
 
 
 _CAMERA_INTERNAL_KEYS = frozenset({
@@ -963,6 +1017,7 @@ def _camera_narrative(
     scene_angle_v27: bool = False,
     camera_world_v210: bool = False,
     director_style_image_only_v213: bool = False,
+    antipitfall_v214: bool = False,
     ctx: _Context | None = None,
 ) -> str:
     """Natural camera prose for 1.4.0+ (plan P0-D.4 / R3; 2.7.0 height & parallax; 2.10.0 setup).
@@ -1017,7 +1072,8 @@ def _camera_narrative(
             prose.append(f"Director style: {style}")
     if not prose:
         return ""
-    return ". ".join(prose) + "."
+    result = ". ".join(prose) + "."
+    return sanitize_h3_camera_and_motion_text(result) if antipitfall_v214 else result
 
 
 def _shot_text(ctx: _Context) -> str:
@@ -1373,11 +1429,54 @@ def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
         if sfx:
             sentences.append(f"Sound: {sfx}")
         if camera := beat.camera.strip():
-            sentences.append(camera.rstrip("."))
+            cleaned_cam = (
+                sanitize_h3_camera_and_motion_text(camera)
+                if ctx is not None and ctx.antipitfall_v214
+                else camera
+            )
+            sentences.append(cleaned_cam.rstrip("."))
         if sentences:
             body = ". ".join(sentences)
             windows.append(f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {body}.")
     return " ".join(windows)
+
+
+_ENV_LIST_BULLET_RE = re.compile(r"(?:^|\n)\s*(?:[-*•]+|\d+[.)])\s+")
+_LATERAL_TRACK_RE = re.compile(
+    r"\b(?:lateral[_ ]track(?:ing)?|truck(?:ing)?|side[- ]?track(?:ing)?|lateral\s+dolly)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _normalize_descriptive_environment_text(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if _ENV_LIST_BULLET_RE.search(raw):
+        parts = [
+            re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", chunk).strip(" ;,.")
+            for chunk in re.split(r"[\n;]+", raw)
+            if chunk.strip()
+        ]
+        raw = ", ".join(part for part in parts if part)
+    return sanitize_h3_camera_and_motion_text(raw)
+
+
+def _solo_lateral_track_anchor(ctx: _Context) -> str:
+    if not ctx.antipitfall_v214:
+        return ""
+    subjects = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+    if len(subjects) != 1:
+        return ""
+    camera = ctx.spec.camera or {}
+    cam_chunks = [
+        str(camera.get(key) or "")
+        for key in ("move", "movement", "camera_setup", "composition")
+    ]
+    cam_chunks.extend(str(beat.camera or "") for beat in (ctx.spec.timeline or ()))
+    if not _LATERAL_TRACK_RE.search(" ".join(cam_chunks)):
+        return ""
+    return f"Only {subjects[0]} appears in frame throughout."
 
 
 def _environment_sentences(ctx: _Context) -> list[str]:
@@ -1389,7 +1488,8 @@ def _environment_sentences(ctx: _Context) -> list[str]:
         ("Space", environment.depth), ("Light", environment.light), ("Air", environment.micro_motion),
     ):
         if text.strip():
-            sentences.append(f"{label}: {_clause(text)}")
+            body = _normalize_descriptive_environment_text(text) if ctx.antipitfall_v214 else text
+            sentences.append(f"{label}: {_clause(body)}")
     return sentences
 
 
@@ -1703,10 +1803,14 @@ def _shot_text_thin(ctx: _Context) -> str:
             scene_angle_v27=ctx.scene_angle_v27,
             camera_world_v210=ctx.camera_world_v210,
             director_style_image_only_v213=ctx.director_style_image_only_v213,
+            antipitfall_v214=ctx.antipitfall_v214,
             ctx=ctx,
         ),
         ctx,
     )
+    solo_anchor = _solo_lateral_track_anchor(ctx)
+    if solo_anchor and solo_anchor.lower() not in camera_prose.lower():
+        camera_prose = f"{camera_prose} {solo_anchor}".strip() if camera_prose else solo_anchor
     placement_prose = _placement_sentence(ctx)
     entry_prose = (
         f"It opens on {_clause(_resolve_character_tokens(spec.entry_state, ctx))}"
@@ -2201,6 +2305,17 @@ def _normalize_prop_support_phrase(raw_anchor: str) -> str:
     return f"resting flat on {noun}"
 
 
+def _enrich_prop_contact_shadow(phrase: str, *, antipitfall_v214: bool) -> str:
+    if not antipitfall_v214:
+        return phrase
+    low = phrase.lower()
+    if low.startswith(("mounted ", "hanging ", "suspended ")) or "contact shadow" in low:
+        return phrase
+    if "flush" in low:
+        return f"{phrase}, casting a contact shadow directly beneath it"
+    return f"{phrase}, base flush with the surface and casting a contact shadow directly beneath it"
+
+
 def _non_held_prop_support_phrase(ctx: _Context, item: ReferenceManifestItem) -> str:
     terms = _prop_terms_for_item(item)
     prop_anchors = getattr(ctx.spec, "prop_anchors", None) or {}
@@ -2213,7 +2328,10 @@ def _non_held_prop_support_phrase(ctx: _Context, item: ReferenceManifestItem) ->
                 not terms and val_str
             ):
                 resolved = _resolve_character_tokens(val_str, ctx)
-                return _normalize_prop_support_phrase(resolved)
+                return _enrich_prop_contact_shadow(
+                    _normalize_prop_support_phrase(resolved),
+                    antipitfall_v214=ctx.antipitfall_v214,
+                )
 
     def _trim_clause(phrase: str) -> str:
         cut = re.split(r"\s*(?:,|;|\.| and | while | with | as )\s*", phrase, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -2235,7 +2353,10 @@ def _non_held_prop_support_phrase(ctx: _Context, item: ReferenceManifestItem) ->
             if terms and any(_prop_term_matches(term, clause) for term in terms):
                 m = _PROP_SURFACE_CLAUSE_RE.search(clause)
                 if m:
-                    return _normalize_prop_support_phrase(_trim_clause(m.group(0)))
+                    return _enrich_prop_contact_shadow(
+                        _normalize_prop_support_phrase(_trim_clause(m.group(0))),
+                        antipitfall_v214=ctx.antipitfall_v214,
+                    )
                 for term in terms:
                     if re.search(r"[\u3400-\u9fff]", term):
                         continue
@@ -2245,17 +2366,54 @@ def _non_held_prop_support_phrase(ctx: _Context, item: ReferenceManifestItem) ->
                         flags=re.IGNORECASE,
                     )
                     if pm:
-                        return _normalize_prop_support_phrase(_trim_clause(pm.group(1)))
+                        return _enrich_prop_contact_shadow(
+                            _normalize_prop_support_phrase(_trim_clause(pm.group(1))),
+                            antipitfall_v214=ctx.antipitfall_v214,
+                        )
     for src in search_sources:
         m = _PROP_SURFACE_CLAUSE_RE.search(src)
         if m:
-            return _normalize_prop_support_phrase(_trim_clause(m.group(0)))
-    return "resting solidly on a supporting surface in the scene"
+            return _enrich_prop_contact_shadow(
+                _normalize_prop_support_phrase(_trim_clause(m.group(0))),
+                antipitfall_v214=ctx.antipitfall_v214,
+            )
+    return _enrich_prop_contact_shadow(
+        "resting solidly on a supporting surface in the scene",
+        antipitfall_v214=ctx.antipitfall_v214,
+    )
+
+
+def _split_layout_region_subjects(ctx: _Context) -> dict[int, list[tuple[str, str, str]]]:
+    """For 2.14.0+, split multi-region prop/picture references into anchored ``<Subject N>`` labels."""
+    if not ctx.antipitfall_v214:
+        return {}
+    from shine.materialprep.catalog import normalize_layout_regions
+
+    next_subject_num = 1
+    for item in ctx.manifest:
+        if item.use_as == ReferenceUse.SUBJECT:
+            m = re.fullmatch(r"<Subject (\d+)>", item.label)
+            if m:
+                next_subject_num = max(next_subject_num, int(m.group(1)) + 1)
+    by_item_id: dict[int, list[tuple[str, str, str]]] = {}
+    for item in ctx.manifest:
+        if item.use_as != ReferenceUse.PICTURE or item.frame_role or item.role == "continuity_derivative":
+            continue
+        regions = normalize_layout_regions({"layout_regions": item.layout_regions}) if item.layout_regions else []
+        if len(regions) < 2:
+            continue
+        entries: list[tuple[str, str, str]] = []
+        for entry in regions:
+            entries.append((f"<Subject {next_subject_num}>", entry["label"], entry["region"]))
+            next_subject_num += 1
+        by_item_id[id(item)] = entries
+    return by_item_id
 
 
 def _subject_definitions(ctx: _Context) -> str:
     lines: list[str] = []
     positions = _image_positions(ctx.manifest)
+    region_splits = _split_layout_region_subjects(ctx)
     # The manifest is family-ordered by the server, so the subject sequence is
     # the sequence the storyboard lists the cast in.  The compiled prompt states
     # that order explicitly: H3 sees the reference images as one flat sequence,
@@ -2314,7 +2472,20 @@ def _subject_definitions(ctx: _Context) -> str:
                 else:
                     lines.append(f"{item.label} is the preceding-shot final-frame continuity reference for [Shot 1].")
             elif ctx.anchored_v21 and item.asset_role == "prop":
-                if ctx.grounding_v212 and not _prop_is_handheld_in_shot(ctx.spec, item):
+                split_entries = region_splits.get(id(item))
+                if split_entries:
+                    pic_slot = f"<Picture {positions[id(item)]}>"
+                    for subj_label, state_label, region in split_entries:
+                        clean_state = (
+                            "prop state"
+                            if re.search(r"[\u3400-\u9fff]", state_label)
+                            else state_label
+                        )
+                        lines.append(
+                            f"{subj_label} is the {clean_state} prop state shown on the {region} of {pic_slot}; "
+                            "keep this exact object state, proportions and details consistent when shown."
+                        )
+                elif ctx.grounding_v212 and not _prop_is_handheld_in_shot(ctx.spec, item):
                     support = _non_held_prop_support_phrase(ctx, item)
                     lines.append(
                         f"{item.label} is a non-held prop appearance reference for [Shot 1], physically "
@@ -2648,6 +2819,7 @@ class H3PromptCompiler:
         acting_v211 = compiler_version not in LEGACY_2100_VERSIONS
         grounding_v212 = compiler_version not in LEGACY_2110_VERSIONS
         director_style_image_only_v213 = compiler_version not in LEGACY_2120_VERSIONS
+        antipitfall_v214 = compiler_version not in LEGACY_2130_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
@@ -2688,6 +2860,7 @@ class H3PromptCompiler:
             acting_v211=acting_v211,
             grounding_v212=grounding_v212,
             director_style_image_only_v213=director_style_image_only_v213,
+            antipitfall_v214=antipitfall_v214,
         )
         if language_fallback:
             ctx.warnings.append(
@@ -2715,6 +2888,9 @@ class H3PromptCompiler:
             sections["non_diegetic_music"] = _music(
                 spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,
             )
+            if antipitfall_v214:
+                for key in list(sections):
+                    sections[key] = strip_h3_markdown_formatting(sections[key])
             instruction = _align_instruction(mode, manifest, spec.duration_target_s)
             body = "\n".join(f"{name}: {sections[name]}" for name in BASE_SECTION_ORDER)
             prompt = f"{instruction}\n\n{body}" if instruction else body
@@ -2731,6 +2907,9 @@ class H3PromptCompiler:
             sections["non_diegetic_music"] = _music(
                 spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,
             )
+            if antipitfall_v214:
+                for key in list(sections):
+                    sections[key] = strip_h3_markdown_formatting(sections[key])
             prompt = "\n\n".join(f"{name}:\n{sections[name]}" for name in REF_SECTION_ORDER)
             section_order = REF_SECTION_ORDER
 
@@ -2738,6 +2917,10 @@ class H3PromptCompiler:
             raise PromptCompilationError("H3_DIALOGUE_TAGS", "Only structured dialogue may emit dialogue tags")
 
         defined = {item.label for item in manifest}
+        if antipitfall_v214:
+            for entries in _split_layout_region_subjects(ctx).values():
+                for subj_label, _state_label, _region in entries:
+                    defined.add(subj_label)
         # Every reference image is presented to the model as <Picture i> in
         # request order, so subject definitions may cite presentation slots
         # that have no standalone manifest label of their own.

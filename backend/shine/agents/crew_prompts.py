@@ -15,7 +15,12 @@ Shine's own words because the official guide text is not redistributed here.
 
 from __future__ import annotations
 
-from shine.literary.drama import MAX_BEAT_SPEECH_SECONDS, MAX_LINE_SECONDS, speech_pacing_guidance
+from shine.literary.drama import (
+    MAX_BEAT_SPEECH_SECONDS,
+    MAX_LINE_SECONDS,
+    filmability_iron_rules_guidance,
+    speech_pacing_guidance,
+)
 
 # The official H3 constraints that every crew output must survive.  Each line
 # names the rule id of the locked pack so a rejection can be traced back to it.
@@ -469,6 +474,7 @@ def drama_screenwriter_prompt(
         f"{narration_policy}"
         "Never write a shot, a camera move, a duration in seconds, H3 prompt text or an asset id. "
         f"{speech_pacing_guidance()}"
+        f"{filmability_iron_rules_guidance()}"
         f"Keep each line within {MAX_LINE_SECONDS:g}s and all lines of one beat within {MAX_BEAT_SPEECH_SECONDS:g}s. "
         f"{beat_sizing}combine two short same-speaker clauses or crisp Q&A pairs "
         "into two spoken_lines of one exchange beat, keeping punctuation, anchored "

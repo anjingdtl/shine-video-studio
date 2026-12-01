@@ -350,6 +350,22 @@ class CinemaSkillRegistry:
         )
 
 
+_COMBAT_KEYWORDS: tuple[str, ...] = (
+    "交锋", "劈", "斩", "刺", "挥剑", "挥刀", "拔剑", "拔刀", "格挡", "搏斗", "打斗", "厮杀",
+    "刀光", "剑气", "剑锋", "长矛", "长枪", "大剑", "拳脚", "对打", "兵器",
+    "sword", "clash", "slash", "parry", "combat", "fight", "duel", "melee", "spear", "weapon",
+)
+_VFX_KEYWORDS: tuple[str, ...] = (
+    "法阵", "冲击波", "爆炸", "雷霆", "剑气", "光柱", "灵力", "魔法", "结界", "爆裂", "崩裂", "火球",
+    "blast", "spell", "shockwave", "explosion", "lightning", "magic", "vfx", "energy beam", "rune",
+)
+_ORBIT_KEYWORDS: tuple[str, ...] = (
+    "环绕", "360", "整圈", "orbit", "360-degree",
+)
+_GATED_SPECIALTY_REF_TAGS = frozenset({"combat", "vfx"})
+_BOOSTED_SPECIALTY_REF_TAGS = frozenset({"combat", "vfx", "orbit"})
+
+
 def _skills_enabled_from_env() -> bool:
     raw = os.environ.get("SHINE_CINEMA_SKILLS_ENABLED", "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
@@ -408,20 +424,42 @@ def derive_task_tags(
     has_dialogue = False
     has_continuation = False
     has_internal_cut = False
+    high_energy_beat = False
+    corpus_parts: list[str] = [brief or ""]
     for item in inputs or []:
         payload = item.get("payload") or {}
         if item.get("kind") == "ScriptBreakdown":
             for beat in payload.get("beats") or []:
+                if not isinstance(beat, dict):
+                    continue
                 if beat.get("dialogue"):
                     has_dialogue = True
                 if len(beat.get("characters") or []) >= 2:
                     tags.update({"two_shot", "multi_character"})
+                if str(beat.get("beat_energy") or "").strip().lower() in {"erupt", "pressure"}:
+                    high_energy_beat = True
+                for key in ("description", "visible_action"):
+                    val = beat.get(key)
+                    if isinstance(val, str) and val.strip():
+                        corpus_parts.append(val)
         elif item.get("kind") == "DirectorialPlan":
             for shot in payload.get("shots") or []:
+                if not isinstance(shot, dict):
+                    continue
                 if shot.get("cuts"):
                     has_internal_cut = True
                 if (shot.get("continuity") or {}).get("mode") == "last_frame":
                     has_continuation = True
+                for key in ("visual_description", "movement", "camera_setup"):
+                    val = shot.get(key)
+                    if isinstance(val, str) and val.strip():
+                        corpus_parts.append(val)
+                cam = shot.get("camera")
+                if isinstance(cam, dict):
+                    for key in ("movement", "move", "camera_setup", "composition"):
+                        val = cam.get(key)
+                        if isinstance(val, str) and val.strip():
+                            corpus_parts.append(val)
 
     if has_internal_cut:
         tags.add("internal_cut")
@@ -429,6 +467,7 @@ def derive_task_tags(
         tags.add("continuation")
 
     lowered_brief = (brief or "").lower()
+    lowered_corpus = " ".join(corpus_parts).lower()
     if has_dialogue or any(token in brief for token in ("：", "“", "\"", "说", "问", "喊", "道")):
         tags.add("dialogue")
     else:
@@ -441,6 +480,21 @@ def derive_task_tags(
     prop_words = ("拿", "递", "握", "放", "信", "刀", "杯", "镜", "灯", "门", "prop", "letter", "key")
     if any(word in lowered_brief for word in prop_words):
         tags.add("prop")
+
+    scene_slot = (production_context or {}).get("scene_slot")
+    conflict_mode = (
+        str(scene_slot.get("scene_conflict_mode") or "").strip().lower()
+        if isinstance(scene_slot, dict)
+        else ""
+    )
+    if any(word in lowered_corpus for word in _COMBAT_KEYWORDS) or (
+        conflict_mode == "action" and high_energy_beat
+    ):
+        tags.add("combat")
+    if any(word in lowered_corpus for word in _VFX_KEYWORDS):
+        tags.add("vfx")
+    if any(word in lowered_corpus for word in _ORBIT_KEYWORDS):
+        tags.update({"orbit", "camera_movement"})
 
     return tuple(sorted(tags))
 
@@ -550,13 +604,19 @@ def select_skills_for_role(
         if remaining <= 0:
             break
         # Select at most 1 best matching reference per skill.
-        ref_candidates: list[tuple[int, str, SkillReference]] = []
+        # Combat/VFX specialty references are gated so pure dialogue scenes incur zero extra tokens.
+        ref_candidates: list[tuple[int, int, str, SkillReference]] = []
         for ref in skill.references:
-            overlap = len(tag_set.intersection(ref.tags))
+            ref_tag_set = set(ref.tags)
+            gated_tags = ref_tag_set.intersection(_GATED_SPECIALTY_REF_TAGS)
+            if gated_tags and not tag_set.intersection(gated_tags):
+                continue
+            overlap = len(tag_set.intersection(ref_tag_set))
             if overlap > 0:
-                ref_candidates.append((-overlap, ref.path, ref))
-        ref_candidates.sort(key=lambda r: (r[0], r[1]))
-        matched_refs = [ref_candidates[0][2]] if ref_candidates else []
+                specialty_overlap = len(tag_set.intersection(_BOOSTED_SPECIALTY_REF_TAGS).intersection(ref_tag_set))
+                ref_candidates.append((-specialty_overlap, -overlap, ref.path, ref))
+        ref_candidates.sort(key=lambda r: (r[0], r[1], r[2]))
+        matched_refs = [ref_candidates[0][3]] if ref_candidates else []
 
         candidate_variants: list[tuple[str, tuple[dict[str, str], ...]]] = []
         if matched_refs:

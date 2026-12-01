@@ -78,11 +78,39 @@ COMPOSITION_RULES: dict[MaterialFamily, str] = {
         "with no people, figures or silhouettes anywhere in it."
     ),
     "prop": (
-        "One complete object against a plain neutral grey-white background, with its entire outline in frame, "
-        "nothing holding or wearing it and no hands, body parts or second copy."
+        "One complete object shown in a single physical state only (never combining folded and open "
+        "or dual-state views in one picture) against a plain neutral grey-white background, with its "
+        "entire outline in frame, nothing holding or wearing it and no hands, body parts or second copy."
     ),
 }
 """The family's fixed composition, written as the sentence the standard asks for."""
+
+_HANDHELD_LONGBLADE_PROP_RE = re.compile(
+    r"\b(?:sword|greatsword|blade|sabre|saber|katana|dagger|knife|spear|lance|halberd|polearm|"
+    r"modao|staff|axe|hammer|wand|cane|stick|weapon|longblade)\b",
+    flags=re.IGNORECASE,
+)
+_LARGE_APPENDAGE_PROP_RE = re.compile(
+    r"\b(?:wings?|cloak|cape|mantle|greatsword|great\s+sword|banner|flag|polearm|halberd|"
+    r"robe\s+train|long\s+tail|armored\s+tail|long\s+spear)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _prop_structure_guidance(subject: str, appearance: str, must_keep: list[str]) -> str:
+    """Emit deterministic prop structural order & relative human-scale clauses when applicable."""
+    text = " ".join([subject, appearance, *must_keep])
+    clauses: list[str] = []
+    if _HANDHELD_LONGBLADE_PROP_RE.search(text):
+        clauses.append(
+            "Present the handheld structure in strict continuous order from grip -> guard -> blade -> tip "
+            "along one aligned axis with unmistakable top-to-bottom orientation"
+        )
+    if _LARGE_APPENDAGE_PROP_RE.search(text):
+        clauses.append(
+            "Indicate clear relative scale proportioned against a standing adult human body height"
+        )
+    return ". ".join(clauses)
 
 PROP_CARRIER_RULES: dict[MaterialCarrier, str] = {
     "object": COMPOSITION_RULES["prop"],
@@ -281,9 +309,16 @@ def compose(
     if not user_text and not standard.is_prompt_language(effective_world_note):
         effective_world_note = ""
 
+    prop_structure_sentence = (
+        _prop_structure_guidance(subject, appearance, must_keep)
+        if family == "prop" and carrier in (None, "object")
+        else ""
+    )
+
     layers = [
         f"{subject + ', ' if subject else ''}{appearance}",
         extra_sentence,
+        prop_structure_sentence,
         framing,
         effective_film_style,
         effective_world_note,

@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from shine.foundation.h3_audio import sanitize_h3_dialogue_text
+from shine.foundation.h3_audio import find_h3_antipitfall_findings, sanitize_h3_dialogue_text
 from shine.h3.compiler import BASE_SECTION_ORDER, LABEL_PATTERN, REF_SECTION_ORDER
 from shine.h3.narrator import is_narrator_speaker
 
@@ -42,6 +42,11 @@ _RULE_BY_CODE = {
     "H3_LABELS": "H3_LABELS",
     "H3_LIMITS": "H3_LIMITS",
     "H3_DURATION": "H3_LIMITS",
+    "H3_FORMATTING": "H3_FORMATTING",
+    "H3_SELF_CONTAINED": "H3_SELF_CONTAINED",
+    "H3_NEGATION": "H3_NEGATION",
+    "H3_SUBJECT_BACKREF": "H3_SUBJECT_BACKREF",
+    "H3_INTERNAL_TOKEN": "H3_INTERNAL_TOKEN",
 }
 
 
@@ -198,6 +203,10 @@ def review_h3_prompt(
                 "写了旁白台词，但提示词没有声明旁白只出声、不出画面",
                 field="dialogue",
             ))
+
+    for row in find_h3_antipitfall_findings(text, present, mode=mode):
+        findings.append(_finding(row["code"], row["message"], field=row.get("field", "prompt")))
+
     return findings
 
 

@@ -22,6 +22,8 @@
       ],
       "tags": [
         "action",
+        "combat",
+        "vfx",
         "emotion",
         "prop",
         "dialogue",
@@ -43,6 +45,16 @@
             "multi_character"
           ],
           "sha256": "db149cd8cd0ecea92765a33dc4e8b78c14c5016af5ab8c03e66055742461b2b7"
+        },
+        {
+          "path": "observable-action-performance/references/action-causality-and-choreography.md",
+          "tags": [
+            "combat",
+            "vfx",
+            "action",
+            "prop"
+          ],
+          "sha256": "5e61fd4932b3b47c68afea24e39715de038c8848966c7d1ff5fa321606ead350"
         }
       ],
       "sha256": "6475ff16685315a5c813f53f6d7a101982d6dd397da91938c2d78f2e089e21be"
@@ -115,6 +127,7 @@
       "tags": [
         "composition",
         "camera_movement",
+        "orbit",
         "lighting",
         "suspense",
         "emotion",
@@ -137,6 +150,15 @@
             "emotion"
           ],
           "sha256": "a6c2811ffd22065197cee2b1bcebfccbaf5ca0db71b2ade7dd6501706c854a89"
+        },
+        {
+          "path": "motivated-camera-and-composition/references/h3-camera-variable-discipline.md",
+          "tags": [
+            "camera_movement",
+            "orbit",
+            "two_shot"
+          ],
+          "sha256": "84db7835ac3524ffed812f39651dabdcad4bfeacf37f8750f67d50934a410527"
         }
       ],
       "sha256": "89d1ab6b860cb4b65f846ea999024633a68bb972d250e91b0ce80810640a1078"
@@ -273,7 +295,7 @@
             "multi_character",
             "dialogue"
           ],
-          "sha256": "d80737e08f4612fca01e30a6a674e08c817628374d849f1e2c54c69d1e2ed901"
+          "sha256": "e8f1b266f49ac0f8d2038db5b918fd28df5e7b360e2399be46b81c006b481923"
         }
       ],
       "sha256": "15d9bcab543bdbb7235adb9b2c82aee281f69b38e7e6c4345b65a955b33e2498"

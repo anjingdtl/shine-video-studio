@@ -1,0 +1,92 @@
+{
+  "schema_version": "shine-h3-motion-lora-presets/1",
+  "policy": "specialized_only_fallback_native",
+  "forbidden_auto_loras": [
+    "camera_motion_h3_lora_v1_3000_pruned",
+    "camera_motion_h3_lora_v1_3000_pruned.safetensors"
+  ],
+  "presets": {
+    "orbit_360": {
+      "display_name": "360° 整圈环绕专用 LoRA",
+      "loras": [
+        {
+          "lora_id": "h3-motion-orbit-360",
+          "stem": "minimax_h3_flf2v_lora_v1",
+          "strength_model": 1.0,
+          "trigger_source": "safetensors_ss_tag_frequency",
+          "required": true
+        }
+      ]
+    },
+    "crash_zoom": {
+      "display_name": "急推镜头专用 LoRA",
+      "loras": [
+        {
+          "lora_id": "h3-motion-crash-zoom",
+          "stem": "Crash_Zoom_MinimaxH3_v1",
+          "strength_model": 1.0,
+          "trigger_source": "none",
+          "required": true
+        }
+      ]
+    },
+    "dutch_angle": {
+      "display_name": "荷兰角倾斜专用 LoRA",
+      "loras": [
+        {
+          "lora_id": "h3-motion-dutch-angle",
+          "stem": "H3_Dutch_Angle_Slider_v1",
+          "strength_model": 2.0,
+          "trigger_source": "none",
+          "scale_note": "1.0 ≈ 20°",
+          "required": true
+        }
+      ]
+    },
+    "combat_melee": {
+      "display_name": "徒手搏斗专用 LoRA 组合",
+      "loras": [
+        {
+          "lora_id": "h3-motion-combat-v2",
+          "stem": "H3_Combat_V2",
+          "strength_model": 0.9,
+          "trigger_source": "none",
+          "required": true
+        },
+        {
+          "lora_id": "h3-motion-repair-v2",
+          "stem": "Motion_Repair_V2",
+          "strength_model": 0.7,
+          "trigger_source": "none",
+          "required": false
+        }
+      ]
+    },
+    "combat_weapon": {
+      "display_name": "兵器交锋专用 LoRA 组合",
+      "loras": [
+        {
+          "lora_id": "h3-motion-combat-v2",
+          "stem": "H3_Combat_V2",
+          "strength_model": 0.9,
+          "trigger_source": "none",
+          "required": true
+        },
+        {
+          "lora_id": "h3-motion-weapon-combat-v1",
+          "stem": "Bunny_weapon_combatV1",
+          "strength_model": 0.9,
+          "trigger_source": "none",
+          "required": true
+        },
+        {
+          "lora_id": "h3-motion-repair-v2",
+          "stem": "Motion_Repair_V2",
+          "strength_model": 0.7,
+          "trigger_source": "none",
+          "required": false
+        }
+      ]
+    }
+  }
+}

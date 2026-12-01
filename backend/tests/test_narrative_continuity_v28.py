@@ -491,7 +491,7 @@ def test_h3_compiler_280_ensemble_guard_speech_completion_and_270_replay():
 
     # The current compiler carries both safeguards forward.
     current = compiler.compile(spec=spec, style=style, manifest=manifest, mode_hint=GenerationMode.REF2VA)
-    assert current.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.13.0"
+    assert current.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.14.0"
     assert "Keep any background crowds, formations, or secondary figures" in current.prompt
     assert "finishing every final syllable cleanly before the shot ends" in current.prompt
 

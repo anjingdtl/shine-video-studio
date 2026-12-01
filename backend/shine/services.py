@@ -1362,6 +1362,9 @@ def build_reference_manifest(
                 "audio": "Audio",
             }[use_as]
             label = f"<{label_name} {label_counts[use_as]}>"
+        from shine.materialprep.catalog import normalize_layout_regions
+
+        asset_regions = normalize_layout_regions(getattr(asset, "provenance", None))
         manifest.append(
             ReferenceManifestItem(
                 label=label,
@@ -1376,6 +1379,7 @@ def build_reference_manifest(
                 duration_s=asset.duration_s,
                 entity_id=asset.entity_id,
                 asset_role=getattr(asset, "role", None),
+                layout_regions=asset_regions or None,
             )
         )
     return manifest

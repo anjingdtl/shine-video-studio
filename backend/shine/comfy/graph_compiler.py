@@ -43,6 +43,15 @@ STYLE_LORA_STRENGTH_MIN = 0.0
 STYLE_LORA_STRENGTH_MAX = 1.5
 STYLE_LORA_TRIGGER_MAX_LENGTH = 160
 STYLE_LORA_NODE_IDS = ("11", "111", "112")
+MAX_MOTION_LORAS = 3
+MOTION_LORA_STRENGTH_MIN = 0.0
+MOTION_LORA_STRENGTH_MAX = 2.5
+MOTION_LORA_TRIGGER_MAX_LENGTH = 512
+MOTION_LORA_NODE_IDS = ("121", "122", "123")
+FORBIDDEN_AUTO_MOTION_LORAS = frozenset({
+    "camera_motion_h3_lora_v1_3000_pruned",
+    "camera_motion_h3_lora_v1_3000_pruned.safetensors",
+})
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _TIMESTAMP_INJECTION_RE = re.compile(r"\bAt\s+\d{2}:\d{2}\.\d{3}\b", flags=re.IGNORECASE)
 
@@ -263,6 +272,134 @@ def validate_style_lora_specs(
 
 
 @dataclass(frozen=True)
+class MotionLoraSpec:
+    """Immutable compiled specification of one specialized H3 camera/combat motion LoRA.
+
+    Strictly orthogonal to 2.13.0 image-only director style convergence: only
+    physical camera/combat enhancement LoRAs resolved from the managed catalog
+    may populate this list, and generic Jojocodex LoRAs are permanently banned.
+    """
+
+    lora_id: str
+    lora_name: str
+    sha256: str
+    strength_model: float = 1.0
+    trigger_word: str = ""
+    intent: str = ""
+
+    def canonical_dict(self) -> dict[str, Any]:
+        return {
+            "lora_id": self.lora_id,
+            "lora_name": self.lora_name,
+            "sha256": self.sha256,
+            "strength_model": round(float(self.strength_model), 4),
+            "trigger_word": self.trigger_word.strip(),
+            **({"intent": self.intent} if self.intent else {}),
+        }
+
+
+def _is_forbidden_motion_lora_name(name: str) -> bool:
+    raw = str(name or "").replace("\\", "/").strip()
+    base = raw.rsplit("/", 1)[-1].casefold()
+    stem = base[:-12] if base.endswith(".safetensors") else base
+    return base in FORBIDDEN_AUTO_MOTION_LORAS or stem in FORBIDDEN_AUTO_MOTION_LORAS
+
+
+def validate_motion_lora_specs(
+    motion_loras: Sequence[MotionLoraSpec],
+    *,
+    variant_id: str,
+) -> tuple[MotionLoraSpec, ...]:
+    """Compiler-level last line of defense for specialized H3 motion/combat LoRAs."""
+    specs = tuple(motion_loras or ())
+    if not specs:
+        return ()
+    if len(specs) > MAX_MOTION_LORAS:
+        raise GraphCompileError(
+            "MOTION_LORA_LIMIT_EXCEEDED",
+            f"专用运镜/搏斗 LoRA 最多允许串联 {MAX_MOTION_LORAS} 个，当前选择了 {len(specs)} 个。",
+            {"count": len(specs), "limit": MAX_MOTION_LORAS},
+        )
+    if variant_id != INT8_VARIANT_ID:
+        raise GraphCompileError(
+            "VARIANT_LORA_UNSUPPORTED",
+            f"模型变体 {variant_id} 暂不支持挂载专用运镜/搏斗 LoRA（仅在 INT8 主线启用）。",
+            {"variant_id": variant_id},
+        )
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    normalized: list[MotionLoraSpec] = []
+    for item in specs:
+        lora_id = str(item.lora_id or "").strip()
+        lora_name = str(item.lora_name or "").strip()
+        sha = str(item.sha256 or "").strip().lower()
+        if _is_forbidden_motion_lora_name(lora_name) or _is_forbidden_motion_lora_name(lora_id):
+            raise GraphCompileError(
+                "MOTION_LORA_FORBIDDEN_GENERIC",
+                f"禁止挂载通用运镜 LoRA「{lora_name or lora_id}」；仅允许专用运镜/搏斗 LoRA 或原生 H3。",
+                {"lora_id": lora_id, "lora_name": lora_name},
+            )
+        if not lora_id or not lora_name:
+            raise GraphCompileError(
+                "LORA_NOT_VISIBLE_IN_COMFYUI",
+                "专用运镜/搏斗 LoRA 缺少有效标识或 ComfyUI 可见模型名。",
+                {"lora_id": lora_id, "lora_name": lora_name},
+            )
+        if not _SHA256_RE.fullmatch(sha):
+            raise GraphCompileError(
+                "LORA_HASH_MISMATCH",
+                f"专用运镜/搏斗 LoRA「{lora_id}」缺少有效的 SHA-256 摘要。",
+                {"lora_id": lora_id},
+            )
+        if lora_id in seen_ids or sha in seen_hashes:
+            raise GraphCompileError(
+                "MOTION_LORA_DUPLICATE",
+                f"专用运镜/搏斗 LoRA「{lora_id}」重复选择，同一 LoRA 只允许挂载一次。",
+                {"lora_id": lora_id, "sha256": sha},
+            )
+        try:
+            strength = float(item.strength_model)
+        except (TypeError, ValueError) as exc:
+            raise GraphCompileError(
+                "MOTION_LORA_STRENGTH_OUT_OF_RANGE",
+                f"专用运镜/搏斗 LoRA「{lora_id}」权重格式无效。",
+                {"lora_id": lora_id},
+            ) from exc
+        if (
+            not math.isfinite(strength)
+            or strength < MOTION_LORA_STRENGTH_MIN
+            or strength > MOTION_LORA_STRENGTH_MAX
+        ):
+            raise GraphCompileError(
+                "MOTION_LORA_STRENGTH_OUT_OF_RANGE",
+                f"专用运镜/搏斗 LoRA 权重必须在 [{MOTION_LORA_STRENGTH_MIN}, {MOTION_LORA_STRENGTH_MAX}] 之间。",
+                {"lora_id": lora_id, "strength_model": item.strength_model},
+            )
+        trigger = str(item.trigger_word or "").strip()
+        if len(trigger) > MOTION_LORA_TRIGGER_MAX_LENGTH:
+            trigger = trigger[:MOTION_LORA_TRIGGER_MAX_LENGTH].strip()
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in trigger) or "<" in trigger or ">" in trigger:
+            raise GraphCompileError(
+                "MOTION_LORA_INVALID_TRIGGER",
+                "专用运镜/搏斗 LoRA 触发词仅允许英文可打印 ASCII 且不含 H3 标签符号。",
+                {"lora_id": lora_id},
+            )
+        seen_ids.add(lora_id)
+        seen_hashes.add(sha)
+        normalized.append(
+            MotionLoraSpec(
+                lora_id=lora_id,
+                lora_name=lora_name,
+                sha256=sha,
+                strength_model=round(strength, 4),
+                trigger_word=trigger,
+                intent=str(item.intent or "").strip(),
+            )
+        )
+    return tuple(normalized)
+
+
+@dataclass(frozen=True)
 class SecondPassSpec:
     """Parameters of the true second sampling stage.
 
@@ -307,10 +444,11 @@ class CompiledWorkflow:
     validated_against: dict[str, Any] | None = field(default=None)
     style_loras: tuple[StyleLoraSpec, ...] = field(default=())
     compiler_version: str = field(default="")
+    motion_loras: tuple[MotionLoraSpec, ...] = field(default=())
 
     def execution_identity(self) -> dict[str, Any]:
         """The frozen execution snapshot fields persisted with the attempt."""
-        return {
+        payload: dict[str, Any] = {
             "definition": REF2VA_WORKFLOW_DEFINITION,
             "compiler": self.compiler_version or _recipe_version(self.variant_id),
             "variant_id": self.variant_id,
@@ -321,6 +459,9 @@ class CompiledWorkflow:
             "recipe_sha256": self.recipe_sha256,
             "graph_sha256": self.graph_sha256,
         }
+        if self.motion_loras:
+            payload["motion_loras"] = [spec.canonical_dict() for spec in self.motion_loras]
+        return payload
 
 
 def _recipe_version(variant_id: str, *, legacy_realism_lora: bool = False) -> str:
@@ -360,6 +501,7 @@ def _model_stack(
     lowend: bool,
     low_vram_attention: bool = True,
     style_loras: tuple[StyleLoraSpec, ...] = (),
+    motion_loras: tuple[MotionLoraSpec, ...] = (),
     legacy_realism_lora: bool = False,
 ) -> tuple[dict[str, Any], list[Any]]:
     """Parameterize the shared model chain with the variant's audited patches."""
@@ -387,6 +529,17 @@ def _model_stack(
                         "model": list(model_input_ref),
                         "lora_name": spec.lora_name,
                         "strength_model": round(float(spec.strength_model), 4),
+                    },
+                }
+                model_input_ref = [node_id, 0]
+            for idx, m_spec in enumerate(motion_loras):
+                node_id = MOTION_LORA_NODE_IDS[idx]
+                nodes[node_id] = {
+                    "class_type": "LoraLoaderModelOnly",
+                    "inputs": {
+                        "model": list(model_input_ref),
+                        "lora_name": m_spec.lora_name,
+                        "strength_model": round(float(m_spec.strength_model), 4),
                     },
                 }
                 model_input_ref = [node_id, 0]
@@ -511,6 +664,7 @@ def compile_ref2va_workflow(
     low_vram_attention: bool | None = None,
     low_vram_decision: LowVramAttentionDecision | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
     _legacy_realism_lora: bool = False,
 ) -> CompiledWorkflow:
     """Compile one shot's Ref2VA execution graph from audited recipes.
@@ -595,7 +749,8 @@ def compile_ref2va_workflow(
     if candidate and (accelerator_id not in VARIANT_ACCELERATORS[variant] or second_pass is not None):
         raise GraphCompileError("VARIANT_RECIPE_UNVERIFIED", "该候选模型仅登记 native20 单采配方。")
     normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
-    if _legacy_realism_lora and (candidate or normalized_loras):
+    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=variant)
+    if _legacy_realism_lora and (candidate or normalized_loras or normalized_motion_loras):
         raise GraphCompileError(
             "VARIANT_LORA_UNSUPPORTED",
             "历史默认 LoRA 兼容路径仅适用于无自定义 LoRA 的 INT8 基线。",
@@ -615,6 +770,7 @@ def compile_ref2va_workflow(
         lowend=candidate,
         low_vram_attention=effective_low_vram,
         style_loras=normalized_loras,
+        motion_loras=normalized_motion_loras,
         legacy_realism_lora=_legacy_realism_lora,
     )
     sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
@@ -856,6 +1012,17 @@ def compile_ref2va_workflow(
             }
             for spec in normalized_loras
         ]
+        if normalized_motion_loras:
+            recipe_payload["motion_loras"] = [
+                {
+                    "lora_id": spec.lora_id,
+                    "sha256": spec.sha256,
+                    "strength_model": round(float(spec.strength_model), 4),
+                    "trigger_word": spec.trigger_word.strip(),
+                    **({"intent": spec.intent} if spec.intent else {}),
+                }
+                for spec in normalized_motion_loras
+            ]
     if video_count:
         recipe_payload["video_count"] = video_count
     if guide_slot is not None:
@@ -896,6 +1063,8 @@ def compile_ref2va_workflow(
         "dynamic_autogrow": True,
         "recipe_sha256": recipe_sha256,
         "style_loras": [spec.canonical_dict() for spec in normalized_loras],
+        **({"motion_loras": [spec.canonical_dict() for spec in normalized_motion_loras]}
+           if normalized_motion_loras else {}),
         "low_vram_attention": effective_low_vram,
     }
     if low_vram_decision is not None:
@@ -919,6 +1088,7 @@ def compile_ref2va_workflow(
         validated_against=validated_against,
         style_loras=normalized_loras,
         compiler_version=compiler_version,
+        motion_loras=normalized_motion_loras,
     )
 
 

@@ -120,6 +120,23 @@ _WITNESS_REACTION_CUE = re.compile(
 )
 _CONCEALED_FRONT_CONFLICT = re.compile(r"当面|面对面|四目相对|正面(?:对视|直视)")
 
+#: Non-blocking L0 antipitfall checks (P0 / v2.14): cross-batch lazy references
+#: and overloaded action chains inside short <=5s beats.
+_CROSS_BATCH_REFERENCE = re.compile(
+    r"承接上一段|承接上一镜|延续上一段|延续上一镜|接着上一段|接着上一镜|接上一段|接上一镜|"
+    r"为下一段|为下一镜|如上所述|同上段|同上镜|"
+    r"\b(?:previous\s+shot|previous\s+clip|continuing\s+from\s+the\s+previous|"
+    r"from\s+the\s+last\s+clip|for\s+the\s+next\s+clip|leave\s+room\s+for\s+the\s+next)\b",
+    flags=re.IGNORECASE,
+)
+_SEQUENTIAL_ACTION_CONNECTOR = re.compile(
+    r"(?:先(?![生前后天])|接着|然后|随后|紧接着|随即|而后|最后|再(?=[\u4e00-\u9fff])|又(?=[\u4e00-\u9fff])|"
+    r"\b(?:first|then|next|afterwards?|finally)\b)",
+    flags=re.IGNORECASE,
+)
+_ACTION_CLAUSE_SPLIT = re.compile(r"[，,、；;。！？!?]+")
+SHORT_BEAT_OVERLOAD_SECONDS = 5.0
+
 _BEAT_SCOPED_REFUSAL_CODES = frozenset({
     "DRAMA_UNFILMABLE_ON_SCREEN_TEXT",
     "DRAMA_STATIC_PINGPONG",
@@ -153,6 +170,22 @@ def speech_pacing_guidance() -> str:
         f"{slow} at {speech_rate_for_energy(_SLOW_SPEECH_ENERGIES[0]):g} chars/s, "
         f"and other beats at {speech_rate_for_energy(None):g} chars/s. "
         f"Each line takes at least {MIN_LINE_SECONDS:g}s. "
+    )
+
+
+def filmability_iron_rules_guidance() -> str:
+    """Single source of truth for the four concise shootability iron rules."""
+    return (
+        "Shootability iron rules (apply to every beat): "
+        "(1) Short-beat action cap: a short beat (<=5s) holds at most 1-2 visible core actions; "
+        "split longer chains across adjacent beats. "
+        "(2) Self-contained opening: every beat's posture and held props stand on their own; "
+        "never write cross-batch lazy references such as '承接上一段', '延续上一镜', '如上', or '为下一段留白'. "
+        "(3) Positive physical wording: describe visible states positively (e.g. '空荡石阶', '赤手垂落' "
+        "instead of bare negations like '没有行人', '手里没拿东西'), "
+        "avoiding metaphorical verbs and exact finger counts. "
+        "(4) Named entities: refer to established characters and persistent held props by their exact registered "
+        "names in openings and key actions, never degrading them to vague labels like '一道人影' or '某男子'. "
     )
 
 
@@ -333,6 +366,29 @@ def check_drama_scene(
             verdict.warnings.append({
                 "code": "DRAMA_INNER_STATE_REPORTED", "beat": beat_index, "word": inner.group(0),
             })
+        cross_ref = _CROSS_BATCH_REFERENCE.search(action_text)
+        if cross_ref:
+            verdict.warnings.append({
+                "code": "CROSS_BATCH_REFERENCE_DETECTED",
+                "beat": beat_index,
+                "matched": cross_ref.group(0),
+            })
+        est_beat_s = beat_seconds(beat)
+        if action_text and est_beat_s <= SHORT_BEAT_OVERLOAD_SECONDS + 1e-9:
+            seq_connectors = _SEQUENTIAL_ACTION_CONNECTOR.findall(action_text)
+            action_clauses = [
+                clause.strip()
+                for clause in _ACTION_CLAUSE_SPLIT.split(action_text)
+                if clause.strip() and _DYNAMIC_BLOCKING_OR_PROP_CHANGE.search(clause)
+            ]
+            if len(seq_connectors) >= 3 or len(action_clauses) >= 4:
+                verdict.warnings.append({
+                    "code": "BEAT_ACTION_OVERLOAD",
+                    "beat": beat_index,
+                    "seconds": est_beat_s,
+                    "sequential_connectors": len(seq_connectors),
+                    "action_clauses": len(action_clauses),
+                })
         beat_chars = {
             name.strip()
             for name in beat.get("characters") or []

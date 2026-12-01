@@ -510,7 +510,7 @@ def test_build_reference_manifest_trims_uninteracted_prop_and_keeps_active_prop(
 
 
 def test_compiler_v212_grounds_non_held_prop_while_replaying_v211_byte_identically():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.13.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.14.0"
     assert LEGACY_ACTING_V211_COMPILER_VERSION == "shine-h3-compiler/2.11.0"
     assert LEGACY_ACTING_V211_COMPILER_VERSION in LEGACY_2110_VERSIONS
     assert COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
@@ -553,6 +553,18 @@ def test_compiler_v212_grounds_non_held_prop_while_replaying_v211_byte_identical
         timeline=[TemporalBeat(start_s=0.0, end_s=5.0, action="{{C1}} watches {{C2}} across the table.")],
         prop_anchors={"油灯": "resting flat on the wooden table"},
     )
+    compiled_212 = H3PromptCompiler().compile(
+        spec=spec,
+        style=STYLE,
+        manifest=base_manifest,
+        project_language="Chinese",
+        mode_hint=GenerationMode.REF2VA,
+        compiler_version="shine-h3-compiler/2.12.0",
+    )
+    assert (
+        "Prop grounding: <Picture 4> is resting flat on the wooden table."
+        in compiled_212.sections["detailed_description"]
+    )
     compiled = H3PromptCompiler().compile(
         spec=spec,
         style=STYLE,
@@ -564,7 +576,11 @@ def test_compiler_v212_grounds_non_held_prop_while_replaying_v211_byte_identical
     detail = compiled.sections["detailed_description"]
     assert "resting flat on the wooden table" in subj_defs
     assert "keep this object's design and details consistent when shown" not in subj_defs
-    assert "Prop grounding: <Picture 4> is resting flat on the wooden table." in detail
+    assert (
+        "Prop grounding: <Picture 4> is resting flat on the wooden table, "
+        "base flush with the surface and casting a contact shadow directly beneath it."
+        in detail
+    )
     assert compiled.sections["non_diegetic_music"] == "N/A"
     assert "keep that exact reference appearance, face, hairstyle and outfit throughout" in compiled.prompt
     assert _rulebook_violations(compiled, spec, base_manifest) == []

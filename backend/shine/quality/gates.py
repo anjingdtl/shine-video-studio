@@ -71,6 +71,34 @@ HARD_RULES = (
 
 DEFAULT_PRIORITY_THRESHOLDS = {"A": 0.85, "B": 0.7, "C": 0.55}
 
+#: High-SNR warning checks and mild probabilistic anomalies that should retry with
+#: a new random seed on the same frozen prompt before rewriting prompt prose.
+RESEED_FIRST_CHECK_NAMES = frozenset({
+    "opening_frame_jump",
+    "baked_in_letterbox",
+    "orbit_loop_closure_corr",
+    "duplicate_face_filtered",
+})
+RESEED_FIRST_FINDING_CODES = frozenset({
+    "OPENING_FRAME_JUMP",
+    "BAKED_IN_LETTERBOX",
+    "DUPLICATE_FACE",
+    "DUPLICATE_SUBJECT",
+    "COMPOSITION_DRIFT",
+    "SLIGHT_COMPOSITION_DRIFT",
+    "OPENING_COMPOSITION_DRIFT",
+})
+
+
+def recommended_action_for_technical(technical: TechnicalQCResult | None) -> str | None:
+    """Return ``'reseed_first'`` when a technical result flags retry-by-seed H3 anomalies."""
+    if technical is None:
+        return None
+    for check in technical.checks:
+        if check.status == "warning" and check.name in RESEED_FIRST_CHECK_NAMES:
+            return "reseed_first"
+    return None
+
 
 @dataclass(frozen=True)
 class QualityPolicy:
@@ -241,6 +269,7 @@ def _technical_gate(technical: TechnicalQCResult | None, *, required: bool = Tru
         )
     failing = [check for check in technical.checks if check.status == "fail"]
     unavailable = [check for check in technical.checks if check.status == "unavailable"]
+    warnings = [check for check in technical.checks if check.status == "warning"]
     error_code = None
     if technical.result == "failed" and failing:
         error_code = f"TECHNICAL_{failing[0].name.upper()}"
@@ -249,6 +278,23 @@ def _technical_gate(technical: TechnicalQCResult | None, *, required: bool = Tru
             f"TECHNICAL_{unavailable[0].name.upper()}" if unavailable else "TECHNICAL_QC_INCOMPLETE"
         )
     coverage = COVERAGE_COVERED if technical.tool not in {"none", ""} else COVERAGE_NOT_COVERED
+    reseed_action = recommended_action_for_technical(technical)
+    evidence: dict[str, Any] = {
+        "tool": technical.tool,
+        "artifact_sha256": technical.artifact_sha256,
+        "byte_size": technical.byte_size,
+        "duration_s": technical.duration_s,
+        "width": technical.width,
+        "height": technical.height,
+        "fps": technical.fps,
+        "has_audio": technical.has_audio,
+        "checks": [check.model_dump(mode="json") for check in technical.checks],
+        "unavailable_checks": [check.name for check in unavailable],
+    }
+    if warnings:
+        evidence["warning_checks"] = [check.name for check in warnings]
+    if reseed_action:
+        evidence["recommended_action"] = reseed_action
     return GateOutcome(
         gate_name=GATE_TECHNICAL,
         status=technical.result,
@@ -258,18 +304,7 @@ def _technical_gate(technical: TechnicalQCResult | None, *, required: bool = Tru
         model=technical.tool,
         confidence=None,
         error_code=error_code,
-        evidence={
-            "tool": technical.tool,
-            "artifact_sha256": technical.artifact_sha256,
-            "byte_size": technical.byte_size,
-            "duration_s": technical.duration_s,
-            "width": technical.width,
-            "height": technical.height,
-            "fps": technical.fps,
-            "has_audio": technical.has_audio,
-            "checks": [check.model_dump(mode="json") for check in technical.checks],
-            "unavailable_checks": [check.name for check in unavailable],
-        },
+        evidence=evidence,
     )
 
 
@@ -578,6 +613,18 @@ def _final_gate(gates: list[GateOutcome]) -> GateOutcome:
         verification = VERIFICATION_PARTIAL
     else:
         verification = VERIFICATION_REAL
+    recommended_action = (
+        "reseed_first"
+        if any(
+            gate.evidence.get("recommended_action") == "reseed_first"
+            or any(
+                str(code).upper() in RESEED_FIRST_FINDING_CODES
+                for code in (gate.evidence.get("finding_codes") or ())
+            )
+            for gate in gates
+        )
+        else None
+    )
     evidence = {
         "gates": {gate.gate_name: gate.status for gate in gates},
         "verification": verification,
@@ -588,6 +635,7 @@ def _final_gate(gates: list[GateOutcome]) -> GateOutcome:
         "advisory_pending_human_review": [
             gate.gate_name for gate in advisory_unresolved + advisory_missing
         ],
+        **({"recommended_action": recommended_action} if recommended_action else {}),
     }
     if failed:
         return GateOutcome(

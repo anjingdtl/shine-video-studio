@@ -36,11 +36,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from shine.comfy.graph_compiler import (
+    FORBIDDEN_AUTO_MOTION_LORAS,
     INT8_VARIANT_ID,
     MAX_STYLE_LORAS,
+    MOTION_LORA_TRIGGER_MAX_LENGTH,
     STYLE_LORA_STRENGTH_MAX,
     STYLE_LORA_STRENGTH_MIN,
     GraphCompileError,
+    MotionLoraSpec,
     StyleLoraSpec,
     validate_style_lora_trigger_word,
 )
@@ -105,6 +108,203 @@ def image_lora_presets() -> dict[str, Any]:
     from shine.comfyops.deployment import REPO_ROOT
 
     return json.loads((REPO_ROOT / "config" / "image_lora_presets.json").read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=1)
+def h3_motion_lora_presets() -> dict[str, Any]:
+    """Single source of truth for specialized H3 camera/combat motion LoRA routing."""
+    from shine.comfyops.deployment import REPO_ROOT
+
+    return json.loads((REPO_ROOT / "config" / "h3_motion_lora_presets.json").read_text(encoding="utf-8"))
+
+
+def _read_safetensors_metadata(path: Path) -> dict[str, Any]:
+    try:
+        file_size = path.stat().st_size
+        if file_size < 10:
+            return {}
+        with path.open("rb") as stream:
+            len_bytes = stream.read(8)
+            if len(len_bytes) != 8:
+                return {}
+            (header_len,) = struct.unpack("<Q", len_bytes)
+            if header_len < 2 or header_len > MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+                return {}
+            header = json.loads(stream.read(header_len).decode("utf-8"))
+        meta = header.get("__metadata__") if isinstance(header, dict) else None
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, ValueError, struct.error):
+        return {}
+
+
+def extract_safetensors_trigger_caption(path: Path) -> str:
+    """Read the full trigger caption from safetensors ``__metadata__.ss_tag_frequency``."""
+    meta = _read_safetensors_metadata(path)
+    raw_freq = meta.get("ss_tag_frequency")
+    if not raw_freq:
+        return ""
+    if isinstance(raw_freq, str):
+        try:
+            freq_obj = json.loads(raw_freq)
+        except json.JSONDecodeError:
+            freq_obj = None
+    elif isinstance(raw_freq, Mapping):
+        freq_obj = raw_freq
+    else:
+        freq_obj = None
+    if not isinstance(freq_obj, Mapping):
+        return ""
+
+    scored: list[tuple[int, str]] = []
+
+    def _collect(node: Mapping[str, Any]) -> None:
+        for key, val in node.items():
+            if isinstance(val, Mapping):
+                _collect(val)
+            elif isinstance(val, int | float) and not isinstance(val, bool):
+                cleaned = " ".join(str(key).split()).strip()
+                if cleaned:
+                    scored.append((int(val), cleaned))
+
+    _collect(freq_obj)
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], -len(item[1]), item[1]))
+    caption = scored[0][1]
+    caption = "".join(ch for ch in caption if 0x20 <= ord(ch) <= 0x7E and ch not in "<>")
+    caption = " ".join(caption.split()).strip()
+    return caption[:MOTION_LORA_TRIGGER_MAX_LENGTH].strip()
+
+
+def _motion_lora_search_roots(
+    db: Session | None,
+    settings: Any | None,
+    search_roots: Sequence[Path | str] | None = None,
+) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path | str | None) -> None:
+        if candidate is None:
+            return
+        try:
+            resolved = Path(candidate).resolve()
+        except OSError:
+            return
+        key = str(resolved).casefold()
+        if key not in seen and resolved.is_dir():
+            seen.add(key)
+            roots.append(resolved)
+
+    if search_roots is not None:
+        for item in search_roots:
+            _add(item)
+        return roots
+
+    base = _comfyops_dir(settings)
+    if base is not None:
+        _add(base / "isolated-packages")
+        _add(base / "isolated-packages" / "minimax-h3-lora")
+        _add(base / "models" / "loras")
+    for root in _known_lora_roots(db, settings, base_model=H3_LORA_BASE):
+        _add(root)
+    return roots
+
+
+def _find_specialized_motion_lora_file(
+    stem: str,
+    roots: Sequence[Path],
+    forbidden_names: set[str],
+) -> tuple[Path, str] | None:
+    target_filename = f"{stem}.safetensors".casefold()
+    if stem.casefold() in forbidden_names or target_filename in forbidden_names:
+        return None
+    for root in roots:
+        try:
+            for candidate in sorted(root.rglob("*.safetensors")):
+                if not candidate.is_file() or candidate.is_symlink():
+                    continue
+                if candidate.name.casefold() != target_filename:
+                    continue
+                if candidate.name.casefold() in forbidden_names or candidate.stem.casefold() in forbidden_names:
+                    return None
+                rel = candidate.relative_to(root).as_posix()
+                return candidate, rel
+        except OSError:
+            continue
+    return None
+
+
+def resolve_h3_motion_loras(
+    motion_intent: str | None,
+    *,
+    settings: Any | None = None,
+    db: Session | None = None,
+    search_roots: Sequence[Path | str] | None = None,
+    variant_id: str = INT8_VARIANT_ID,
+) -> tuple[MotionLoraSpec, ...]:
+    """Resolve specialized H3 camera/combat motion LoRAs for an explicit shot intent.
+
+    Policy (specialized > native fallback > banned generic Jojocodex):
+    - Ordinary shots with no specialized intent mount 0 motion LoRAs.
+    - ``camera_motion_h3_lora_v1_3000_pruned`` is never auto-mounted.
+    - Strictly independent from 2.13.0 image-only director style convergence.
+    - Missing/uninstalled safetensors silently fall back to native H3 (empty tuple),
+      never raising or blocking production.
+    """
+    intent = str(motion_intent or "").strip().lower()
+    if not intent or intent in {"none", "static", "default"}:
+        return ()
+    if variant_id != INT8_VARIANT_ID:
+        return ()
+    catalog = h3_motion_lora_presets()
+    preset = (catalog.get("presets") or {}).get(intent)
+    if not isinstance(preset, Mapping):
+        return ()
+    entries = preset.get("loras") or []
+    if not entries:
+        return ()
+
+    forbidden = {str(n).casefold() for n in (catalog.get("forbidden_auto_loras") or ())} | {
+        n.casefold() for n in FORBIDDEN_AUTO_MOTION_LORAS
+    }
+    roots = _motion_lora_search_roots(db, settings, search_roots=search_roots)
+    if not roots:
+        return ()
+
+    resolved_specs: list[MotionLoraSpec] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        stem = str(entry.get("stem") or "").strip()
+        if not stem:
+            continue
+        found = _find_specialized_motion_lora_file(stem, roots, forbidden)
+        if found is None:
+            if entry.get("required", True):
+                return ()
+            continue
+        path, rel_name = found
+        try:
+            digest_sha, _size = _validate_safetensors_and_hash(path)
+        except StyleLoraError:
+            if entry.get("required", True):
+                return ()
+            continue
+        trigger_word = ""
+        if str(entry.get("trigger_source") or "").strip().lower() == "safetensors_ss_tag_frequency":
+            trigger_word = extract_safetensors_trigger_caption(path)
+        resolved_specs.append(
+            MotionLoraSpec(
+                lora_id=str(entry.get("lora_id") or stem),
+                lora_name=rel_name,
+                sha256=digest_sha,
+                strength_model=round(float(entry.get("strength_model", 1.0)), 4),
+                trigger_word=trigger_word,
+                intent=intent,
+            )
+        )
+    return tuple(resolved_specs)
 
 
 def _image_lora_components() -> list[dict]:

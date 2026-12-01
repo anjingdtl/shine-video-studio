@@ -796,12 +796,16 @@ class ReferenceManifestItem(APIModel):
     duration_s: float | None = None
     entity_id: str | None = None
     asset_role: str | None = None
+    layout_regions: list[dict[str, str]] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_asset_role(self, handler):
         data = handler(self)
-        if isinstance(data, dict) and data.get("asset_role") is None:
-            data.pop("asset_role", None)
+        if isinstance(data, dict):
+            if data.get("asset_role") is None:
+                data.pop("asset_role", None)
+            if data.get("layout_regions") is None:
+                data.pop("layout_regions", None)
         return data
 
 
@@ -1269,7 +1273,7 @@ class ComfyTestResult(APIModel):
 
 class TechnicalCheck(APIModel):
     name: str
-    status: Literal["pass", "fail", "unavailable", "skipped"]
+    status: Literal["pass", "warning", "fail", "unavailable", "skipped"]
     detail: str = ""
     measured: float | int | str | None = None
 

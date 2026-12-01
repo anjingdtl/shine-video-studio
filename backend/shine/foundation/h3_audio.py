@@ -141,6 +141,236 @@ def sanitize_positive_performance_text(text: str) -> str:
     return " ".join(cleaned.split()).strip(" ,;:").lstrip(".!? ")
 
 
+# --- H3 camera/motion positive sanitizer & antipitfall findings (compiler 2.14.0) ---
+
+#: Replacement-style negations that specify a concrete positive alternative and
+#: must never be rewritten or flagged as bare negations.
+_REPLACEMENT_NEGATION_RE = re.compile(
+    r"\b(?:instead\s+of|rather\s+than|replac(?:es|ing))\s+[^,.;!?\n]+",
+    flags=re.IGNORECASE,
+)
+_MASK_PLACEHOLDER_RE = re.compile(r"\x01(\d+)\x01")
+
+_CAMERA_POSITIVE_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(?:the\s+)?camera\s+stays\s+in\s+place\b", flags=re.IGNORECASE),
+        "camera position stays locked at a single point",
+    ),
+    (
+        re.compile(r"\bstays\s+in\s+place\b", flags=re.IGNORECASE),
+        "stays locked at a single point",
+    ),
+    (
+        re.compile(r"\b(?:the\s+)?camera\s+does\s+not\s+turn\b", flags=re.IGNORECASE),
+        "camera heading stays locked in one direction",
+    ),
+    (
+        re.compile(r"\bdoes\s+not\s+turn\b", flags=re.IGNORECASE),
+        "heading stays locked in one direction",
+    ),
+    (
+        re.compile(r"\b(?:the\s+)?camera\s+does\s+not\s+move\b", flags=re.IGNORECASE),
+        "camera position stays locked at a single point",
+    ),
+    (
+        re.compile(r"\bdoes\s+not\s+move\b", flags=re.IGNORECASE),
+        "position stays locked at a single point",
+    ),
+    (
+        re.compile(r"\bwith\s+no\s+shak(?:e|ing)\b", flags=re.IGNORECASE),
+        "with smooth steady motion",
+    ),
+    (
+        re.compile(r"\bwithout\s+shak(?:e|ing)\b", flags=re.IGNORECASE),
+        "with smooth steady motion",
+    ),
+    (
+        re.compile(r"\bno\s+shak(?:e|ing)\b", flags=re.IGNORECASE),
+        "smooth steady motion",
+    ),
+    (
+        re.compile(
+            r"\b(?:the\s+)?focal\s+length\s+(?:stays\s+the\s+same|does\s+not\s+change|remains\s+unchanged)\b",
+            flags=re.IGNORECASE,
+        ),
+        "focal length stays locked at one setting",
+    ),
+    (
+        re.compile(r"\bfrozen\s+still\b", flags=re.IGNORECASE),
+        "held completely steady",
+    ),
+)
+
+_ANTIPITFALL_MARKDOWN_RE = re.compile(r"\*\*|^\s*#{1,6}\s+", flags=re.MULTILINE)
+_ANTIPITFALL_CROSS_BATCH_RE = re.compile(
+    r"承接上一段|承接上一镜|延续上一段|延续上一镜|接着上一段|接着上一镜|为下一段|为下一镜|如上所述|"
+    r"\b(?:previous\s+shot|previous\s+clip|continuing\s+from\s+the\s+previous|"
+    r"from\s+the\s+last\s+clip|for\s+the\s+next\s+clip|leave\s+room\s+for\s+the\s+next)\b",
+    flags=re.IGNORECASE,
+)
+_ANTIPITFALL_CONSTANT_OR_BARE_NEG_RE = re.compile(
+    r"\b(?:"
+    r"stays\s+in\s+place|does\s+not\s+turn|does\s+not\s+move|"
+    r"with\s+no\s+shak(?:e|ing)|without\s+shak(?:e|ing)|no\s+shak(?:e|ing)|"
+    r"focal\s+length\s+(?:stays\s+the\s+same|does\s+not\s+change|remains\s+unchanged)|"
+    r"frozen\s+still|"
+    r"there\s+(?:is|are)\s+no\s+\w+|no\s+(?:pedestrians|bystanders|people|clouds|wind|one\s+in)\b|"
+    r"not\s+holding\b|holds\s+nothing\b|without\s+holding\b|never\s+moves?\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_ANTIPITFALL_INTERNAL_TOKEN_RE = re.compile(
+    r"(?:\bfinal\s+version\b|(?<![-\w])v\d+(?:\.\d+){0,2}\b|\bdraft\s*v?\d+\b|定稿|最终版|终版)",
+    flags=re.IGNORECASE,
+)
+_SUBJECT_TAG_RE = re.compile(r"<Subject \d+>")
+_QUOTED_TEXT_RE = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|「[^」]*」|『[^』]*』", flags=re.S)
+_SOUNDSCAPE_SECTION_STRIP_RE = re.compile(
+    r"(?is)\b(?:overall_soundscape|non_diegetic_music)\s*:.*$"
+)
+
+
+def _match_case_replacement(match: re.Match[str], replacement: str) -> str:
+    matched = match.group(0)
+    if matched and matched[0].isupper() and replacement and replacement[0].islower():
+        return replacement[0].upper() + replacement[1:]
+    return replacement
+
+
+def sanitize_h3_camera_and_motion_text(text: str) -> str:
+    """Rewrite H3 camera constant-state disclaimers & bare negations into positive prose.
+
+    Replacement-style negations (``instead of ...``, ``rather than ...``,
+    ``replaces ...``) are masked before rewriting and restored verbatim.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return raw.strip()
+    protected: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        protected.append(match.group(0))
+        return f"\x01{len(protected) - 1}\x01"
+
+    working = _REPLACEMENT_NEGATION_RE.sub(_mask, raw.replace("\x01", ""))
+    for pattern, repl in _CAMERA_POSITIVE_SUBS:
+        working = pattern.sub(lambda m, r=repl: _match_case_replacement(m, r), working)
+    working = _MASK_PLACEHOLDER_RE.sub(lambda m: protected[int(m.group(1))], working)
+    working = re.sub(r"[ \t]{2,}", " ", working)
+    return working.strip()
+
+
+def strip_h3_markdown_formatting(text: str) -> str:
+    """Strip Markdown bold markers (``**``) outside ``<d>...</d>`` dialogue spans."""
+    raw = str(text or "")
+    if "**" not in raw:
+        return raw
+    protected: list[str] = []
+
+    def _mask_d(match: re.Match[str]) -> str:
+        protected.append(match.group(0))
+        return f"\x01{len(protected) - 1}\x01"
+
+    working = _D_TAG_PRESENT_RE.sub(_mask_d, raw.replace("\x01", ""))
+    working = re.sub(r"\*\*(.*?)\*\*", r"\1", working, flags=re.S)
+    working = working.replace("**", "")
+    return _MASK_PLACEHOLDER_RE.sub(lambda m: protected[int(m.group(1))], working)
+
+
+def find_h3_antipitfall_findings(
+    prompt: str,
+    sections: dict[str, str] | None,
+    *,
+    mode: str,
+) -> list[dict[str, str]]:
+    """Single authoritative H3 antipitfall detector shared by spec_review and compiler tests.
+
+    Returns advisory warning payloads (code, field, message) for:
+    - ``H3_FORMATTING``: Markdown ``**`` or heading markers in prompt prose.
+    - ``H3_SELF_CONTAINED``: Cross-batch lazy references (e.g. ``previous shot``, ``承接上一段``).
+    - ``H3_NEGATION``: Bare negations / camera constant-state disclaimers (allowing replacement negations).
+    - ``H3_SUBJECT_BACKREF``: Defined ``<Subject N>`` in ``subject_definitions`` missing from ``detailed_description``.
+    - ``H3_INTERNAL_TOKEN``: Internal versioning/status tokens (``final version``, ``v2``, ``定稿``).
+    """
+    findings: list[dict[str, str]] = []
+    text = (prompt or "").strip()
+    if not text:
+        return findings
+
+    sec = dict(sections or {})
+    non_dialogue_prompt = _D_TAG_PRESENT_RE.sub("", text)
+
+    md_hit = _ANTIPITFALL_MARKDOWN_RE.search(non_dialogue_prompt)
+    if md_hit:
+        findings.append({
+            "code": "H3_FORMATTING",
+            "field": "prompt",
+            "message": (
+                f"提示词包含 Markdown 装饰符号（{md_hit.group(0).strip() or '**'}），"
+                "请使用纯文本句子避免干扰 H3 解析"
+            ),
+        })
+
+    cross_hit = _ANTIPITFALL_CROSS_BATCH_RE.search(non_dialogue_prompt)
+    if cross_hit:
+        findings.append({
+            "code": "H3_SELF_CONTAINED",
+            "field": "prompt",
+            "message": f"提示词包含跨段回指措辞（{cross_hit.group(0)}）；每个镜头提示词应自含当前起手姿态与物理状态",
+        })
+
+    visual_body = (
+        str(sec.get("detailed_description") or sec.get("integrated_multimodal_description") or "").strip()
+        or _SOUNDSCAPE_SECTION_STRIP_RE.sub("", text).strip()
+    )
+    visual_scrubbed = _QUOTED_TEXT_RE.sub("", _D_TAG_PRESENT_RE.sub("", visual_body))
+    visual_without_replacements = _REPLACEMENT_NEGATION_RE.sub("", visual_scrubbed)
+    neg_hit = _ANTIPITFALL_CONSTANT_OR_BARE_NEG_RE.search(visual_without_replacements)
+    if neg_hit:
+        findings.append({
+            "code": "H3_NEGATION",
+            "field": "prompt",
+            "message": (
+                f"画面或镜头描述含裸否定/恒定陈述（{neg_hit.group(0)}）；"
+                "建议改写为正向锁定或可见状态描写（替换式否定除外）"
+            ),
+        })
+
+    if str(mode or "").lower() == "ref2va":
+        subj_defs = str(sec.get("subject_definitions") or "")
+        detail = str(sec.get("detailed_description") or "")
+        if subj_defs and detail:
+            defined_subjects = list(dict.fromkeys(_SUBJECT_TAG_RE.findall(subj_defs)))
+            missing_subjects = [lbl for lbl in defined_subjects if lbl not in detail]
+            if missing_subjects:
+                findings.append({
+                    "code": "H3_SUBJECT_BACKREF",
+                    "field": "detailed_description",
+                    "message": (
+                        "已在 subject_definitions 定义但在正文 detailed_description 漏回指的角色标签："
+                        + "、".join(missing_subjects)
+                    ),
+                })
+
+    token_scope = "\n".join(
+        part
+        for part in (
+            str(sec.get("subject_definitions") or ""),
+            visual_body,
+        )
+        if part
+    ) or non_dialogue_prompt
+    token_hit = _ANTIPITFALL_INTERNAL_TOKEN_RE.search(_D_TAG_PRESENT_RE.sub("", token_scope))
+    if token_hit:
+        findings.append({
+            "code": "H3_INTERNAL_TOKEN",
+            "field": "subject_definitions",
+            "message": f"提示词混入内部状态或版本词（{token_hit.group(0)}），请移除避免干扰 H3 识别参考主体",
+        })
+
+    return findings
+
+
 # --- Foley / world-reaction sanitizer (H3PromptCompiler 2.9.0) -------------------
 
 #: Human speech, narration, singing and vocalisation cues.  A Foley note that

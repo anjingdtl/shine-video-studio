@@ -15,6 +15,9 @@ request is never replayed automatically.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from fastapi import HTTPException
 from sqlalchemy import select
 
@@ -57,6 +60,7 @@ def catalog_prompt() -> str:
         "3. 同一人物在不同场次的衣服/外貌变化写入 variants（section_id + appearance），不要另建人物。\n"
         "4. scenes 只列关键场景：反复出现或剧情关键的发生地；描述写空间与光线特征，不写剧情。\n"
         "5. props 只列关键道具：有剧情/连续性依赖的物件（信物、文书、武器等），写明 core_prop_reason 与 carrier；"
+        "每个道具默认按单一物理形态描述，长柄/手持器物按柄→护手→刃→尖次序写清结构，大型附属物注明相对人体尺度；"
         "普通陈设一律不列。\n"
         "6. 每个条目的 section_ids 只使用输入给出的 section_id；不得发明。\n"
         "7. 描述用中文，简洁、可画；不写镜头号、时长或 H3 提示词。"
@@ -213,3 +217,98 @@ def get_or_create_catalog(db, gateway, session_factory, project_id, document,
                   {"characters": len(catalog["characters"]), "scenes": len(catalog["scenes"]),
                    "props": len(catalog["props"])}, project_id=project_id)
     return payload
+
+
+_ALLOWED_LAYOUT_REGIONS = frozenset({"LEFT", "RIGHT", "TOP", "BOTTOM", "CENTER"})
+_VIDEO_FRAME_SOURCE_MARKERS = (
+    "video_frame",
+    "extracted_frame",
+    "continuity_derivative",
+    "last_frame",
+    "first_frame",
+    "render_frame",
+    "frame_extract",
+    "video_snapshot",
+)
+
+
+def normalize_layout_regions(metadata: Mapping[str, Any] | None) -> list[dict[str, str]]:
+    """Normalize optional ``layout_regions`` metadata for multi-state reference sheets.
+
+    Each valid entry carries a non-empty ``label`` (e.g. ``closed``, ``open``)
+    and an uppercase spatial ``region`` (``LEFT`` / ``RIGHT`` / ``TOP`` / ``BOTTOM`` / ``CENTER``).
+    Invalid or single/empty entries return ``[]`` so single-state assets remain untouched.
+    """
+    if not isinstance(metadata, Mapping):
+        return []
+    raw = metadata.get("layout_regions")
+    if not isinstance(raw, list):
+        nested = metadata.get("metadata")
+        if isinstance(nested, Mapping):
+            raw = nested.get("layout_regions")
+    if not isinstance(raw, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    seen_regions: set[tuple[str, str]] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        label = " ".join(str(entry.get("label") or "").split()).strip()
+        region = str(entry.get("region") or "").strip().upper()
+        if not label or region not in _ALLOWED_LAYOUT_REGIONS:
+            continue
+        key = (label.casefold(), region)
+        if key in seen_regions:
+            continue
+        seen_regions.add(key)
+        normalized.append({"label": label, "region": region})
+    return normalized
+
+
+def assess_reference_source_drift(
+    asset_metadata: Mapping[str, Any] | None,
+    *,
+    family: str = "",
+) -> dict[str, Any] | None:
+    """Non-blocking check detecting video-frame feedback into character/prop master stills.
+
+    Using a frame extracted from a previously rendered video as a character portrait or
+    prop master causes cascading identity/detail drift across shots.  Returns an advisory
+    warning dict while preserving the user's final authority to accept or replace the asset.
+    """
+    norm_family = str(family or "").strip().lower()
+    if norm_family and norm_family not in {"character", "prop"}:
+        return None
+    if not isinstance(asset_metadata, Mapping):
+        return None
+
+    reasons: list[str] = []
+    for key in ("source_kind", "origin", "derived_from", "kind", "source_type", "media_source"):
+        val = str(asset_metadata.get(key) or "").strip().lower()
+        if val and any(marker in val for marker in _VIDEO_FRAME_SOURCE_MARKERS):
+            reasons.append(f"{key}={val}")
+    for key in ("source_video_job_id", "source_render_job_id", "extracted_from_job_id", "extracted_from_video"):
+        val = asset_metadata.get(key)
+        if val:
+            reasons.append(f"{key}={val}")
+    if asset_metadata.get("is_video_frame_extract") is True:
+        reasons.append("is_video_frame_extract=true")
+
+    if not reasons:
+        return None
+    target_label = {
+        "character": "角色定妆照",
+        "prop": "道具母图",
+    }.get(norm_family, "主参考母图")
+    return {
+        "code": "REFERENCE_SOURCE_DRIFT_WARNING",
+        "severity": "warning",
+        "blocking": False,
+        "family": norm_family or "unknown",
+        "reasons": reasons,
+        "recommended_action": "use_original_master_still",
+        "message": (
+            f"检测到该{target_label}来自先前渲染视频抽帧回灌（{', '.join(reasons)}），"
+            "可能导致跨镜外观级联漂移；建议优先使用原始定妆照或原始道具母图（不阻断当前选择）。"
+        ),
+    }

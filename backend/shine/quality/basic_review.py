@@ -6,13 +6,15 @@ yet connected to the worker or the production final gate.
 """
 
 import hashlib
+import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import ConfigDict, Field
 
-from shine.schemas import APIModel, SemanticFinding, ShotSpec, TechnicalQCResult
+from shine.schemas import APIModel, SemanticFinding, ShotSpec, TechnicalCheck, TechnicalQCResult
 
 Status = Literal["passed", "failed", "needs_review", "not_applicable"]
 
@@ -233,10 +235,14 @@ def evaluate_basic_gates(
         )
 
     resolution_status = ("needs_review" if offline_simulation and basic.resolution == "passed" else basic.resolution)
+    from shine.quality.gates import recommended_action_for_technical
+
+    reseed_action = recommended_action_for_technical(technical)
     technical_gate = gate("technical", resolution_status, True, is_mock=offline_simulation, evidence={
         "expected_resolution": list(expected_resolution),
         "technical": technical.model_dump(mode="json") if technical else None,
         "offline_simulation": offline_simulation,
+        **({"recommended_action": reseed_action} if reseed_action else {}),
     })
     character_gate = gate("semantic", basic.characters, bool(shot.characters), is_mock=character_mock,
                           model=characters[0].reviewer if characters else None,
@@ -269,3 +275,372 @@ def evaluate_basic_gates(
                           review_confidence=0.0, human_review_required=final.status != "passed",
                           is_mock=any(g.is_mock for g in gates), coverage=coverage)
     return gates, fused
+
+
+# --- High-SNR H3 binary/switch QC checks (P1 / v2.14) ---------------------------
+# Strictly limited to 4 high-signal deterministic checks:
+# 1. opening_frame_jump
+# 2. baked_in_letterbox
+# 3. orbit_loop_closure_corr (orbit_360 only)
+# 4. duplicate_face_filtered (solo shots only, score & area filtered)
+# No Hough tilt heuristics or global frame-diff jitter estimators.
+
+DEFAULT_OPENING_JUMP_MAX_FRAMES = 5
+DEFAULT_OPENING_JUMP_THRESHOLD = 35.0
+DEFAULT_LETTERBOX_BLACK_LUMA = 16.0
+DEFAULT_LETTERBOX_BORDER_RATIO = 0.08
+DEFAULT_LETTERBOX_DARK_PIXEL_FRACTION = 0.96
+DEFAULT_ORBIT_LOOP_MIN_CORR = 0.85
+DEFAULT_DUPLICATE_FACE_MIN_SCORE = 0.65
+DEFAULT_DUPLICATE_FACE_MIN_AREA_RATIO = 0.25
+
+
+def _frame_to_luma_grid(frame: Any) -> list[list[float]]:
+    """Convert a 2D grayscale or 3D RGB array/list/PIL image into a 2D float luma grid (0..255)."""
+    if hasattr(frame, "convert") and hasattr(frame, "getdata") and hasattr(frame, "size"):
+        gray = frame.convert("L")
+        width, height = gray.size
+        pixels = list(gray.getdata())
+        return [
+            [float(pixels[r * width + c]) for c in range(width)]
+            for r in range(height)
+        ]
+    raw = frame.tolist() if hasattr(frame, "tolist") else frame
+    if not isinstance(raw, Sequence) or not raw:
+        return []
+    first_row = raw[0]
+    if not isinstance(first_row, Sequence) or not first_row:
+        return []
+    first_px = first_row[0]
+    if isinstance(first_px, Sequence) and not isinstance(first_px, str | bytes):
+        grid: list[list[float]] = []
+        for row in raw:
+            out_row: list[float] = []
+            for px in row:
+                if len(px) >= 3:
+                    out_row.append(0.299 * float(px[0]) + 0.587 * float(px[1]) + 0.114 * float(px[2]))
+                else:
+                    out_row.append(float(px[0]))
+            grid.append(out_row)
+        return grid
+    return [[float(val) for val in row] for row in raw]
+
+
+def _mean_abs_diff(grid_a: list[list[float]], grid_b: list[list[float]]) -> float:
+    height = min(len(grid_a), len(grid_b))
+    if height == 0:
+        return 0.0
+    width = min(len(grid_a[0]), len(grid_b[0]))
+    if width == 0:
+        return 0.0
+    total = 0.0
+    for r in range(height):
+        row_a = grid_a[r]
+        row_b = grid_b[r]
+        for c in range(width):
+            total += abs(row_a[c] - row_b[c])
+    return total / float(height * width)
+
+
+def _pearson_corr(grid_a: list[list[float]], grid_b: list[list[float]]) -> float:
+    height = min(len(grid_a), len(grid_b))
+    if height == 0:
+        return 0.0
+    width = min(len(grid_a[0]), len(grid_b[0]))
+    if width == 0:
+        return 0.0
+    n = height * width
+    sum_a = 0.0
+    sum_b = 0.0
+    for r in range(height):
+        row_a = grid_a[r]
+        row_b = grid_b[r]
+        for c in range(width):
+            sum_a += row_a[c]
+            sum_b += row_b[c]
+    mean_a = sum_a / n
+    mean_b = sum_b / n
+    cov = 0.0
+    var_a = 0.0
+    var_b = 0.0
+    for r in range(height):
+        row_a = grid_a[r]
+        row_b = grid_b[r]
+        for c in range(width):
+            da = row_a[c] - mean_a
+            db = row_b[c] - mean_b
+            cov += da * db
+            var_a += da * da
+            var_b += db * db
+    denom = math.sqrt(var_a * var_b)
+    if denom <= 1e-12:
+        return 1.0 if abs(mean_a - mean_b) <= 1.0 else 0.0
+    return max(-1.0, min(1.0, cov / denom))
+
+
+def detect_opening_frame_jump(
+    frames: Sequence[Any],
+    *,
+    max_frames: int = DEFAULT_OPENING_JUMP_MAX_FRAMES,
+    threshold: float = DEFAULT_OPENING_JUMP_THRESHOLD,
+) -> TechnicalCheck:
+    """Detect sudden luminance jump between adjacent frames in the opening window (first 5 frames)."""
+    window = [_frame_to_luma_grid(frame) for frame in list(frames or ())[:max(2, max_frames)]]
+    window = [grid for grid in window if grid and grid[0]]
+    if len(window) < 2:
+        return TechnicalCheck(
+            name="opening_frame_jump",
+            status="skipped",
+            detail="fewer than 2 opening frames supplied",
+        )
+    diffs = [_mean_abs_diff(window[i], window[i + 1]) for i in range(len(window) - 1)]
+    max_mad = max(diffs)
+    peak_idx = diffs.index(max_mad)
+    if max_mad > threshold:
+        return TechnicalCheck(
+            name="opening_frame_jump",
+            status="warning",
+            measured=round(max_mad, 3),
+            detail=(
+                f"opening frame jump detected between frame {peak_idx} and {peak_idx + 1} "
+                f"(MAD={max_mad:.2f} > {threshold:.2f}); reseed_first recommended"
+            ),
+        )
+    return TechnicalCheck(
+        name="opening_frame_jump",
+        status="pass",
+        measured=round(max_mad, 3),
+        detail=f"opening frames smooth (max MAD={max_mad:.2f} <= {threshold:.2f})",
+    )
+
+
+def detect_baked_in_letterbox(
+    frames: Sequence[Any],
+    *,
+    black_luma: float = DEFAULT_LETTERBOX_BLACK_LUMA,
+    border_ratio_threshold: float = DEFAULT_LETTERBOX_BORDER_RATIO,
+    dark_pixel_fraction: float = DEFAULT_LETTERBOX_DARK_PIXEL_FRACTION,
+) -> TechnicalCheck:
+    """Detect solid pure-black letterbox/pillarbox bars baked inside active video pixels."""
+    all_frames = list(frames or ())
+    if not all_frames:
+        return TechnicalCheck(
+            name="baked_in_letterbox",
+            status="skipped",
+            detail="no frames supplied",
+        )
+    step = max(1, len(all_frames) // 5)
+    sampled = [_frame_to_luma_grid(f) for f in all_frames[::step][:5]]
+    sampled = [grid for grid in sampled if grid and grid[0]]
+    if not sampled:
+        return TechnicalCheck(
+            name="baked_in_letterbox",
+            status="skipped",
+            detail="empty frame grids",
+        )
+
+    worst_ratio = 0.0
+    worst_axis = "none"
+    for grid in sampled:
+        h = len(grid)
+        w = len(grid[0])
+        if h < 4 or w < 4:
+            continue
+
+        def _row_is_black(row_idx: int, cur_grid: list[list[float]] = grid, width: int = w) -> bool:
+            dark = sum(1 for val in cur_grid[row_idx] if val <= black_luma)
+            return (dark / width) >= dark_pixel_fraction
+
+        def _col_is_black(col_idx: int, cur_grid: list[list[float]] = grid, height: int = h) -> bool:
+            dark = sum(1 for r in range(height) if cur_grid[r][col_idx] <= black_luma)
+            return (dark / height) >= dark_pixel_fraction
+
+        top = 0
+        while top < h and _row_is_black(top):
+            top += 1
+        bottom = 0
+        while bottom < h - top and _row_is_black(h - 1 - bottom):
+            bottom += 1
+        left = 0
+        while left < w and _col_is_black(left):
+            left += 1
+        right = 0
+        while right < w - left and _col_is_black(w - 1 - right):
+            right += 1
+
+        # Guard against pure-black fade frames: require active interior content brighter than black.
+        inner_r0, inner_r1 = top, h - bottom
+        inner_c0, inner_c1 = left, w - right
+        if inner_r1 <= inner_r0 or inner_c1 <= inner_c0:
+            continue
+        inner_sum = 0.0
+        inner_cnt = (inner_r1 - inner_r0) * (inner_c1 - inner_c0)
+        for r in range(inner_r0, inner_r1):
+            for c in range(inner_c0, inner_c1):
+                inner_sum += grid[r][c]
+        if (inner_sum / inner_cnt) <= black_luma + 8.0:
+            continue
+
+        horiz_ratio = (top + bottom) / float(h)
+        vert_ratio = (left + right) / float(w)
+        if horiz_ratio > worst_ratio:
+            worst_ratio = horiz_ratio
+            worst_axis = f"top/bottom ({top}+{bottom}/{h})"
+        if vert_ratio > worst_ratio:
+            worst_ratio = vert_ratio
+            worst_axis = f"left/right ({left}+{right}/{w})"
+
+    if worst_ratio >= border_ratio_threshold:
+        return TechnicalCheck(
+            name="baked_in_letterbox",
+            status="warning",
+            measured=round(worst_ratio, 4),
+            detail=(
+                f"baked-in black bars detected on {worst_axis} "
+                f"(ratio={worst_ratio:.3f} >= {border_ratio_threshold:.3f})"
+            ),
+        )
+    return TechnicalCheck(
+        name="baked_in_letterbox",
+        status="pass",
+        measured=round(worst_ratio, 4),
+        detail=f"no baked-in letterbox bars (max border ratio={worst_ratio:.3f})",
+    )
+
+
+def detect_orbit_loop_closure(
+    frames: Sequence[Any],
+    *,
+    camera_intent: str | None = None,
+    min_corr: float = DEFAULT_ORBIT_LOOP_MIN_CORR,
+) -> TechnicalCheck:
+    """Measure first-vs-last frame grayscale correlation strictly for ``orbit_360`` shots."""
+    if str(camera_intent or "").strip().lower() != "orbit_360":
+        return TechnicalCheck(
+            name="orbit_loop_closure_corr",
+            status="skipped",
+            detail="camera_intent is not orbit_360",
+        )
+    all_frames = list(frames or ())
+    if len(all_frames) < 2:
+        return TechnicalCheck(
+            name="orbit_loop_closure_corr",
+            status="skipped",
+            detail="fewer than 2 frames supplied for orbit_360 closure check",
+        )
+    first_grid = _frame_to_luma_grid(all_frames[0])
+    last_grid = _frame_to_luma_grid(all_frames[-1])
+    if not first_grid or not last_grid:
+        return TechnicalCheck(
+            name="orbit_loop_closure_corr",
+            status="skipped",
+            detail="empty first or last frame",
+        )
+    corr = _pearson_corr(first_grid, last_grid)
+    if corr < min_corr:
+        return TechnicalCheck(
+            name="orbit_loop_closure_corr",
+            status="warning",
+            measured=round(corr, 4),
+            detail=f"orbit_360 loop closure correlation {corr:.3f} < {min_corr:.2f}",
+        )
+    return TechnicalCheck(
+        name="orbit_loop_closure_corr",
+        status="pass",
+        measured=round(corr, 4),
+        detail=f"orbit_360 loop closure correlation {corr:.3f} >= {min_corr:.2f}",
+    )
+
+
+def _face_box_area(det: Mapping[str, Any]) -> float:
+    if det.get("area") is not None:
+        return max(0.0, float(det["area"]))
+    bbox = det.get("bbox")
+    if isinstance(bbox, Sequence) and len(bbox) == 4:
+        x1, y1, x2, y2 = (float(v) for v in bbox)
+        return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    w = float(det.get("w") or det.get("width") or 0.0)
+    h = float(det.get("h") or det.get("height") or 0.0)
+    return max(0.0, w) * max(0.0, h)
+
+
+def detect_duplicate_face_filtered(
+    face_detections: Sequence[Mapping[str, Any]] | None,
+    *,
+    expected_subject_count: int = 1,
+    min_score: float = DEFAULT_DUPLICATE_FACE_MIN_SCORE,
+    min_area_ratio: float = DEFAULT_DUPLICATE_FACE_MIN_AREA_RATIO,
+) -> TechnicalCheck:
+    """Detect duplicated faces on solo shots after filtering low-score & small background boxes."""
+    if expected_subject_count != 1:
+        return TechnicalCheck(
+            name="duplicate_face_filtered",
+            status="skipped",
+            detail=f"expected_subject_count={expected_subject_count} (check applies to solo shots only)",
+        )
+    if face_detections is None:
+        return TechnicalCheck(
+            name="duplicate_face_filtered",
+            status="skipped",
+            detail="no face detections supplied",
+        )
+    scored: list[tuple[float, float]] = []
+    for det in face_detections:
+        if not isinstance(det, Mapping):
+            continue
+        score = float(det.get("score") or 0.0)
+        area = _face_box_area(det)
+        if score >= min_score and area > 0.0:
+            scored.append((score, area))
+    if not scored:
+        return TechnicalCheck(
+            name="duplicate_face_filtered",
+            status="pass",
+            measured=0,
+            detail="no high-confidence duplicate faces detected",
+        )
+    primary_area = max(area for _, area in scored)
+    min_area = primary_area * min_area_ratio
+    kept = [(score, area) for score, area in scored if area >= min_area]
+    if len(kept) >= 2:
+        return TechnicalCheck(
+            name="duplicate_face_filtered",
+            status="warning",
+            measured=len(kept),
+            detail=(
+                f"{len(kept)} high-confidence faces retained on solo shot "
+                f"(score >= {min_score:.2f}, area >= {min_area_ratio:.2f} * primary); reseed_first recommended"
+            ),
+        )
+    return TechnicalCheck(
+        name="duplicate_face_filtered",
+        status="pass",
+        measured=len(kept),
+        detail=f"{len(kept)} primary face retained after score/area filtering",
+    )
+
+
+def evaluate_h3_high_snr_checks(
+    *,
+    frames: Sequence[Any] | None = None,
+    camera_intent: str | None = None,
+    face_detections: Sequence[Mapping[str, Any]] | None = None,
+    expected_subject_count: int = 1,
+    opening_jump_threshold: float = DEFAULT_OPENING_JUMP_THRESHOLD,
+    letterbox_ratio_threshold: float = DEFAULT_LETTERBOX_BORDER_RATIO,
+    orbit_min_corr: float = DEFAULT_ORBIT_LOOP_MIN_CORR,
+    duplicate_face_min_score: float = DEFAULT_DUPLICATE_FACE_MIN_SCORE,
+    duplicate_face_min_area_ratio: float = DEFAULT_DUPLICATE_FACE_MIN_AREA_RATIO,
+) -> list[TechnicalCheck]:
+    """Run all 4 high-SNR H3 binary/switch QC checks and return ``TechnicalCheck`` items."""
+    return [
+        detect_opening_frame_jump(frames or (), threshold=opening_jump_threshold),
+        detect_baked_in_letterbox(frames or (), border_ratio_threshold=letterbox_ratio_threshold),
+        detect_orbit_loop_closure(frames or (), camera_intent=camera_intent, min_corr=orbit_min_corr),
+        detect_duplicate_face_filtered(
+            face_detections,
+            expected_subject_count=expected_subject_count,
+            min_score=duplicate_face_min_score,
+            min_area_ratio=duplicate_face_min_area_ratio,
+        ),
+    ]
