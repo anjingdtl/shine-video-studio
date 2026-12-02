@@ -9,7 +9,8 @@ that writes disposable test or acceptance data takes the root from its caller:
   browser journey) read ``SHINE_TEST_ROOT`` from the environment.
 
 ``<test root>\\acceptance\\<round>\\`` is the only place disposable acceptance
-data may live.  Evidence that must outlive the round goes to ``docs/evidence``.
+data and media/log evidence may live.  Only Markdown acceptance reports belong
+in Git under ``docs/``; never commit screenshots, videos, or logs.
 """
 
 from __future__ import annotations

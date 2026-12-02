@@ -54,7 +54,7 @@
 | 提示词 | `H3PromptCompiler`（唯一输出路径） | — | 自由文本直提 H3 |
 | 项目台账 | `<日常数据目录>` 里的 SQLite | — | 平行台账、为同步而加的状态字段 |
 | 一切可丢弃的测试产物 | `<测试根>`（布局见 §6.1） | 由调用方显式给出：`-WorkRoot` / `--work-root`，无参数解析的脚本读 `SHINE_TEST_ROOT`；唯一实现 `scripts/shine_test_root.py` | `%TEMP%`、仓库根、`.local-data\`、任何写死在仓库里的路径 |
-| 验收证据 | 入库：`docs/evidence/<日期-名称>/`；本机：`<测试根>\acceptance\<轮次>\evidence\` | — | 聊天记录、`.local-data\*.log`、`/tmp` |
+| 验收证据 | 仅报告 `.md` 入库（`docs/`）；截图/视频/日志等证据留本机 `<测试根>\acceptance\<轮次>\evidence\`（2026-12-02 修订） | — | 仓库内（禁止向 `docs/evidence/` 提交非 `.md` 文件）、聊天记录、`.local-data\*.log`、`/tmp` |
 | 分片日志归档 | `<测试根>\shards-<时间戳>\chunk-*.log` | 由 `-KeepRuns` 管保留数 | `/tmp`、`.local-data\` |
 | 交付物 | `<仓库根>\releases\` | 只由构建脚本从已提交的树产出 | 手工拷贝 |
 
@@ -590,7 +590,7 @@ scripts\build_test_package.ps1 -OutDir releases -Verify
 1. 停隔离栈：`scripts/stop_shine.py --data-dir <本轮 data>`，确认端口无监听、GPU 租约为 0。
 2. 清理：`scripts/clean_test_workspace.py --work-root <测试根>` 先演练并留下清单，确认后加 `--apply --prune-links` 执行；
    分片失败保留的 `bt-*` 在定位后立即删除。
-3. 需要长期引用的证据复制进 `docs/evidence/<日期-名称>/`，报告里写清路径。
+3. 仅验收报告 `.md` 入库 `docs/`；截图、视频、日志与 JSON 等证据只留本机 `<测试根>\acceptance\<轮次>\evidence\`，不得提交进源码仓（2026-12-02 修订）。
 4. 量化核对：把演练输出里的删除量与测试根占用写进收尾报告。预算：`<测试根>` 在轮次关闭后 ≤ 2 GiB
    （分片归档与证据）。超出必须列明原因和保留清单。
 5. 恢复日常配置并用原入口复验（§5.3）。

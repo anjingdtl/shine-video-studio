@@ -56,7 +56,10 @@ temp/
 # Machine-local companion of AGENTS.md (test root, data directory, model store).
 # The repository is public and hardcodes no machine directory; this file never ships.
 /AGENTS.local.md
-# Browser-verification screenshots from agent runs belong in docs/evidence
+# Acceptance evidence: only Markdown reports belong in Git; screenshots/videos/logs stay under local <test-root>
+/docs/evidence/**
+!/docs/evidence/**/
+!/docs/evidence/**/*.md
 /gui-test-screenshots/
 *.tsbuildinfo
 
