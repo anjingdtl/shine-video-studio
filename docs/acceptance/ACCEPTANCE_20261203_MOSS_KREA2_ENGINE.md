@@ -90,6 +90,12 @@
 
 Windows 包从本机已提交树构建，构建记录为 `package-build-verify.log`，包 SHA256 与逐文件清单校验以该回执为准。全新 Windows 的完整下载和首装未运行。
 
+### 交付关停
+
+2026-12-03 按用户指示结束工作。关停前排队任务、运行任务和工作中的受管后台均为 0。通过 `stop_shine.py` 停止日常 API、Web、Worker 和 Supervisor，确认日常端口 `8000`、`5173`、`8790`、`8188` 及本轮隔离端口均无监听。活动及待对账 GPU 租约为 0，三条历史 `NEEDS_REVIEW` 记录保留。`.env` 的 SHA256 与开工记录一致。
+
+清理演练确认本轮隔离 DataDir、临时文档目录、分片 basetemp 和安装包解压目录均已清理。正式规格、验收报告、安装包及本机证据已保留。关停与清理复核见 `delivery-shutdown-after.json` 和 `delivery-cleanup-dry.log`。
+
 ## 改动文件
 
 - 引擎策略和运行时：`backend/shine/materialprep/engines/{__init__,base,registry,qwen21,moss_krea2}.py`、`backend/shine/materialprep/{runtime,execution}.py`。
