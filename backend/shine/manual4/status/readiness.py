@@ -300,15 +300,14 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
             }
         )
     else:
+        from shine.manual4.prompts.service import validate_frozen_prompt_for_shot
+
         ep_by_id = {ep.id: ep for ep in episodes}
         ep_shot_frozen: Counter[str] = Counter()
         for shot in shots:
             frozen = frozen_prompts_by_shot.get(shot.id)
-            if (
-                frozen is None
-                or frozen.shot_revision != shot.revision
-                or abs(frozen.target_seconds - shot.target_seconds) > 1e-6
-            ):
+            valid_frozen, _reason = validate_frozen_prompt_for_shot(db, shot, frozen)
+            if not valid_frozen:
                 ep_row = ep_by_id.get(shot.episode_id)
                 prod_blockers.append(
                     {

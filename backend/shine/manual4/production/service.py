@@ -22,11 +22,13 @@ from shine.manual4.comfy.h3_adapter import (
     verified_variants_catalog,
 )
 from shine.manual4.h3.output_frame import frame_options, frame_size
+from shine.manual4.h3.spec_review import evaluate_prompt_reference_alignment, review_h3_prompt
 from shine.manual4.materials.service import _serialize_asset, reconcile_m4_confirmed_entities
 from shine.manual4.prompts.service import (
     _serialize_prompt,
     build_shot_reference_manifest,
     manifest_digest,
+    shot_continuity_guide_slot,
     validate_frozen_prompt_for_shot,
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness
@@ -205,11 +207,40 @@ def get_production_state(
         shots_by_ep: dict[str, list[dict[str, Any]]] = {}
         for sh in shots:
             manifest = build_shot_reference_manifest(m4_db, sh)
+            guide_slot = shot_continuity_guide_slot(m4_db, sh, manifest)
             revs = prompts_by_shot.get(sh.id, [])
             frozen = next((r for r in revs if r.status == "FROZEN"), None)
             draft = next((r for r in revs if r.status == "DRAFT"), None)
             invalidated = next((r for r in revs if r.status == "INVALIDATED"), None)
             active_prompt = frozen or draft or invalidated
+            editing_prompt = draft or active_prompt
+            live_alignment = evaluate_prompt_reference_alignment(
+                editing_prompt.prompt_text if editing_prompt else "",
+                manifest,
+                mode="Ref2VA",
+                continuity_guide_slot=guide_slot,
+            )
+
+            def _with_live_warnings(
+                row: M4ManualPromptRevision | None,
+                *,
+                _sh: M4Shot = sh,
+                _manifest: list[dict[str, Any]] = manifest,
+                _guide_slot: int | None = guide_slot,
+            ) -> dict[str, Any] | None:
+                if row is None:
+                    return None
+                data = _serialize_prompt(row)
+                data["warnings"] = review_h3_prompt(
+                    row.prompt_text,
+                    mode="Ref2VA",
+                    dialogue=_sh.dialogue,
+                    duration_s=_sh.target_seconds,
+                    reference_manifest=_manifest,
+                    continuity_guide_slot=_guide_slot,
+                )
+                return data
+
             valid_frozen, invalid_reason = validate_frozen_prompt_for_shot(m4_db, sh, frozen or invalidated)
             lj = latest_job_by_shot.get(sh.id)
             shots_by_ep.setdefault(sh.episode_id, []).append(
@@ -225,9 +256,10 @@ def get_production_state(
                     "aspect_ratio": sh.aspect_ratio,
                     "continuity_mode": sh.continuity_mode,
                     "reference_manifest": manifest,
-                    "frozen_prompt": _serialize_prompt(frozen) if frozen else None,
-                    "draft_prompt": _serialize_prompt(draft) if draft else None,
-                    "active_prompt": _serialize_prompt(active_prompt) if active_prompt else None,
+                    "prompt_reference_alignment": live_alignment,
+                    "frozen_prompt": _with_live_warnings(frozen),
+                    "draft_prompt": _with_live_warnings(draft),
+                    "active_prompt": _with_live_warnings(active_prompt),
                     "prompt_valid_for_run": valid_frozen,
                     "prompt_invalid_reason": invalid_reason,
                     "latest_job": _serialize_job(lj, latest_job_attempts.get(lj.id, [])) if lj else None,
@@ -625,6 +657,12 @@ def _build_snapshot_payload(
         width, height = frame_size(sh.aspect_ratio, resolution_scale)
         effective_prompt_text = apply_style_lora_triggers(latest_prompt.prompt_text, resolved_loras)
         effective_prompt_sha = hashlib.sha256(effective_prompt_text.encode("utf-8")).hexdigest()
+        snap_alignment = evaluate_prompt_reference_alignment(
+            latest_prompt.prompt_text,
+            manifest,
+            mode="Ref2VA",
+            continuity_guide_slot=guide_slot,
+        )
         items.append(
             {
                 "ordinal": idx,
@@ -645,6 +683,7 @@ def _build_snapshot_payload(
                 "dialogue": list(sh.dialogue or []),
                 "reference_manifest": manifest,
                 "reference_manifest_sha256": latest_prompt.reference_manifest_sha256,
+                "prompt_reference_alignment": snap_alignment,
                 "recipe_sha256": compiled.recipe_sha256,
                 "seed": int(seed) + idx,
                 "_resolved_prev_job_id": resolved_first_prev_id if idx == 0 else None,

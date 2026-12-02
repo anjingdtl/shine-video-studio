@@ -161,7 +161,14 @@ def compose_material_image_prompt(
     if clean_user:
         appearance = clean_user
     else:
-        parts = [p for p in (subject.strip(), variant.strip(), description.strip()) if p]
+        clean_subject = subject.strip()
+        clean_desc = description.strip()
+        is_h3_placeholder = clean_subject.startswith("<") and clean_subject.endswith(">")
+        parts = [
+            p
+            for p in ("" if (is_h3_placeholder and clean_desc) else clean_subject, variant.strip(), clean_desc)
+            if p
+        ]
         appearance = "，".join(parts) or norm_family
 
     has_profile = isinstance(binding, dict) and bool(str(binding.get("profile_id") or "").strip())

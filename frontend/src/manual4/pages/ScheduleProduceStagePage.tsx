@@ -29,6 +29,7 @@ import {
   type M4LlmOption,
   type M4Overview,
   type M4PromptPreview,
+  type M4PromptReferenceAlignment,
   type M4ProductionShot,
   type M4ProductionState,
   type M4RunConfigInput,
@@ -146,6 +147,25 @@ function inferUploadFamily(file: File): string {
   if (ct.startsWith('audio/') || /\.(wav|mp3|flac|m4a|ogg)$/.test(name)) return 'voice';
   if (ct.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/.test(name)) return 'reference_video';
   return 'character';
+}
+
+function quickBindCandidatesForUnresolved(
+  unresolvedLabels: string[],
+  promotedAssets: M4AssetVersion[],
+  boundAssetIds: Set<string>,
+): M4AssetVersion[] {
+  const families = new Set<string>();
+  for (const lbl of unresolvedLabels) {
+    if (lbl.startsWith('<Subject ')) families.add('character');
+    else if (lbl.startsWith('<Picture ')) {
+      families.add('scene');
+      families.add('prop');
+      families.add('character');
+    } else if (lbl.startsWith('<Audio ')) families.add('voice');
+    else if (lbl.startsWith('<Video ')) families.add('reference_video');
+  }
+  if (families.size === 0) return [];
+  return promotedAssets.filter((a) => !boundAssetIds.has(a.id) && families.has(a.family));
 }
 
 export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextStage, onGoToStoryboard, onMessage }: Props) {
@@ -907,6 +927,12 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const selectedEpFrozenCount = (selectedEp?.shots ?? []).filter((s) => s.prompt_valid_for_run).length;
   const selectedEpTotalCount = selectedEp?.shots.length ?? 0;
   const selectedEpReady = selectedEpTotalCount > 0 && selectedEpFrozenCount === selectedEpTotalCount;
+  const scopeShotsForSummary = selectedEp
+    ? selectedEp.shots
+    : (state?.episodes ?? []).flatMap((ep) => ep.shots);
+  const misalignedShotsCount = scopeShotsForSummary.filter(
+    (sh) => sh.prompt_reference_alignment?.status === 'mismatch',
+  ).length;
   const visibleBlockers = (stage?.blockers ?? []).filter((b) => {
     if (scopeKind !== 'episode' || !selectedEp) return true;
     if (b.code === 'M4_SHOT_PROMPT_NOT_FROZEN') {
@@ -957,6 +983,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
             {selectedEp
               ? `当前所选 ${selectedEp.episode_code} 已冻结：${selectedEpFrozenCount} / ${selectedEpTotalCount}（全片 ${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}）`
               : `已冻结：${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}`}
+            {misalignedShotsCount > 0 ? ` · 标签未对齐：${misalignedShotsCount} 镜` : ''}
             {' · '}四阶 Worker：{overview.worker_online ? '在线' : '离线（请启动 worker-m4）'} · GPU：
             {overview.gpu.busy ? '占用中' : '空闲'}
           </span>
@@ -1144,12 +1171,24 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         {snapshotPreview && (
           <div className="m4-cand-list">
             <strong>不可变执行快照预览（SHA {snapshotPreview.snapshot_sha256.slice(0, 12)}）</strong>
-            {snapshotPreview.items.map((item) => (
-              <div key={String(item.shot_id)} className="m4-footer-note">
-                {String(item.shot_code)} · {String(item.target_seconds)}s · {String(item.width)}×{String(item.height)} ·{' '}
-                {String(item.continuity_mode)} · {String(item.prompt_excerpt)}
-              </div>
-            ))}
+            {snapshotPreview.items.map((item) => {
+              const snapAlign = item.prompt_reference_alignment as M4PromptReferenceAlignment | undefined;
+              return (
+                <div key={String(item.shot_id)} className="m4-footer-note">
+                  {String(item.shot_code)} · {String(item.target_seconds)}s · {String(item.width)}×{String(item.height)} ·{' '}
+                  {String(item.continuity_mode)}
+                  {snapAlign?.status === 'mismatch'
+                    ? ` · ⚠ 缺少绑定：${snapAlign.unresolved_labels.join('、') || '槽位不匹配'}`
+                    : snapAlign?.status === 'partial'
+                      ? ` · 提示：含未引用素材 ${snapAlign.unreferenced_bindings.map((u) => u.h3_label).join('、')}`
+                      : snapAlign?.status === 'aligned'
+                        ? ' · 素材标签已对齐'
+                        : ''}
+                  {' · '}
+                  {String(item.prompt_excerpt)}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -1489,6 +1528,28 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                           onChange={(e) => handleBulkRowTextChange(row.segment_index, e.target.value)}
                         />
 
+                        {!row.textEdited && row.reference_alignment && row.reference_alignment.status !== 'empty' && (
+                          <div className="m4-toolbar">
+                            {row.reference_alignment.status === 'mismatch' ? (
+                              <span className="m4-badge error">
+                                素材未对齐：
+                                {row.reference_alignment.unresolved_labels.length > 0
+                                  ? `缺少绑定 ${row.reference_alignment.unresolved_labels.join('、')}`
+                                  : row.reference_alignment.slot_mismatches.map((m) => m.message).join('；')}
+                              </span>
+                            ) : row.reference_alignment.status === 'partial' ? (
+                              <span className="m4-badge warn">
+                                含未引用绑定：
+                                {row.reference_alignment.unreferenced_bindings
+                                  .map((u) => `${u.h3_label}=${u.role_label ?? u.entity_name ?? ''}`)
+                                  .join('、')}
+                              </span>
+                            ) : (
+                              <span className="m4-badge ok">提示词与素材标签已对齐</span>
+                            )}
+                          </div>
+                        )}
+
                         {!row.textEdited && row.h3_warnings.length > 0 && (
                           <div className="m4-footer-note">
                             格式预检建议：{row.h3_warnings.map((w) => w.message).join('；')}
@@ -1585,6 +1646,19 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
               const editingPrompt = sh.draft_prompt ?? sh.active_prompt;
               const preview = promptPreview?.shotId === sh.id && promptPreview.source === currentText
                 ? promptPreview.result : null;
+              const savedText = editingPrompt?.prompt_text ?? '';
+              const hasUnsavedText = draftTexts[sh.id] !== undefined && currentText !== savedText;
+              const alignment = preview?.reference_alignment ?? sh.prompt_reference_alignment;
+              const unreferencedAssetIds = new Set(
+                (alignment?.unreferenced_bindings ?? [])
+                  .map((u) => u.asset_version_id)
+                  .filter((id): id is string => Boolean(id)),
+              );
+              const boundAssetIds = new Set(sh.reference_manifest.map((m) => m.asset_version_id));
+              const quickBindAssets =
+                alignment?.status === 'mismatch' && alignment.unresolved_labels.length > 0
+                  ? quickBindCandidatesForUnresolved(alignment.unresolved_labels, promotedAssets, boundAssetIds)
+                  : [];
               const frozenText = sh.frozen_prompt?.prompt_text ?? '';
               const hasUnfrozenEdits = currentText !== frozenText;
               const isRetake = lj !== null;
@@ -1658,8 +1732,12 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                               a.id !== m.asset_version_id
                               && !sh.reference_manifest.some((other) => other.asset_version_id === a.id),
                           );
+                          const isUnusedRef = unreferencedAssetIds.has(m.asset_version_id);
                           return (
-                            <span key={`${sh.id}-${m.asset_version_id}`} className="m4-badge ok m4-ref-chip">
+                            <span
+                              key={`${sh.id}-${m.asset_version_id}`}
+                              className={`m4-badge ${isUnusedRef ? 'warn' : 'ok'} m4-ref-chip`}
+                            >
                               {m.use_as === 'image' && m.media_url && (
                                 <ImagePreview
                                   thumbnail={m.media_url}
@@ -1671,6 +1749,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                               )}
                               <span>
                                 {m.h3_label} = {m.role_label}
+                                {isUnusedRef ? '（提示词未引用）' : ''}
                               </span>
                               {replaceCandidates.length > 0 && (
                                 <select
@@ -1769,6 +1848,73 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       </button>
                     </div>
                   </div>
+
+                  {alignment && alignment.status !== 'empty' && (
+                    <div
+                      className={
+                        alignment.status === 'mismatch'
+                          ? 'm4-error-box'
+                          : alignment.status === 'partial'
+                            ? 'm4-blocker-box'
+                            : 'm4-footer-note'
+                      }
+                      role="status"
+                      aria-label={`${sh.shot_code} 提示词与素材关联核对`}
+                    >
+                      {alignment.status === 'mismatch' && (
+                        <>
+                          <div>
+                            <strong>提示词与素材未匹配：</strong>
+                            {alignment.unresolved_labels.length > 0
+                              ? `提示词引用了未绑定标签 ${alignment.unresolved_labels.join('、')}`
+                              : ''}
+                            {alignment.unresolved_labels.length > 0 && alignment.slot_mismatches.length > 0 ? '；' : ''}
+                            {alignment.slot_mismatches.map((m) => m.message).join('；')}
+                          </div>
+                          {quickBindAssets.length > 0 && (
+                            <div className="m4-toolbar">
+                              <span>快捷补绑已有主素材：</span>
+                              {quickBindAssets.slice(0, 4).map((asset) => (
+                                <button
+                                  key={asset.id}
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={busyKey !== null}
+                                  onClick={() => void handleBindPromotedAssetToShot(sh, asset.id)}
+                                >
+                                  绑定[{SHOT_ASSET_FAMILY_LABELS[asset.family] ?? asset.family}] {asset.entity_name}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {alignment.status === 'partial' && (
+                        <div>
+                          <strong>素材关联提示：</strong>
+                          {alignment.matched.length > 0
+                            ? `已匹配 ${alignment.matched.map((m) => `${m.label}→${m.role_label || m.entity_name || m.h3_label}`).join('、')}；`
+                            : '提示词暂未显式写参考标签；'}
+                          本镜另绑定了未在提示词中引用的素材：
+                          {alignment.unreferenced_bindings
+                            .map((u) => `${u.h3_label}=${u.role_label || u.entity_name || ''}`)
+                            .join('、')}
+                          （若不需要可点击上方对应素材的 × 移除）。
+                        </div>
+                      )}
+                      {alignment.status === 'aligned' && alignment.matched.length > 0 && (
+                        <div>
+                          提示词与素材已对齐：
+                          {alignment.matched
+                            .map((m) => `${m.label} → ${m.role_label || m.entity_name || m.h3_label}${m.image_slot ? `（图${m.image_slot}）` : ''}`)
+                            .join(' · ')}
+                        </div>
+                      )}
+                      {hasUnsavedText && (
+                        <div className="m4-footer-note">提示词有未保存修改，保存草稿或冻结后将按最新文本更新核对结果。</div>
+                      )}
+                    </div>
+                  )}
 
                   <textarea
                     ref={(el) => {

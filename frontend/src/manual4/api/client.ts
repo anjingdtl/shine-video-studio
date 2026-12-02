@@ -661,6 +661,37 @@ export type M4ProductionRun = {
   created_at: string;
 };
 
+export type M4PromptReferenceAlignment = {
+  status: 'empty' | 'aligned' | 'partial' | 'mismatch';
+  referenced_labels: string[];
+  matched: Array<{
+    label: string;
+    h3_label: string;
+    image_slot?: number | null;
+    asset_version_id?: string | null;
+    family?: string | null;
+    entity_name?: string | null;
+    role_label?: string;
+    use_as?: string | null;
+  }>;
+  unresolved_labels: string[];
+  slot_mismatches: Array<{
+    subject_label: string;
+    prompt_picture_label: string;
+    expected_picture_label: string;
+    message: string;
+  }>;
+  unreferenced_bindings: Array<{
+    h3_label: string;
+    image_slot?: number | null;
+    asset_version_id?: string | null;
+    family?: string | null;
+    entity_name?: string | null;
+    role_label?: string;
+    use_as?: string | null;
+  }>;
+};
+
 export type M4ProductionShot = {
   id: string;
   episode_id: string;
@@ -673,6 +704,7 @@ export type M4ProductionShot = {
   aspect_ratio: string;
   continuity_mode: string;
   reference_manifest: M4PromptRevision['reference_manifest'];
+  prompt_reference_alignment?: M4PromptReferenceAlignment;
   frozen_prompt: M4PromptRevision | null;
   draft_prompt: M4PromptRevision | null;
   active_prompt: M4PromptRevision | null;
@@ -756,6 +788,7 @@ export type M4PromptPreview = {
   tier: 'A' | 'B' | 'C';
   prompt_text: string;
   warnings: M4PromptRevision['warnings'];
+  reference_alignment?: M4PromptReferenceAlignment;
 };
 
 export function previewM4PromptDraft(projectId: string, shotId: string, promptText: string): Promise<{
@@ -823,6 +856,7 @@ export type M4BulkPromptSegment = {
   will_overwrite_existing: boolean;
   verbatim_verified: boolean;
   h3_warnings: Array<{ code: string; severity: string; field?: string; message: string }>;
+  reference_alignment?: M4PromptReferenceAlignment | null;
 };
 
 export type M4BulkPromptParseResult = {

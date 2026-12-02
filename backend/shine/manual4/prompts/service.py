@@ -13,7 +13,12 @@ from sqlalchemy.orm import Session
 
 from shine.foundation.h3_audio import sanitize_h3_camera_and_motion_text, strip_h3_markdown_formatting
 from shine.manual4.contracts.schemas import canonical_digest
-from shine.manual4.h3.spec_review import REF_SECTION_ORDER, review_h3_prompt, split_h3_sections
+from shine.manual4.h3.spec_review import (
+    REF_SECTION_ORDER,
+    evaluate_prompt_reference_alignment,
+    review_h3_prompt,
+    split_h3_sections,
+)
 from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.models import (
     M4AssetVersion,
@@ -166,6 +171,32 @@ def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str
             }
         )
     return manifest
+
+
+def shot_continuity_guide_slot(
+    m4_db: Session,
+    shot: M4Shot,
+    manifest: list[dict[str, Any]],
+) -> int | None:
+    """Return the runtime ``<Picture N>`` guide slot when ``last_frame`` chains from a prior shot."""
+    if shot.continuity_mode != "last_frame":
+        return None
+    has_prev = (
+        m4_db.scalar(
+            select(M4Shot.id)
+            .where(
+                M4Shot.storyboard_revision_id == shot.storyboard_revision_id,
+                M4Shot.episode_id == shot.episode_id,
+                M4Shot.shot_no < shot.shot_no,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if not has_prev:
+        return None
+    img_count = sum(1 for item in manifest if item.get("use_as") == "image")
+    return img_count + 1
 
 
 def manifest_digest(manifest: list[dict[str, Any]]) -> str:
@@ -336,11 +367,22 @@ def preview_prompt_draft(
         suggestions["non_diegetic_music"] = "N/A"
     sections.update(suggestions)
     text = "\n\n".join(f"{name}:\n{sections.get(name, '')}" for name in REF_SECTION_ORDER)
+    guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
     return {
         "tier": tier,
         "prompt_text": text,
         "warnings": review_h3_prompt(
-            text, dialogue=shot.dialogue, duration_s=shot.target_seconds, reference_manifest=manifest,
+            text,
+            dialogue=shot.dialogue,
+            duration_s=shot.target_seconds,
+            reference_manifest=manifest,
+            continuity_guide_slot=guide_slot,
+        ),
+        "reference_alignment": evaluate_prompt_reference_alignment(
+            text,
+            manifest,
+            mode="Ref2VA",
+            continuity_guide_slot=guide_slot,
         ),
     }
 
@@ -357,12 +399,14 @@ def save_prompt_draft(
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
     text = prompt_text
     manifest = build_shot_reference_manifest(m4_db, shot)
+    guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
     warnings = review_h3_prompt(
         text,
         mode="Ref2VA",
         dialogue=shot.dialogue,
         duration_s=shot.target_seconds,
         reference_manifest=manifest,
+        continuity_guide_slot=guide_slot,
     )
 
     draft = m4_db.scalar(
@@ -460,12 +504,14 @@ def freeze_prompt(
     if not text.strip():
         raise HTTPException(422, {"code": "M4_PROMPT_EMPTY", "message": "人工 H3 提示词不能为空，请填写后冻结。"})
 
+    guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
     warnings = review_h3_prompt(
         text,
         mode="Ref2VA",
         dialogue=shot.dialogue,
         duration_s=shot.target_seconds,
         reference_manifest=manifest,
+        continuity_guide_slot=guide_slot,
     )
 
     now = m4_utcnow()

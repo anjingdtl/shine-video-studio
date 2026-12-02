@@ -225,7 +225,7 @@ def parse_m4_document(filename: str, content: bytes) -> M4ParsedDocument:
     )
 
 
-_LINE_PREFIX = r"^\s*(?:#{1,6}\s*)?(?:(?:[-+•]|\*(?!\*))\s*|\d+[.)、]\s+)?"
+_LINE_PREFIX = r"^\s*(?:#{1,6}\s*)?(?:(?:[-+•]|\*(?!\*))\s*|\d+[.)]\s+|(?:\d+|[零〇一二三四五六七八九十两]+)、\s*)?"
 _HEADING_PREFIX = _LINE_PREFIX + r"(?:\*\*|__)?\s*"
 _HEADING_BOUNDARY = r"(?=$|[\s:：\-–—·｜|、（(\[【*_])"
 _HEADING_DELIMITERS = " \t:：-–—·｜|、"
@@ -793,6 +793,119 @@ def normalize_requested_asset(family: str, name: str, variant: str = "") -> dict
     return {"family": fam, "name": clean_name, "variant": eff_variant}
 
 
+_FENCE_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
+_HR_LINE_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
+_H3_SECTION_HEAD_RE = re.compile(
+    r"^\s*(?:subject_definitions|summary|retention_analysis|detailed_description|"
+    r"integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*[:：]",
+    re.IGNORECASE,
+)
+_H3_SUBJECT_DEF_ASSIGN_RE = re.compile(
+    r"^\s*(<Subject \d+>)\s*(?:(?P<sep>[:：=])\s*(?P<rhs>.+)|\bis\s+(?P<desc>.+))$",
+    re.IGNORECASE,
+)
+_H3_SHOWN_IN_TAIL_RE = re.compile(r",?\s*shown\s+in\s+<Picture \d+>\.?\s*$", re.IGNORECASE)
+
+
+def trim_trailing_md_rules(lines: list[str]) -> list[str]:
+    trimmed = list(lines)
+    while trimmed and (not trimmed[-1].strip() or _HR_LINE_RE.match(trimmed[-1])):
+        trimmed.pop()
+    return trimmed
+
+
+def unwrap_fenced_h3_prompt(lines: list[str]) -> tuple[str | None, list[str]]:
+    """Extract a single verbatim fenced H3 prompt block from a shot's lines.
+
+    Returns ``(fenced_body, outside_lines)``. ``fenced_body`` is returned only
+    when there is exactly one fenced block and no H3 section headers appear
+    outside it, preserving verbatim substring fidelity against the source doc.
+    """
+    cleaned = trim_trailing_md_rules(lines)
+    blocks: list[tuple[int, int]] = []
+    open_idx: int | None = None
+    for idx, raw in enumerate(cleaned):
+        if open_idx is None:
+            if _FENCE_OPEN_RE.match(raw):
+                open_idx = idx
+        elif _FENCE_CLOSE_RE.match(raw):
+            blocks.append((open_idx, idx))
+            open_idx = None
+    if len(blocks) != 1:
+        return None, cleaned
+    start_idx, end_idx = blocks[0]
+    inner_lines = cleaned[start_idx + 1 : end_idx]
+    outside_lines = [
+        ln
+        for i, ln in enumerate(cleaned)
+        if (i < start_idx or i > end_idx) and ln.strip() and not _HR_LINE_RE.match(ln)
+    ]
+    if any(_H3_SECTION_HEAD_RE.match(ln) for ln in outside_lines):
+        return None, cleaned
+    body = "\n".join(inner_lines).strip()
+    if not body:
+        return None, cleaned
+    return body, outside_lines
+
+
+def extract_h3_reference_anchors(prompt_text: str) -> list[dict[str, str]]:
+    """Deterministically extract character anchors declared in H3 ``subject_definitions``."""
+    from shine.manual4.h3.spec_review import split_h3_sections
+
+    sections = split_h3_sections(prompt_text or "", mode="Ref2VA")
+    subj_section = str(sections.get("subject_definitions") or "").strip()
+    if not subj_section:
+        return []
+
+    anchors: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_line in subj_section.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _H3_SUBJECT_DEF_ASSIGN_RE.match(line)
+        if not m:
+            continue
+        label = f"<Subject {m.group(1).split()[1].rstrip('>')}>"
+        raw_val = (m.group("rhs") or m.group("desc") or "").strip()
+        if not raw_val:
+            continue
+        short_val = _H3_SHOWN_IN_TAIL_RE.sub("", raw_val).strip().rstrip(".")
+        if m.group("sep"):
+            looks_like_name = (
+                bool(short_val)
+                and len(short_val) <= 24
+                and not _PROSE_SEP_RE.search(re.sub(r"[（(\[【][^）)\]】]*[）)\]】]", "", short_val))
+                and not short_val.casefold().startswith(("the ", "a ", "an ", "shown in"))
+            )
+            item = (
+                normalize_requested_asset("character", short_val, "")
+                if looks_like_name
+                else normalize_requested_asset("character", label, raw_val.rstrip("."))
+            )
+        else:
+            if not short_val:
+                item = normalize_requested_asset("character", label, "")
+            elif (
+                len(short_val) <= 20
+                and not _PROSE_SEP_RE.search(short_val)
+                and not short_val.casefold().startswith(("the ", "a ", "an ", "young ", "old ", "man", "woman"))
+            ):
+                item = normalize_requested_asset("character", short_val, "")
+            else:
+                item = normalize_requested_asset("character", label, raw_val.rstrip("."))
+        if item is None:
+            continue
+        dedup_key = (item["family"], canonical_entity_key(item["name"], item["variant"]))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        anchors.append(item)
+    return anchors
+
+
 def chunk_storyboard_text(text: str, *, max_chunk_chars: int = MAX_CHUNK_CHARS) -> list[M4TextChunk]:
     """Deterministically slice long storyboard text on line/episode/shot boundaries."""
     if max_chunk_chars < 1:
@@ -805,14 +918,21 @@ def chunk_storyboard_text(text: str, *, max_chunk_chars: int = MAX_CHUNK_CHARS) 
     chunks: list[M4TextChunk] = []
     chunk_start = 0
     last_safe_break = 0
+    last_md_heading_break = 0
     for match in re.finditer(r"[^\n]*\n|[^\n]+$", text):
         line = match.group().strip()
         if match_shot_heading(line) or match_episode_heading(line):
             last_safe_break = match.start()
+        elif _MD_HEADING_RE.match(line):
+            last_md_heading_break = match.start()
         while match.end() - chunk_start > max_chunk_chars:
             limit = chunk_start + max_chunk_chars
             split_at = next(
-                (position for position in (last_safe_break, match.start()) if chunk_start < position <= limit),
+                (
+                    position
+                    for position in (last_safe_break, last_md_heading_break, match.start())
+                    if chunk_start < position <= limit
+                ),
                 limit,
             )
             chunks.append(M4TextChunk(len(chunks), chunk_start, split_at, text[chunk_start:split_at]))
@@ -913,7 +1033,32 @@ def extract_storyboard_from_text(
     def _finalize_shot(shot: dict[str, Any] | None) -> None:
         if shot is None:
             return
-        shot["summary"] = "\n".join(shot.pop("_summary_lines", [])).strip()
+        raw_lines = trim_trailing_md_rules(shot.pop("_summary_lines", []))
+        fenced_body, outside_lines = unwrap_fenced_h3_prompt(raw_lines)
+        if fenced_body is not None:
+            from shine.manual4.h3.spec_review import split_h3_sections
+
+            h3_secs = split_h3_sections(fenced_body, mode="Ref2VA")
+            has_structured_h3 = (
+                "detailed_description" in h3_secs
+                and len({k for k, v in h3_secs.items() if v.strip()}) >= 2
+            )
+            if has_structured_h3:
+                if not shot["requested_assets"]:
+                    shot["requested_assets"].extend(extract_h3_reference_anchors(fenced_body))
+                shot["source_prompt_text"] = fenced_body
+                shot["source_prompt_parsed_seconds"] = shot["target_seconds"]
+                shot["source_prompt_duration_source"] = "header" if shot["target_seconds"] is not None else "none"
+                shot["source_prompt_verbatim_verified"] = fenced_body in normalized
+                h3_summary = str(h3_secs.get("summary") or "").strip()
+                clean_outside = [ln for ln in outside_lines if not _HR_LINE_RE.match(ln)]
+                shot["summary"] = "\n".join(clean_outside).strip() or h3_summary
+            else:
+                shot["summary"] = "\n".join(raw_lines).strip()
+        else:
+            shot["summary"] = "\n".join(raw_lines).strip()
+            if not shot["requested_assets"] and shot["summary"]:
+                shot["requested_assets"].extend(extract_h3_reference_anchors(shot["summary"]))
         if shot["requested_assets"]:
             deduped: list[dict[str, str]] = []
             seen_assets: set[tuple[str, str]] = set()
@@ -984,15 +1129,29 @@ def extract_storyboard_from_text(
         return shot
 
     columns: dict[str, int] = {}
+    in_fenced_block = False
     for match in re.finditer(r"[^\n]*\n|[^\n]+$", normalized):
         raw_line = match.group().removesuffix("\n")
         line = raw_line.strip()
         start, end = match.start(), match.start() + len(raw_line)
+        if current_shot is not None:
+            if not in_fenced_block and _FENCE_OPEN_RE.match(raw_line):
+                in_fenced_block = True
+                current_shot["source_span"]["end_offset"] = end
+                current_shot["_summary_lines"].append(raw_line)
+                continue
+            if in_fenced_block:
+                current_shot["source_span"]["end_offset"] = end
+                current_shot["_summary_lines"].append(raw_line)
+                if _FENCE_CLOSE_RE.match(raw_line):
+                    in_fenced_block = False
+                continue
         if not line:
             columns = {}
             continue
 
         if shot_heading := match_shot_heading(line):
+            in_fenced_block = False
             episode_no, number, details = shot_heading
             current_ep_no = episode_no or current_ep_no
             duration, title = _heading_details(details)
@@ -1001,6 +1160,7 @@ def extract_storyboard_from_text(
             continue
 
         if episode_heading := match_episode_heading(line):
+            in_fenced_block = False
             _finalize_shot(current_shot)
             current_shot = None
             number, details = episode_heading

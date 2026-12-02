@@ -83,6 +83,155 @@ def split_h3_sections(prompt: str, mode: str = "Ref2VA") -> dict[str, str]:
     return sections
 
 
+def evaluate_prompt_reference_alignment(
+    prompt: str,
+    reference_manifest: list[dict[str, Any]] | None,
+    *,
+    mode: str = "Ref2VA",
+    defined_labels: set[str] | None = None,
+    continuity_guide_slot: int | None = None,
+) -> dict[str, Any]:
+    """Single authoritative prompt <-> bound reference manifest alignment adjudicator.
+
+    Pure derived projection from ``(prompt, reference_manifest)`` — never stores
+    separate sync state in SQLite. Reused by ``review_h3_prompt``, Stage 3
+    production state, bulk prompt import preview, and execution snapshot preview.
+    """
+    text = (prompt or "").strip()
+    manifest = list(reference_manifest or ())
+    if not text:
+        return {
+            "status": "empty",
+            "referenced_labels": [],
+            "matched": [],
+            "unresolved_labels": [],
+            "slot_mismatches": [],
+            "unreferenced_bindings": [],
+        }
+
+    descriptive = _QUOTED_OR_DIALOGUE.sub("", text)
+    referenced_labels = list(dict.fromkeys(m.group(0) for m in LABEL_PATTERN.finditer(descriptive)))
+
+    if reference_manifest is None:
+        if defined_labels is None:
+            return {
+                "status": "aligned",
+                "referenced_labels": referenced_labels,
+                "matched": [],
+                "unresolved_labels": [],
+                "slot_mismatches": [],
+                "unreferenced_bindings": [],
+            }
+        known = set(defined_labels)
+        unresolved = [lbl for lbl in referenced_labels if lbl not in known]
+        return {
+            "status": "mismatch" if unresolved else "aligned",
+            "referenced_labels": referenced_labels,
+            "matched": [{"label": lbl, "h3_label": lbl} for lbl in referenced_labels if lbl in known],
+            "unresolved_labels": unresolved,
+            "slot_mismatches": [],
+            "unreferenced_bindings": [],
+        }
+
+    by_label: dict[str, dict[str, Any]] = {}
+    by_picture_alias: dict[str, dict[str, Any]] = {}
+    pictures_by_subject: dict[str, str] = {}
+    for item in manifest:
+        lbl = str(item.get("h3_label") or "")
+        if lbl:
+            by_label[lbl] = item
+        slot = item.get("image_slot")
+        if slot:
+            pic_lbl = f"<Picture {slot}>"
+            by_picture_alias.setdefault(pic_lbl, item)
+            if lbl.startswith("<Subject "):
+                pictures_by_subject[lbl] = pic_lbl
+
+    continuity_label = f"<Picture {continuity_guide_slot}>" if continuity_guide_slot else None
+
+    matched: list[dict[str, Any]] = []
+    unresolved_labels: list[str] = []
+    referenced_asset_keys: set[tuple[str, int | None]] = set()
+    for lbl in referenced_labels:
+        item = by_label.get(lbl) or by_picture_alias.get(lbl)
+        if item is not None:
+            referenced_asset_keys.add((str(item.get("h3_label") or ""), item.get("image_slot")))
+            matched.append(
+                {
+                    "label": lbl,
+                    "h3_label": str(item.get("h3_label") or lbl),
+                    "image_slot": item.get("image_slot"),
+                    "asset_version_id": item.get("asset_version_id"),
+                    "family": item.get("family"),
+                    "entity_name": item.get("entity_name"),
+                    "role_label": item.get("role_label") or item.get("entity_name") or "",
+                    "use_as": item.get("use_as"),
+                }
+            )
+        elif continuity_label and lbl == continuity_label:
+            matched.append(
+                {
+                    "label": lbl,
+                    "h3_label": continuity_label,
+                    "image_slot": continuity_guide_slot,
+                    "asset_version_id": None,
+                    "family": "continuity",
+                    "entity_name": "last_frame_continuity",
+                    "role_label": "上一镜尾帧延续",
+                    "use_as": "image",
+                }
+            )
+        else:
+            unresolved_labels.append(lbl)
+
+    sections = split_h3_sections(text, mode)
+    definitions = _QUOTED_OR_DIALOGUE.sub("", sections.get("subject_definitions", ""))
+    slot_mismatches: list[dict[str, Any]] = []
+    for subject, picture in _SUBJECT_PICTURE.findall(definitions):
+        expected = pictures_by_subject.get(subject)
+        if expected and picture != expected:
+            slot_mismatches.append(
+                {
+                    "subject_label": subject,
+                    "prompt_picture_label": picture,
+                    "expected_picture_label": expected,
+                    "message": f"{subject} 绑定到 {expected}，请核对原文中的 {picture}。",
+                }
+            )
+
+    unreferenced_bindings: list[dict[str, Any]] = []
+    for item in manifest:
+        key = (str(item.get("h3_label") or ""), item.get("image_slot"))
+        if key not in referenced_asset_keys:
+            unreferenced_bindings.append(
+                {
+                    "h3_label": str(item.get("h3_label") or ""),
+                    "image_slot": item.get("image_slot"),
+                    "asset_version_id": item.get("asset_version_id"),
+                    "family": item.get("family"),
+                    "entity_name": item.get("entity_name"),
+                    "role_label": item.get("role_label") or item.get("entity_name") or "",
+                    "use_as": item.get("use_as"),
+                }
+            )
+
+    if unresolved_labels or slot_mismatches:
+        status = "mismatch"
+    elif unreferenced_bindings:
+        status = "partial"
+    else:
+        status = "aligned"
+
+    return {
+        "status": status,
+        "referenced_labels": referenced_labels,
+        "matched": matched,
+        "unresolved_labels": unresolved_labels,
+        "slot_mismatches": slot_mismatches,
+        "unreferenced_bindings": unreferenced_bindings,
+    }
+
+
 def review_h3_prompt(
     prompt: str,
     *,
@@ -91,6 +240,7 @@ def review_h3_prompt(
     duration_s: float | None = None,
     defined_labels: set[str] | None = None,
     reference_manifest: list[dict[str, Any]] | None = None,
+    continuity_guide_slot: int | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     text = (prompt or "").strip()
@@ -175,26 +325,38 @@ def review_h3_prompt(
             if any(t <= 0 or t >= float(duration_s) for t in times):
                 findings.append(_finding("H3_TIMING", "有时间戳超出了当前镜时长。"))
 
-    pictures = {
-        item["h3_label"]: f"<Picture {item['image_slot']}>"
-        for item in (reference_manifest or ()) if item.get("image_slot")
-    }
-    labels = defined_labels if reference_manifest is None else (
-        {item["h3_label"] for item in reference_manifest} | set(pictures.values())
-    )
-    if labels is not None:
-        used = {match.group(0) for match in LABEL_PATTERN.finditer(descriptive)}
-        unresolved = sorted(used - labels)
-        if unresolved:
-            findings.append(_finding("H3_LABELS", "引用了未绑定参考标签：" + "、".join(unresolved)))
-        definitions = _QUOTED_OR_DIALOGUE.sub("", sections.get("subject_definitions", ""))
-        for subject, picture in _SUBJECT_PICTURE.findall(definitions):
-            expected = pictures.get(subject)
-            if expected and picture != expected:
-                findings.append(_finding(
-                    "H3_LABELS", f"{subject} 绑定到 {expected}，请核对原文中的 {picture}。",
+    if reference_manifest is not None or defined_labels is not None:
+        alignment = evaluate_prompt_reference_alignment(
+            text,
+            reference_manifest,
+            mode=mode,
+            defined_labels=defined_labels,
+            continuity_guide_slot=continuity_guide_slot,
+        )
+        if alignment["unresolved_labels"]:
+            findings.append(
+                _finding("H3_LABELS", "引用了未绑定参考标签：" + "、".join(sorted(alignment["unresolved_labels"])))
+            )
+        for mismatch in alignment["slot_mismatches"]:
+            findings.append(
+                _finding(
+                    "H3_LABELS",
+                    mismatch["message"],
                     field="subject_definitions",
-                ))
+                )
+            )
+        if alignment["referenced_labels"] and alignment["unreferenced_bindings"]:
+            unused_desc = "、".join(
+                f"{item['h3_label']}({item['role_label']})"
+                for item in alignment["unreferenced_bindings"]
+            )
+            findings.append(
+                _finding(
+                    "H3_UNUSED_BINDING",
+                    f"已绑定但提示词未引用的参考素材：{unused_desc}",
+                    field="references",
+                )
+            )
 
     for row in find_h3_antipitfall_findings(text, sections, mode=mode):
         findings.append(_finding(row["code"], row["message"], field=row["field"]))

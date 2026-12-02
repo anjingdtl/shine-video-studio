@@ -437,4 +437,171 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await user.click(screen.getByRole('button', { name: '移除 ep01-s05 参考 石桥' }));
     await waitFor(() => expect(screen.getByText(/缺少参考素材（Ref2VA 必填/)).toBeInTheDocument());
   });
+
+  it('Stage 3 renders server prompt-reference alignment mismatch, quick-binds via single executor, and highlights unreferenced refs', async () => {
+    const user = userEvent.setup();
+    const charAsset = {
+      id: 'char-1',
+      project_id: 'p-ux',
+      requirement_id: 'r-char',
+      family: 'character',
+      entity_name: '<Subject 1>',
+      variant_name: '',
+      source_kind: 'qwen_t2i',
+      filename: 'woman.png',
+      content_type: 'image/png',
+      sha256: 'a'.repeat(64),
+      byte_size: 120,
+      width: 512,
+      height: 512,
+      duration_s: null,
+      status: 'promoted',
+      is_mock: false,
+      provenance: {},
+      promoted_by: 'local-user',
+      promoted_at: '2026-12-02T00:00:00Z',
+      created_at: '2026-12-02T00:00:00Z',
+      media_url: '/api/v1/manual4/projects/p-ux/assets/char-1/media',
+    };
+    const sceneAsset = {
+      ...charAsset,
+      id: 'scene-1',
+      requirement_id: 'r-scene',
+      family: 'scene',
+      entity_name: '回廊入口',
+      filename: 'corridor.png',
+      sha256: 'b'.repeat(64),
+      media_url: '/api/v1/manual4/projects/p-ux/assets/scene-1/media',
+    };
+    let boundIds = ['scene-1'];
+    const buildShotState = (): M4ProductionState => {
+      const manifest = [
+        ...(boundIds.includes('char-1')
+          ? [{ asset_version_id: 'char-1', h3_label: '<Subject 1>', role_label: '<Subject 1>', use_as: 'image', family: 'character', image_slot: 1, sha256: charAsset.sha256, media_url: charAsset.media_url }]
+          : []),
+        ...(boundIds.includes('scene-1')
+          ? [{ asset_version_id: 'scene-1', h3_label: boundIds.includes('char-1') ? '<Picture 2>' : '<Picture 1>', role_label: '回廊入口', use_as: 'image', family: 'scene', image_slot: boundIds.includes('char-1') ? 2 : 1, sha256: sceneAsset.sha256, media_url: sceneAsset.media_url }]
+          : []),
+      ];
+      const hasChar = boundIds.includes('char-1');
+      const hasScene = boundIds.includes('scene-1');
+      const alignment = !hasChar
+        ? {
+            status: 'mismatch' as const,
+            referenced_labels: ['<Subject 1>'],
+            matched: [],
+            unresolved_labels: ['<Subject 1>'],
+            slot_mismatches: [],
+            unreferenced_bindings: manifest.map((m) => ({ ...m, entity_name: m.role_label })),
+          }
+        : hasScene
+          ? {
+              status: 'partial' as const,
+              referenced_labels: ['<Subject 1>'],
+              matched: [{ label: '<Subject 1>', h3_label: '<Subject 1>', image_slot: 1, asset_version_id: 'char-1', family: 'character', entity_name: '<Subject 1>', role_label: '<Subject 1>', use_as: 'image' }],
+              unresolved_labels: [],
+              slot_mismatches: [],
+              unreferenced_bindings: [{ h3_label: '<Picture 2>', image_slot: 2, asset_version_id: 'scene-1', family: 'scene', entity_name: '回廊入口', role_label: '回廊入口', use_as: 'image' }],
+            }
+          : {
+              status: 'aligned' as const,
+              referenced_labels: ['<Subject 1>'],
+              matched: [{ label: '<Subject 1>', h3_label: '<Subject 1>', image_slot: 1, asset_version_id: 'char-1', family: 'character', entity_name: '<Subject 1>', role_label: '<Subject 1>', use_as: 'image' }],
+              unresolved_labels: [],
+              slot_mismatches: [],
+              unreferenced_bindings: [],
+            };
+      const prompt = {
+        id: 'pr-1',
+        shot_id: 'shot-1',
+        revision: 1,
+        status: 'DRAFT',
+        prompt_text: 'subject_definitions:\n<Subject 1> is the young woman.\ndetailed_description:\n<Subject 1> walks.',
+        prompt_sha256: 'c'.repeat(64),
+        shot_revision: 1,
+        target_seconds: 5,
+        generation_mode: 'Ref2VA',
+        reference_manifest: manifest,
+        reference_manifest_sha256: 'd'.repeat(64),
+        warnings: [],
+        frozen_by: null,
+        frozen_at: null,
+        invalidated_reason: null,
+        updated_at: '2026-12-02T00:00:00Z',
+      };
+      return {
+        confirmed_revision: { id: 'rev-1', revision: 1 },
+        promoted_assets: [charAsset, sceneAsset],
+        episodes: [
+          {
+            id: 'ep-1',
+            episode_no: 1,
+            episode_code: 'ep01',
+            title: '第 1 集',
+            planned_total_seconds: 5,
+            shots: [
+              {
+                id: 'shot-1',
+                episode_id: 'ep-1',
+                shot_no: 1,
+                shot_code: 'ep01-s01',
+                revision: 1,
+                target_seconds: 5,
+                summary: '临河街道',
+                dialogue: [],
+                aspect_ratio: '16:9',
+                continuity_mode: 'cut',
+                reference_manifest: manifest,
+                prompt_reference_alignment: alignment,
+                frozen_prompt: null,
+                draft_prompt: prompt,
+                active_prompt: prompt,
+                prompt_valid_for_run: false,
+                prompt_invalid_reason: 'M4_PROMPT_NOT_FROZEN',
+                latest_job: null,
+              },
+            ],
+          },
+        ],
+        runs: [],
+        options: { variants: [], accelerators: [], frames: [] },
+        readiness: {} as M4Overview['readiness'],
+      };
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/production\/state$/, respond: () => jsonResponse(buildShotState()) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/llm-options$/, respond: () => jsonResponse([]) },
+      {
+        method: 'PUT',
+        pattern: /manual4\/projects\/p-ux\/shots\/shot-1\/bindings$/,
+        respond: (_u, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { bindings: Array<{ asset_version_id: string }> };
+          boundIds = body.bindings.map((b) => b.asset_version_id);
+          return jsonResponse({ shot_id: 'shot-1', state: {} });
+        },
+      },
+    ]);
+
+    render(
+      <ScheduleProduceStagePage
+        overview={BASE_OVERVIEW}
+        onRefresh={async () => {}}
+        onNextStage={() => {}}
+      />,
+    );
+
+    // Mismatch banner and quick-bind button render from backend verdict
+    expect(await screen.findByText(/提示词引用了未绑定标签 <Subject 1>/)).toBeInTheDocument();
+    expect(screen.getByText(/标签未对齐：1 镜/)).toBeInTheDocument();
+
+    // Quick-bind character via the single PUT /bindings executor -> flips to partial with unused scene highlight
+    await user.click(screen.getByRole('button', { name: '绑定[人物] <Subject 1>' }));
+    await waitFor(() => expect(screen.getByText(/本镜另绑定了未在提示词中引用的素材/)).toBeInTheDocument());
+    expect(screen.getByText(/<Picture 2> = 回廊入口（提示词未引用）/)).toBeInTheDocument();
+
+    // Remove unused scene -> flips to aligned
+    await user.click(screen.getByRole('button', { name: '移除 ep01-s01 参考 回廊入口' }));
+    await waitFor(() => expect(screen.getByText(/提示词与素材已对齐/)).toBeInTheDocument());
+  });
 });

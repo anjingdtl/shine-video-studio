@@ -1,0 +1,442 @@
+"""Regression tests for Manual4 Stage 1/2/3 prompt-material alignment and Chinese-numbered H3 scripts."""
+
+from __future__ import annotations
+
+import struct
+import zlib
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from shine.foundation.director_styles import compose_material_image_prompt
+from shine.manual4.h3.spec_review import evaluate_prompt_reference_alignment
+from shine.manual4.storyboard.parser import chunk_storyboard_text, match_shot_heading
+from tests.manual4.test_p4_production import _setup_m4_client
+
+LOCAL_ACTION_HEADERS = {"x-shine-local-action": "1"}
+
+
+def _minimal_png(width: int = 32, height: int = 32, rgb: tuple[int, int, int] = (40, 80, 120)) -> bytes:
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _setup_m4_app(tmp_path: Path):
+    app, _data_dir = _setup_m4_client(tmp_path)
+    return app
+
+
+def _jiangnan_style_markdown() -> str:
+    shots = [
+        ("二", 1, "临河街道 → 回廊入口收伞", "holding an oil-paper umbrella", "walking along a wet stone street"),
+        ("三", 2, "回廊漫步", "carrying a folded oil-paper umbrella", "walking slowly through a wooden corridor"),
+        ("四", 3, "回廊出口张望 → 撑伞", "holding an oil-paper umbrella", "opening the umbrella at the exit"),
+        ("五", 4, "过露天河岸 → 拾级登桥", "holding an open oil-paper umbrella", "climbing stone steps to the bridge"),
+        (
+            "六",
+            5,
+            "桥中驻足 → 烟雨河面收尾",
+            "holding an open oil-paper umbrella",
+            "pausing at the center of the bridge",
+        ),
+    ]
+    blocks = [
+        "# 江南水乡雨夜漫步 · MiniMax-H3 `ref2va` 重构分镜脚本",
+        "",
+        "## 一、 工作流与核心重构说明",
+        "",
+        "1. 引入独立人物锚点 (`<Subject 1>`)，在全部 5 个镜头中统一作为 `<Subject 1>` 传入。",
+        "",
+        "---",
+        "",
+    ]
+    for cn, idx, title, umb, action in shots:
+        blocks.extend(
+            [
+                f"## {cn}、 镜 {idx} · {title}（5s）",
+                "",
+                "* **参考图配置**：`<Subject 1>` = 人物定妆参考图",
+                f"* **核心动作**：{title}",
+                "",
+                "```text",
+                "subject_definitions:",
+                (
+                    "<Subject 1> is the young woman from the reference image: "
+                    f"plain linen dress, black hair in a low bun secured by a wooden hairpin, {umb}."
+                ),
+                "",
+                "summary:",
+                f"[reference generation] A 5-second shot of <Subject 1> {action}.",
+                "",
+                "retention_analysis:",
+                "<Subject 1> (appears in [Shot 1]): fully_preserved - facial identity, hairstyle, plain linen dress.",
+                "",
+                "detailed_description:",
+                (
+                    "Live-action cinematic Chinese Jiangnan water-town realism, deep midnight rainy night.\n"
+                    f"[Shot 1] <Subject 1> is {action} under fine rain in a cool desaturated ink-grey palette."
+                ),
+                "",
+                "overall_soundscape:",
+                "Steady fine rain pattering on stone slabs and the oil-paper umbrella.",
+                "",
+                "non_diegetic_music:",
+                "None.",
+                "```",
+                "",
+                "---",
+                "",
+            ]
+        )
+    return "\n".join(blocks)
+
+
+def test_chinese_section_headings_and_chunk_boundaries():
+    assert match_shot_heading("## 二、 镜 1 · 临河街道 → 回廊入口收伞（5s）") == (
+        None,
+        1,
+        " · 临河街道 → 回廊入口收伞（5s）",
+    )
+    assert match_shot_heading("## 三、镜 2 · 回廊漫步（5s）") == (None, 2, " · 回廊漫步（5s）")
+    assert match_shot_heading("## 一、 工作流与核心重构说明") is None
+
+    doc = _jiangnan_style_markdown()
+    chunks = chunk_storyboard_text(doc, max_chunk_chars=1200)
+    assert len(chunks) >= 3
+    for ch in chunks[1:]:
+        first_line = ch.text.lstrip("\n").splitlines()[0]
+        assert first_line.startswith("## "), f"chunk sliced mid-section: {first_line!r}"
+
+
+def _create_m4_project(client: TestClient, title: str) -> str:
+    resp = client.post(
+        "/api/v1/platform/manual4-projects",
+        headers=LOCAL_ACTION_HEADERS,
+        json={"title": title, "max_shot_seconds": 15.0},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+def test_literary_pipeline_storyboard_and_prompts_modes_unify_subject_and_prefill_verbatim(tmp_path: Path):
+    doc = _jiangnan_style_markdown()
+    app = _setup_m4_app(tmp_path)
+
+    with TestClient(app) as client:
+        for mode in ("storyboard", "prompts"):
+            pid = _create_m4_project(client, f"江南文学复核-{mode}")
+
+            imp = client.post(
+                f"/api/v1/manual4/projects/{pid}/storyboard/import",
+                headers=LOCAL_ACTION_HEADERS,
+                data={"text": doc, "filename": "jiangnan_v2.md", "import_mode": mode},
+            )
+            assert imp.status_code == 201, imp.text
+            draft = imp.json()["draft"]
+            shots = draft["payload"]["episodes"][0]["shots"]
+            assert len(shots) == 5
+            assert [s["target_seconds"] for s in shots] == [5.0] * 5
+            assert all(s["source_prompt_verbatim_verified"] is True for s in shots)
+            assert all(s["source_prompt_text"].startswith("subject_definitions:\n<Subject 1> is ") for s in shots)
+            assert all(s["source_prompt_text"].endswith("non_diegetic_music:\nNone.") for s in shots)
+            assert all("参考图配置" not in s["source_prompt_text"] for s in shots)
+            assert all(
+                s["requested_assets"] == [{"family": "character", "name": "<Subject 1>", "variant": ""}]
+                for s in shots
+            )
+
+            conf = client.post(
+                f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"expected_revision": draft["revision"]},
+            )
+            assert conf.status_code == 200, conf.text
+            assert conf.json()["requirements_count"] == 1
+            assert conf.json()["prefilled_prompts"] == [f"ep01-s0{i}" for i in range(1, 6)]
+
+            mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+            assert len(mats["requirements"]) == 1
+            req = mats["requirements"][0]
+            assert req["family"] == "character"
+            assert req["entity_name"] == "<Subject 1>"
+            assert len(req["shot_ids"]) == 5
+            assert "plain linen dress" in req["description"]
+
+            # T2I prompt composer omits raw <Subject 1> placeholder when visual description is present
+            composed = compose_material_image_prompt(
+                req["family"],
+                subject=req["entity_name"],
+                variant=req["variant_name"],
+                description=req["description"],
+            )
+            assert "<Subject 1>" not in composed["prompt"]
+            assert "plain linen dress" in composed["prompt"]
+
+            # Promote single character master -> binds to all 5 shots
+            up = client.post(
+                f"/api/v1/manual4/projects/{pid}/assets/upload",
+                headers=LOCAL_ACTION_HEADERS,
+                data={"family": "character", "entity_name": "<Subject 1>", "requirement_id": req["id"]},
+                files={"file": ("woman.png", _minimal_png(), "image/png")},
+            )
+            assert up.status_code == 200
+            prom = client.post(
+                f"/api/v1/manual4/projects/{pid}/assets/{up.json()['asset']['id']}/promote",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"requirement_id": req["id"]},
+            )
+            assert prom.status_code == 200
+            assert len(prom.json()["bound_shots"]) == 5
+
+            # Stage 3 state: all 5 shots have prefilled drafts AND aligned <Subject 1>
+            prod = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+            ep_shots = prod["episodes"][0]["shots"]
+            assert len(ep_shots) == 5
+            for sh in ep_shots:
+                assert sh["prompt_reference_alignment"]["status"] == "aligned"
+                assert sh["prompt_reference_alignment"]["unresolved_labels"] == []
+                assert sh["prompt_reference_alignment"]["unreferenced_bindings"] == []
+                assert not any(w["code"] in {"H3_LABELS", "H3_UNUSED_BINDING"} for w in sh["active_prompt"]["warnings"])
+
+            # Stage 3 bulk prompt parse also matches 5/5 deterministically with aligned badges
+            parsed_bulk = client.post(
+                f"/api/v1/manual4/projects/{pid}/prompts/bulk-parse",
+                headers=LOCAL_ACTION_HEADERS,
+                data={"text": doc, "filename": "jiangnan_v2.md"},
+            )
+            assert parsed_bulk.status_code == 200, parsed_bulk.text
+            bulk_body = parsed_bulk.json()
+            assert bulk_body["summary"]["extractor"] == "deterministic"
+            assert bulk_body["summary"]["matched_count"] == 5
+            assert bulk_body["summary"]["mismatch_count"] == 0
+            assert all(seg["verbatim_verified"] for seg in bulk_body["segments"])
+            assert all(seg["reference_alignment"]["status"] == "aligned" for seg in bulk_body["segments"])
+
+            # Batch freeze + snapshot preview (literary-stage check without GPU render)
+            frozen = client.post(
+                f"/api/v1/manual4/projects/{pid}/prompts/batch-freeze",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"items": [{"shot_id": sh["id"]} for sh in ep_shots]},
+            )
+            assert frozen.status_code == 200
+            assert len(frozen.json()["frozen_shot_ids"]) == 5
+            assert frozen.json()["errors"] == []
+
+            snap = client.post(
+                f"/api/v1/manual4/projects/{pid}/production/snapshot/preview",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"scope_kind": "project", "provider": "mock"},
+            )
+            assert snap.status_code == 200, snap.text
+            snap_items = snap.json()["items"]
+            assert len(snap_items) == 5
+            assert all(it["prompt_reference_alignment"]["status"] == "aligned" for it in snap_items)
+
+
+def test_stage3_live_alignment_refresh_unused_bindings_continuity_and_readiness(tmp_path: Path):
+    app = _setup_m4_app(tmp_path)
+    with TestClient(app) as client:
+        pid = _create_m4_project(client, "三原则对齐动态刷新测试")
+
+        payload = {
+            "episodes": [
+                {
+                    "episode_no": 1,
+                    "episode_code": "ep01",
+                    "title": "第 1 集",
+                    "target_total_seconds": 10,
+                    "shots": [
+                        {
+                            "episode_code": "ep01",
+                            "shot_no": 1,
+                            "shot_code": "ep01-s01",
+                            "target_seconds": 5,
+                            "summary": "回廊入口",
+                            "dialogue": [],
+                            "requested_assets": [{"family": "scene", "name": "回廊入口", "variant": ""}],
+                        },
+                        {
+                            "episode_code": "ep01",
+                            "shot_no": 2,
+                            "shot_code": "ep01-s02",
+                            "target_seconds": 5,
+                            "summary": "石桥延续",
+                            "dialogue": [],
+                            "requested_assets": [{"family": "character", "name": "林晚", "variant": ""}],
+                            "continuity_mode": "last_frame",
+                        },
+                    ],
+                }
+            ],
+            "ambiguities": [],
+            "extractor": "manual",
+        }
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload},
+        ).json()["draft"]
+        assert (
+            client.post(
+                f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"expected_revision": saved["revision"]},
+            ).status_code
+            == 200
+        )
+
+        mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        scene_req = next(r for r in mats["requirements"] if r["family"] == "scene")
+        char_req = next(r for r in mats["requirements"] if r["family"] == "character")
+
+        scene_asset = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"family": "scene", "entity_name": "回廊入口", "requirement_id": scene_req["id"]},
+            files={"file": ("corridor.png", _minimal_png(rgb=(10, 20, 30)), "image/png")},
+        ).json()["asset"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{scene_asset['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": scene_req["id"]},
+        ).status_code == 200
+
+        char_asset = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"family": "character", "entity_name": "林晚", "requirement_id": char_req["id"]},
+            files={"file": ("linwan.png", _minimal_png(rgb=(90, 50, 40)), "image/png")},
+        ).json()["asset"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{char_asset['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": char_req["id"]},
+        ).status_code == 200
+
+        prod0 = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        s1, s2 = prod0["episodes"][0]["shots"]
+
+        # Save draft on s1 referencing <Subject 1> while ONLY scene (<Picture 1>) is bound -> mismatch
+        p1 = (
+            "subject_definitions:\n<Subject 1> is the young woman.\n\n"
+            "detailed_description:\n<Subject 1> walks under the eaves.\n\n"
+            "overall_soundscape:\nRain on stone.\n\nnon_diegetic_music:\nNone."
+        )
+        assert client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1['id']}/prompt/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": p1},
+        ).status_code == 200
+
+        prod1 = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        s1_state = prod1["episodes"][0]["shots"][0]
+        assert s1_state["prompt_reference_alignment"]["status"] == "mismatch"
+        assert s1_state["prompt_reference_alignment"]["unresolved_labels"] == ["<Subject 1>"]
+        assert any(w["code"] == "H3_LABELS" for w in s1_state["active_prompt"]["warnings"])
+
+        # Bind char_asset alongside scene_asset -> WITHOUT re-saving draft, live warnings refresh to partial
+        assert client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1['id']}/bindings",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"bindings": [{"asset_version_id": scene_asset["id"]}, {"asset_version_id": char_asset["id"]}]},
+        ).status_code == 200
+
+        prod2 = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        s1_state2 = prod2["episodes"][0]["shots"][0]
+        assert s1_state2["prompt_reference_alignment"]["status"] == "partial"
+        assert s1_state2["prompt_reference_alignment"]["unresolved_labels"] == []
+        assert [u["h3_label"] for u in s1_state2["prompt_reference_alignment"]["unreferenced_bindings"]] == [
+            "<Picture 2>"
+        ]
+        assert not any(w["code"] == "H3_LABELS" for w in s1_state2["active_prompt"]["warnings"])
+        assert any(w["code"] == "H3_UNUSED_BINDING" for w in s1_state2["active_prompt"]["warnings"])
+
+        # Remove unused scene -> aligned immediately without re-saving draft
+        assert client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1['id']}/bindings",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"bindings": [{"asset_version_id": char_asset["id"]}]},
+        ).status_code == 200
+
+        prod3 = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        s1_state3 = prod3["episodes"][0]["shots"][0]
+        assert s1_state3["prompt_reference_alignment"]["status"] == "aligned"
+        assert not any(w["code"] in {"H3_LABELS", "H3_UNUSED_BINDING"} for w in s1_state3["active_prompt"]["warnings"])
+
+        # Shot 2 has continuity_mode=last_frame + 1 bound char (<Subject 1>) -> <Picture 2> is continuity guide
+        p2 = (
+            "subject_definitions:\n<Subject 1> is the young woman.\n\n"
+            "detailed_description:\nStart from <Picture 2> as <Subject 1> steps onto the bridge.\n\n"
+            "overall_soundscape:\nRain on canal.\n\nnon_diegetic_music:\nNone."
+        )
+        fr2 = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": p2},
+        )
+        assert fr2.status_code == 200
+        assert not any(w["code"] == "H3_LABELS" for w in fr2.json()["prompt"]["warnings"])
+        s2_state = fr2.json()["state"]["episodes"][0]["shots"][1]
+        assert s2_state["prompt_reference_alignment"]["status"] == "aligned"
+
+        # Freeze s1 too -> readiness marks both frozen; changing s1 bindings invalidates readiness via same adjudicator
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={},
+        ).status_code == 200
+        ov_ok = client.get(f"/api/v1/manual4/projects/{pid}/overview").json()
+        prod_stage_ok = next(st for st in ov_ok["readiness"]["stages"] if st["key"] == "production")
+        assert not any(b["code"] == "M4_SHOT_PROMPT_NOT_FROZEN" for b in prod_stage_ok["blockers"])
+
+        # Mutate s1 binding -> frozen prompt invalidated and readiness immediately reflects it
+        assert client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1['id']}/bindings",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"bindings": [{"asset_version_id": char_asset["id"]}, {"asset_version_id": scene_asset["id"]}]},
+        ).status_code == 200
+        ov_stale = client.get(f"/api/v1/manual4/projects/{pid}/overview").json()
+        prod_stage_stale = next(st for st in ov_stale["readiness"]["stages"] if st["key"] == "production")
+        assert any(
+            b["code"] == "M4_SHOT_PROMPT_NOT_FROZEN" and b.get("shot_code") == "ep01-s01"
+            for b in prod_stage_stale["blockers"]
+        )
+
+
+def test_evaluate_prompt_reference_alignment_handles_slot_mismatch():
+    manifest = [
+        {
+            "asset_version_id": "a1",
+            "h3_label": "<Subject 1>",
+            "image_slot": 1,
+            "family": "character",
+            "entity_name": "林晚",
+            "role_label": "林晚",
+            "use_as": "image",
+        },
+        {
+            "asset_version_id": "a2",
+            "h3_label": "<Picture 2>",
+            "image_slot": 2,
+            "family": "scene",
+            "entity_name": "石桥",
+            "role_label": "石桥",
+            "use_as": "image",
+        },
+    ]
+    res = evaluate_prompt_reference_alignment(
+        "subject_definitions:\n<Subject 1> is shown in <Picture 2>.\ndetailed_description:\n<Subject 1> walks.",
+        manifest,
+    )
+    assert res["status"] == "mismatch"
+    assert len(res["slot_mismatches"]) == 1
+    assert res["slot_mismatches"][0]["expected_picture_label"] == "<Picture 1>"

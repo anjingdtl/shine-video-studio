@@ -12,8 +12,8 @@ from pydantic import BaseModel, FiniteFloat, PositiveInt, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.manual4.h3.spec_review import review_h3_prompt
-from shine.manual4.prompts.service import build_shot_reference_manifest
+from shine.manual4.h3.spec_review import evaluate_prompt_reference_alignment, review_h3_prompt
+from shine.manual4.prompts.service import build_shot_reference_manifest, shot_continuity_guide_slot
 from shine.manual4.storage.models import (
     M4EpisodePlan,
     M4ManualPromptRevision,
@@ -25,11 +25,14 @@ from shine.manual4.storyboard.parser import (
     MAX_CHUNK_CHARS,
     M4ParsedDocument,
     M4ParseError,
+    _heading_details,
     chunk_storyboard_text,
     match_episode_heading,
     match_shot_heading,
     parse_m4_document,
     parse_shot_duration_field,
+    trim_trailing_md_rules,
+    unwrap_fenced_h3_prompt,
 )
 from shine.platform_projects import LLMError, complete_platform_llm_json
 
@@ -165,7 +168,17 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
         nonlocal current
         if current is None:
             return
-        body = "\n".join(current.pop("_lines", [])).strip()
+        raw_lines = trim_trailing_md_rules(current.pop("_lines", []))
+        heading_tail = str(current.pop("_heading_tail", "") or "").strip()
+        is_md_heading = bool(current.pop("_is_md_heading", False))
+        fenced_body, _outside = unwrap_fenced_h3_prompt(raw_lines)
+        if fenced_body is not None:
+            body = fenced_body
+        elif raw_lines:
+            lines_joined = "\n".join(raw_lines).strip()
+            body = f"{heading_tail}\n{lines_joined}".strip() if (heading_tail and not is_md_heading) else lines_joined
+        else:
+            body = heading_tail
         current["prompt_text"] = body
         if body:
             segments.append(current)
@@ -177,11 +190,17 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
         if shot_heading := match_shot_heading(stripped):
             ep_no, shot_no, details = shot_heading
             parsed_seconds, tail = _peel_header_duration_and_tail(details)
+            if parsed_seconds is None:
+                fallback_sec, fallback_tail = _heading_details(details)
+                if fallback_sec is not None:
+                    parsed_seconds = fallback_sec
+                    tail = fallback_tail
             heading_episode = ep_no if ep_no is not None else current_ep_no
             # A prompt can start by restating the same shot number. Keep that line
             # as body text when the preceding heading already established the shot.
             if (
-                current is not None and not current["_lines"] and current["parsed_seconds"] is not None
+                current is not None and not current["_lines"] and not current["_heading_tail"]
+                and current["parsed_seconds"] is not None
                 and current["episode_no"] == heading_episode and current["shot_no"] == shot_no
                 and parsed_seconds is None and tail and not stripped.startswith(("#", "**", "__"))
             ):
@@ -196,7 +215,9 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
                 "episode_no": current_ep_no,
                 "shot_no": shot_no,
                 "parsed_seconds": parsed_seconds,
-                "_lines": [tail] if tail else [],
+                "_heading_tail": tail,
+                "_is_md_heading": stripped.startswith("#"),
+                "_lines": [],
             }
             continue
 
@@ -554,18 +575,27 @@ def parse_bulk_prompts_for_project(
             planned_seconds: float | None = float(shot.target_seconds)
             duration_check = evaluate_prompt_duration_mismatch(parsed_seconds, planned_seconds)
             manifest = build_shot_reference_manifest(m4_db, shot)
+            guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
+            reference_alignment = evaluate_prompt_reference_alignment(
+                prompt_text,
+                manifest,
+                mode="Ref2VA",
+                continuity_guide_slot=guide_slot,
+            )
             h3_warnings = review_h3_prompt(
                 prompt_text,
                 mode="Ref2VA",
                 dialogue=shot.dialogue,
                 duration_s=shot.target_seconds,
                 reference_manifest=manifest,
+                continuity_guide_slot=guide_slot,
             )
             existing_status = active_status_by_shot.get(shot.id)
             will_overwrite = existing_status == "DRAFT"
         else:
             planned_seconds = None
             duration_check = None
+            reference_alignment = None
             h3_warnings = review_h3_prompt(prompt_text, mode="Ref2VA")
             existing_status = None
             will_overwrite = False
@@ -584,6 +614,7 @@ def parse_bulk_prompts_for_project(
                 "will_overwrite_existing": will_overwrite,
                 "verbatim_verified": verbatim_ok,
                 "h3_warnings": h3_warnings,
+                "reference_alignment": reference_alignment,
             }
         )
 

@@ -24,6 +24,7 @@ from shine.manual4.storyboard.parser import (
     M4ParsedDocument,
     _extract_quote_dialogue,
     canonical_entity_key,
+    extract_h3_reference_anchors,
     normalize_requested_asset,
     unify_storyboard_entity_variants,
 )
@@ -523,6 +524,13 @@ def extract_storyboard_from_prompts(
                     continue
                 seen_assets.add(dedup_key)
                 requested_assets.append(norm)
+        if not any(a["family"] == "character" for a in requested_assets):
+            for anchor in extract_h3_reference_anchors(prompt_text):
+                dedup_key = (anchor["family"], canonical_entity_key(anchor["name"], anchor["variant"]))
+                if dedup_key in seen_assets:
+                    continue
+                seen_assets.add(dedup_key)
+                requested_assets.append(anchor)
 
         pos = seg.get("source_start_offset")
         source_span: dict[str, Any] = {
