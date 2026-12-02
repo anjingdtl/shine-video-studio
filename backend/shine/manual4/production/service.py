@@ -978,6 +978,42 @@ def create_production_run(
     return _serialize_run(run, [_serialize_job(j) for j in created_jobs])
 
 
+_IN_FLIGHT_JOB_STATUSES = {"QUEUED", "SUBMITTING", "RUNNING", "QC_PENDING"}
+
+
+def evaluate_shot_retake_eligibility(
+    m4_db: Session,
+    shot: M4Shot,
+    *,
+    active_run: M4ProductionRun | None,
+    latest_job: M4Job | None,
+    prompt_row: M4ManualPromptRevision | None,
+) -> tuple[bool, dict[str, str] | None]:
+    """Single server-side adjudicator for whether a shot may start a single-shot retake."""
+    if active_run is not None:
+        return False, {
+            "code": "M4_RUN_ALREADY_ACTIVE",
+            "message": f"当前已有排片批次正在执行（{active_run.status}），请等待完成或到③暂停/取消后再重制。",
+        }
+    if latest_job is not None and latest_job.status == "NEEDS_REVIEW":
+        return False, {
+            "code": "M4_SHOT_NEEDS_REVIEW",
+            "message": "该镜存在待人工核对的外部提交（UNKNOWN），请先到③完成对账，不能盲目重发。",
+        }
+    if latest_job is not None and latest_job.status in _IN_FLIGHT_JOB_STATUSES:
+        return False, {
+            "code": "M4_RETAKE_IN_PROGRESS",
+            "message": f"该镜已有任务正在推进（{latest_job.status}），请等待当前重制完成。",
+        }
+    valid_frozen, invalid_reason = validate_frozen_prompt_for_shot(m4_db, shot, prompt_row)
+    if not valid_frozen:
+        return False, {
+            "code": invalid_reason or "M4_PROMPT_NOT_FROZEN",
+            "message": "该镜提示词未冻结或参考绑定已变更，请先到③核对并冻结后再重制。",
+        }
+    return True, None
+
+
 def create_retake_job_run(
     m4_db: Session,
     project: M4Project,

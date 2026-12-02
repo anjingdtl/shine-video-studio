@@ -807,3 +807,320 @@ def test_stage1_prompt_passthrough_and_non_contiguous_multi_shot_schedule(tmp_pa
         )
         assert blocked_snap.status_code == 409
         assert blocked_snap.json()["detail"]["code"] == "M4_CONTINUITY_SOURCE_MISSING"
+
+
+def test_stage4_delivery_state_shot_preview_media_and_retake_adjudicator(tmp_path: Path):
+    from shine.manual4.storage.files import store_m4_bytes
+    from shine.manual4.storage.models import M4Job, M4ProductionRun
+
+    app = _setup_m4_app(tmp_path)
+    with TestClient(app) as client:
+        pid = _create_m4_project(client, "阶段四单镜预览与重制裁决")
+        payload = {
+            "episodes": [
+                {
+                    "episode_no": 1,
+                    "episode_code": "ep01",
+                    "title": "第 1 集",
+                    "target_total_seconds": 5,
+                    "shots": [
+                        {
+                            "episode_code": "ep01",
+                            "shot_no": 1,
+                            "shot_code": "ep01-s01",
+                            "target_seconds": 5,
+                            "summary": "林晚撑油纸伞走过青石长街",
+                            "dialogue": [],
+                            "requested_assets": [{"family": "character", "name": "林晚", "variant": ""}],
+                        }
+                    ],
+                }
+            ],
+            "ambiguities": [],
+            "extractor": "manual",
+        }
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload},
+        ).json()["draft"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": saved["revision"]},
+        ).status_code == 200
+
+        mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        req = mats["requirements"][0]
+        shot_id = mats["shots"][0]["id"]
+        up = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            files={"file": ("linwan.png", _minimal_png(rgb=(20, 30, 40)), "image/png")},
+            data={"family": "character", "entity_name": "林晚", "requirement_id": req["id"]},
+        ).json()["asset"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{up['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": req["id"]},
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shot_id}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": "林晚撑油纸伞走过青石长街"},
+        ).status_code == 200
+
+        # Create a run & mark its job PASSED with stored video bytes
+        created_run = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "scope_kind": "shot",
+                "scope_target_ids": [shot_id],
+                "variant_id": "h3-ref2va-int8-convrot",
+                "accelerator_id": "native20",
+                "resolution_scale": 0.5,
+                "seed": 88,
+                "provider": "mock",
+            },
+        )
+        assert created_run.status_code == 201, created_run.text
+        run_id = created_run.json()["run"]["id"]
+        job_id = created_run.json()["run"]["jobs"][0]["id"]
+        rel_path, digest, _abs = store_m4_bytes(
+            app.state.m4_root, pid, "jobs", "ep01-s01.mp4", b"\x00\x00\x00\x18ftypmp42preview-bytes"
+        )
+        with app.state.m4_session_factory() as m4_db:
+            run_row = m4_db.get(M4ProductionRun, run_id)
+            job_row = m4_db.get(M4Job, job_id)
+            assert run_row is not None and job_row is not None
+            run_row.status = "COMPLETED"
+            job_row.status = "PASSED"
+            job_row.output_storage_path = rel_path
+            job_row.output_sha256 = digest
+            job_row.measured_duration_s = 5.0
+            job_row.measured_width = 832
+            job_row.measured_height = 480
+            m4_db.commit()
+
+        dstate = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        assert dstate["has_active_run"] is False
+        shot_info = dstate["episodes"][0]["shots"][0]
+        assert shot_info["summary"] == "林晚撑油纸伞走过青石长街"
+        assert shot_info["can_retake"] is True
+        assert shot_info["retake_blocker"] is None
+        passed = shot_info["passed_jobs"][0]
+        assert passed["media_url"] == f"/api/v1/manual4/projects/{pid}/jobs/{job_id}/media"
+        assert passed["measured_width"] == 832
+        assert passed["measured_height"] == 480
+        assert passed["run_config"]["seed"] == 88
+        assert passed["run_config"]["provider"] == "mock"
+
+        # Media URL streams the exact stored video bytes
+        media_resp = client.get(passed["media_url"])
+        assert media_resp.status_code == 200
+        assert media_resp.content == b"\x00\x00\x00\x18ftypmp42preview-bytes"
+
+        # Trigger single-shot retake through the existing single executor using run_config
+        retake_body = {
+            **passed["run_config"],
+            "scope_kind": "shot",
+            "scope_target_ids": [shot_id],
+            "seed": passed["run_config"]["seed"] + 1,
+        }
+        retake_resp = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shot_id}/retake",
+            headers=LOCAL_ACTION_HEADERS,
+            json=retake_body,
+        )
+        assert retake_resp.status_code == 201, retake_resp.text
+        retake_run_id = retake_resp.json()["run"]["id"]
+        retake_job_id = retake_resp.json()["run"]["jobs"][0]["id"]
+
+        dstate_active = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        assert dstate_active["has_active_run"] is True
+        shot_active = dstate_active["episodes"][0]["shots"][0]
+        assert shot_active["can_retake"] is False
+        assert shot_active["retake_blocker"]["code"] == "M4_RUN_ALREADY_ACTIVE"
+        assert shot_active["latest_job"]["status"] == "QUEUED"
+        assert len(shot_active["passed_jobs"]) == 1  # historical passed clip preserved
+
+        # Cancel run & mark latest job NEEDS_REVIEW -> adjudicator refuses blind retake
+        with app.state.m4_session_factory() as m4_db:
+            r2 = m4_db.get(M4ProductionRun, retake_run_id)
+            j2 = m4_db.get(M4Job, retake_job_id)
+            assert r2 is not None and j2 is not None
+            r2.status = "FAILED"
+            j2.status = "NEEDS_REVIEW"
+            m4_db.commit()
+
+        dstate_review = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        assert dstate_review["has_active_run"] is False
+        shot_review = dstate_review["episodes"][0]["shots"][0]
+        assert shot_review["can_retake"] is False
+        assert shot_review["retake_blocker"]["code"] == "M4_SHOT_NEEDS_REVIEW"
+
+
+def test_stage4_manual_shot_combination_assembly_and_honest_readiness(tmp_path: Path):
+    from shine.manual4.materials.probe import make_mp4_fixture
+    from shine.manual4.storage.files import store_m4_bytes
+    from shine.manual4.storage.models import M4Job, M4ProductionRun
+
+    app = _setup_m4_app(tmp_path)
+    seen_clip_orders: list[list[str]] = []
+
+    def _stub_asm(*, episode_code, clips, **_kw):
+        seen_clip_orders.append([c.shot_code for c in clips])
+        return {
+            "bytes": make_mp4_fixture(duration_s=10.0, width=672, height=384, fps=24)
+            + ("-".join(c.shot_code for c in clips)).encode("utf-8"),
+            "is_mock": False,
+        }
+
+    app.state.m4_delivery_assembler_stub = _stub_asm
+
+    with TestClient(app) as client:
+        pid = _create_m4_project(client, "阶段四手动勾选组合成片")
+        payload = {
+            "episodes": [
+                {
+                    "episode_no": 1,
+                    "episode_code": "ep01",
+                    "title": "第 1 集",
+                    "target_total_seconds": 15,
+                    "shots": [
+                        {
+                            "episode_code": "ep01",
+                            "shot_no": idx,
+                            "shot_code": f"ep01-s0{idx}",
+                            "target_seconds": 5,
+                            "summary": f"第{idx}镜",
+                            "dialogue": [],
+                            "requested_assets": [{"family": "character", "name": "林晚", "variant": ""}],
+                        }
+                        for idx in (1, 2, 3)
+                    ],
+                }
+            ],
+            "ambiguities": [],
+            "extractor": "manual",
+        }
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload},
+        ).json()["draft"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": saved["revision"]},
+        ).status_code == 200
+
+        mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        req = mats["requirements"][0]
+        up = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            files={"file": ("linwan.png", _minimal_png(), "image/png")},
+            data={"family": "character", "entity_name": "林晚", "requirement_id": req["id"]},
+        ).json()["asset"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{up['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": req["id"]},
+        ).status_code == 200
+
+        prod = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        ep_id = prod["episodes"][0]["id"]
+        shots = prod["episodes"][0]["shots"]
+        for sh in (shots[0], shots[2]):
+            assert client.post(
+                f"/api/v1/manual4/projects/{pid}/shots/{sh['id']}/prompt/freeze",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"prompt_text": f"detailed_description:\n{sh['summary']}"},
+            ).status_code == 200
+
+        run = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "scope_kind": "shot",
+                "scope_target_ids": [shots[0]["id"], shots[2]["id"]],
+                "provider": "comfyui",
+                "resolution_scale": 0.5,
+            },
+        ).json()["run"]
+        with app.state.m4_session_factory.begin() as mdb:
+            mdb.get(M4ProductionRun, run["id"]).status = "COMPLETED"
+            for idx, jdict in enumerate(run["jobs"]):
+                raw = make_mp4_fixture(duration_s=5.0, width=672, height=384, fps=24) + f"-{idx}".encode()
+                rel, sha, _ = store_m4_bytes(app.state.m4_root, pid, "renders", f"partial_{idx}.mp4", raw)
+                jrow = mdb.get(M4Job, jdict["id"])
+                jrow.status = "PASSED"
+                jrow.output_storage_path = rel
+                jrow.output_sha256 = sha
+                jrow.output_bytes = len(raw)
+                jrow.measured_duration_s = 5.0
+                jrow.measured_width = 672
+                jrow.measured_height = 384
+
+        dstate = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        ep_state = dstate["episodes"][0]
+        assert ep_state["ready_to_assemble"] is False
+        assert ep_state["passed_shots_count"] == 2
+        assert ep_state["can_assemble_selected"] is True
+        assert dstate["readiness"]["can_assemble_delivery"] is True
+
+        # Default full-episode assemble still refuses because shot 2 has no passed job
+        full_refused = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"include_subtitles": False},
+        )
+        assert full_refused.status_code == 409
+        assert full_refused.json()["detail"]["code"] == "M4_DELIVERY_MISSING_PASSED_SHOT"
+
+        # Invalid selections rejected cleanly
+        empty_sel = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"shot_ids": []},
+        )
+        assert empty_sel.status_code == 422
+        assert empty_sel.json()["detail"]["code"] == "M4_DELIVERY_EMPTY_SHOT_SELECTION"
+
+        dup_sel = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"shot_ids": [shots[0]["id"], shots[0]["id"]]},
+        )
+        assert dup_sel.status_code == 422
+        assert dup_sel.json()["detail"]["code"] == "M4_DELIVERY_INVALID_SHOT_SELECTION"
+
+        # Manual combination of completed shots in custom order [shot 3, shot 1] succeeds
+        combo = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"shot_ids": [shots[2]["id"], shots[0]["id"]], "include_subtitles": False},
+        )
+        assert combo.status_code == 201, combo.text
+        d1 = combo.json()["delivery"]
+        assert d1["is_partial"] is True
+        assert d1["included_shot_codes"] == ["ep01-s03", "ep01-s01"]
+        assert seen_clip_orders[-1] == ["ep01-s03", "ep01-s01"]
+
+        # Accepting a partial combination does NOT falsely mark full episode/stage 4 done
+        acc = client.post(
+            f"/api/v1/manual4/projects/{pid}/deliveries/{d1['id']}/accept",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "decision": "accepted",
+                "watched": True,
+                "evidence": "阶段性双镜组合预览通过",
+                "expected_sha256": d1["sha256"],
+            },
+        )
+        assert acc.status_code == 200, acc.text
+        stage4 = next(s for s in acc.json()["state"]["readiness"]["stages"] if s["key"] == "delivery")
+        assert stage4["done"] is False
+        assert stage4["facts"]["accepted_deliveries"] == 0

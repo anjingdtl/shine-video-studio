@@ -20,7 +20,7 @@ from shine.manual4.delivery.assembler import (
     clamp_m4_subtitle_font_size,
 )
 from shine.manual4.delivery.technical_qc import M4TechnicalExpectations, run_m4_technical_qc
-from shine.manual4.production.service import _job_elapsed_seconds
+from shine.manual4.production.service import _job_elapsed_seconds, evaluate_shot_retake_eligibility
 from shine.manual4.status.readiness import current_passed_jobs_by_shot, evaluate_m4_readiness
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 from shine.manual4.storage.models import (
@@ -28,9 +28,11 @@ from shine.manual4.storage.models import (
     M4Delivery,
     M4DeliveryAcceptance,
     M4EpisodePlan,
+    M4ExecutionSnapshot,
     M4Job,
     M4JobAttempt,
     M4ManualPromptRevision,
+    M4ProductionRun,
     M4Project,
     M4Shot,
     M4StoryboardRevision,
@@ -101,12 +103,30 @@ def _serialize_acceptance(row: M4DeliveryAcceptance | None) -> dict[str, Any] | 
     }
 
 
-def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None = None) -> dict[str, Any]:
+def _delivery_shot_coverage(
+    edl_json: list[dict[str, Any]] | None,
+    episode_shot_ids: set[str] | None,
+) -> tuple[list[str], bool]:
+    edl = [item for item in (edl_json or []) if isinstance(item, dict)]
+    codes = [str(item.get("shot_code") or "").strip() for item in edl if str(item.get("shot_code") or "").strip()]
+    if not episode_shot_ids:
+        return codes, False
+    included_ids = {str(item.get("shot_id") or "").strip() for item in edl if str(item.get("shot_id") or "").strip()}
+    return codes, not episode_shot_ids.issubset(included_ids)
+
+
+def _serialize_delivery(
+    row: M4Delivery,
+    acceptance: M4DeliveryAcceptance | None = None,
+    *,
+    episode_shot_ids: set[str] | None = None,
+) -> dict[str, Any]:
     elapsed_seconds = (
         max(0, round((row.updated_at - row.created_at).total_seconds()))
         if row.status == "DELIVERED" and row.created_at and row.updated_at
         else None
     )
+    included_codes, is_partial = _delivery_shot_coverage(row.edl_json, episode_shot_ids)
     return {
         "id": row.id,
         "project_id": row.project_id,
@@ -116,6 +136,8 @@ def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None
         "status": row.status,
         "shots_digest": row.shots_digest,
         "edl_json": row.edl_json,
+        "included_shot_codes": included_codes,
+        "is_partial": is_partial,
         "sha256": row.sha256,
         "byte_size": row.byte_size,
         "duration_s": row.duration_s,
@@ -136,6 +158,53 @@ def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None
         "acceptance": _serialize_acceptance(acceptance),
         "created_at": row.created_at,
     }
+
+
+def _sanitize_run_config(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Keep only M4SnapshotConfigBody-compatible fields from an execution snapshot."""
+    if not isinstance(raw, dict):
+        return None
+    sp_raw = raw.get("second_pass")
+    second_pass: dict[str, Any] | None = None
+    if isinstance(sp_raw, dict) and sp_raw.get("enabled"):
+        second_pass = {
+            "enabled": True,
+            "denoise": float(sp_raw.get("denoise", 0.25)),
+            "latent_scale": float(sp_raw.get("latent_scale", 1.0)),
+            "nfe": str(sp_raw.get("nfe", "8")),
+        }
+    loras_out: list[dict[str, Any]] = []
+    for item in raw.get("style_loras") or []:
+        if not isinstance(item, dict):
+            continue
+        lora_id = str(item.get("lora_id") or "").strip()
+        sha256 = str(item.get("sha256") or "").strip().lower()
+        if not lora_id or len(sha256) != 64:
+            continue
+        loras_out.append(
+            {
+                "lora_id": lora_id,
+                "lora_name": str(item.get("lora_name") or ""),
+                "sha256": sha256,
+                "strength_model": float(item.get("strength_model", 0.65)),
+                "trigger_word": str(item.get("trigger_word") or ""),
+            }
+        )
+    return {
+        "variant_id": str(raw.get("variant_id") or "h3-ref2va-int8-convrot"),
+        "accelerator_id": str(raw.get("accelerator_id") or "native20"),
+        "resolution_scale": float(raw.get("resolution_scale", 0.5)),
+        "second_pass": second_pass,
+        "seed": int(raw.get("seed", 77)),
+        "provider": str(raw.get("provider") or "comfyui"),
+        "style_loras": loras_out,
+    }
+
+
+def _job_media_url(job: M4Job) -> str | None:
+    if not job.output_storage_path:
+        return None
+    return f"/api/v1/manual4/projects/{job.project_id}/jobs/{job.id}/media"
 
 
 def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
@@ -159,7 +228,18 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
         ).all():
             acc_by_deliv[acc.delivery_id] = acc
 
+    active_run = m4_db.scalar(
+        select(M4ProductionRun)
+        .where(
+            M4ProductionRun.project_id == project.id,
+            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING"]),
+        )
+        .order_by(M4ProductionRun.created_at.desc())
+        .limit(1)
+    )
+
     episodes_data: list[dict[str, Any]] = []
+    ep_shot_ids_map: dict[str, set[str]] = {}
     if confirmed is not None:
         episodes = m4_db.scalars(
             select(M4EpisodePlan)
@@ -171,50 +251,143 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
             .where(M4Shot.storyboard_revision_id == confirmed.id)
             .order_by(M4Shot.episode_id, M4Shot.shot_no)
         ).all()
-        passed_jobs_by_shot, _frozen = _fresh_passed_jobs_by_shot(m4_db, project.id, shots)
-        all_passed_job_ids = [j.id for jobs in passed_jobs_by_shot.values() for j in jobs]
+        passed_jobs_by_shot, frozen_by_shot = _fresh_passed_jobs_by_shot(m4_db, project.id, shots)
+        shot_ids = [s.id for s in shots]
+        latest_job_by_shot: dict[str, M4Job] = {}
+        invalidated_by_shot: dict[str, M4ManualPromptRevision] = {}
+        if shot_ids:
+            for job in m4_db.scalars(
+                select(M4Job)
+                .where(M4Job.project_id == project.id, M4Job.shot_id.in_(shot_ids))
+                .order_by(M4Job.created_at.desc(), M4Job.ordinal.desc())
+            ).all():
+                latest_job_by_shot.setdefault(job.shot_id, job)
+            for pr in m4_db.scalars(
+                select(M4ManualPromptRevision)
+                .where(
+                    M4ManualPromptRevision.shot_id.in_(shot_ids),
+                    M4ManualPromptRevision.status == "INVALIDATED",
+                )
+                .order_by(M4ManualPromptRevision.revision.desc())
+            ).all():
+                invalidated_by_shot.setdefault(pr.shot_id, pr)
+
+        tracked_job_ids = list(
+            {
+                *(j.id for jobs in passed_jobs_by_shot.values() for j in jobs),
+                *(j.id for j in latest_job_by_shot.values()),
+            }
+        )
         attempts_by_job: dict[str, list[M4JobAttempt]] = {}
-        if all_passed_job_ids:
+        if tracked_job_ids:
             for att in m4_db.scalars(
                 select(M4JobAttempt)
-                .where(M4JobAttempt.job_id.in_(all_passed_job_ids))
+                .where(M4JobAttempt.job_id.in_(tracked_job_ids))
                 .order_by(M4JobAttempt.attempt_no.asc())
             ).all():
                 attempts_by_job.setdefault(att.job_id, []).append(att)
 
+        run_ids = list(
+            {
+                *(j.run_id for jobs in passed_jobs_by_shot.values() for j in jobs if j.run_id),
+                *(j.run_id for j in latest_job_by_shot.values() if j.run_id),
+            }
+        )
+        run_config_by_run_id: dict[str, dict[str, Any]] = {}
+        if run_ids:
+            runs_by_id = {
+                r.id: r
+                for r in m4_db.scalars(
+                    select(M4ProductionRun).where(M4ProductionRun.id.in_(run_ids))
+                ).all()
+            }
+            snap_ids = [r.execution_snapshot_id for r in runs_by_id.values() if r.execution_snapshot_id]
+            snaps_by_id = (
+                {
+                    sn.id: sn
+                    for sn in m4_db.scalars(
+                        select(M4ExecutionSnapshot).where(M4ExecutionSnapshot.id.in_(snap_ids))
+                    ).all()
+                }
+                if snap_ids
+                else {}
+            )
+            for rid, run_row in runs_by_id.items():
+                snap = snaps_by_id.get(run_row.execution_snapshot_id)
+                sanitized = _sanitize_run_config(snap.config_json if snap else None)
+                if sanitized is not None:
+                    run_config_by_run_id[rid] = sanitized
+
         for ep in episodes:
             ep_shots = [s for s in shots if s.episode_id == ep.id]
+            ep_shot_ids = {s.id for s in ep_shots}
+            ep_shot_ids_map[ep.id] = ep_shot_ids
             ep_deliveries = [
-                _serialize_delivery(d, acc_by_deliv.get(d.id))
+                _serialize_delivery(d, acc_by_deliv.get(d.id), episode_shot_ids=ep_shot_ids)
                 for d in deliveries
                 if d.episode_id == ep.id
             ]
-            shot_options = [
-                {
-                    "shot_id": s.id,
-                    "shot_code": s.shot_code,
-                    "target_seconds": s.target_seconds,
-                    "passed_jobs": [
-                        {
-                            "id": j.id,
-                            "output_sha256": j.output_sha256,
-                            "measured_duration_s": j.measured_duration_s,
-                            "elapsed_seconds": _job_elapsed_seconds(j, attempts_by_job.get(j.id)),
-                            "provider": j.provider,
-                            "created_at": j.created_at,
-                        }
-                        for j in passed_jobs_by_shot.get(s.id, [])
-                    ],
-                }
-                for s in ep_shots
-            ]
+            shot_options: list[dict[str, Any]] = []
+            for s in ep_shots:
+                lj = latest_job_by_shot.get(s.id)
+                prompt_row = frozen_by_shot.get(s.id) or invalidated_by_shot.get(s.id)
+                can_retake, retake_blocker = evaluate_shot_retake_eligibility(
+                    m4_db,
+                    s,
+                    active_run=active_run,
+                    latest_job=lj,
+                    prompt_row=prompt_row,
+                )
+                shot_options.append(
+                    {
+                        "shot_id": s.id,
+                        "shot_code": s.shot_code,
+                        "target_seconds": s.target_seconds,
+                        "summary": s.summary,
+                        "can_retake": can_retake,
+                        "retake_blocker": retake_blocker,
+                        "latest_job": (
+                            {
+                                "id": lj.id,
+                                "status": lj.status,
+                                "provider": lj.provider,
+                                "elapsed_seconds": _job_elapsed_seconds(lj, attempts_by_job.get(lj.id)),
+                                "failure_code": lj.failure_code,
+                                "failure_detail": lj.failure_detail,
+                                "media_url": _job_media_url(lj),
+                                "created_at": lj.created_at,
+                            }
+                            if lj is not None
+                            else None
+                        ),
+                        "passed_jobs": [
+                            {
+                                "id": j.id,
+                                "output_sha256": j.output_sha256,
+                                "measured_duration_s": j.measured_duration_s,
+                                "measured_width": j.measured_width,
+                                "measured_height": j.measured_height,
+                                "measured_fps": j.measured_fps,
+                                "elapsed_seconds": _job_elapsed_seconds(j, attempts_by_job.get(j.id)),
+                                "provider": j.provider,
+                                "media_url": _job_media_url(j),
+                                "run_config": run_config_by_run_id.get(j.run_id),
+                                "created_at": j.created_at,
+                            }
+                            for j in passed_jobs_by_shot.get(s.id, [])
+                        ],
+                    }
+                )
+            passed_shots_count = sum(1 for so in shot_options if len(so["passed_jobs"]) > 0)
             episodes_data.append(
                 {
                     "id": ep.id,
                     "episode_no": ep.episode_no,
                     "episode_code": ep.episode_code,
                     "title": ep.title,
-                    "ready_to_assemble": all(len(so["passed_jobs"]) > 0 for so in shot_options),
+                    "ready_to_assemble": bool(shot_options) and passed_shots_count == len(shot_options),
+                    "passed_shots_count": passed_shots_count,
+                    "can_assemble_selected": passed_shots_count > 0,
                     "shots": shot_options,
                     "deliveries": ep_deliveries,
                 }
@@ -223,10 +396,56 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
     verdict = evaluate_m4_readiness(m4_db, project)
     return {
         "confirmed_revision": {"id": confirmed.id, "revision": confirmed.revision} if confirmed else None,
+        "has_active_run": active_run is not None,
         "episodes": episodes_data,
-        "deliveries": [_serialize_delivery(d, acc_by_deliv.get(d.id)) for d in deliveries],
+        "deliveries": [
+            _serialize_delivery(d, acc_by_deliv.get(d.id), episode_shot_ids=ep_shot_ids_map.get(d.episode_id))
+            for d in deliveries
+        ],
         "readiness": verdict.model_dump(),
     }
+
+
+def _resolve_episode_assembly_shots(
+    ep_shots: list[M4Shot],
+    shot_ids: list[str] | None,
+) -> list[M4Shot]:
+    """Single adjudicator for which episode shots (and in what order) enter FFmpeg assembly."""
+    if shot_ids is None:
+        return list(ep_shots)
+    cleaned = [str(sid or "").strip() for sid in shot_ids if str(sid or "").strip()]
+    if not cleaned:
+        raise HTTPException(
+            422,
+            {
+                "code": "M4_DELIVERY_EMPTY_SHOT_SELECTION",
+                "message": "请至少勾选 1 个已完成镜次进行组合合成。",
+            },
+        )
+    by_id = {sh.id: sh for sh in ep_shots}
+    seen: set[str] = set()
+    selected: list[M4Shot] = []
+    for sid in cleaned:
+        if sid in seen:
+            raise HTTPException(
+                422,
+                {
+                    "code": "M4_DELIVERY_INVALID_SHOT_SELECTION",
+                    "message": "所选组合镜次包含重复镜头，请调整后再合成。",
+                },
+            )
+        sh = by_id.get(sid)
+        if sh is None:
+            raise HTTPException(
+                422,
+                {
+                    "code": "M4_DELIVERY_INVALID_SHOT_SELECTION",
+                    "message": "所选镜次不属于当前分集或当前已确认分镜版本。",
+                },
+            )
+        seen.add(sid)
+        selected.append(sh)
+    return selected
 
 
 def assemble_episode_delivery(
@@ -236,6 +455,7 @@ def assemble_episode_delivery(
     episode_id: str,
     *,
     actor: str,
+    shot_ids: list[str] | None = None,
     job_overrides: dict[str, str] | None = None,
     include_subtitles: bool = True,
     burn_subtitles: bool = False,
@@ -255,11 +475,15 @@ def assemble_episode_delivery(
     if ep is None or ep.project_id != project.id or ep.storyboard_revision_id != confirmed.id:
         raise HTTPException(404, {"code": "M4_EPISODE_NOT_FOUND", "message": "未找到目标分集。"})
 
-    shots = m4_db.scalars(
-        select(M4Shot).where(M4Shot.episode_id == ep.id).order_by(M4Shot.shot_no.asc())
-    ).all()
-    if not shots:
+    all_ep_shots = list(
+        m4_db.scalars(
+            select(M4Shot).where(M4Shot.episode_id == ep.id).order_by(M4Shot.shot_no.asc())
+        ).all()
+    )
+    if not all_ep_shots:
         raise HTTPException(409, {"code": "M4_EPISODE_EMPTY", "message": "分集内没有任何镜头。"})
+    ep_shot_ids = {s.id for s in all_ep_shots}
+    shots = _resolve_episode_assembly_shots(all_ep_shots, shot_ids)
 
     overrides = dict(job_overrides or {})
     clips_with_dialogue: list[tuple[M4ClipSpec, list[dict[str, Any]], M4Job]] = []
@@ -355,7 +579,7 @@ def assemble_episode_delivery(
                 .order_by(M4DeliveryAcceptance.created_at.desc())
                 .limit(1)
             )
-            return _serialize_delivery(existing_same, latest_acc)
+            return _serialize_delivery(existing_same, latest_acc, episode_shot_ids=ep_shot_ids)
 
     latest_ver = m4_db.scalar(
         select(M4Delivery.version)
@@ -468,7 +692,7 @@ def assemble_episode_delivery(
             },
         )
     )
-    return _serialize_delivery(delivery)
+    return _serialize_delivery(delivery, episode_shot_ids=ep_shot_ids)
 
 
 def record_delivery_acceptance(

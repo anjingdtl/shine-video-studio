@@ -849,4 +849,313 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await user.click(screen.getByRole('button', { name: '移除 ep01-s01 参考 回廊入口' }));
     await waitFor(() => expect(screen.getByText(/提示词与素材已对齐/)).toBeInTheDocument());
   });
+
+  it('阶段④成片页支持单镜已完成视频预览、版本切换预览、打开镜头目录与单镜重制确认', async () => {
+    const { DeliveryStagePage } = await import('../manual4/pages/DeliveryStagePage');
+    const user = userEvent.setup();
+    let retakePayload: Record<string, unknown> | null = null;
+    let wentToProduction = 0;
+
+    const deliveryState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      has_active_run: false,
+      deliveries: [],
+      episodes: [
+        {
+          id: 'ep-1',
+          episode_no: 1,
+          episode_code: 'ep01',
+          title: '第 1 集',
+          ready_to_assemble: true,
+          shots: [
+            {
+              shot_id: 'shot-1',
+              shot_code: 'ep01-s01',
+              target_seconds: 5,
+              summary: '林晚撑油纸伞走过青石长街',
+              can_retake: true,
+              retake_blocker: null,
+              latest_job: {
+                id: 'job-2',
+                status: 'PASSED',
+                provider: 'comfyui',
+                elapsed_seconds: 40,
+                media_url: '/api/v1/manual4/projects/p-ux/jobs/job-2/media',
+                created_at: '2026-12-02T01:00:00Z',
+              },
+              passed_jobs: [
+                {
+                  id: 'job-2',
+                  output_sha256: '2'.repeat(64),
+                  measured_duration_s: 5.0,
+                  measured_width: 832,
+                  measured_height: 480,
+                  elapsed_seconds: 40,
+                  provider: 'comfyui',
+                  media_url: '/api/v1/manual4/projects/p-ux/jobs/job-2/media',
+                  run_config: {
+                    variant_id: 'h3-ref2va-int8-convrot',
+                    accelerator_id: 'pdd8',
+                    resolution_scale: 0.75,
+                    second_pass: null,
+                    seed: 88,
+                    provider: 'comfyui',
+                    style_loras: [],
+                  },
+                  created_at: '2026-12-02T01:00:00Z',
+                },
+                {
+                  id: 'job-1',
+                  output_sha256: '1'.repeat(64),
+                  measured_duration_s: 5.1,
+                  measured_width: 832,
+                  measured_height: 480,
+                  elapsed_seconds: 38,
+                  provider: 'comfyui',
+                  media_url: '/api/v1/manual4/projects/p-ux/jobs/job-1/media',
+                  run_config: {
+                    variant_id: 'h3-ref2va-int8-convrot',
+                    accelerator_id: 'pdd8',
+                    resolution_scale: 0.75,
+                    second_pass: null,
+                    seed: 77,
+                    provider: 'comfyui',
+                    style_loras: [],
+                  },
+                  created_at: '2026-12-02T00:30:00Z',
+                },
+              ],
+            },
+            {
+              shot_id: 'shot-2',
+              shot_code: 'ep01-s02',
+              target_seconds: 4,
+              summary: '待人工核对镜头',
+              can_retake: false,
+              retake_blocker: {
+                code: 'M4_SHOT_NEEDS_REVIEW',
+                message: '该镜存在待人工核对的外部提交（UNKNOWN），请先到③完成对账，不能盲目重发。',
+              },
+              latest_job: {
+                id: 'job-3',
+                status: 'NEEDS_REVIEW',
+                provider: 'comfyui',
+                created_at: '2026-12-02T01:10:00Z',
+              },
+              passed_jobs: [],
+            },
+          ],
+          deliveries: [],
+        },
+      ],
+      readiness: {} as M4Overview['readiness'],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/delivery\/state$/, respond: () => jsonResponse(deliveryState) },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/jobs\/job-1\/open-folder$/,
+        respond: () => jsonResponse({ folder: 'D:\\Shine\\jobs', file: 'D:\\Shine\\jobs\\ep01-s01.mp4' }),
+      },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/shots\/shot-1\/retake$/,
+        respond: (_u, init) => {
+          retakePayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return jsonResponse({ run: { id: 'run-retake-1', status: 'PENDING', jobs: [] }, state: {} }, 201);
+        },
+      },
+    ]);
+
+    render(
+      <DeliveryStagePage
+        overview={BASE_OVERVIEW}
+        onRefresh={async () => {}}
+        onGoToProduction={() => {
+          wentToProduction += 1;
+        }}
+      />,
+    );
+
+    // Completed shot renders inline video preview pointing to latest passed job
+    const videoEl = (await screen.findByLabelText('预览 ep01-s01 已完成视频')) as HTMLVideoElement;
+    expect(videoEl.getAttribute('src')).toBe('/api/v1/manual4/projects/p-ux/jobs/job-2/media');
+
+    // Switching version dropdown immediately switches preview video src and folder target
+    await user.selectOptions(screen.getByLabelText('ep01-s01 选用通过产物'), 'job-1');
+    const switchedVideo = screen.getByLabelText('预览 ep01-s01 已完成视频') as HTMLVideoElement;
+    expect(switchedVideo.getAttribute('src')).toBe('/api/v1/manual4/projects/p-ux/jobs/job-1/media');
+
+    await user.click(screen.getByRole('button', { name: /打开镜头目录/ }));
+    await waitFor(() => expect(activeStub?.callsOf('POST', /jobs\/job-1\/open-folder$/)).toHaveLength(1));
+
+    // Retake opens confirmation dialog with bumped seed and submits via single /shots/{id}/retake executor
+    const retakeButtons = screen.getAllByRole('button', { name: /重制此镜/ });
+    expect(retakeButtons[0]).toBeEnabled();
+    expect(retakeButtons[1]).toBeDisabled();
+    await user.click(retakeButtons[0]);
+
+    const dialog = await screen.findByRole('alertdialog', { name: '确认重制 ep01-s01' });
+    expect(dialog).toHaveTextContent('原有通过视频完整保留');
+    const seedInput = screen.getByLabelText('ep01-s01 重制随机种子');
+    expect(seedInput).toHaveValue(78);
+
+    await user.click(screen.getByRole('button', { name: '确认重制此镜' }));
+    await waitFor(() => expect(retakePayload).not.toBeNull());
+    expect(retakePayload).toMatchObject({
+      scope_kind: 'shot',
+      scope_target_ids: ['shot-1'],
+      variant_id: 'h3-ref2va-int8-convrot',
+      accelerator_id: 'pdd8',
+      resolution_scale: 0.75,
+      seed: 78,
+      provider: 'comfyui',
+    });
+
+    // NEEDS_REVIEW shot shows server blocker and offers navigation to Stage 3
+    expect(screen.getByText(/该镜存在待人工核对的外部提交/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '去③调整 / 处理' }));
+    expect(wentToProduction).toBe(1);
+  });
+
+  it('阶段④在部分镜次完成时支持手动勾选与调序组合成片', async () => {
+    const { DeliveryStagePage } = await import('../manual4/pages/DeliveryStagePage');
+    const user = userEvent.setup();
+    let assembleBody: Record<string, unknown> | null = null;
+
+    const partialState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      has_active_run: false,
+      deliveries: [],
+      episodes: [
+        {
+          id: 'ep-1',
+          episode_no: 1,
+          episode_code: 'ep01',
+          title: '第 1 集',
+          ready_to_assemble: false,
+          passed_shots_count: 2,
+          can_assemble_selected: true,
+          shots: [
+            {
+              shot_id: 'shot-1',
+              shot_code: 'ep01-s01',
+              target_seconds: 5,
+              summary: '第一镜',
+              can_retake: true,
+              retake_blocker: null,
+              passed_jobs: [
+                {
+                  id: 'job-1',
+                  output_sha256: 'a'.repeat(64),
+                  measured_duration_s: 5,
+                  provider: 'comfyui',
+                  media_url: '/api/v1/manual4/projects/p-ux/jobs/job-1/media',
+                  created_at: '',
+                },
+              ],
+            },
+            {
+              shot_id: 'shot-2',
+              shot_code: 'ep01-s02',
+              target_seconds: 5,
+              summary: '第二镜（尚未拍）',
+              can_retake: false,
+              retake_blocker: null,
+              passed_jobs: [],
+            },
+            {
+              shot_id: 'shot-3',
+              shot_code: 'ep01-s03',
+              target_seconds: 5,
+              summary: '第三镜',
+              can_retake: true,
+              retake_blocker: null,
+              passed_jobs: [
+                {
+                  id: 'job-3',
+                  output_sha256: 'c'.repeat(64),
+                  measured_duration_s: 5,
+                  provider: 'comfyui',
+                  media_url: '/api/v1/manual4/projects/p-ux/jobs/job-3/media',
+                  created_at: '',
+                },
+              ],
+            },
+          ],
+          deliveries: [],
+        },
+      ],
+      readiness: {} as M4Overview['readiness'],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/delivery\/state$/, respond: () => jsonResponse(partialState) },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/episodes\/ep-1\/deliveries\/assemble$/,
+        respond: (_u, init) => {
+          assembleBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return jsonResponse(
+            {
+              delivery: {
+                id: 'deliv-custom',
+                project_id: 'p-ux',
+                run_id: 'run-1',
+                episode_id: 'ep-1',
+                version: 1,
+                status: 'DELIVERED',
+                shots_digest: 'd'.repeat(64),
+                edl_json: [],
+                included_shot_codes: ['ep01-s03', 'ep01-s01'],
+                is_partial: true,
+                sha256: 'e'.repeat(64),
+                byte_size: 2048,
+                duration_s: 10,
+                width: 672,
+                height: 384,
+                fps: 24,
+                is_mock: false,
+                has_subtitles: true,
+                media_url: '/api/v1/manual4/projects/p-ux/deliveries/deliv-custom/media',
+                subtitle_url: null,
+                acceptance: null,
+                created_at: '',
+              },
+              state: partialState,
+            },
+            201,
+          );
+        },
+      },
+    ]);
+
+    render(<DeliveryStagePage overview={BASE_OVERVIEW} onRefresh={async () => {}} />);
+
+    // Completed shots 1 & 3 are pre-checked; unpassed shot 2 checkbox is disabled
+    const cb1 = (await screen.findByLabelText('勾选 ep01-s01 加入成片组合')) as HTMLInputElement;
+    const cb2 = screen.getByLabelText('勾选 ep01-s02 加入成片组合') as HTMLInputElement;
+    const cb3 = screen.getByLabelText('勾选 ep01-s03 加入成片组合') as HTMLInputElement;
+    expect(cb1.checked).toBe(true);
+    expect(cb2.disabled).toBe(true);
+    expect(cb3.checked).toBe(true);
+
+    // Move shot 3 ahead of shot 1, then assemble selected 2 shots
+    await user.click(screen.getByRole('button', { name: '前移 ep01-s03' }));
+    const asmBtn = screen.getByRole('button', { name: '合成已选 2 镜成片' });
+    expect(asmBtn).toBeEnabled();
+    await user.click(asmBtn);
+
+    await waitFor(() => expect(assembleBody).not.toBeNull());
+    expect(assembleBody).toMatchObject({
+      shot_ids: ['shot-3', 'shot-1'],
+      include_subtitles: true,
+      burn_subtitles: false,
+    });
+
+    // Clearing selection disables assemble button cleanly
+    await user.click(screen.getByRole('button', { name: '清空勾选' }));
+    expect(screen.getByRole('button', { name: '请先勾选已完成镜次' })).toBeDisabled();
+  });
 });

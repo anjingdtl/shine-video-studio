@@ -299,6 +299,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
           overview={overview}
           stage={stageByKey.delivery}
           onRefresh={refresh}
+          onGoToProduction={() => selectStage('production')}
           onMessage={onMessage}
         />
       )}

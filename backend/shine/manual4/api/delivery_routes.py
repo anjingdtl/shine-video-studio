@@ -31,6 +31,7 @@ delivery_router = APIRouter()
 class M4AssembleDeliveryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    shot_ids: list[str] | None = None
     job_overrides: dict[str, str] = Field(default_factory=dict)
     include_subtitles: bool = True
     burn_subtitles: bool = False
@@ -75,6 +76,7 @@ def m4_assemble_delivery(
         project,
         episode_id,
         actor=actor,
+        shot_ids=body.shot_ids if body else None,
         job_overrides=body.job_overrides if body else None,
         include_subtitles=body.include_subtitles if body else True,
         burn_subtitles=body.burn_subtitles if body else False,

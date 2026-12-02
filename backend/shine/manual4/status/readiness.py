@@ -427,6 +427,21 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
         if confirmed_ep_ids
         else []
     )
+    ep_shot_ids_by_ep: dict[str, set[str]] = {}
+    for shot in shots:
+        ep_shot_ids_by_ep.setdefault(shot.episode_id, set()).add(shot.id)
+
+    def _delivery_covers_episode(deliv: M4Delivery) -> bool:
+        expected = ep_shot_ids_by_ep.get(deliv.episode_id)
+        if not expected:
+            return False
+        included = {
+            str(item.get("shot_id") or "").strip()
+            for item in (deliv.edl_json or [])
+            if isinstance(item, dict) and str(item.get("shot_id") or "").strip()
+        }
+        return expected.issubset(included)
+
     accepted_episode_ids: set[str] = set()
     if deliveries:
         delivery_ids = [d.id for d in deliveries]
@@ -441,21 +456,36 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
         accepted_episode_ids = {
             d.episode_id
             for d in deliveries
-            if latest_acc.get(d.id) and latest_acc[d.id].decision == "accepted"
+            if latest_acc.get(d.id)
+            and latest_acc[d.id].decision == "accepted"
+            and _delivery_covers_episode(d)
         }
     accepted_count = len(accepted_episode_ids)
     delivered_episodes_count = len({d.episode_id for d in deliveries})
 
     deliv_blockers: list[dict[str, Any]] = []
     if not stage3_done and not passed_episode_ids:
-        deliv_blockers.append(
-            {
-                "code": "M4_DELIVERY_WAIT_PRODUCTION",
-                "stage": "delivery",
-                "message": "请先在③排片生产完成镜头生成与质检。",
-                "action": "go_production",
-            }
-        )
+        if passed_jobs_count > 0:
+            deliv_blockers.append(
+                {
+                    "code": "M4_DELIVERY_PARTIAL_PRODUCTION",
+                    "stage": "delivery",
+                    "message": (
+                        f"当前已完成 {passed_jobs_count}/{len(shots)} 镜，可手动勾选已完成镜次组合成片；"
+                        "全集完成并验收完整分集成片后阶段④即完成。"
+                    ),
+                    "action": "assemble_delivery",
+                }
+            )
+        else:
+            deliv_blockers.append(
+                {
+                    "code": "M4_DELIVERY_WAIT_PRODUCTION",
+                    "stage": "delivery",
+                    "message": "请先在③排片生产完成镜头生成与质检。",
+                    "action": "go_production",
+                }
+            )
     elif not deliveries:
         deliv_blockers.append(
             {
@@ -578,7 +608,7 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
             not any(b.get("code") == "M4_SHOT_PROMPT_NOT_FROZEN" for b in prod_blockers)
             or bool(ready_episode_ids)
         ),
-        can_assemble_delivery=stage3_done or bool(passed_episode_ids),
+        can_assemble_delivery=stage3_done or bool(passed_episode_ids) or passed_jobs_count > 0,
         summary={
             "episodes": len(episodes),
             "shots": len(shots),
