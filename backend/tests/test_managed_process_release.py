@@ -511,7 +511,7 @@ def test_stop_image_renderer_on_an_already_stopped_record_repairs_the_row(api):
         assert db.get(ComfyInstance, "image-inst").status == "STOPPED"
 
 
-def _restarted_handoff_fixture(api, monkeypatch, *, submit_intent=False):
+def _restarted_handoff_fixture(api, monkeypatch, *, submit_intent=False, expired_before_claim=False):
     from uuid import uuid4
 
     from shine.comfy.workflow import graph_hash
@@ -577,15 +577,16 @@ def _restarted_handoff_fixture(api, monkeypatch, *, submit_intent=False):
         old_lease = _lease(db, owner="h3:" + prior.id, status="RELEASED")
         new_lease = _lease(db, owner="h3:" + target.id, status="RECONCILE_REQUIRED")
         old_lease_id, new_lease_id = old_lease.id, new_lease.id
-        db.add(JobAttempt(
-            job_id=target.id,
-            attempt_no=1,
-            request_fingerprint="f" * 64,
-            status="FAILED",
-            failure_code="PENDING_WORKFLOW_MAPPING",
-            lease_owner="worker-1",
-            lease_expires_at=utcnow(),
-        ))
+        if not expired_before_claim:
+            db.add(JobAttempt(
+                job_id=target.id,
+                attempt_no=1,
+                request_fingerprint="f" * 64,
+                status="FAILED",
+                failure_code="PENDING_WORKFLOW_MAPPING",
+                lease_owner="worker-1",
+                lease_expires_at=utcnow(),
+            ))
         db.add(AppSetting(key="renderer-startup:" + instance_id, value={
             "stage": "RUNNING",
             "instance_id": instance_id,
@@ -616,8 +617,8 @@ def _restarted_handoff_fixture(api, monkeypatch, *, submit_intent=False):
             },
         }))
         db.add(AppSetting(key="handoff-reservation:" + target.id, value={
-            "stage": "RECONCILE_REQUIRED",
-            "reason": "MANAGED_RUN_INCOMPLETE",
+            "stage": "RESERVED" if expired_before_claim else "RECONCILE_REQUIRED",
+            "reason": None if expired_before_claim else "MANAGED_RUN_INCOMPLETE",
             "old_job_id": prior.id,
             "old_attempt_id": old_attempt_id,
             "old_lease_id": old_lease.id,
@@ -627,14 +628,61 @@ def _restarted_handoff_fixture(api, monkeypatch, *, submit_intent=False):
             "worker_pid": worker_pid,
             "worker_birth": worker_birth,
         }))
-        db.add(AuditEvent(project_id=project_id, actor="comfy-worker",
+        if not expired_before_claim:
+            db.add(AuditEvent(project_id=project_id, actor="comfy-worker",
                           event_type="COMFY_WORKFLOW_MAPPING_PENDING", entity_type="job",
                           entity_id=target.id, payload={"details": {"reason": "PENDING_WORKFLOW_MAPPING"}}))
         if submit_intent:
             db.add(AuditEvent(project_id=project_id, actor="comfy-worker",
                               event_type="COMFY_SUBMIT_INTENT", entity_type="job",
                               entity_id=target.id, payload={"prompt_graph_sha256": "a" * 64}))
+        if expired_before_claim:
+            target.status, target.failure_code = "QUEUED", None
+            new_lease.status = "ACTIVE"
     return factory, physical, restarted_process, blocked_job["id"], old_lease_id, new_lease_id
+
+
+@pytest.mark.parametrize(("submit_intent", "already_stopped"), [(False, False), (True, False), (False, True)])
+def test_close_reconciles_expired_continuation_only_when_it_never_submitted(
+    api, monkeypatch, submit_intent, already_stopped,
+):
+    from shine.worker import _block_interrupted_handoff
+
+    client, _factory, _settings = api
+    factory, physical, restarted_process, job_id, _old_lease, next_lease = _restarted_handoff_fixture(
+        api, monkeypatch, submit_intent=submit_intent, expired_before_claim=True,
+    )
+    assert _block_interrupted_handoff(factory, job_id)
+
+    def terminate(name, *, timeout=10):
+        assert name == restarted_process["job_name"]
+        physical.update(alive=False, members=0, port_busy=False)
+        return {"job_name": name, "active_processes": 0}
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate)
+    headers = {"X-Shine-Local-Action": "1"}
+    if already_stopped:
+        with monkeypatch.context() as old:
+            old.setattr(release, "_reconcile_pre_submit_reservation", lambda *_args, **_kwargs: None)
+            response = client.post("/api/v1/setup/managed-processes/release", json={}, headers=headers)
+            assert response.status_code == 200 and not response.json()["refused"]
+        monkeypatch.setattr(release, "terminate_named_group",
+                            lambda *_args, **_kwargs: pytest.fail("the renderer has already stopped"))
+    result = client.post("/api/v1/setup/managed-processes/release", json={}, headers=headers)
+    assert result.status_code == 200 and not result.json()["refused"]
+    second = client.post("/api/v1/setup/managed-processes/release", json={}, headers=headers)
+    assert second.status_code == 200 and second.json()["released"] == []
+    with factory() as db:
+        lease = db.get(ResourceLease, next_lease)
+        reservation = db.get(AppSetting, "handoff-reservation:" + job_id)
+        job = db.get(Job, job_id)
+        assert not job.attempts and job.status == "NEEDS_REVIEW"
+        if submit_intent:
+            assert lease.status == "RECONCILE_REQUIRED"
+            assert reservation.value["stage"] == "RECONCILE_REQUIRED"
+        else:
+            assert lease.status == "RELEASED"
+            assert reservation.value["external_submission"] == "NOT_SENT_PROVEN"
 
 
 def test_handoff_restart_proof_releases_only_the_proven_pre_submit_reservation(api, monkeypatch):

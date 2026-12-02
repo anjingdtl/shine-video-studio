@@ -10,7 +10,7 @@ from shine.asset_center.models import LibraryRenderTask
 from shine.director_styles.catalog import DirectorStyleCatalog, DirectorStyleCatalogError
 from shine.director_styles.contracts import DirectorStyleProfile
 from shine.director_styles.resolver import DirectorStyleResolver
-from shine.director_styles.service import bind_editing_style, camera_style_text
+from shine.director_styles.service import DEFAULT_STYLE_BIBLE_EN, bind_editing_style, camera_style_text
 from shine.h3.compiler import (
     COMPILER_VERSION,
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
@@ -23,7 +23,7 @@ from shine.materialprep.contracts import MaterialImageBrief
 from shine.materialprep.prompt_source import compose_requirement_prompt
 from shine.models import DirectorStyleProfileRevision, Project, StyleVersion
 from shine.schemas import GenerationMode, ReferenceManifestItem, ReferenceUse, ShotSpec, StyleBible
-from tests.conftest import create_project, style_payload
+from tests.conftest import approve_lock, create_project, create_shot, style_payload, upload_asset
 
 pytestmark = pytest.mark.integration
 
@@ -223,7 +223,7 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_legacy)
     assert all("director style" in item.sections["detailed_description"].lower() for item in compiled_legacy)
     assert len({item.prompt_sha256 for item in compiled_legacy}) == 6
-    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.15.0" for item in compiled_current)
+    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.16.0" for item in compiled_current)
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_current)
     assert all("director style:" not in item.sections["detailed_description"].lower() for item in compiled_current)
 
@@ -505,8 +505,11 @@ def test_film_type_catalog_is_the_two_fixed_h3_contracts(api):
     assert "no 3D CGI rendering" in animation["instruction_en"]
 
 
-@pytest.mark.parametrize("selected_film_type", ["animation", "live_action"])
-def test_adopting_a_director_template_keeps_the_chosen_film_type(studio, selected_film_type):
+@pytest.mark.parametrize(
+    ("selected_film_type", "override_film_type"),
+    [("animation", None), ("live_action", None), ("live_action", "animation")],
+)
+def test_adopting_a_director_template_keeps_the_chosen_film_type(studio, selected_film_type, override_film_type):
     """The film type is a project-level H3 contract, not a template dimension.
 
     Adopting a director template rebuilt the draft from the template's seven
@@ -524,13 +527,20 @@ def test_adopting_a_director_template_keeps_the_chosen_film_type(studio, selecte
     assert draft.status_code == 200, draft.text
     entry = DirectorStyleCatalog().get("hayao-miyazaki")
     state = client.get(f"/api/v1/projects/{project_id}/director-style").json()
+    selection = _style_request(entry)
+    if override_film_type:
+        selection["style_overrides"] = entry.profile.style_bible.model_dump(mode="json") | {
+            "film_type": override_film_type,
+        }
+    preview = client.post(f"/api/v1/projects/{project_id}/director-style/preview", json=selection)
     applied = client.post(
         f"/api/v1/projects/{project_id}/director-style/apply-draft",
-        json=_style_request(entry, expected_draft_sha256=state["draft_sha256"]),
+        json=selection | {"expected_draft_sha256": state["draft_sha256"]},
     )
     assert applied.status_code == 200, applied.text
     body = applied.json()["style_draft"]
-    assert body["film_type"] == selected_film_type
+    assert body["film_type"] == (override_film_type or selected_film_type)
+    assert preview.json()["style_bible"] == body
     assert body["photography_language"] != "旧摄影", "the seven dimensions come from the template"
 
 
@@ -540,16 +550,31 @@ def test_builtin_animation_defaults_the_frozen_medium_for_images_and_h3(studio):
     project_url = f"/api/v1/projects/{project_id}"
     entry = DirectorStyleCatalog().get("hayao-miyazaki")
     state = client.get(f"{project_url}/director-style").json()
+    preview = client.post(f"{project_url}/director-style/preview", json=_style_request(entry))
     applied = client.post(f"{project_url}/director-style/apply-draft", json=_style_request(
         entry, expected_draft_sha256=state["draft_sha256"],
     ))
     assert applied.status_code == 200, applied.text
     assert applied.json()["style_draft"]["film_type"] == "animation"
+    assert preview.json()["style_bible"] == applied.json()["style_draft"]
     frozen = client.post(f"{project_url}/style/freeze", json={})
     assert frozen.status_code == 201, frozen.text
     with factory() as db:
         snapshot = dict(db.get(StyleVersion, frozen.json()["id"]).snapshot)
     assert snapshot["film_type"] == "animation"
+
+    asset = upload_asset(client, project_id, role="character", entity_id="Traveler")
+    approve_lock(client, asset["id"])
+    shot = create_shot(
+        client, project_id, frozen.json()["id"], beat="The traveler watches the wind stir the grass.",
+        characters=["Traveler"], bindings=[{"asset_id": asset["id"], "use_as": "subject", "ordinal": 0}],
+    )
+    compiled = client.post(f"/api/v1/shots/{shot['id']}/compile")
+    assert compiled.status_code == 200, compiled.text
+    description = compiled.json()["sections"]["detailed_description"]
+    assert DEFAULT_STYLE_BIBLE_EN["photography_language"].rstrip(".") in description
+    assert "Compose a readable wide frame that lets the environment" not in description
+    assert "2D cel-shaded animation" in description
 
     for family, description in (
         ("character", "A traveler in a blue coat."),

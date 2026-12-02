@@ -111,6 +111,18 @@ def test_lantern_staff_uses_a_shaft_contract_in_images_and_only_in_new_h3_prompt
     assert "shaft straight" not in stored.prompt
     assert current.sections["non_diegetic_music"] == stored.sections["non_diegetic_music"] == "N/A"
 
+    on_bench = spec.model_copy(update={
+        "story_beat": "{{C1}} walks past the stone bench.",
+        "prop_anchors": {name: "resting flat on the stone bench"},
+    })
+    grounded = compiler.compile(spec=on_bench, style=STYLE, manifest=manifest, mode_hint=GenerationMode.REF2VA)
+    previous = compiler.compile(spec=on_bench, style=STYLE, manifest=manifest, mode_hint=GenerationMode.REF2VA,
+                                compiler_version="shine-h3-compiler/2.15.0")
+    assert "contact shadow directly beneath it" in grounded.prompt
+    assert "shaft and its attached head remain joined as one rigid prop" in grounded.sections["subject_definitions"]
+    assert "while held" not in grounded.sections["subject_definitions"].lower()
+    assert "attached head" not in previous.sections["subject_definitions"]
+
 
 def test_dual_state_prop_layout_regions_splits_into_anchored_subjects_in_v214_only():
     char_asset = SimpleNamespace(

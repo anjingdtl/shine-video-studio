@@ -10,7 +10,11 @@ from sqlalchemy import select
 
 from shine.api_common import DBSession
 from shine.director_styles.catalog import CatalogEntry, DirectorStyleCatalog, DirectorStyleCatalogError
-from shine.director_styles.contracts import DirectorStyleApplyRequest, DirectorStylePreviewRequest
+from shine.director_styles.contracts import (
+    DirectorStyleApplyRequest,
+    DirectorStylePreviewRequest,
+    DirectorStyleSelection,
+)
 from shine.director_styles.resolver import DirectorStyleResolver
 from shine.director_styles.service import (
     binding_summary,
@@ -21,7 +25,7 @@ from shine.director_styles.service import (
 from shine.h3.compiler import COMPILER_VERSION, RULE_VERSION
 from shine.h3.film_type import FILM_TYPE_INSTRUCTIONS, FILM_TYPE_LABELS
 from shine.models import DirectorStyleProfileRevision, Project, StyleVersion
-from shine.schemas import STYLE_BIBLE_FIELDS, FilmType
+from shine.schemas import STYLE_BIBLE_FIELDS, FilmType, StyleBible
 from shine.services import add_audit, require_project, update_style_draft
 
 router = APIRouter(prefix="/api/v1", tags=["director styles"])
@@ -62,12 +66,28 @@ def _current_style(db, project: Project) -> dict[str, Any] | None:
     return None
 
 
+def _style_for_selection(
+    entry: CatalogEntry,
+    request: DirectorStyleSelection,
+    current: dict[str, Any] | None,
+) -> StyleBible:
+    current = current or {}
+    overrides = request.style_overrides
+    film_type = (overrides.film_type if overrides else None) or current.get("film_type")
+    if film_type is None and entry.source == "builtin" and "animation" in entry.profile.categories:
+        film_type = FilmType.ANIMATION
+    style = overrides or entry.profile.style_bible.model_copy(update={
+        "dialogue_ratio_percent": current.get("dialogue_ratio_percent"),
+    })
+    return style.model_copy(update={"film_type": FilmType(film_type) if film_type else None})
+
+
 def _preview(
     entry: CatalogEntry,
     request: DirectorStylePreviewRequest,
     current: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    style = request.style_overrides or entry.profile.style_bible
+    style = _style_for_selection(entry, request, current)
     suggestion = style.model_dump(mode="json")
     resolution = _resolver.resolve(
         entry,
@@ -202,15 +222,7 @@ def apply_director_style_draft(
     entry = _entry_or_http(body.profile_id, body.profile_version)
     _check_selection(entry, body.profile_version, body.profile_sha256)
     _check_persisted_revision(db, entry)
-    current = _current_style(db, project) or {}
-    requested_film_type = body.style_overrides.film_type if body.style_overrides else None
-    film_type = current.get("film_type") or requested_film_type
-    if film_type is None and entry.source == "builtin" and "animation" in entry.profile.categories:
-        film_type = FilmType.ANIMATION
-    style = body.style_overrides or entry.profile.style_bible.model_copy(update={
-        "dialogue_ratio_percent": current.get("dialogue_ratio_percent"),
-    })
-    style = style.model_copy(update={"film_type": FilmType(film_type) if film_type else None})
+    style = _style_for_selection(entry, body, _current_style(db, project))
     try:
         register_profile_revision(db, entry)
         update_style_draft(db, project, style, preserve_director_style=False)

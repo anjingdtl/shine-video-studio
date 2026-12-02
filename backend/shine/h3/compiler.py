@@ -171,7 +171,9 @@ LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION = "shine-h3-compiler/2.13.0"
 # All <=2.13.0 historical versions stay byte-identical for provenance replay.
 LEGACY_ANTIPITFALL_V214_COMPILER_VERSION = "shine-h3-compiler/2.14.0"
 # 2.15.0: preserve the reference shaft and visible face when holding a long prop.
-COMPILER_VERSION = "shine-h3-compiler/2.15.0"
+LEGACY_HELD_SHAFT_V215_COMPILER_VERSION = "shine-h3-compiler/2.15.0"
+# 2.16.0: preserve the whole shaft and attached head when the prop is resting on a surface.
+COMPILER_VERSION = "shine-h3-compiler/2.16.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -195,6 +197,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_GROUNDING_V212_COMPILER_VERSION,
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
+    LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -290,6 +293,10 @@ LEGACY_2130_VERSIONS = (
 LEGACY_2140_VERSIONS = (
     *LEGACY_2130_VERSIONS,
     LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
+)
+LEGACY_2150_VERSIONS = (
+    *LEGACY_2140_VERSIONS,
+    LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -395,6 +402,7 @@ class _Context:
     #: descriptive environment normalization, solo lateral-track exclusivity, ``**`` stripping).
     antipitfall_v214: bool = False
     held_shaft_v215: bool = False
+    grounded_shaft_v216: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -498,13 +506,13 @@ def apply_motion_context_offset(
     segment_index: int,
     overlap_frames: int = 22,
     fps: float = 24.0,
-    motion_context_enabled: bool = True,
+    motion_context_enabled: bool = False,
 ) -> float:
     """Shift a shot timestamp by the motion-context frame overlap for continuation segments.
 
     Segment 0 (first segment) returns the timestamp unchanged (0.0s offset).
     Segments >= 1 add ``overlap_frames / fps`` (default ``22 / 24 ≈ 0.917s``)
-    when ``motion_context_enabled`` is True, bounded by ``MAX_MEDIA_DURATION_S`` (15.0s).
+    when explicitly enabled, bounded by ``MAX_MEDIA_DURATION_S`` (15.0s).
     """
     ts = float(timestamp_s)
     if ts < 0.0:
@@ -2495,10 +2503,19 @@ def _subject_definitions(ctx: _Context) -> str:
                         )
                 elif ctx.grounding_v212 and not _prop_is_handheld_in_shot(ctx.spec, item):
                     support = _non_held_prop_support_phrase(ctx, item)
+                    shaft = ""
+                    if ctx.grounded_shaft_v216:
+                        from shine.materialprep.image_prompts import is_long_shaft_prop
+
+                        if is_long_shaft_prop(" ".join(_prop_terms_for_item(item))):
+                            shaft = (
+                                " The full shaft and its attached head remain joined as one rigid prop, "
+                                "preserving the reference length and continuous silhouette."
+                            )
                     lines.append(
                         f"{item.label} is a non-held prop appearance reference for [Shot 1], physically "
                         f"{support} with firm gravity contact; keep this object's design, scale and surface "
-                        "contact consistent when shown."
+                        "contact consistent when shown." + shaft
                     )
                 else:
                     held_shaft = ""
@@ -2879,6 +2896,7 @@ class H3PromptCompiler:
             director_style_image_only_v213=director_style_image_only_v213,
             antipitfall_v214=antipitfall_v214,
             held_shaft_v215=compiler_version not in LEGACY_2140_VERSIONS,
+            grounded_shaft_v216=compiler_version not in LEGACY_2150_VERSIONS,
         )
         if language_fallback:
             ctx.warnings.append(

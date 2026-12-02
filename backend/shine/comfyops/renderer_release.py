@@ -163,8 +163,9 @@ def _handoff_restarted_record(db, record: dict[str, Any]) -> dict[str, Any] | No
 
 def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str) -> dict[str, Any] | None:
     """Release only a matching continuation lease proven to have never submitted."""
-    proof = record.get("handoff_restart_proof")
-    if not isinstance(proof, dict):
+    proof = record.get("handoff_restart_proof") or record.get("resolved_from_handoff_restart")
+    if (not isinstance(proof, dict) or proof.get("instance_id") != record.get("instance_id")
+            or proof.get("resource_id") != record.get("lease_id")):
         return None
     candidates = db.scalars(select(AppSetting).where(
         AppSetting.key.like("handoff-reservation:%")
@@ -184,12 +185,12 @@ def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str)
     handoff_row = db.get(AppSetting, "handoff:" + proof["attempt_id"])
     handoff_value = handoff_row.value if handoff_row and isinstance(handoff_row.value, dict) else {}
     if (reservation.get("stage") != "RECONCILE_REQUIRED"
-            or reservation.get("reason") != "MANAGED_RUN_INCOMPLETE"
+            or proof.get("restarted_instance_sha256") != handoff_value.get("restarted_instance_sha256")
             or reservation.get("worker_pid") != handoff_value.get("worker_pid")
             or reservation.get("worker_birth") != handoff_value.get("worker_birth")
             or reservation.get("job_id") not in {None, job_id}
             or not job or job.provider != "comfyui" or job.status != "NEEDS_REVIEW"
-            or job.failure_code != "PENDING_WORKFLOW_MAPPING" or job.stale
+            or job.stale
             or job.lease_owner is not None or job.lease_expires_at is not None
             or job.artifact_id or job.provider_job_id or not lease
             or lease.owner != "h3:" + job.id or lease.status != "RECONCILE_REQUIRED"):
@@ -200,20 +201,32 @@ def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str)
         return None
 
     attempts = db.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id)).all()
-    if not attempts or any(
-        attempt.status != "FAILED" or attempt.failure_code != "PENDING_WORKFLOW_MAPPING"
-        or attempt.provider_job_id or attempt.submit_ack_at or attempt.prompt_graph_sha256
-        or attempt.output_path or attempt.output_sha256 or attempt.output_bytes
-        or db.get(AppSetting, "renderer-activation:" + attempt.id) is not None
-        for attempt in attempts
-    ):
+    if (reservation.get("reason") == "MANAGED_RUN_INCOMPLETE"
+            and job.failure_code == "PENDING_WORKFLOW_MAPPING"):
+        if not attempts or any(
+            attempt.status != "FAILED" or attempt.failure_code != "PENDING_WORKFLOW_MAPPING"
+            or attempt.provider_job_id or attempt.submit_ack_at or attempt.prompt_graph_sha256
+            or attempt.output_path or attempt.output_sha256 or attempt.output_bytes
+            or db.get(AppSetting, "renderer-activation:" + attempt.id) is not None
+            for attempt in attempts
+        ):
+            return None
+        mapping_proof = db.scalar(select(AuditEvent.id).where(
+            AuditEvent.project_id == job.project_id,
+            AuditEvent.entity_type == "job",
+            AuditEvent.entity_id == job.id,
+            AuditEvent.event_type == "COMFY_WORKFLOW_MAPPING_PENDING",
+        ).limit(1))
+        if not mapping_proof:
+            return None
+        reason = "PENDING_WORKFLOW_MAPPING_PROVEN_BEFORE_SUBMIT"
+    elif (reservation.get("reason") == "WORKER_LEASE_EXPIRED_DURING_HANDOFF"
+            and reservation.get("last_confirmed_stage") == "RESERVED"
+            and job.failure_code == "COMFY_HANDOFF_RECONCILIATION_REQUIRED"
+            and not attempts):
+        reason = "CONTINUATION_EXPIRED_BEFORE_CLAIM"
+    else:
         return None
-    mapping_proof = db.scalar(select(AuditEvent.id).where(
-        AuditEvent.project_id == job.project_id,
-        AuditEvent.entity_type == "job",
-        AuditEvent.entity_id == job.id,
-        AuditEvent.event_type == "COMFY_WORKFLOW_MAPPING_PENDING",
-    ).limit(1))
     submit_intent = db.scalar(select(AuditEvent.id).where(
         AuditEvent.project_id == job.project_id,
         AuditEvent.entity_type == "job",
@@ -221,7 +234,7 @@ def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str)
         AuditEvent.event_type == "COMFY_SUBMIT_INTENT",
     ).limit(1))
     artifact = db.scalar(select(MediaArtifact.id).where(MediaArtifact.job_id == job.id).limit(1))
-    if not mapping_proof or submit_intent or artifact:
+    if submit_intent or artifact:
         return None
 
     from shine.comfyops.scheduler import ResourceScheduler
@@ -230,7 +243,7 @@ def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str)
     reservation_row.value = {
         **reservation,
         "stage": "RECONCILE_COMPLETE",
-        "reason": "PENDING_WORKFLOW_MAPPING_PROVEN_BEFORE_SUBMIT",
+        "reason": reason,
         "external_submission": "NOT_SENT_PROVEN",
         "reconciled_by": actor,
         "reconciled_at": utcnow().isoformat(),
@@ -239,7 +252,7 @@ def _reconcile_pre_submit_reservation(db, record: dict[str, Any], *, actor: str)
 
     add_audit(db, actor, "COMFY_HANDOFF_PRE_SUBMIT_LEASE_RELEASED", "job", job.id,
               {"lease_id": lease.id, "external_submission": "NOT_SENT_PROVEN",
-               "failure_code": "PENDING_WORKFLOW_MAPPING", "renderer_stopped": True},
+               "failure_code": job.failure_code, "renderer_stopped": True},
               project_id=job.project_id)
     return {"id": job.id, "lease_id": lease.id, "outcome": "released",
             "external_submission": "NOT_SENT_PROVEN"}
@@ -572,6 +585,10 @@ def release_managed_processes(
             _mark_instance_stopped(db, facts["job_name"], record.get("instance_id"))
             entry["outcome"] = "already_stopped"
             stopped.append(entry)
+            if record.get("resolved_from_handoff_restart") and all(_stopped_process_facts(record).values()):
+                continuation_release = _reconcile_pre_submit_reservation(db, record, actor=actor)
+                if continuation_release:
+                    released.append(continuation_release)
             continue
         if lease.get("in_flight"):
             entry["outcome"] = "busy"

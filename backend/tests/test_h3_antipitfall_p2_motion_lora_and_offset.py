@@ -146,18 +146,19 @@ def test_installed_specialized_motion_loras_assemble_exact_weights_order_and_tri
 
 def test_apply_motion_context_offset_handles_segment_zero_continuation_and_bounds():
     # First segment (segment_index=0) adds 0.0s.
-    assert apply_motion_context_offset(0.0, segment_index=0) == 0.0
-    assert apply_motion_context_offset(4.25, segment_index=0) == 4.25
+    assert apply_motion_context_offset(0.0, segment_index=0, motion_context_enabled=True) == 0.0
+    assert apply_motion_context_offset(4.25, segment_index=0, motion_context_enabled=True) == 4.25
 
     # Continuation segment (segment_index>=1) adds 22 / 24 = +0.917s.
-    assert apply_motion_context_offset(0.0, segment_index=1) == pytest.approx(0.917, abs=1e-3)
-    assert apply_motion_context_offset(2.0, segment_index=1) == pytest.approx(2.917, abs=1e-3)
-    assert apply_motion_context_offset(2.0, segment_index=2) == pytest.approx(2.917, abs=1e-3)
+    assert apply_motion_context_offset(0.0, segment_index=1, motion_context_enabled=True) == pytest.approx(0.917)
+    assert apply_motion_context_offset(2.0, segment_index=1, motion_context_enabled=True) == pytest.approx(2.917)
+    assert apply_motion_context_offset(2.0, segment_index=2, motion_context_enabled=True) == pytest.approx(2.917)
 
     # Disabled flag preserves original timestamp even on segment >= 1.
     assert apply_motion_context_offset(2.0, segment_index=1, motion_context_enabled=False) == 2.0
+    assert apply_motion_context_offset(2.0, segment_index=1) == 2.0
 
     # Shifted timestamp exceeding 15.0s raises named PromptCompilationError.
     with pytest.raises(PromptCompilationError) as exc:
-        apply_motion_context_offset(14.5, segment_index=1)
+        apply_motion_context_offset(14.5, segment_index=1, motion_context_enabled=True)
     assert exc.value.code == "H3_MOTION_CONTEXT_TIMING"
