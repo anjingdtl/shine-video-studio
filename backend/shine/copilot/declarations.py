@@ -1111,6 +1111,7 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
     ),
     CapabilityDeclaration(
         action_id="lora_import_local",
+        contract_revision=3,
         feature_id="asset-center",
         module="loras",
         label="从本机导入风格 LoRA",

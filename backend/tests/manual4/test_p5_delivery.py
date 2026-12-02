@@ -10,6 +10,7 @@ import zlib
 
 import pytest
 from fastapi.testclient import TestClient
+
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
 from shine.main import create_app

@@ -355,6 +355,10 @@ def create_version_from_media(
         raise HTTPException(
             409, {"code": "MASK_CANNOT_BE_LIBRARY_VERSION", "message": "遮罩只能作为修订输入，不能当作正式素材"}
         )
+    from shine.materialprep.engines.moss_krea2 import INTERMEDIATE_PURPOSE
+
+    if media.purpose == INTERMEDIATE_PURPOSE:
+        raise HTTPException(409, {"code": "INTERMEDIATE_MEDIA_NOT_PROMOTABLE", "message": "起底过程图只用于任务留档"})
     if parent_version_id:
         parent = db.get(LibraryVersion, parent_version_id)
         if parent is None or parent.library_asset_id != asset.id:

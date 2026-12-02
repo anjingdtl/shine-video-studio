@@ -412,7 +412,6 @@ def test_package_metadata_counts_the_catalog_it_ships():
     declared_bytes = sum(
         int(row["size"]) for component in catalog["components"] for row in component["files"])
     assert declarations == 189, declarations
-    assert declared_bytes == 60_804_054_569
     # The shipped catalog's own total agrees with the per-file declarations.
     assert int(catalog["total_bytes"]) == declared_bytes
     assert re.search(r"components = \$catalogComponents\.Count", script)

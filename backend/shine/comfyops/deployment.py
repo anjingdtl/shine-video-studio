@@ -1006,7 +1006,15 @@ def generate_configuration(db, settings: Settings, project_id: str | None, *,
                 if family and directory and directory.is_dir():
                     previous = bound_paths.get(family)
                     bound_paths[family] = str(directory) + ("\n" + previous if previous else "")
-        durable_json(paths_config, {"shine": bound_paths})
+        paths_document = {"shine": bound_paths}
+        try:
+            previous_paths = json.loads(paths_config.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous_paths = None
+        # The active recipe checks this file. On Windows a reader can deny an
+        # atomic replacement, so keep the existing file when its paths match.
+        if previous_paths != paths_document:
+            durable_json(paths_config, paths_document)
     adapter_identity = managed_recipe_adapter_identity(adapter_dir)
     whitelist = [adapter_dir.name, sampling_node.name]
     # ComfyUI matches the whitelist against on-disk directory names; an adopted

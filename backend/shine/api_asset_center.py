@@ -34,6 +34,7 @@ from shine.asset_center.contracts import (
     QWEN_EDIT_TEMPLATE_SHA256,
     build_qwen_edit_graph,
     map_qwen_reference_slots,
+    normalize_engine_params,
     qwen_edit_adapter_hash,
     validate_aligned_mask,
     validate_image_request,
@@ -56,6 +57,8 @@ from shine.comfyops.models import RightsRecord
 from shine.config import Settings
 from shine.materialprep import runtime as image_runtime
 from shine.materialprep.contracts import ImageStyleRequest
+from shine.materialprep.engines import moss_krea2
+from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1, ENGINES
 from shine.media.artifacts import safe_asset_path
 from shine.models import Asset, Project, new_id, utcnow
 from shine.platform_projects import WORKFLOW_MANUAL4, get_workflow_kind_if_known
@@ -243,6 +246,10 @@ class ImageJobRequest(ImageStyleRequest):
     validation_only: bool = False
     character_sheet: bool = False
     character_sheet_note: str = Field(default="", max_length=600)
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] = ENGINE_QWEN_2_1
+    engine_params: dict[str, Any] = Field(default_factory=dict)
+    character_sheet_mode: bool = False
+    scene_sheet_mode: bool = False
 
 
 class VoiceJobRequest(Strict):
@@ -277,11 +284,13 @@ class NewImageAttempt(Strict):
     idempotency_key: str = Field(min_length=8, max_length=80)
 
 
-def _capabilities(db, settings) -> dict[str, Any]:
+def _capabilities(
+    db, settings, *, engine_params: dict | None = None, object_info: dict | None = None,
+    renderer_owned: bool | None = None,
+) -> dict[str, Any]:
     config = image_runtime.load_config(settings)
-    object_info = None
     object_info_error = None
-    if config.base_url and config.instance_id:
+    if object_info is None and config.base_url and config.instance_id:
         try:
             base_url = require_loopback_url(
                 config.base_url, allow_remote=bool(getattr(settings, "allow_remote_comfyui", False))
@@ -387,7 +396,7 @@ def _capabilities(db, settings) -> dict[str, Any]:
             "reason": "支持本地导入、播放、分类和检索，不提供虚构生成。",
         },
     }
-    return {
+    result = {
         "workspaces": ["director", "assets", "settings"],
         "image_capabilities": {
             "QWEN_IMAGE_T2I": {
@@ -457,6 +466,109 @@ def _capabilities(db, settings) -> dict[str, Any]:
             if key in {"layer", "fingerprint", "graph_sha256", "output_node_id", "blockers", "license", "upstream"}
         },
     }
+    engine_params = engine_params or moss_krea2.DEFAULT_PARAMS
+    if renderer_owned is None and object_info is not None:
+        from shine.comfyops.models import ComfyInstance
+
+        instance = db.get(ComfyInstance, config.instance_id)
+        identity = (instance.payload or {}) if instance else {}
+        renderer_owned = bool(identity.get("managed") and not identity.get("is_mock")
+                              and (qwen.get("renderer") or {}).get("state") == "RUNNING")
+    try:
+        reports = image_runtime.moss_runtime_evidence(
+            db, settings, config, params=engine_params, object_info=object_info if renderer_owned else None,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        reports = {mode: {"layer": image_runtime.LAYER_NOT_CONFIGURED, "fingerprint": None, "graph_report": None,
+                          "blockers": [{"code": "IMAGE_ENGINE_MANIFEST_UNAVAILABLE"}]}
+                   for mode in moss_krea2.SPEC.supported_modes}
+    from shine.asset_center.evidence import validated_library_task
+
+    t2i, i2i = reports["T2I"], reports["I2I"]
+    t2i_fp = t2i["fingerprint"] if t2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED else None
+    i2i_fp = i2i["fingerprint"] if i2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED else None
+    evidence = {"settings": settings, "engine_id": ENGINE_MOSS_KREA2}
+    moss_families = {
+        family: task.id for family in image_runtime.FAMILIES
+        if (task := validated_library_task(db, "T2I", t2i_fp, category_family=family, **evidence))
+    }
+    refine_sample = validated_library_task(db, "I2I", i2i_fp, **evidence)
+    sample_2k = validated_library_task(db, "T2I", t2i_fp, min_long_edge=2048, **evidence)
+
+    def moss_cap(report: dict, ready: bool, label: str) -> dict:
+        layer = report["layer"]
+        # Files-only admission lets the existing Worker start an idle renderer.
+        # A live graph proof is mandatory before that Worker can submit a sample.
+        can_validate = layer == image_runtime.LAYER_GRAPH_VERIFIED or (
+            layer == image_runtime.LAYER_FILES_VERIFIED and report["graph_report"] is None
+        )
+        return {
+            "state": "READY" if ready else "PENDING_LOCAL_VALIDATION",
+            "can_generate": ready, "can_validate": can_validate,
+            "reason": label if ready else f"{label}需要本机权重、原生节点与验证小样通过。",
+            "runtime_fingerprint": report["fingerprint"], "graph_report": report["graph_report"],
+            "blockers": report["blockers"],
+        }
+
+    moss_t2i = moss_cap(t2i, len(moss_families) == len(image_runtime.FAMILIES), "MOSS + Krea 2 文生图")
+    moss_t2i.update(verified_families=list(moss_families), evidence_tasks=moss_families)
+    moss_i2i = moss_cap(i2i, refine_sample is not None, "Krea 2 单图质感精修")
+    moss_2k = moss_cap(t2i, sample_2k is not None, "MOSS + Krea 2 的 2K 输出")
+    result["image_capabilities"].update({
+        moss_krea2.CAPABILITY_KEYS["T2I"]: moss_t2i,
+        moss_krea2.CAPABILITY_KEYS["I2I"]: moss_i2i,
+        moss_krea2.CAPABILITY_2K: moss_2k,
+    })
+    moss_sheets = {}
+    for family, lora_ready in (
+        ("character", cs_ready and edit_can_validate),
+        ("scene", i2i_ready and edit_can_validate and bool((qwen.get("scene_sheet_lora") or {}).get("lora_ready"))),
+    ):
+        sheet_ready = moss_t2i["can_generate"] and lora_ready
+        moss_sheets[family] = {
+            **moss_t2i, "can_generate": sheet_ready, "can_validate": False,
+            "state": "READY" if sheet_ready else "PENDING_LOCAL_VALIDATION",
+            "reason": "MOSS + Krea 2 主图与 Qwen 多视角已就绪。" if sheet_ready else (
+                "请先完成 MOSS + Krea 2 文生图验证。" if not moss_t2i["can_generate"]
+                else "需要已验证的 Qwen 图生图与「Qwen 多视角镜头」LoRA。"
+            ),
+        }
+    result["image_engines"] = {
+        "default_engine": ENGINE_QWEN_2_1,
+        "engines": {
+            engine_id: {"label": spec.label, "supported_modes": list(spec.supported_modes),
+                        "execution_topology": spec.execution_topology,
+                        "supports_character_sheet": True, "supports_scene_sheet": True}
+            for engine_id, spec in ENGINES.items()
+        },
+    }
+    result["image_engines"]["engines"][ENGINE_QWEN_2_1]["runtime"] = result["t2i_runtime"]
+    result["image_engines"]["engines"][ENGINE_MOSS_KREA2].update({
+        "runtime": {**t2i, "layer": image_runtime.LAYER_RENDER_VERIFIED if moss_t2i["can_generate"] else t2i["layer"]},
+        "mode_runtimes": reports, "sheet_capabilities": moss_sheets,
+    })
+    return result
+
+
+def _moss_request_capability(report: dict, payload: dict) -> tuple[dict, bool]:
+    mode = payload["mode"]
+    engine = report["image_engines"]["engines"][ENGINE_MOSS_KREA2]
+    if payload.get("character_sheet_mode"):
+        capability = engine["sheet_capabilities"]["character"]
+    elif payload.get("scene_sheet_mode"):
+        capability = engine["sheet_capabilities"]["scene"]
+    else:
+        capability = report["image_capabilities"][moss_krea2.CAPABILITY_KEYS[mode]]
+    key = "can_validate" if payload.get("validation_only") else "can_generate"
+    can_queue = bool(capability[key])
+    if mode == "T2I" and payload["category"] not in {"character", "costume", "scene", "prop"}:
+        return {**capability, key: False, "reason": "请选择人物、服装、场景或道具分类。"}, False
+    if (not (payload.get("character_sheet_mode") or payload.get("scene_sheet_mode"))
+            and max(payload["output"].values()) >= 2048):
+        upscale = report["image_capabilities"][moss_krea2.CAPABILITY_2K]
+        if not upscale[key]:
+            return {**capability, key: False, "reason": upscale["reason"]}, False
+    return capability, can_queue
 
 
 def _media_public(row: LibraryMedia, rights: LibraryRights | None = None) -> dict[str, Any]:
@@ -479,8 +591,14 @@ def _media_public(row: LibraryMedia, rights: LibraryRights | None = None) -> dic
 
 
 @router.get("/asset-center/capabilities")
-def capabilities(settings: SettingsDep, db: DBSession):
-    result = _capabilities(db, settings)
+def capabilities(
+    settings: SettingsDep, db: DBSession, moss_variant: Literal["sft", "base"] = "sft",
+    use_moss_fast_lora: bool = False,
+):
+    params = normalize_engine_params(ENGINE_MOSS_KREA2, {
+        "moss_variant": moss_variant, "use_moss_fast_lora": use_moss_fast_lora,
+    })
+    result = _capabilities(db, settings, engine_params=params)
     db.commit()
     return result
 
@@ -1048,10 +1166,26 @@ def create_image_jobs(body: ImageJobRequest, settings: SettingsDep, db: DBSessio
 
 
 def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dict | None = None):
-    payload = body.model_dump(mode="json", exclude={"style_preset", "style_loras", "negative_prompt"})
+    payload = body.model_dump(mode="json", exclude={
+        "style_preset", "style_loras", "negative_prompt", "image_engine", "engine_params",
+        "character_sheet_mode", "scene_sheet_mode",
+    })
+    is_moss = body.image_engine == ENGINE_MOSS_KREA2
+    params = normalize_engine_params(body.image_engine, body.engine_params)
+    refs = None
+    if is_moss:
+        payload.update(image_engine=body.image_engine, engine_params=params,
+                       character_sheet_mode=body.character_sheet_mode, scene_sheet_mode=body.scene_sheet_mode)
+        refs = validate_image_request(payload)
+        if body.validation_only and body.has_image_style:
+            raise HTTPException(422, {
+                "code": "ENGINE_VALIDATION_STYLE_UNSUPPORTED", "message": "验证小样使用基础精修模型",
+            })
+    elif body.character_sheet_mode or body.scene_sheet_mode:
+        raise HTTPException(422, {"code": "ENGINE_MODE_UNSUPPORTED", "message": "请使用现有的 Qwen 多视图入口"})
     if body.category not in service.ASSET_CATEGORIES:
         raise HTTPException(422, {"code": "LIBRARY_CATEGORY_INVALID", "message": "素材分类无效"})
-    if not body.character_sheet and body.character_sheet_note.strip():
+    if not (body.character_sheet or body.character_sheet_mode) and body.character_sheet_note.strip():
         raise HTTPException(
             422, {"code": "CHARACTER_SHEET_NOTE_REQUIRES_MODE", "message": "补充描述仅用于角色定妆照生成模式"}
         )
@@ -1099,6 +1233,11 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
                 image_style = freeze_character_sheet_lora(db, settings)
         except StyleLoraError as exc:
             _raise_lora_http(exc)
+    elif is_moss:
+        from shine.comfyops.loras import KREA_IMAGE_LORA_BASE
+
+        image_style = resolve_image_style_request(db, settings, body, prior_payload=prior_payload,
+                                                  base_model=KREA_IMAGE_LORA_BASE)
     else:
         image_style = resolve_image_style_request(db, settings, body, prior_payload=prior_payload)
     payload.update(image_style)
@@ -1134,7 +1273,7 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
         family = "scene" if body.category == "scene" else "prop" if body.category == "prop" else "character"
         try:
             composed = compose_user_image_prompt(
-                user_prompt=body.prompt, family=family, facts=facts, image_style=image_style,
+                user_prompt=body.prompt, family=family, facts=facts, image_style=None if is_moss else image_style,
                 negative_prompt=body.negative_prompt)
         except PromptSourceError as exc:
             raise HTTPException(
@@ -1149,6 +1288,8 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             "world": facts["world"], "style_version_id": facts["style_version_id"],
             "director_style_summary": facts.get("director_style_summary"),
         }
+    elif is_moss:
+        payload["negative_prompt"] = body.negative_prompt
     elif image_style or body.negative_prompt:
         from shine.materialprep.prompt_source import apply_image_lora_prompts
 
@@ -1216,7 +1357,8 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
         }
     elif body.parent_version_id or body.expected_asset_state_version is not None:
         raise HTTPException(422, {"code": "IMAGE_TARGET_ASSET_REQUIRED", "message": "选择来源版本时需要同时选择素材"})
-    refs = validate_image_request({**payload, "prompt": body.prompt})
+    if refs is None:
+        refs = validate_image_request({**payload, "prompt": body.prompt})
     payload["output"] = (
         {"width": CLOSEUP_TARGET_WIDTH, "height": STEP_TARGET_HEIGHT}
         if body.character_sheet
@@ -1225,11 +1367,15 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             "height": (body.output or {}).get("height", 1024),
         }
     )
+    if body.scene_sheet_mode:
+        from shine.asset_center.scene_sheet import SCENE_VIEW_HEIGHT, SCENE_VIEW_WIDTH
+
+        payload["output"] = {"width": SCENE_VIEW_WIDTH, "height": SCENE_VIEW_HEIGHT}
     reference_rows = []
     for ref in refs:
         if ref.get("media_id"):
             media = db.get(LibraryMedia, ref["media_id"])
-            if media is None or media.kind != "image" or media.purpose == "mask":
+            if media is None or media.kind != "image" or media.purpose in {"mask", moss_krea2.INTERMEDIATE_PURPOSE}:
                 raise HTTPException(
                     404, {"code": "IMAGE_REFERENCE_NOT_FOUND", "message": "有一张参考图不存在或用途不正确"}
                 )
@@ -1337,55 +1483,80 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             }
         )
     payload["graph_references"] = graph_references
-    payload["reference_slot_map"] = map_qwen_reference_slots(graph_references) if graph_references else {}
-    cap_key = {
-        "T2I": "QWEN_IMAGE_T2I",
-        "I2I": "QWEN_IMAGE_I2I",
-        "INPAINT": "QWEN_IMAGE_INPAINT",
-        "MULTIREF": "QWEN_IMAGE_MULTIREF",
-        "WARDROBE": "QWEN_IMAGE_WARDROBE",
-        "RGBA": "QWEN_IMAGE_RGBA",
-    }[body.mode]
-    if body.character_sheet:
-        cap_key = "QWEN_IMAGE_CHARACTER_SHEET"
-    elif body.transparent:
-        cap_key = "QWEN_IMAGE_RGBA"
-    capability = _capabilities(db, settings)["image_capabilities"][cap_key]
-    can_queue = capability.get("can_generate", False)
-    if manual_cutout:
-        capability = {
-            "state": "READY",
-            "can_generate": True,
-            "reason": "按用户实际绘制的白色主体遮罩生成透明 PNG；此为确定性本机像素操作，不调用图像模型。",
-            "operation": "MASK_CUTOUT_V1",
-        }
-        can_queue = True
-    if body.validation_only:
-        if body.candidate_count != 1:
+    payload["reference_slot_map"] = (
+        {"LoadImage.image": {**graph_references[0], "slot": 1}} if is_moss and graph_references
+        else map_qwen_reference_slots(graph_references) if graph_references else {}
+    )
+    if is_moss:
+        if body.validation_only and body.candidate_count != 1:
             raise HTTPException(
                 422, {"code": "VALIDATION_CANDIDATE_COUNT_INVALID", "message": "本机验证一次只排队 1 个样例"}
             )
-        can_queue = bool(capability.get("can_validate"))
-        if body.mode in {"I2I", "INPAINT", "MULTIREF", "WARDROBE", "RGBA"}:
-            payload["validation_adapter_hash"] = qwen_edit_adapter_hash(body.mode)
-    if body.mode == "T2I":
-        if body.category not in {"character", "costume", "scene", "prop"}:
-            can_queue = False
-        elif not body.validation_only and not body.transparent:
-            family = "scene" if body.category == "scene" else "prop" if body.category == "prop" else "character"
-            can_queue = can_queue and family in capability.get("verified_families", [])
-    if not manual_cutout and not body.character_sheet and (
-        payload["output"]["width"] > 1024 or payload["output"]["height"] > 1024
-    ):
-        capability_2k = _capabilities(db, settings)["image_capabilities"]["QWEN_IMAGE_2K"]
-        supports_2k = body.mode in {"T2I", "RGBA"} and not reference_rows
-        can_queue = supports_2k and (
-            bool(capability_2k.get("can_generate"))
-            or (body.validation_only and bool(capability_2k.get("can_validate")))
-        )
-        capability = capability_2k
-    elif not can_queue and body.mode == "T2I":
-        capability = {**capability, "can_generate": False, "reason": "所选素材类型的 T2I 工作流或本机小样尚未验证。"}
+        report = _capabilities(db, settings, engine_params=params)
+        capability, can_queue = _moss_request_capability(report, payload)
+        if can_queue and (body.character_sheet_mode or body.scene_sheet_mode):
+            from shine.asset_center.scene_sheet import freeze_scene_sheet_lora
+            from shine.comfyops.loras import StyleLoraError
+
+            field = "character_sheet_lora" if body.character_sheet_mode else "scene_sheet_lora"
+            freeze_lora = freeze_character_sheet_lora if body.character_sheet_mode else freeze_scene_sheet_lora
+            try:
+                payload[field] = prior_payload[field] if prior_payload and field in prior_payload else freeze_lora(
+                    db, settings,
+                )
+            except StyleLoraError as exc:
+                _raise_lora_http(exc)
+    else:
+        cap_key = {
+            "T2I": "QWEN_IMAGE_T2I",
+            "I2I": "QWEN_IMAGE_I2I",
+            "INPAINT": "QWEN_IMAGE_INPAINT",
+            "MULTIREF": "QWEN_IMAGE_MULTIREF",
+            "WARDROBE": "QWEN_IMAGE_WARDROBE",
+            "RGBA": "QWEN_IMAGE_RGBA",
+        }[body.mode]
+        if body.character_sheet:
+            cap_key = "QWEN_IMAGE_CHARACTER_SHEET"
+        elif body.transparent:
+            cap_key = "QWEN_IMAGE_RGBA"
+        capabilities = _capabilities(db, settings)["image_capabilities"]
+        capability = capabilities[cap_key]
+        can_queue = capability.get("can_generate", False)
+        if manual_cutout:
+            capability = {
+                "state": "READY",
+                "can_generate": True,
+                "reason": "按用户实际绘制的白色主体遮罩生成透明 PNG；此为确定性本机像素操作，不调用图像模型。",
+                "operation": "MASK_CUTOUT_V1",
+            }
+            can_queue = True
+        if body.validation_only:
+            if body.candidate_count != 1:
+                raise HTTPException(
+                    422, {"code": "VALIDATION_CANDIDATE_COUNT_INVALID", "message": "本机验证一次只排队 1 个样例"}
+                )
+            can_queue = bool(capability.get("can_validate"))
+            if body.mode in {"I2I", "INPAINT", "MULTIREF", "WARDROBE", "RGBA"}:
+                payload["validation_adapter_hash"] = qwen_edit_adapter_hash(body.mode)
+        if body.mode == "T2I":
+            if body.category not in {"character", "costume", "scene", "prop"}:
+                can_queue = False
+            elif not body.validation_only and not body.transparent:
+                family = "scene" if body.category == "scene" else "prop" if body.category == "prop" else "character"
+                can_queue = can_queue and family in capability.get("verified_families", [])
+        if not manual_cutout and not body.character_sheet and (
+            payload["output"]["width"] > 1024 or payload["output"]["height"] > 1024
+        ):
+            capability_2k = capabilities["QWEN_IMAGE_2K"]
+            supports_2k = body.mode in {"T2I", "RGBA"} and not reference_rows
+            can_queue = supports_2k and (
+                bool(capability_2k.get("can_generate"))
+                or (body.validation_only and bool(capability_2k.get("can_validate")))
+            )
+            capability = capability_2k
+        elif not can_queue and body.mode == "T2I":
+            capability = {**capability, "can_generate": False,
+                          "reason": "所选素材类型的 T2I 工作流或本机小样尚未验证。"}
     created = []
     for index in range(body.candidate_count):
         candidate_seed = (body.seed + index) if body.seed is not None else None
@@ -1526,6 +1697,11 @@ def task_data(db, row: LibraryRenderTask):
         "elapsed_seconds": elapsed_seconds,
         "capability": payload.get("capability"),
         "candidate_index": payload.get("candidate_index"),
+        **({"image_engine": payload.get("image_engine", ENGINE_QWEN_2_1),
+            "engine_params": payload.get("engine_params", {}),
+            "image_engine_progress": payload.get("image_engine_progress"),
+            "sheet_progress": payload.get("character_sheet_progress") or payload.get("scene_sheet_progress"),
+            } if payload.get("image_engine") == ENGINE_MOSS_KREA2 else {}),
         **({"style_preset": payload.get("style_preset"), "style_loras": payload["style_loras"]}
            if payload.get("style_loras") else {}),
         **({"character_sheet": character_sheet_data} if character_sheet_data is not None else {}),
@@ -1545,6 +1721,7 @@ def task_data(db, row: LibraryRenderTask):
                 "external_outcome": attempt.external_outcome,
                 "error_code": attempt.error_code,
                 "output_sha256": attempt.output_sha256,
+                **({"stage": attempt.payload["stage"]} if (attempt.payload or {}).get("stage") else {}),
             }
             for attempt in attempts
         ],
@@ -1713,6 +1890,12 @@ def new_image_attempt(task_id: str, body: NewImageAttempt, settings: SettingsDep
         character_sheet=bool(prior_payload.get("character_sheet")),
         character_sheet_note=str(prior_payload.get("character_sheet_note") or ""),
         project_id=prior_payload.get("project_id"),
+        image_engine=prior_payload.get("image_engine", ENGINE_QWEN_2_1),
+        engine_params=prior_payload.get("engine_params") or {},
+        character_sheet_mode=bool(prior_payload.get("image_engine") == ENGINE_MOSS_KREA2
+                                  and prior_payload.get("character_sheet_mode")),
+        scene_sheet_mode=bool(prior_payload.get("image_engine") == ENGINE_MOSS_KREA2
+                              and prior_payload.get("scene_sheet_mode")),
     )
     result = _queue_image_jobs(request, settings, db, prior_payload=prior_payload)
     created = result["items"][0]

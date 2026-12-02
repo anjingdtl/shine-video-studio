@@ -13,6 +13,7 @@ from shine.api_operator import Operator
 from shine.comfyops.loras import (
     H3_LORA_BASE,
     IMAGE_LORA_BASE,
+    KREA_IMAGE_LORA_BASE,
     StyleLoraBase,
     StyleLoraError,
     TriggerPosition,
@@ -63,7 +64,10 @@ def _raise_lora_http(exc: StyleLoraError) -> None:
     ) from exc
 
 
-def resolve_image_style_request(db, settings, body, *, prior_payload: dict | None = None, lock: bool = True) -> dict:
+def resolve_image_style_request(
+    db, settings, body, *, prior_payload: dict | None = None, lock: bool = True,
+    base_model: StyleLoraBase = IMAGE_LORA_BASE,
+) -> dict:
     """Use the same admission and frozen fields for both image request entry points."""
     prior_style = image_style_payload(prior_payload or {})
     if not body.has_image_style and not prior_style:
@@ -73,8 +77,13 @@ def resolve_image_style_request(db, settings, body, *, prior_payload: dict | Non
     try:
         if prior_style:
             evaluate_style_lora_selection(db, settings, prior_style.get("style_loras"),
-                                          base_model=IMAGE_LORA_BASE, frozen_image_metadata=True)
+                                          base_model=base_model, frozen_image_metadata=True)
             return prior_style
+        if base_model == KREA_IMAGE_LORA_BASE:
+            if body.style_preset:
+                raise StyleLoraError("ENGINE_STYLE_UNSUPPORTED", "此风格配方适用于 Qwen。", http_status=422)
+            specs = evaluate_style_lora_selection(db, settings, body.style_loras, base_model=base_model)
+            return {"style_loras": [spec.canonical_dict() for spec in specs]}
         return freeze_image_lora_style(db, settings, body.style_loras, body.style_preset)
     except StyleLoraError as exc:
         _raise_lora_http(exc)
@@ -89,7 +98,7 @@ def get_loras(request: Request, db: DBSession, base_model: StyleLoraBase = H3_LO
         db.execute(text("BEGIN IMMEDIATE"))
         result = list_style_loras(db, settings, base_model=base_model, object_info=live_info, probe_comfy=False)
     else:
-        result = list_style_loras(db, settings)
+        result = list_style_loras(db, settings, base_model=base_model)
     db.commit()
     if base_model == IMAGE_LORA_BASE:
         # The generation forms read this ledger to let a person assemble a

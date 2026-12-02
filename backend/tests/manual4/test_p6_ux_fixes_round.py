@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy import select
+
 from shine.asset_center import execution
 from shine.asset_center.models import (
     LibraryAsset,
@@ -41,7 +43,6 @@ from shine.models import (
     StyleVersion,
     utcnow,
 )
-from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
 

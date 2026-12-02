@@ -103,7 +103,9 @@ def test_adding_image_evidence_preserves_h3_and_one_instance(installed):
         assert {row["capability"] for row in adoption["verified_files"]} == {"h3", "image"}
 
 
-def test_recipe_deploys_only_to_shine_data_and_does_not_inherit_image_variant(installed):
+def test_recipe_deploys_only_to_shine_data_and_does_not_inherit_image_variant(installed, monkeypatch):
+    from shine.comfyops import installer
+
     factory, settings, root, _ = installed
     with factory() as db:
         setup_reconcile.reconcile_installation(
@@ -118,6 +120,15 @@ def test_recipe_deploys_only_to_shine_data_and_does_not_inherit_image_variant(in
     assert "--extra-model-paths-config" in renderer["argv"]
     assert before == sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     assert result["activation_required"] is False
+    write_json = installer.durable_json
+
+    def preserve_active_node_paths(path, value):
+        assert path.name != "shine-node-paths.yaml"
+        write_json(path, value)
+
+    monkeypatch.setattr(installer, "durable_json", preserve_active_node_paths)
+    with factory() as db:
+        deployment.generate_configuration(db, settings, None, capability="image")
 
 
 def test_yaml_groups_multiline_and_json_bindings_share_the_same_parser(installed, tmp_path):

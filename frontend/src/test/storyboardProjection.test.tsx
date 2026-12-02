@@ -225,7 +225,7 @@ it('②确认新风格后③页优先提示按新设定重新生成分镜，并�
   );
   await screen.findByText(/已冻结的导演风格或分集方案已更新/);
   const rail = screen.getByLabelText('本阶段操作');
-  await userEvent.setup().click(within(rail).getByRole('button', { name: '按新设定重新生成分镜' }));
+  await userEvent.setup().click(await within(rail).findByRole('button', { name: '按新设定重新生成分镜' }));
   await waitFor(() => {
     expect(stub.callsOf('POST', /director\/storyboard\/generate$/)).toHaveLength(1);
   });

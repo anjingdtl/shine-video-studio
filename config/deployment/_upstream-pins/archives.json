@@ -1,11 +1,11 @@
 {
  "comfyui": {
-  "filename": "ComfyUI-b0b743566f65daafc423b4fea8a2fbda94b3384a.zip",
-  "revision": "b0b743566f65daafc423b4fea8a2fbda94b3384a",
-  "sha256": "c8997f6781e2b53861697fab23b77a7fdb556ec0640f21653a89689556816b54",
-  "size": 13350160,
+  "filename": "ComfyUI-63be2f9b82ad0dac88a7ceaa28a9cf3154125a18.zip",
+  "revision": "63be2f9b82ad0dac88a7ceaa28a9cf3154125a18",
+  "sha256": "e0b4b5ea7182b953787aaea5263af5365ec7616c0a56b14ab1dcc2f6e6b2e747",
+  "size": 13499302,
   "slug": "Comfy-Org/ComfyUI",
-  "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/b0b743566f65daafc423b4fea8a2fbda94b3384a"
+  "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/63be2f9b82ad0dac88a7ceaa28a9cf3154125a18"
  },
  "h3-upscaler": {
   "filename": "Comfyui_Minimax_h3_latent_Upscaler-40316cf008b2fd8663263270669eb4da23f89d2c.zip",

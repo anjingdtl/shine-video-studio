@@ -1,6 +1,6 @@
 {
   "catalog_id": "shine-h3-ref2va-lowend-candidate-windows-x64",
-  "catalog_version": "1.0.0",
+  "catalog_version": "1.0.1",
   "components": [
     {
       "component_id": "comfyui",
@@ -9,10 +9,10 @@
       "files": [
         {
           "redirect_hosts": [],
-          "relative_path": "ComfyUI-b0b743566f65daafc423b4fea8a2fbda94b3384a.zip",
-          "sha256": "c8997f6781e2b53861697fab23b77a7fdb556ec0640f21653a89689556816b54",
-          "size": 13350160,
-          "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/b0b743566f65daafc423b4fea8a2fbda94b3384a"
+          "relative_path": "ComfyUI-63be2f9b82ad0dac88a7ceaa28a9cf3154125a18.zip",
+          "sha256": "e0b4b5ea7182b953787aaea5263af5365ec7616c0a56b14ab1dcc2f6e6b2e747",
+          "size": 13499302,
+          "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/63be2f9b82ad0dac88a7ceaa28a9cf3154125a18"
         }
       ],
       "kind": "source",
@@ -20,8 +20,8 @@
       "license_url": "https://github.com/Comfy-Org/ComfyUI/blob/master/LICENSE",
       "origin_kind": "github-archive",
       "origin_repo": "Comfy-Org/ComfyUI",
-      "origin_revision": "b0b743566f65daafc423b4fea8a2fbda94b3384a",
-      "revision": "b0b743566f65daafc423b4fea8a2fbda94b3384a",
+      "origin_revision": "63be2f9b82ad0dac88a7ceaa28a9cf3154125a18",
+      "revision": "63be2f9b82ad0dac88a7ceaa28a9cf3154125a18",
       "status": "READY",
       "usage": "research"
     },
@@ -222,11 +222,11 @@
         {
           "dependency": "comfy-aimdo",
           "redirect_hosts": [],
-          "relative_path": "comfy_aimdo-0.5.5-py3-none-any.whl",
-          "sha256": "208b4379a080d6a78db49e6236751642b8e9e098ee270b035a1740ec21839fbd",
-          "size": 25072,
-          "url": "https://files.pythonhosted.org/packages/be/52/3ae1892775f0138af1c0cc27341cf073e0890731f0c68848e8831738f9c2/comfy_aimdo-0.5.5-py3-none-any.whl",
-          "version": "0.5.5"
+          "relative_path": "comfy_aimdo-0.5.6-cp39-abi3-win_amd64.whl",
+          "sha256": "a323be8befb312398565627a7dc59ec9c8ac7ed1f2e106c9317dfa0f6e718a03",
+          "size": 280910,
+          "url": "https://files.pythonhosted.org/packages/c8/d3/dcdcbc268559613975409d280234e35f3b49e26e1161e66d095201ec4bc7/comfy_aimdo-0.5.6-cp39-abi3-win_amd64.whl",
+          "version": "0.5.6"
         },
         {
           "dependency": "comfy-angle",
@@ -240,56 +240,56 @@
         {
           "dependency": "comfy-kitchen",
           "redirect_hosts": [],
-          "relative_path": "comfy_kitchen-0.2.37-cp312-abi3-win_amd64.whl",
-          "sha256": "31e1b59351d10374b6351f62a9130712e0cb06c90f059c25522ac1f79249fdb8",
-          "size": 48759733,
-          "url": "https://files.pythonhosted.org/packages/bf/0a/96c1141180bdc4dce2664cd9316390069c66c6f03e79963a17f252b4b730/comfy_kitchen-0.2.37-cp312-abi3-win_amd64.whl",
-          "version": "0.2.37"
+          "relative_path": "comfy_kitchen-0.2.39-cp312-abi3-win_amd64.whl",
+          "sha256": "fa2da09c8ae68748baed7d38e1d4915c55f3fb098039192c004920d773de6dfc",
+          "size": 61931646,
+          "url": "https://files.pythonhosted.org/packages/80/15/3907945e97063945b0dc58c4fc203dd1a3d050ce24acf6d6c1e8d50ed972/comfy_kitchen-0.2.39-cp312-abi3-win_amd64.whl",
+          "version": "0.2.39"
         },
         {
           "dependency": "comfyui-embedded-docs",
           "redirect_hosts": [],
-          "relative_path": "comfyui_embedded_docs-0.5.13-py3-none-any.whl",
-          "sha256": "10d8be868f3bb64edf0b6238ec2f0967ad2b6d3f5e08c970f95180d1c0c34690",
-          "size": 19872156,
-          "url": "https://files.pythonhosted.org/packages/f1/1a/9de9581595364bc427c1c5d993585370e0f0e45482cbc2248d2e8be632a1/comfyui_embedded_docs-0.5.13-py3-none-any.whl",
-          "version": "0.5.13"
+          "relative_path": "comfyui_embedded_docs-0.5.14-py3-none-any.whl",
+          "sha256": "eae6c27521b6243250add8fa39f3263df3b5121739a2fe66ff278f2517f499e9",
+          "size": 24340736,
+          "url": "https://files.pythonhosted.org/packages/21/99/87493c6a2c90801e949a5fc8e2f35acb45a05f79ba779dabd18c5d07dad0/comfyui_embedded_docs-0.5.14-py3-none-any.whl",
+          "version": "0.5.14"
         },
         {
           "dependency": "comfyui-frontend-package",
           "redirect_hosts": [],
-          "relative_path": "comfyui_frontend_package-1.53.10-py3-none-any.whl",
-          "sha256": "57520f050a18c1b33e3a19d37831566e2bb1d496307a30b701b4c3bd9ec87dc1",
-          "size": 25297944,
-          "url": "https://files.pythonhosted.org/packages/86/3c/600826dab85bc5bf625d3f7a233bd16960276b52e2d30a2731a4cfd6659f/comfyui_frontend_package-1.53.10-py3-none-any.whl",
-          "version": "1.53.10"
+          "relative_path": "comfyui_frontend_package-1.55.18-py3-none-any.whl",
+          "sha256": "34c388cdf5236b8bae57fd4d8bde54991e65f13f8247213325a6d7852b252053",
+          "size": 25588366,
+          "url": "https://files.pythonhosted.org/packages/d5/5b/309ba9d70dc2984e7fa821151fd8c9f66a6067fb9e0257423120539818ed/comfyui_frontend_package-1.55.18-py3-none-any.whl",
+          "version": "1.55.18"
         },
         {
           "dependency": "comfyui-workflow-templates",
           "redirect_hosts": [],
-          "relative_path": "comfyui_workflow_templates-0.11.76-py3-none-any.whl",
-          "sha256": "fcb40359461d290f400dd882fa6d43d725f56907d8289777f10a664f37f4ac05",
-          "size": 10877,
-          "url": "https://files.pythonhosted.org/packages/10/dd/9ce51cca6b2ddf1102a442e82d00278109bbdf201be81f7cdaf7a330304e/comfyui_workflow_templates-0.11.76-py3-none-any.whl",
-          "version": "0.11.76"
+          "relative_path": "comfyui_workflow_templates-0.11.89-py3-none-any.whl",
+          "sha256": "d58d2abd658aa2a599736ab0d366f2d9bb932ec8c7766b680689093b4a79b2e2",
+          "size": 10876,
+          "url": "https://files.pythonhosted.org/packages/dc/4f/4b9b97d3d8a13c32ee868a12419a24677f8e9c5c547bc569b187678f733f/comfyui_workflow_templates-0.11.89-py3-none-any.whl",
+          "version": "0.11.89"
         },
         {
           "dependency": "comfyui-workflow-templates-core",
           "redirect_hosts": [],
-          "relative_path": "comfyui_workflow_templates_core-0.3.367-py3-none-any.whl",
-          "sha256": "6ba7c25b8da5dcee2491d3f156edf24e59d3dd68edfb649032f689f03fdc5101",
-          "size": 79878,
-          "url": "https://files.pythonhosted.org/packages/8f/07/22dd7e393a929426e84cecf6e02ff3334d93e236b412838824c897e8dc5a/comfyui_workflow_templates_core-0.3.367-py3-none-any.whl",
-          "version": "0.3.367"
+          "relative_path": "comfyui_workflow_templates_core-0.3.380-py3-none-any.whl",
+          "sha256": "3e9a502980ea5a3b867c815e8b8d9c15dc899adc0cc4bf538322327aad95cecc",
+          "size": 82364,
+          "url": "https://files.pythonhosted.org/packages/31/2c/47991449189f055e128c88a0cd1a2a75069caad5fdb4208d2cb2dd2d33b7/comfyui_workflow_templates_core-0.3.380-py3-none-any.whl",
+          "version": "0.3.380"
         },
         {
           "dependency": "comfyui-workflow-templates-json",
           "redirect_hosts": [],
-          "relative_path": "comfyui_workflow_templates_json-0.1.102-py3-none-any.whl",
-          "sha256": "7c1361d148be87d74e51cb51e7f43fdedc3adff0a853f46221781433514034be",
-          "size": 3806387,
-          "url": "https://files.pythonhosted.org/packages/ee/d4/1e4cf2bf12d4a353dc046683facef7147f22ca2959a3687a7fd5029a1716/comfyui_workflow_templates_json-0.1.102-py3-none-any.whl",
-          "version": "0.1.102"
+          "relative_path": "comfyui_workflow_templates_json-0.1.115-py3-none-any.whl",
+          "sha256": "4e6e607a1a060b32d3a28da5185808796470633609e27dbecc64122391ac23c5",
+          "size": 3977771,
+          "url": "https://files.pythonhosted.org/packages/1b/78/b496053c60c9f3b9bfca29e1a5d2bcfdf9c6e3905ad2f4c0ba042f0b07ac/comfyui_workflow_templates_json-0.1.115-py3-none-any.whl",
+          "version": "0.1.115"
         },
         {
           "dependency": "comfyui-workflow-templates-media-api",
@@ -312,11 +312,11 @@
         {
           "dependency": "comfyui-workflow-templates-media-assets-02",
           "redirect_hosts": [],
-          "relative_path": "comfyui_workflow_templates_media_assets_02-0.1.9-py3-none-any.whl",
-          "sha256": "66cb3fc16eab8410742d6949550df6cfc7124571065d50e1a90128c4913b59ec",
-          "size": 24243942,
-          "url": "https://files.pythonhosted.org/packages/1b/c7/a03ea2de6e2e19584c5eb247a9f2c2eb6220eae375335f842089c4a8940c/comfyui_workflow_templates_media_assets_02-0.1.9-py3-none-any.whl",
-          "version": "0.1.9"
+          "relative_path": "comfyui_workflow_templates_media_assets_02-0.1.17-py3-none-any.whl",
+          "sha256": "5051468c92a463016d56a90ecc03e67e52299facb46e7246908c45018cdd5fed",
+          "size": 29709255,
+          "url": "https://files.pythonhosted.org/packages/ae/c4/d55eb32e7a2503aa0694bcbeb270bc1af907b6edc7b2fc8ecb5cf95de292/comfyui_workflow_templates_media_assets_02-0.1.17-py3-none-any.whl",
+          "version": "0.1.17"
         },
         {
           "dependency": "comfyui-workflow-templates-media-image",
@@ -1422,8 +1422,8 @@
       "license_url": "https://pypi.org/",
       "origin_kind": "pypi-json+pytorch-cu128-index",
       "origin_repo": "pypi.org + download.pytorch.org/whl/cu128",
-      "origin_revision": "2026-10-31",
-      "revision": "cu128-asr-2026-11-01",
+      "origin_revision": "2026-12-03",
+      "revision": "cu128-asr-comfyui-0.42.1",
       "source_builds": [
         {
           "backend": "setuptools",
@@ -1709,7 +1709,7 @@
   },
   "review_runtime_wheels": [],
   "schema_version": 1,
-  "total_bytes": 41386998711,
+  "total_bytes": 41410973788,
   "variant_id": "ref2va-lowend-candidate",
   "workflow_profiles": [
     "local-h3-ref2va-lowend-pdd-free-2img"

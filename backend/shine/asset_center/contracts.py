@@ -11,6 +11,8 @@ from typing import Any
 from fastapi import HTTPException
 
 from shine.materialprep import qwen_workflow
+from shine.materialprep.engines import moss_krea2
+from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
 
 QWEN_EDIT_REPOSITORY = "Comfy-Org/workflow_templates"
 QWEN_EDIT_PATH = "templates/image_qwen_image_2_1_image_edit.json"
@@ -72,10 +74,52 @@ def qwen_edit_adapter_hash(mode: str) -> str:
     )
 
 
+def normalize_engine_params(engine_id: str, params: dict) -> dict:
+    if engine_id == ENGINE_QWEN_2_1 and not params:
+        return {}
+    if engine_id != ENGINE_MOSS_KREA2 or params.keys() - moss_krea2.DEFAULT_PARAMS.keys():
+        raise HTTPException(422, {"code": "ENGINE_PARAM_UNSUPPORTED", "message": "所选引擎不支持此参数"})
+    normalized = {**moss_krea2.DEFAULT_PARAMS, **params}
+    denoise = normalized["refiner_denoise"]
+    if type(denoise) not in (int, float) or not moss_krea2.DENOISE_MIN <= denoise <= moss_krea2.DENOISE_MAX:
+        raise HTTPException(422, {"code": "ENGINE_PARAM_OUT_OF_RANGE", "message": "精修强度需为 0.15 至 0.60"})
+    variant, fast = normalized["moss_variant"], normalized["use_moss_fast_lora"]
+    if variant not in ("sft", "base") or type(fast) is not bool:
+        raise HTTPException(422, {"code": "ENGINE_PARAM_INVALID", "message": "MOSS 版本或快速起底参数不正确"})
+    if fast and variant == "base":
+        raise HTTPException(422, {"code": "ENGINE_PARAM_INVALID", "message": "4 步快速起底适用于 MOSS SFT"})
+    return {**normalized, "refiner_denoise": float(denoise)}
+
+
+def validate_engine_mode(payload: dict[str, Any]) -> None:
+    if payload.get("image_engine") != ENGINE_MOSS_KREA2:
+        return
+    mode = payload.get("mode")
+    character_sheet = bool(payload.get("character_sheet_mode"))
+    scene_sheet = bool(payload.get("scene_sheet_mode"))
+    if (mode not in moss_krea2.SPEC.supported_modes or payload.get("character_sheet")
+            or payload.get("transparent") or payload.get("mask_media_id")
+            or (mode != "T2I" and (character_sheet or scene_sheet))):
+        raise HTTPException(422, {"code": "ENGINE_MODE_UNSUPPORTED", "message": "此模式需要 Qwen-Image 2.1"})
+    if mode == "I2I" and len(payload.get("references") or []) != 1:
+        raise HTTPException(422, {"code": "MOSS_KREA2_I2I_SINGLE_SOURCE_REQUIRED", "message": "质感精修需要一张底图"})
+    if character_sheet and payload.get("category") not in {"character", "costume"}:
+        raise HTTPException(422, {"code": "CHARACTER_SHEET_CATEGORY_INVALID", "message": "请选择人物或服装分类"})
+    if scene_sheet and payload.get("category") != "scene":
+        raise HTTPException(422, {"code": "SCENE_SHEET_CATEGORY_INVALID", "message": "请选择场景分类"})
+    if (character_sheet or scene_sheet) and (payload.get("validation_only") or payload.get("candidate_count", 1) != 1):
+        raise HTTPException(422, {
+            "code": "ENGINE_SHEET_SAMPLE_UNSUPPORTED", "message": "多视图每次生成一套，验证小样请用单图",
+        })
+
+
 def validate_image_request(payload: dict[str, Any]) -> list[dict[str, Any]]:
     mode = payload.get("mode")
     if mode not in IMAGE_MODES:
         raise HTTPException(422, {"code": "IMAGE_MODE_UNSUPPORTED", "message": "不支持的图片创作方式"})
+    validate_engine_mode(payload)
+    if payload.get("engine_params"):
+        normalize_engine_params(payload.get("image_engine", ENGINE_QWEN_2_1), payload["engine_params"])
     character_sheet = bool(payload.get("character_sheet"))
     if character_sheet and mode != "I2I":
         raise HTTPException(

@@ -268,11 +268,18 @@ def test_build_info_template_lists_the_real_catalog_numbers():
     # The old hand-typed package count disagreed with the catalog (154 vs 189
     # file declarations); it must not come back.
     assert "packages = 154" not in text
-    catalog = json.loads(
-        (BUILD_SCRIPT.parents[1] / "config" / "deployment" / "h3-ref2va-windows-x64.json")
-        .read_text(encoding="utf-8")
-    )
-    assert sum(len(component["files"]) for component in catalog["components"]) == 189
-    assert sum(
-        int(row["size"]) for component in catalog["components"] for row in component["files"]
-    ) == 60_804_054_569
+    deployment = BUILD_SCRIPT.parents[1] / "config" / "deployment"
+    catalog = json.loads((deployment / "h3-ref2va-windows-x64.json").read_text(encoding="utf-8"))
+    components = {component["component_id"]: component for component in catalog["components"]}
+    files = [row for component in components.values() for row in component["files"]]
+    assert len(files) == 189
+    assert sum(row["size"] for row in files) == catalog["total_bytes"]
+    pins = deployment / "_upstream-pins"
+    archive = json.loads((pins / "archives.json").read_text(encoding="utf-8"))["comfyui"]
+    wheel_pins = json.loads((pins / "wheels.json").read_text(encoding="utf-8"))
+    source, = components["comfyui"]["files"]
+    wheels = {row["dependency"]: row for row in components["comfy-runtime-wheels"]["files"]}
+    assert wheels.keys() == wheel_pins.keys()
+    for shipped, pinned in [(source, archive), *((wheels[name], pin) for name, pin in wheel_pins.items())]:
+        assert shipped["relative_path"] == pinned["filename"]
+        assert (shipped["size"], shipped["sha256"], shipped["url"]) == (pinned["size"], pinned["sha256"], pinned["url"])

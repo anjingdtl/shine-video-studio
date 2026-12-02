@@ -323,7 +323,7 @@ $buildInfo = [ordered]@{
         'L4 readiness is derived from sealed service evidence instead of a hard-coded PENDING',
         'child process TMPDIR no longer falls back to the system drive',
         'production completion (PASSED) is separated from acceptance_status',
-        'disk budget, package count and download size match the catalog (180 GiB / 154 / 60.8 GB)',
+        'the installer reserve and per-file download declarations come from the pinned ComfyUI deployment catalog',
         'the acceptance script no longer depends on a personal external ComfyUI checkout',
         'the Web workbench has four sections with plain-language navigation and five new-user flow fixes',
         'style freeze compares all seven approved fields and consumes the grant in the same write transaction',

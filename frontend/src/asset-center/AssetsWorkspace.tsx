@@ -16,7 +16,7 @@ import {
   saveProjectAssetToLibrary,
   uploadLibraryMedia,
 } from './api';
-import type { CapabilityReport, ImageGraphReport, LibraryAsset, LibraryTask, LibraryVersion } from './api';
+import type { CapabilityReport, ImageEngine, ImageGraphReport, LibraryAsset, LibraryTask, LibraryVersion } from './api';
 import { MaterialGenerationProgress } from '../components/MaterialGenerationProgress';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
 import { PlaqueHeader, ThemeWatermark } from '../components/ornaments/GuofengOrnaments';
@@ -134,6 +134,9 @@ const IMAGE_BLOCKER_LABELS: Record<string, { text: string; next: string }> = {
   IMAGE_MODEL_FILE_MISSING: { text: '固定清单里的模型权重文件在本机缺失。', next: '在基础配置安装或导入对应权重。' },
   IMAGE_MODEL_SIZE_MISMATCH: { text: '模型权重文件大小与固定清单不一致。', next: '重新下载或导入该权重；核验通过前不会使用它。' },
   IMAGE_MODEL_HASH_MISMATCH: { text: '模型权重文件没有通过逐字节哈希核验。', next: '重新下载或导入该权重；核验通过前不会使用它。' },
+  IMAGE_MODEL_PIN_PENDING_LOCAL_VERIFICATION: { text: '此权重清单等待实机校验。', next: '完成受管 ComfyUI 与权重整备。' },
+  IMAGE_MODEL_BYTES_NOT_VERIFIED: { text: '权重大小或 SHA256 与清单不符。', next: '核对受管模型目录中的权重。' },
+  IMAGE_MODEL_PATH_AMBIGUOUS: { text: '多个模型目录中有同名文件。', next: '核对 ComfyUI 的模型路径。' },
   IMAGE_GRAPH_NOT_VERIFIED: { text: '出图工作流还没有在本机渲染器上验证。', next: '打开本机出图配置，运行一次工作流验证。' },
   IMAGE_RENDERER_GONE: { text: '本机出图渲染器已经退出，端口不再监听；崩溃证据（启动参数与退出码）在出图配置里可查。', next: '打开本机出图配置，按崩溃证据核对渲染器的解释器与原生库，再重新启动渲染器。' },
   IMAGE_RENDERER_EXITED_DURING_STARTUP: { text: '出图渲染器在启动过程中自己退出了，没有开始监听端口。', next: '打开本机出图配置查看渲染器启动日志与退出码，修复后重新启动渲染器。' },
@@ -292,8 +295,12 @@ function HomePage({ capabilities, onNavigate, projectId }: { capabilities: Capab
   </>;
 }
 
-function CapabilityRows({ capabilities }: { capabilities: CapabilityReport | null }) {
-  const rows = [
+function CapabilityRows({ capabilities, engine }: { capabilities: CapabilityReport | null; engine?: ImageEngine }) {
+  const rows = engine === 'moss_krea2' ? [
+    ['文生图', capabilities?.image_capabilities.MOSS_KREA2_T2I],
+    ['单图质感精修', capabilities?.image_capabilities.MOSS_KREA2_I2I_REFINE],
+    ['2K 输出', capabilities?.image_capabilities.MOSS_KREA2_2K],
+  ] as const : [
     ['文生图', capabilities?.image_capabilities.QWEN_IMAGE_T2I],
     ['图生图与多图合成', capabilities?.image_capabilities.QWEN_IMAGE_I2I],
     ['局部修订遮罩', capabilities?.image_capabilities.QWEN_IMAGE_INPAINT],
@@ -315,6 +322,12 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const draftStorageKey = 'shine-assets-image-draft-v1';
   const restoredDraft = storedObject(draftStorageKey);
   const pendingIntentStorageKey = 'shine-assets-pending-image-intent-v1';
+  const [imageEngine, setImageEngine] = useState<ImageEngine>(restoredDraft.imageEngine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1');
+  const [refinerDenoise, setRefinerDenoise] = useState(Number(restoredDraft.refinerDenoise) || 0.35);
+  const [mossVariant, setMossVariant] = useState<'sft' | 'base'>(restoredDraft.mossVariant === 'base' ? 'base' : 'sft');
+  const [mossFast, setMossFast] = useState(mossVariant === 'sft' && Boolean(restoredDraft.mossFast));
+  const [mossSheet, setMossSheet] = useState(Boolean(restoredDraft.mossSheet));
+  const [variantReport, setVariantReport] = useState<{ key: string; report: CapabilityReport } | null>(null);
   const [mode, setMode] = useState(typeof restoredDraft.mode === 'string' ? restoredDraft.mode : 'T2I');
   const [title, setTitle] = useState(typeof restoredDraft.title === 'string' ? restoredDraft.title : '');
   const [prompt, setPrompt] = useState(typeof restoredDraft.prompt === 'string' ? restoredDraft.prompt : '');
@@ -349,7 +362,11 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     return () => { alive = false; };
   }, []);
   const [visualFacts, setVisualFacts] = useState<null | { film_type: string | null; world: string; project_title: string }>(null);
-  const isCharacterSheet = mode === 'I2I' && characterSheet;
+  const isMoss = imageEngine === 'moss_krea2';
+  const isCharacterSheet = !isMoss && mode === 'I2I' && characterSheet;
+  const mossSheetFamily = category === 'scene' ? 'scene' : ['character', 'costume'].includes(category) ? 'character' : null;
+  const hybridFamily = isMoss && mode === 'T2I' && mossSheet ? mossSheetFamily : null;
+  const isMossRefine = isMoss && mode === 'I2I';
   const inheritsProject = Boolean(projectId) && !isCharacterSheet && (mode === 'T2I' || (mode === 'RGBA' && references.length === 0));
   useEffect(() => {
     if (!projectId || !inheritsProject) { setVisualFacts(null); return; }
@@ -359,12 +376,27 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   }, [projectId, inheritsProject]);
   const t2iCapability = capabilities?.image_capabilities.QWEN_IMAGE_T2I;
   const characterSheetCapability = capabilities?.image_capabilities.QWEN_IMAGE_CHARACTER_SHEET;
-  const selectedCapability = isCharacterSheet
+  const readyTaskIds = tasks.filter((task) => task.status === 'CANDIDATE_READY').map((task) => task.id).join('|');
+  const variantKey = isMoss && mode === 'T2I' && (mossFast || mossVariant !== 'sft') ? `${mossVariant}/${mossFast}` : '';
+  useEffect(() => {
+    if (!variantKey) return;
+    let alive = true;
+    getCapabilities({ moss_variant: mossVariant, use_moss_fast_lora: mossFast })
+      .then((report) => { if (alive) setVariantReport({ key: variantKey, report }); })
+      .catch(() => { if (alive) setVariantReport(null); });
+    return () => { alive = false; };
+  }, [variantKey, mossVariant, mossFast, readyTaskIds]);
+  const mossReport = variantKey ? variantReport?.key === variantKey ? variantReport.report : null : capabilities;
+  const mossProjection = mossReport?.image_engines?.engines.moss_krea2;
+  const moss2k = !hybridFamily && Math.max(width, height) >= 2048 ? mossReport?.image_capabilities.MOSS_KREA2_2K : undefined;
+  const selectedCapability = isMoss
+    ? hybridFamily ? mossProjection?.sheet_capabilities?.[hybridFamily]
+      : mossReport?.image_capabilities[isMossRefine ? 'MOSS_KREA2_I2I_REFINE' : 'MOSS_KREA2_T2I']
+    : isCharacterSheet
     ? characterSheetCapability
     : mode === 'T2I'
       ? (transparent ? capabilities?.image_capabilities.QWEN_IMAGE_RGBA : t2iCapability)
       : capabilities?.image_capabilities[`QWEN_IMAGE_${mode}`];
-  const readyTaskIds = tasks.filter((task) => task.status === 'CANDIDATE_READY').map((task) => task.id).join('|');
   useEffect(() => {
     if (readyTaskIds) onValidated();
   }, [readyTaskIds, onValidated]);
@@ -385,6 +417,13 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
       setReferences((rows) => rows.map((row, index) => (
         index === 0 && row.role === 'canvas' ? { ...row, role: 'subject' } : row
       )));
+    }
+  }
+
+  function selectEngine(nextEngine: ImageEngine) {
+    setImageEngine(nextEngine);
+    if (nextEngine === 'moss_krea2' && mode !== 'I2I' && mode !== 'T2I') {
+      selectMode(references.length ? 'I2I' : 'T2I');
     }
   }
 
@@ -415,9 +454,10 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     window.localStorage.setItem(draftStorageKey, JSON.stringify({
       mode, title, prompt, category, width, height, candidateCount, transparent, references, maskMedia, targetAssetId,
       styleLoras, stylePreset, characterSheet, characterSheetNote,
+      imageEngine, refinerDenoise, mossVariant, mossFast, mossSheet,
     }));
   }, [mode, title, prompt, category, width, height, candidateCount, transparent, references, maskMedia, targetAssetId,
-    styleLoras, stylePreset, characterSheet, characterSheetNote]);
+    styleLoras, stylePreset, characterSheet, characterSheetNote, imageEngine, refinerDenoise, mossVariant, mossFast, mossSheet]);
   useEffect(() => {
     const pendingCanvas = (mode === 'INPAINT' || mode === 'RGBA') && references.length > 0 && !maskMedia;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -506,6 +546,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         }
       }
       const countNeedsCanvas = ['I2I', 'INPAINT', 'MULTIREF', 'WARDROBE'].includes(mode);
+      if (isMossRefine && references.length !== 1) throw new Error('质感精修需要且只需要一张底图。');
       if (mode === 'T2I' && references.length) throw new Error('文生图不会使用参考图；请移除参考图，或切换到图生图。');
       if (countNeedsCanvas && !references.length) throw new Error('请先导入底图或参考图片。');
       if (mode === 'INPAINT' && !maskMedia) throw new Error('请在画布涂出修改区域并上传真实 PNG 遮罩。');
@@ -540,9 +581,15 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         project_id: inheritsProject ? projectId : null,
         references: references.map(({ id, media_id, version_id, order, role }) => ({ media_id: media_id ?? (version_id ? undefined : id), version_id, order, role })),
         mask_media_id: mode === 'INPAINT' || manualCutout ? maskMedia?.id : null,
-        output: { width, height }, seed: null, candidate_count: validationOnly ? 1 : candidateCount, validation_only: validationOnly,
-        transparent: transparent || mode === 'RGBA',
-        ...(manualCutout ? {} : imageStyleInput(styleLoras, stylePreset)),
+        output: hybridFamily === 'scene' ? { width: 1344, height: 768 } : { width, height }, seed: null,
+        candidate_count: validationOnly || hybridFamily ? 1 : candidateCount, validation_only: validationOnly,
+        transparent: !isMoss && (transparent || mode === 'RGBA'),
+        ...(isMoss ? {
+          image_engine: imageEngine,
+          engine_params: { refiner_denoise: refinerDenoise, moss_variant: mode === 'T2I' ? mossVariant : 'sft',
+            use_moss_fast_lora: mode === 'T2I' && mossFast },
+          character_sheet_mode: hybridFamily === 'character', scene_sheet_mode: hybridFamily === 'scene',
+        } : manualCutout ? {} : imageStyleInput(styleLoras, stylePreset)),
         target_asset_id: targetAssetId || null,
         parent_version_id: targetParentVersionId,
         expected_asset_state_version: targetStateVersion,
@@ -580,29 +627,59 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   }
 
   const requiresReferences = ['I2I', 'INPAINT', 'MULTIREF', 'WARDROBE'].includes(mode);
-  const maxReferenceCount = isCharacterSheet ? 1 : mode === 'INPAINT' ? 9 : 10;
+  const maxReferenceCount = isCharacterSheet || isMossRefine ? 1 : mode === 'INPAINT' ? 9 : 10;
   const manualCutoutReady = mode === 'RGBA' && references.length === 1 && Boolean(maskMedia)
     && references[0].filename.toLowerCase().endsWith('.png')
     && references[0].width === width && references[0].height === height;
   const canGenerate = isCharacterSheet
     ? Boolean(characterSheetCapability?.can_generate && characterSheetCapability?.lora_ready)
-    : Boolean(selectedCapability?.can_generate || manualCutoutReady);
-  const canValidate = isCharacterSheet ? false : Boolean(selectedCapability?.can_validate);
-  const blockerRows = selectedCapability && !selectedCapability.can_generate && !manualCutoutReady
+    : Boolean((selectedCapability?.can_generate && (!moss2k || moss2k.can_generate)) || manualCutoutReady);
+  const canValidate = !isCharacterSheet && Boolean(selectedCapability?.can_validate && (!moss2k || !isMossRefine && moss2k.can_validate));
+  const blockerRows = !isMoss && selectedCapability && !selectedCapability.can_generate && !manualCutoutReady
     ? imageBlockerRows(capabilities, mode, selectedCapability) : [];
   const csLoraMissing = Boolean(characterSheetCapability && !characterSheetCapability.lora_ready);
   return <div className="asset-workshop-layout">
     <section className="asset-card asset-workshop-form">
-      <div className="asset-card-heading"><div><div className="asset-eyebrow">图片工坊</div><h2>创作一组可审核的图片候选</h2><p>原图和参考图会保留来源，生成任务刷新后仍可查看。</p></div><span className="asset-model-chip">Qwen-Image-2.1</span></div>
+      <div className="asset-card-heading"><div><div className="asset-eyebrow">图片工坊</div><h2>创作一组可审核的图片候选</h2><p>原图和参考图会保留来源，生成任务刷新后仍可查看。</p></div></div>
+      <div className="asset-mode-grid asset-engine-picker" role="group" aria-label="图像引擎">
+        <button type="button" className={!isMoss ? 'active' : ''} aria-pressed={!isMoss} disabled={busy}
+          onClick={() => selectEngine('qwen_image_2_1')}>Qwen-Image 2.1 标准</button>
+        <button type="button" className={isMoss ? 'active' : ''} aria-pressed={isMoss} disabled={busy}
+          onClick={() => selectEngine('moss_krea2')}>MOSS + Krea 2 电影质感</button>
+      </div>
       <div className="asset-mode-grid" role="group" aria-label="图片创作方式">
         {[
           ['T2I', '文生图'], ['I2I', '图生图'], ['INPAINT', '局部修订'],
           ['MULTIREF', '多图合成'], ['WARDROBE', '人物穿戴'], ['RGBA', '透明背景'],
-        ].map(([value, label]) => <button key={value} type="button" className={mode === value ? 'active' : ''} onClick={() => selectMode(value)}>
-          {label}{value === 'INPAINT' && !capabilities?.image_capabilities?.QWEN_IMAGE_INPAINT?.can_generate && <span className="pending-dot">待本机验证</span>}
-        </button>)}
+        ].map(([value, label]) => {
+          const unsupported = isMoss && !(mossProjection?.supported_modes ?? ['T2I', 'I2I']).includes(value);
+          return <button key={value} type="button" className={mode === value ? 'active' : ''} aria-pressed={mode === value}
+            disabled={unsupported} title={unsupported ? '该模式由 Qwen-Image 2.1 提供' : undefined} onClick={() => selectMode(value)}>
+            {isMoss && value === 'I2I' ? '质感精修' : label}
+            {!isMoss && value === 'INPAINT' && !capabilities?.image_capabilities?.QWEN_IMAGE_INPAINT?.can_generate && <span className="pending-dot">待本机验证</span>}
+          </button>;
+        })}
       </div>
-      {mode === 'I2I' && (
+      {isMoss && <div className="asset-engine-params">
+        <label className="asset-field"><span>精修强度 · {refinerDenoise.toFixed(2)}</span>
+          <input type="range" aria-label="精修强度" min={0.15} max={0.60} step={0.01} value={refinerDenoise}
+            onChange={(event) => setRefinerDenoise(Number(event.target.value))} />
+        </label>
+        <div className="asset-button-row" role="group" aria-label="精修强度预设">
+          {([['轻度', 0.25], ['均衡', 0.35], ['强质感', 0.48]] as const).map(([label, value]) => <button key={value}
+            type="button" className="btn-secondary" aria-pressed={refinerDenoise === value}
+            onClick={() => setRefinerDenoise(value)}>{label} {value.toFixed(2)}</button>)}
+        </div>
+        {mode === 'T2I' && <div className="asset-field-row">
+          <label className="asset-field"><span>MOSS 版本</span><select value={mossVariant} onChange={(event) => {
+            setMossVariant(event.target.value === 'base' ? 'base' : 'sft');
+            if (event.target.value === 'base') setMossFast(false);
+          }}><option value="sft">SFT</option><option value="base">Base</option></select></label>
+          <label className="asset-checkbox"><input type="checkbox" disabled={mossVariant === 'base'} checked={mossFast}
+            onChange={(event) => setMossFast(event.target.checked)} /><span>MOSS 4 步快速起底</span></label>
+        </div>}
+      </div>}
+      {!isMoss && mode === 'I2I' && (
         <div className={`asset-character-sheet-card ${isCharacterSheet ? 'active' : ''}`} data-testid="character-sheet-card">
           <div className="asset-cs-head">
             <div>
@@ -650,12 +727,12 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           <label className="asset-field"><span>{mode === 'T2I' ? '画面描述' : '修改指令'}</span>
             <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={4} placeholder={mode === 'T2I' ? '例如：雨后的老街，暖黄色窗光，电影静帧构图……' : '说明要改变的内容，以及希望保持不变的部分……'} />
           </label>
-          <details className="advanced-fold">
+          {!isMoss && <details className="advanced-fold">
             <summary>生图风格 LoRA{styleLoras.length && !manualCutoutReady ? ` · 已选 ${styleLoras.length} 枚` : ''}</summary>
             {manualCutoutReady && <p className="strategy-note">手动画布抠图直接处理像素，本次无需 LoRA。</p>}
             <StyleLoraAssemblyPanel baseModel="qwen_image_21" value={styleLoras} onChange={setStyleLoras}
               loraSupported disabled={manualCutoutReady || busy} stylePreset={stylePreset} onPresetChange={setStylePreset} />
-          </details>
+          </details>}
         </>
       )}
       {inheritsProject && visualFacts && <div className="asset-capability-notice ready" role="status">
@@ -680,17 +757,22 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           <option value="costume">服装</option>
           {!isCharacterSheet && <option value="other">其他</option>}
         </select></label>
-        {!isCharacterSheet && <label className="asset-field"><span>候选数量</span><select value={candidateCount} onChange={(event) => setCandidateCount(Number(event.target.value))}>
+        {!isCharacterSheet && !hybridFamily && <label className="asset-field"><span>候选数量</span><select value={candidateCount} onChange={(event) => setCandidateCount(Number(event.target.value))}>
           {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} 张，依次排队</option>)}
         </select></label>}
       </div>
-      {!isCharacterSheet && <div className="asset-field-row asset-size-row">
+      {isMoss && mode === 'T2I' && mossSheetFamily && <div className="asset-character-sheet-card">
+        <label className="asset-checkbox"><input type="checkbox" checked={mossSheet}
+          onChange={(event) => setMossSheet(event.target.checked)} /><span>{mossSheetFamily === 'scene' ? '生成场景四视图' : '生成角色五视图定妆照'}</span></label>
+        {hybridFamily && <p className="asset-muted">主图由 MOSS + Krea 2 起底，其余视角由 Qwen 2.1 生成。</p>}
+      </div>}
+      {!isCharacterSheet && hybridFamily !== 'scene' && <div className="asset-field-row asset-size-row">
         <label className="asset-field"><span>宽度（像素）</span><input type="number" min={256} max={2048} step={32} value={width} onChange={(event) => setWidth(Number(event.target.value))} /></label>
         <label className="asset-field"><span>高度（像素）</span><input type="number" min={256} max={2048} step={32} value={height} onChange={(event) => setHeight(Number(event.target.value))} /></label>
-        <label className="asset-checkbox"><input type="checkbox" checked={transparent} onChange={(event) => setTransparent(event.target.checked)} /><span>需要透明背景</span></label>
+        {!isMoss && <label className="asset-checkbox"><input type="checkbox" checked={transparent} onChange={(event) => setTransparent(event.target.checked)} /><span>需要透明背景</span></label>}
       </div>}
       {(requiresReferences || mode === 'RGBA' || references.length > 0) && <div className="asset-reference-block">
-        <div className="asset-reference-heading"><div><b>{isCharacterSheet ? '角色参考图' : '底图和参考图'}</b><span>{isCharacterSheet ? '仅需 1 张已晋升或新导入的角色参考图。' : mode === 'INPAINT' ? '局部修订还会把遮罩作为一张输入图；底图与参考图最多 9 张。' : '最多 10 张；第 1 张是编辑底图。'}</span></div>
+        <div className="asset-reference-heading"><div><b>{isCharacterSheet ? '角色参考图' : '底图和参考图'}</b><span>{isMossRefine ? '选择 1 张需要精修的底图。' : isCharacterSheet ? '仅需 1 张已晋升或新导入的角色参考图。' : mode === 'INPAINT' ? '局部修订还会把遮罩作为一张输入图；底图与参考图最多 9 张。' : '最多 10 张；第 1 张是编辑底图。'}</span></div>
           <button type="button" className="btn-secondary" disabled={busy || references.length >= maxReferenceCount} onClick={() => { fileInput.current?.click(); }}><Upload size={15} />导入图片</button>
           <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file, 'reference'); event.target.value = ''; }} />
         </div>
@@ -714,8 +796,15 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void recoverPendingIntent()}>核对并恢复上次请求</button>
       </div>}
       {manualCutoutReady ? <div className="asset-capability-notice ready"><span><i />遮罩去背景可用</span><p>白色区域保留主体，黑色区域生成透明像素；这是确定性本机像素处理，不依赖或冒充 Qwen 分割模型。</p></div>
-        : selectedCapability && <div className={`asset-capability-notice ${selectedCapability.can_generate ? 'ready' : 'pending'}`}>
-          <span><i />{capabilityLabel(selectedCapability)}</span><p>{selectedCapability.reason}</p>
+        : selectedCapability && <div className={`asset-capability-notice ${canGenerate ? 'ready' : 'pending'}`}>
+          <span><i />{capabilityLabel(moss2k && !moss2k.can_generate ? moss2k : selectedCapability)}</span>
+          <p>{moss2k && !moss2k.can_generate ? moss2k.reason : selectedCapability.reason}</p>
+          {isMoss && selectedCapability.blockers?.length ? <ul className="asset-blocker-list">
+            {selectedCapability.blockers.map((blocker, i) => <li key={`${blocker.code}-${blocker.filename ?? i}`}>
+              <b>{blocker.filename ?? blocker.code}</b><span>{IMAGE_BLOCKER_LABELS[blocker.code]?.text ?? '查看本机出图配置。'}</span>
+              {blocker.stages && <small>{Object.values(blocker.stages).flatMap(({ missing_nodes }) => missing_nodes ?? []).join('、')}</small>}
+            </li>)}
+          </ul> : null}
           {blockerRows.length > 0 && <ul className="asset-blocker-list">
             {blockerRows.map((row) => (
               <li key={row.code}><b>{row.code}</b><span>{row.text}</span><em>下一步：{row.next}</em></li>
@@ -725,10 +814,12 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
             <p className="asset-blocker-reference">这一模式还需要至少一张底图或参考图：请先在上方导入图片。这是请求本身的前置条件，与本机能力验证是两件事。</p>
           )}
         </div>}
-      {canValidate && !canGenerate && <div className="asset-validation-note">本机验证会真实提交一张样例到当前 ComfyUI，并生成待审核候选；不会自动晋升或开放正式生成。</div>}
+      {canValidate && !canGenerate && <div className="asset-validation-note">{isMoss
+        ? '本机验证会生成待审核候选。文生图需分别验证人物、场景、道具，才会开放正式生成。'
+        : '本机验证会真实提交一张样例到当前 ComfyUI，并生成待审核候选；不会自动晋升或开放正式生成。'}</div>}
       {error && <div className="asset-inline-error" role="alert">{error}</div>}
       {notice && <div className="asset-success-note" role="status"><Check size={15} />{notice}</div>}
-      <button className="btn-primary btn-wide" disabled={busy || (isCharacterSheet ? (!canGenerate || references.length !== 1) : ((mode === 'T2I' && references.length > 0) || (!canGenerate && !canValidate) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit(!isCharacterSheet && !manualCutoutReady && !canGenerate && canValidate)}>
+      <button className="btn-primary btn-wide" disabled={busy || (isMossRefine && references.length !== 1) || (isCharacterSheet ? (!canGenerate || references.length !== 1) : ((mode === 'T2I' && references.length > 0) || (!canGenerate && !canValidate) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit(!isCharacterSheet && !manualCutoutReady && !canGenerate && canValidate)}>
         {busy ? <><LoaderCircle className="asset-spin" size={16} />正在保存请求…</> : isCharacterSheet ? (canGenerate ? <><WandSparkles size={16} />生成 16:9 角色定妆照（双肩上 + 三视图）</> : <><ShieldCheck size={16} />等待多视角 LoRA / I2I 就绪</>) : manualCutoutReady ? <><Eraser size={16} />生成透明 PNG 候选</> : canGenerate ? <><WandSparkles size={16} />生成图片候选</> : canValidate ? <><ShieldCheck size={16} />运行一次本机验证样例</> : <><ShieldCheck size={16} />等待本机能力验证</>}
       </button>
       {capabilities && !canGenerate && !canValidate && !manualCutoutReady && onOpenImageSetup && (
@@ -736,6 +827,9 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
       )}
     </section>
     <aside className="asset-workshop-side">
+      {isMoss && <div className="asset-card"><div className="asset-card-heading"><h2>MOSS + Krea 2 本机能力</h2></div>
+        <CapabilityRows capabilities={mossReport} engine={imageEngine} />
+      </div>}
       <div className="asset-card"><div className="asset-card-heading"><div><h2>任务记录</h2><p>页面不会自动重提任何任务。</p></div><RefreshCw size={15} /></div>
         {tasks.length ? <div className="asset-task-list">{tasks.map((task) => <TaskRow key={task.id} task={task} onLibrary={() => onNavigate('library')} />)}</div>
           : <div className="asset-empty-small">保存任务后，状态会出现在这里。</div>}
@@ -1340,10 +1434,12 @@ function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => voi
   const csStepText = csInfo?.enabled && task.status === 'RUNNING' && csProgress?.current_step_label
     ? ` · 步骤 ${Math.min((csProgress.completed_steps?.length ?? 0) + 1, csProgress.total_steps || 5)}/${csProgress.total_steps || 5}：${csProgress.current_step_label}`
     : '';
+  const engineStep = task.status === 'RUNNING' && !csStepText
+    ? task.sheet_progress?.current_step_label ?? task.image_engine_progress?.current_step_label : null;
   return <div className="asset-task-card-wrap">
     <div className="asset-task-row"><span className={`asset-task-kind ${task.kind}`}>
       {task.kind === 'image' ? <FileImage size={15} /> : <FileAudio2 size={15} />}
-    </span><div><b>{csInfo?.enabled ? '角色定妆照' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{typeof task.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(task.elapsed_seconds)}` : ''}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
+    </span><div><b>{csInfo?.enabled ? '角色定妆照' : task.image_engine === 'moss_krea2' ? 'MOSS + Krea 2 候选' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{engineStep && ` · ${engineStep}`}{typeof task.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(task.elapsed_seconds)}` : ''}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
       {reconcileMessage && <small role="status">{reconcileMessage}</small>}</div>
       {task.kind === 'image' && ['UNKNOWN', 'RECONCILE_REQUIRED'].includes(task.status)
         ? <button className="btn-text" disabled={reconciling} title="只读取已有任务结果，不会重新提交" onClick={() => void reconcile()}>{reconciling ? '核对中…' : '对账'}</button>

@@ -486,10 +486,17 @@
             "default": false,
             "type": "boolean"
           },
+          "character_sheet_mode": {
+            "default": false,
+            "type": "boolean"
+          },
           "character_sheet_note": {
             "default": "",
             "maxLength": 600,
             "type": "string"
+          },
+          "engine_params": {
+            "type": "object"
           },
           "expected_asset_state_version": {
             "type": "integer"
@@ -497,6 +504,14 @@
           "idempotency_key": {
             "maxLength": 80,
             "minLength": 8,
+            "type": "string"
+          },
+          "image_engine": {
+            "default": "qwen_image_2_1",
+            "enum": [
+              "qwen_image_2_1",
+              "moss_krea2"
+            ],
             "type": "string"
           },
           "mask_media_id": {
@@ -538,6 +553,10 @@
           },
           "requirement_context": {
             "type": "object"
+          },
+          "scene_sheet_mode": {
+            "default": false,
+            "type": "boolean"
           },
           "seed": {
             "type": "integer"
@@ -588,10 +607,18 @@
               "default": false,
               "type": "boolean"
             },
+            "character_sheet_mode": {
+              "default": false,
+              "type": "boolean"
+            },
             "character_sheet_note": {
               "default": "",
               "maxLength": 600,
               "type": "string"
+            },
+            "engine_params": {
+              "additionalProperties": true,
+              "type": "object"
             },
             "expected_asset_state_version": {
               "anyOf": [
@@ -607,6 +634,14 @@
             "idempotency_key": {
               "maxLength": 80,
               "minLength": 8,
+              "type": "string"
+            },
+            "image_engine": {
+              "default": "qwen_image_2_1",
+              "enum": [
+                "qwen_image_2_1",
+                "moss_krea2"
+              ],
               "type": "string"
             },
             "mask_media_id": {
@@ -719,6 +754,10 @@
                 }
               ]
             },
+            "scene_sheet_mode": {
+              "default": false,
+              "type": "boolean"
+            },
             "seed": {
               "anyOf": [
                 {
@@ -812,7 +851,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "d6daf5affef3ed9738cd473aa68a6b8960c1951dd7f514500c94a19e054b3640"
+        "schema_digest": "75695a721e49b82c9afcc523d2302acdc934cc015f5058b78200bbfe381cc1c4"
       },
       "operation": "POST /api/v1/asset-center/image-jobs",
       "parameters": [],
@@ -1048,7 +1087,8 @@
             "default": "minimax_h3",
             "enum": [
               "minimax_h3",
-              "qwen_image_21"
+              "qwen_image_21",
+              "krea2"
             ],
             "type": "string"
           },
@@ -1056,7 +1096,8 @@
             "default": "minimax_h3",
             "enum": [
               "minimax_h3",
-              "qwen_image_21"
+              "qwen_image_21",
+              "krea2"
             ],
             "type": "string"
           }
@@ -7684,7 +7725,7 @@
     },
     {
       "action_id": "asset_center_image_generate",
-      "api_contract_digest": "847bac0a8a9391061c816294eb3f5bf1d4e236087f7d0605fd1c137dd79b5fb2",
+      "api_contract_digest": "a1aa0a36ad77c29f63a23198bb02446914077f0a877e92dc8fd2fdf8e5b6d1cd",
       "api_operations": [
         "POST /api/v1/asset-center/image-jobs",
         "GET /api/v1/asset-center/image-jobs/{}"
@@ -7952,7 +7993,7 @@
     },
     {
       "action_id": "asset_center_character_sheet_generate",
-      "api_contract_digest": "847bac0a8a9391061c816294eb3f5bf1d4e236087f7d0605fd1c137dd79b5fb2",
+      "api_contract_digest": "a1aa0a36ad77c29f63a23198bb02446914077f0a877e92dc8fd2fdf8e5b6d1cd",
       "api_operations": [
         "POST /api/v1/asset-center/image-jobs",
         "GET /api/v1/asset-center/image-jobs/{}"
@@ -8334,7 +8375,7 @@
     },
     {
       "action_id": "lora_import_local",
-      "api_contract_digest": "ccde09c0017fa23e0fb9c5f6139f0ab02807a5c847a6ebfb5cc747d98a3ca219",
+      "api_contract_digest": "9d67c828470d3983f8ecbdede25d4fdcf3f6fc665bd893e20faab2d16fae8689",
       "api_operations": [
         "POST /api/v1/loras/import",
         "GET /api/v1/loras"
@@ -8343,8 +8384,8 @@
       "authority": "GET /api/v1/loras",
       "availability": "AVAILABLE",
       "confirmation_policy": "确认本地文件路径与基底模型类型。",
-      "contract_digest": "06513751d02a9a82779b568490953f50c7fca406fb186b3568b621f83d94b955",
-      "contract_revision": 2,
+      "contract_digest": "40ab851d1d90d8fc1f1788bdce6824579b6b4d57219861757ea8aa087e710705",
+      "contract_revision": 3,
       "description": "将本地 .safetensors LoRA 文件导入受管 shine_user LoRA 注册表。",
       "dispatch": "lora_import_local",
       "examples": [
@@ -8372,7 +8413,8 @@
           "default": "minimax_h3",
           "enum": [
             "minimax_h3",
-            "qwen_image_21"
+            "qwen_image_21",
+            "krea2"
           ],
           "has_default": true,
           "max_length": null,
@@ -8488,7 +8530,7 @@
     },
     {
       "action_id": "lora_update",
-      "api_contract_digest": "b99a213388929fbbd3fd89e4268c7b99ad798ea3764eb2426772085a4bce7aec",
+      "api_contract_digest": "68dbd32c2f0523a87836d89768bea623f9dc19d7d39f3ae7d9668059e7c059c7",
       "api_operations": [
         "PATCH /api/v1/loras/{}",
         "GET /api/v1/loras"
@@ -8622,7 +8664,7 @@
     },
     {
       "action_id": "lora_delete",
-      "api_contract_digest": "b45a9342dd059d2f40ad3628e861be7e4db3761ccf7f5737a7423e89187027f9",
+      "api_contract_digest": "859670e3bf0bb0ebd0ac32c65aea0c32f3fe28f14f487bafd93af61fa269af77",
       "api_operations": [
         "DELETE /api/v1/loras/{}",
         "GET /api/v1/loras"
@@ -9178,9 +9220,9 @@
     }
   ],
   "digests": {
-    "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
-    "api_schema": "c761d42d992e479486b46e28571e3d7cc181ea75b043984aa365f19e64c39689",
-    "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
+    "api_contract": "d2f45af93c2d306058ef456879feb0e3e2c3571a0613e7778e2697881b12da83",
+    "api_schema": "bc03693847e3159a2b5e8a97bf929931e0bef97edc335bdd4ed9b67ffb3ba234",
+    "contracts": "06437e055f24092b1418e322f47503e6cae407e7e5ac50e11369ad89159e7775"
   },
   "discovered": [
     {

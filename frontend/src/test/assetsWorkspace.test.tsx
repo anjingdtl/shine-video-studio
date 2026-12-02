@@ -40,15 +40,47 @@ vi.mock('../asset-center/api', () => ({
   getVisualFacts: apiMock.getVisualFacts,
   getCapabilities: vi.fn(async () => ({
     workspaces: ['director', 'assets'],
-    image_capabilities: Object.fromEntries(['T2I', 'I2I', 'INPAINT', 'MULTIREF', 'WARDROBE', 'RGBA'].map((mode) => [
-      `QWEN_IMAGE_${mode}`, { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: mode === 'T2I', reason: '本机验证尚未完成。' },
-    ])),
+    image_capabilities: {
+      ...Object.fromEntries(['T2I', 'I2I', 'INPAINT', 'MULTIREF', 'WARDROBE', 'RGBA'].map((mode) => [
+        `QWEN_IMAGE_${mode}`, { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: mode === 'T2I', reason: '本机验证尚未完成。' },
+      ])),
+      MOSS_KREA2_T2I: { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: true, reason: '需要三类小样。' },
+    },
     voice_capabilities: { TTS_MANDARIN: { state: 'PENDING_LOCAL_VALIDATION', reason: '本机验证尚未完成。' } },
     t2i_runtime: {},
   })),
   listAssignments: vi.fn(async () => ({ items: [] })),
   getLibraryTask: vi.fn(async () => { throw new Error('task not found'); }),
 }));
+
+it('切换到 MOSS 后限制创作模式，并提交独立验证参数', async () => {
+  const user = userEvent.setup();
+  render(<AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
+    projects={[]} projectId="" projectAssets={[]} />);
+  const qwen = screen.getByRole('button', { name: 'Qwen-Image 2.1 标准' });
+  expect(qwen).toHaveAttribute('aria-pressed', 'true');
+  await user.click(screen.getByRole('button', { name: /局部修订/ }));
+  const moss = screen.getByRole('button', { name: 'MOSS + Krea 2 电影质感' });
+  await user.click(moss);
+  expect(moss).toHaveAttribute('aria-pressed', 'true');
+  for (const name of ['局部修订', '多图合成', '人物穿戴', '透明背景']) {
+    expect(screen.getByRole('button', { name })).toBeDisabled();
+  }
+  await user.click(screen.getByRole('button', { name: '质感精修' }));
+  expect(screen.queryByRole('switch', { name: '启用角色定妆照生成' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: '文生图' }));
+  await user.click(screen.getByRole('button', { name: '强质感 0.48' }));
+  expect(screen.getByRole('slider', { name: '精修强度' })).toHaveValue('0.48');
+  await user.click(screen.getByRole('checkbox', { name: 'MOSS 4 步快速起底' }));
+  await user.type(screen.getByRole('textbox', { name: '画面描述' }), 'An actor in a neutral studio.');
+  await user.click(await screen.findByRole('button', { name: '运行一次本机验证样例' }));
+  expect(apiMock.createImageJobs).toHaveBeenCalledWith(expect.objectContaining({
+    mode: 'T2I', image_engine: 'moss_krea2', validation_only: true,
+    engine_params: { refiner_denoise: 0.48, moss_variant: 'sft', use_moss_fast_lora: true },
+  }));
+  await user.click(qwen);
+  expect(screen.getByRole('button', { name: '多图合成' })).toBeEnabled();
+});
 
 afterEach(() => {
   cleanup();

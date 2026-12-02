@@ -229,12 +229,12 @@ def catalog_components():
     components.append({
         "component_id": WHEEL_COMPONENT,
         "kind": "wheel",
-        "revision": "cu128-asr-2026-11-01",
+        "revision": "cu128-asr-comfyui-0.42.1",
         "license_id": COMPONENT_META[WHEEL_COMPONENT]["license_id"],
         "usage": "research",
         "license_url": COMPONENT_META[WHEEL_COMPONENT]["license_url"],
         "origin_repo": "pypi.org + download.pytorch.org/whl/cu128",
-        "origin_revision": "2026-10-31",
+        "origin_revision": "2026-12-03",
         "origin_kind": "pypi-json+pytorch-cu128-index",
         "destination_family": None,
         "dependencies": [],
@@ -381,7 +381,7 @@ def main():
         "catalog_id": CATALOG_ID,
         # What the pins alone produce.  The merge below keeps the committed
         # version when it is higher: an audited catalog never moves back.
-        "catalog_version": "1.1.0",
+        "catalog_version": "1.3.1",
         "schema_version": 1,
         "generated": GENERATED,
         "variant_id": variant["variant_id"],

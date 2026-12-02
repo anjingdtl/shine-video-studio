@@ -49,6 +49,9 @@ export type LibraryTask = {
   can_new_attempt?: boolean;
   capability: { state: string; can_generate?: boolean; reason?: string } | null; candidate_index: number | null;
   character_sheet?: CharacterSheetTaskInfo;
+  image_engine?: ImageEngine;
+  image_engine_progress?: CharacterSheetTaskInfo['progress'] | null;
+  sheet_progress?: CharacterSheetTaskInfo['progress'] | null;
   attempts: Array<Record<string, any>>; created_at: string; updated_at: string;
 };
 export type ImageGraphReport = {
@@ -58,20 +61,39 @@ export type ImageGraphReport = {
   error_code?: string;
 };
 
+export type ImageEngine = 'qwen_image_2_1' | 'moss_krea2';
+export type MossEngineParams = {
+  refiner_denoise: number;
+  moss_variant: 'sft' | 'base';
+  use_moss_fast_lora: boolean;
+};
+export type ImageCapability = {
+  state: string; can_generate?: boolean; can_validate?: boolean; reason: string; max_total_images?: number;
+  graph_report?: ImageGraphReport | null; verified_families?: string[]; inherits?: string;
+  lora_id?: string; lora_sha256?: string; lora_status?: string; lora_ready?: boolean;
+  setup_hint?: string; layout_version?: string;
+  blockers?: Array<{ code: string; filename?: string; stages?: Record<string, ImageGraphReport> }>;
+};
+
 export type CapabilityReport = {
   workspaces: string[];
-  image_capabilities: Record<string, {
-    state: string; can_generate?: boolean; can_validate?: boolean; reason: string; max_total_images?: number;
-    graph_report?: ImageGraphReport | null; verified_families?: string[]; inherits?: string;
-    lora_id?: string; lora_sha256?: string; lora_status?: string; lora_ready?: boolean;
-    setup_hint?: string; layout_version?: string;
-  }>;
+  image_capabilities: Record<string, ImageCapability>;
+  image_engines?: {
+    default_engine: ImageEngine;
+    engines: Record<ImageEngine, {
+      label: string; supported_modes: string[]; runtime: { layer?: string; fingerprint?: string };
+      sheet_capabilities?: Record<'character' | 'scene', ImageCapability>;
+    }>;
+  };
   voice_capabilities: Record<string, { state: string; reason: string; can_generate?: boolean; can_queue?: boolean }>;
   t2i_runtime: Record<string, any>;
 };
 
-export function getCapabilities() {
-  return api<CapabilityReport>('/asset-center/capabilities');
+export function getCapabilities(options?: Pick<MossEngineParams, 'moss_variant' | 'use_moss_fast_lora'>) {
+  const query = options ? '?' + new URLSearchParams({
+    moss_variant: options.moss_variant, use_moss_fast_lora: String(options.use_moss_fast_lora),
+  }) : '';
+  return api<CapabilityReport>(`/asset-center/capabilities${query}`);
 }
 export function listLibraryAssets(q = '', category = '') {
   const params = new URLSearchParams({ q, limit: '100' });

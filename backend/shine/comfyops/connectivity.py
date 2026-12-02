@@ -36,7 +36,7 @@ PROBES = (
         "id": "codeload",
         "label": "GitHub 源码归档",
         "host": "codeload.github.com",
-        "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/b0b743566f65daafc423b4fea8a2fbda94b3384a",
+        "url": "https://codeload.github.com/Comfy-Org/ComfyUI/zip/63be2f9b82ad0dac88a7ceaa28a9cf3154125a18",
         "needed_by": "ComfyUI 与 5 个自定义节点包",
     },
     {

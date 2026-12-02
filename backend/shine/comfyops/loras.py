@@ -56,7 +56,9 @@ REALISM_LORA_FILENAME = "h3-realism-people-t2v-i2v-r2v.safetensors"
 REALISM_LORA_SUBDIR = "MiniMax-H3"
 H3_LORA_BASE = "minimax_h3"
 IMAGE_LORA_BASE = "qwen_image_21"
-StyleLoraBase = Literal["minimax_h3", "qwen_image_21"]
+KREA_IMAGE_LORA_BASE = "krea2"
+IMAGE_LORA_BASES = frozenset({IMAGE_LORA_BASE, KREA_IMAGE_LORA_BASE})
+StyleLoraBase = Literal["minimax_h3", "qwen_image_21", "krea2"]
 TriggerPosition = Literal["prefix", "suffix"]
 
 MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024  # 32 MiB anti-DoS cap
@@ -590,7 +592,7 @@ def _validate_strength(value: float | int) -> float:
 
 
 def _validate_trigger(value: str | None, base_model: StyleLoraBase = H3_LORA_BASE) -> str:
-    if base_model == IMAGE_LORA_BASE:
+    if base_model in IMAGE_LORA_BASES:
         raw = str(value or "")
         if len(raw) > 500 or (raw and not raw.isprintable()):
             raise StyleLoraError(
@@ -649,7 +651,7 @@ def _known_lora_roots(
         if base_model == IMAGE_LORA_BASE:
             for path in _image_package_lora_roots(base):
                 _add(path)
-        else:
+        elif base_model == H3_LORA_BASE:
             _add(base / "isolated-packages" / "minimax-h3-lora")
 
     if db is not None:
@@ -698,6 +700,8 @@ def sync_discovered_loras(
     """Register built-in LoRAs idempotently using the same content-keyed ledger."""
     if base_model == IMAGE_LORA_BASE:
         return _sync_image_package_loras(db, settings)
+    if base_model == KREA_IMAGE_LORA_BASE:
+        return []  # Krea LoRAs must be registered explicitly with their base model.
     found = _find_realism_lora_on_disk(db, settings)
     if found is None:
         return []
@@ -1010,7 +1014,7 @@ def probe_live_lora_object_info(
         if cleaned and cleaned not in urls:
             urls.append(cleaned)
 
-    if base_model == IMAGE_LORA_BASE:
+    if base_model in IMAGE_LORA_BASES:
         from shine.materialprep.runtime import load_config
 
         _add_url(load_config(settings).base_url)
@@ -1238,11 +1242,13 @@ def image_style_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             if key in payload}
 
 
-def resolve_live_image_loras(factory, settings, payload: Mapping[str, Any], *, object_info: dict) -> tuple:
+def resolve_live_image_loras(
+    factory, settings, payload: Mapping[str, Any], *, object_info: dict, base_model: StyleLoraBase = IMAGE_LORA_BASE,
+) -> tuple:
     """Before submit, resolve live ComfyUI names from the one frozen selection."""
     with factory() as db:
         return evaluate_style_lora_selection(
-            db, settings, payload.get("style_loras"), base_model=IMAGE_LORA_BASE,
+            db, settings, payload.get("style_loras"), base_model=base_model,
             object_info=object_info, frozen_image_metadata=True,
         )
 
@@ -1307,7 +1313,7 @@ def evaluate_style_lora_selection(
             details={"variant_id": variant_id},
         )
 
-    if db is not None and not (base_model == IMAGE_LORA_BASE and frozen_image_metadata):
+    if db is not None and not (base_model in IMAGE_LORA_BASES and frozen_image_metadata):
         sync_discovered_loras(db, settings, base_model=base_model)
     lora_roots = _known_lora_roots(db, settings, base_model)
     available_names = extract_comfy_lora_names(object_info) if object_info is not None else None
@@ -1409,7 +1415,7 @@ def evaluate_style_lora_selection(
         seen_ids.add(lora_id)
         seen_hashes.add(asset.sha256)
         identity = dict(lora_id=asset.id, lora_name=comfy_lora_name, sha256=asset.sha256, strength_model=strength)
-        if base_model == IMAGE_LORA_BASE:
+        if base_model in IMAGE_LORA_BASES:
             metadata = item if frozen_image_metadata else asset
             if isinstance(metadata, Mapping):
                 word = metadata.get("trigger_word", "")
@@ -1520,7 +1526,7 @@ def _ensure_lora_not_in_use(
     from shine.models import Job
     from shine.production.models import ProductionRun
 
-    if asset.base_model == IMAGE_LORA_BASE:
+    if asset.base_model in IMAGE_LORA_BASES:
         from shine.asset_center.models import LibraryRenderTask
         from shine.materialprep.models import MaterialItem, MaterialRun
         from shine.materialprep.states import ITEM_TERMINAL, RUN_TERMINAL

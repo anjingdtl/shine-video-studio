@@ -1,0 +1,244 @@
+{
+  "catalog_id": "shine-moss-krea2-windows-x64",
+  "catalog_version": "1.0",
+  "schema_version": 1,
+  "generated": "2026-12-03",
+  "platform": {
+    "gpu_vendor": "nvidia",
+    "os": "windows-x64"
+  },
+  "components": [
+    {
+      "component_id": "moss-sft",
+      "kind": "model",
+      "revision": "2929efe3cdd5",
+      "license_id": "apache-2.0",
+      "license_url": "https://github.com/OpenMOSS/MOSS-Image/blob/main/LICENSE",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/MOSS-Image",
+      "origin_revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "diffusion_models",
+      "dependencies": [],
+      "role": "moss_sft",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+          "relative_path": "moss_image_sft_int8_convrot.safetensors",
+          "sha256": "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f",
+          "size": 5413698958,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "moss-base",
+      "kind": "model",
+      "revision": "2929efe3cdd5",
+      "license_id": "apache-2.0",
+      "license_url": "https://github.com/OpenMOSS/MOSS-Image/blob/main/LICENSE",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/MOSS-Image",
+      "origin_revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "diffusion_models",
+      "dependencies": [],
+      "role": "moss_base",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/diffusion_models/moss_image_base_int8_convrot.safetensors",
+          "relative_path": "moss_image_base_int8_convrot.safetensors",
+          "sha256": "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f",
+          "size": 5413698958,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "moss-clip",
+      "kind": "model",
+      "revision": "2929efe3cdd5",
+      "license_id": "apache-2.0",
+      "license_url": "https://github.com/OpenMOSS/MOSS-Image/blob/main/LICENSE",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/MOSS-Image",
+      "origin_revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "text_encoders",
+      "dependencies": [],
+      "role": "moss_clip",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+          "relative_path": "qwen3.5_9b_w4a8_gptq.safetensors",
+          "sha256": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c",
+          "size": 7343591088,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "moss-vae",
+      "kind": "model",
+      "revision": "2929efe3cdd5",
+      "license_id": "apache-2.0",
+      "license_url": "https://github.com/OpenMOSS/MOSS-Image/blob/main/LICENSE",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/MOSS-Image",
+      "origin_revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "vae",
+      "dependencies": [],
+      "role": "moss_vae",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/2929efe3cdd506c0a430bcfca70a9a8d805cc095/vae/flux2-vae_small.safetensors",
+          "relative_path": "flux2-vae_small.safetensors",
+          "sha256": "d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b",
+          "size": 249521340,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "moss-fast-lora",
+      "kind": "model",
+      "revision": "2ded95c37a02",
+      "license_id": "apache-2.0",
+      "license_url": "https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps/blob/2ded95c37a029360245926fe72e475e30039bbfb/README.md",
+      "usage": "research",
+      "origin_repo": "akhaliq/MOSS-Image-SFT-4-steps",
+      "origin_revision": "2ded95c37a029360245926fe72e475e30039bbfb",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "moss_fast_lora",
+      "files": [
+        {
+          "url": "https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps/resolve/2ded95c37a029360245926fe72e475e30039bbfb/moss_image_sft_4step_v2.0.safetensors",
+          "relative_path": "moss_image_sft_4step_v2.0.safetensors",
+          "sha256": "154c7f1455c3bf9925945c2f1ea2e4f09d0d0c67256081384a094b2b585f913f",
+          "size": 1189176752,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "krea-unet",
+      "kind": "model",
+      "revision": "588feaf955b0",
+      "license_id": "krea-2-community-license",
+      "license_url": "https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/LICENSE.pdf",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/Krea-2",
+      "origin_revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "diffusion_models",
+      "dependencies": [],
+      "role": "krea_unet",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/diffusion_models/krea2_turbo_int8_convrot.safetensors",
+          "relative_path": "krea2_turbo_int8_convrot.safetensors",
+          "sha256": "8e4eeda70dd5037ab1ba2bef6b417f9f901e26093117cf397f741fc1fdaaf3f1",
+          "size": 13492686496,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "krea-clip",
+      "kind": "model",
+      "revision": "588feaf955b0",
+      "license_id": "krea-2-community-license",
+      "license_url": "https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/LICENSE.pdf",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/Krea-2",
+      "origin_revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "text_encoders",
+      "dependencies": [],
+      "role": "krea_clip",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+          "relative_path": "qwen3vl_4b_fp8_scaled.safetensors",
+          "sha256": "54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094",
+          "size": 5242467968,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    },
+    {
+      "component_id": "krea-vae",
+      "kind": "model",
+      "revision": "588feaf955b0",
+      "license_id": "krea-2-community-license",
+      "license_url": "https://huggingface.co/Comfy-Org/Krea-2/blob/588feaf955b08b9ac4723eeb751752ab045dba71/LICENSE.pdf",
+      "usage": "research",
+      "origin_repo": "Comfy-Org/Krea-2",
+      "origin_revision": "588feaf955b08b9ac4723eeb751752ab045dba71",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "vae",
+      "dependencies": [],
+      "role": "krea_vae",
+      "files": [
+        {
+          "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/vae/qwen_image_vae.safetensors",
+          "relative_path": "qwen_image_vae.safetensors",
+          "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+          "size": 253806246,
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ],
+      "status": "READY"
+    }
+  ],
+  "review_runtime_wheels": [],
+  "workflow_profiles": [],
+  "dependency_policy": {
+    "comfyui_revision": "63be2f9b82ad0dac88a7ceaa28a9cf3154125a18",
+    "minimum_comfyui_version": "0.42.1",
+    "scope": "Publisher LFS pins. Local byte verification and managed ComfyUI samples are independent evidence."
+  },
+  "total_bytes": 38598647806
+}

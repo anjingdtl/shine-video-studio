@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from shine.comfyops.capability import image_vram_advice_for_host
 from shine.materialprep import qwen_workflow
+from shine.materialprep.engines import moss_krea2, qwen21
 from shine.materialprep.image_prompts import template_evidence
 from shine.models import utcnow
 
@@ -290,7 +291,7 @@ def current_fingerprint(config: ImageRuntimeConfig, *, graph_report: dict[str, A
     """
     del graph_report  # kept in the signature for callers that just probed; not identity
     prompt_template = template_evidence()
-    return qwen_workflow.runtime_fingerprint(
+    return qwen21.runtime_fingerprint(
         graph_sha256=config.graph_sha256 or qwen_workflow.BASE_GRAPH_SHA256,
         model_files=[
             {
@@ -450,6 +451,97 @@ def align_bound_recipe(
     )
     save_config(settings, updated)
     return True
+
+
+def moss_runtime_evidence(
+    db, settings, config: ImageRuntimeConfig, *, params: dict, object_info: dict | None,
+) -> dict[str, dict[str, Any]]:
+    """Inspect the selected MOSS/Krea graphs and their files on the shared binding."""
+    from sqlalchemy.dialects.sqlite import insert
+
+    from shine.comfyops.adoption import runtime_root
+    from shine.comfyops.existing_installation import declared_model_family_roots, model_sources
+    from shine.comfyops.verification_receipts import file_digest
+    from shine.models import AppSetting
+
+    catalog = moss_krea2.manifest()
+    binding = image_binding_state(settings, config=config)
+    model_root = getattr(config, "model_root", "")
+    blocker = None
+    if not model_root or not binding["configured"]:
+        blocker = "IMAGE_RUNTIME_NOT_BOUND"
+    elif binding["binding_state"] != "READY":
+        blocker = "IMAGE_RENDERER_RECIPE_MISSING"
+
+    root = Path(model_root)
+    declared = (
+        declared_model_family_roots(root.parent, extra_config=(
+            runtime_root(settings, root.parent, config.instance_id) / "shine-node-paths.yaml"
+        )) if blocker is None else {}
+    )
+    cache_dir = Path(settings.comfyops_dir) / "model-verification"
+    verified: dict[str, tuple[str, dict | None]] = {}
+
+    def check(component: dict) -> tuple[str, dict | None]:
+        entry, = component["files"]
+        role, folder = component["role"], component["destination_family"]
+        filename = entry["relative_path"]
+        detail = {"role": role, "filename": filename}
+        if component["status"] != "READY" or not entry["size"] or len(entry["sha256"]) != 64:
+            return filename, {**detail, "code": "IMAGE_MODEL_PIN_PENDING_LOCAL_VERIFICATION"}
+        # The shared Qwen VAE is also distributed inside a Qwen subfolder.
+        candidates = [filename, f"Qwen/{filename}"] if role == "krea_vae" else [filename]
+        for name in candidates:
+            paths = model_sources(root, folder, Path(name), declared)
+            if not paths:
+                continue
+            # ComfyUI resolves a loader name to one file. Refuse duplicate
+            # candidates whose search precedence cannot be proven from /object_info.
+            if len(paths) != 1:
+                return name, {**detail, "code": "IMAGE_MODEL_PATH_AMBIGUOUS"}
+            proof = file_digest(paths[0], entry["sha256"], entry["size"], cache_dir=cache_dir)
+            return str(Path(name)), None if proof["verified"] else {
+                **detail, "code": "IMAGE_MODEL_BYTES_NOT_VERIFIED", "reason": proof.get("reason"),
+            }
+        return filename, {**detail, "code": "IMAGE_MODEL_FILE_MISSING"}
+
+    reports = {}
+    for mode in moss_krea2.SPEC.supported_modes:
+        components = moss_krea2.required_components(catalog, mode, params)
+        problems = [{"code": blocker}] if blocker else []
+        names = {row["role"]: row["files"][0]["relative_path"] for row in components}
+        if blocker is None:
+            for row in components:
+                role = row["role"]
+                if role not in verified:
+                    verified[role] = check(row)
+                names[role], problem = verified[role]
+                if problem:
+                    problems.append(problem)
+        graphs = moss_krea2.contract_graphs(mode, names, params)
+        fingerprint = moss_krea2.runtime_fingerprint(config, catalog, components, graphs) if model_root else None
+        layer = LAYER_NOT_CONFIGURED if problems else LAYER_FILES_VERIFIED
+        graph_report = None
+        if layer == LAYER_FILES_VERIFIED:
+            key = f"image-graph:{fingerprint}"
+            previous = db.get(AppSetting, key)
+            if object_info is not None:
+                stages = {stage.key: moss_krea2.verify_graph(stage, graph, object_info) for stage, graph in graphs}
+                graph_report = {"stages": stages, "complete": all(row["complete"] for row in stages.values())}
+                if graph_report["complete"]:
+                    if previous is None:
+                        db.execute(insert(AppSetting).values(key=key, value=graph_report).on_conflict_do_nothing())
+                elif previous is not None:
+                    db.delete(previous)
+            elif previous is not None:
+                graph_report = previous.value
+            if graph_report and graph_report["complete"]:
+                layer = LAYER_GRAPH_VERIFIED
+            else:
+                problems.append({"code": "IMAGE_GRAPH_NOT_VERIFIED", **(graph_report or {})})
+        reports[mode] = {"layer": layer, "fingerprint": fingerprint, "names": names,
+                         "blockers": problems, "graph_report": graph_report}
+    return reports
 
 
 def readiness(db, settings, *, object_info: dict[str, Any] | None = None) -> dict[str, Any]:

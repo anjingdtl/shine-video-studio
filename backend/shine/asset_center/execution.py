@@ -52,6 +52,9 @@ from shine.comfyops.loras import StyleLoraError, image_style_payload, resolve_li
 from shine.comfyops.scheduler import resource_slot
 from shine.materialprep import execution as image_execution
 from shine.materialprep import qwen_workflow
+from shine.materialprep.engines import moss_krea2
+from shine.materialprep.engines.base import GraphStage
+from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
 from shine.models import utcnow
 from shine.security import probe_upload, verify_upload
 from shine.services import add_audit
@@ -489,6 +492,7 @@ def _save_candidate(
                     "validation_only": bool(payload.get("validation_only")),
                     **({"elapsed_seconds": max(0, int(elapsed_seconds))} if elapsed_seconds is not None else {}),
                     **(extra_provenance or {}),
+                    **(_moss_provenance(db, task) if payload.get("image_engine") == ENGINE_MOSS_KREA2 else {}),
                     **image_style_payload(payload),
                 },
             )
@@ -574,7 +578,7 @@ def _read_reference(factory, settings, reference: dict[str, Any]) -> tuple[bytes
     with factory() as db:
         if reference.get("media_id"):
             row = db.get(LibraryMedia, reference["media_id"])
-            if row is None or row.kind != "image" or row.purpose == "mask":
+            if row is None or row.kind != "image" or row.purpose in {"mask", moss_krea2.INTERMEDIATE_PURPOSE}:
                 raise RuntimeError("LIBRARY_REFERENCE_CHANGED")
             from shine.media.output_layout import output_root
 
@@ -760,12 +764,14 @@ def _new_image_output_rights(db, payload: dict[str, Any]) -> LibraryRights:
     allowed_project_ids = (
         sorted(set.intersection(*project_scopes)) if project_scopes else ["*"]
     ) if source_rights_rows else []
+    moss = payload.get("image_engine") == ENGINE_MOSS_KREA2
+    label = "MOSS + Krea 2" if moss else "Qwen-Image-2.1"
     return LibraryRights(
-        source_type="qwen_derived_output",
-        license_kind="QWEN_RESEARCH_WITH_SOURCE_RESTRICTIONS",
+        source_type="moss_krea2_derived_output" if moss else "qwen_derived_output",
+        license_kind="KREA_COMMUNITY_WITH_SOURCE_RESTRICTIONS" if moss else "QWEN_RESEARCH_WITH_SOURCE_RESTRICTIONS",
         scope="asset",
-        statement="Qwen-Image-2.1 输出；仅研究用途，来源授权范围继续适用。授权不会由模型自动产生。",
-        subject="Qwen-Image-2.1 model output with inherited source restrictions",
+        statement=f"{label} 输出；仅研究用途，来源授权范围继续适用。授权不会由模型自动产生。",
+        subject=f"{label} model output with inherited source restrictions",
         allowed_project_ids=allowed_project_ids,
         permitted_uses=["research"],
         commercial_allowed=False,
@@ -775,10 +781,27 @@ def _new_image_output_rights(db, payload: dict[str, Any]) -> LibraryRights:
     )
 
 
+def _resolve_image_engine(factory, settings, payload: dict, family: str, renderer: dict) -> dict:
+    kind = "validation" if payload.get("validation_only") else "production"
+    if payload.get("image_engine") == ENGINE_MOSS_KREA2:
+        return image_execution.resolve_runtime(
+            factory, settings, family, kind=kind, engine_id=ENGINE_MOSS_KREA2, engine_payload=payload,
+            renderer_owned=bool(renderer.get("renderer_owned")),
+        )
+    return image_execution.resolve_runtime(factory, settings, family, kind=kind)
+
+
 def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
     started_mono = time.monotonic()
     payload, expected_state = _load_task(factory, task_id)
     mode = str(payload.get("mode") or "T2I")
+    engine_id = payload.get("image_engine", ENGINE_QWEN_2_1)
+    if engine_id not in {ENGINE_QWEN_2_1, ENGINE_MOSS_KREA2} or (
+        engine_id == ENGINE_MOSS_KREA2 and mode not in moss_krea2.SPEC.supported_modes
+    ):
+        _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "ENGINE_MODE_UNSUPPORTED")
+        return
+    is_moss = engine_id == ENGINE_MOSS_KREA2
     category = str(payload.get("category") or "")
     family = "scene" if category == "scene" else "prop" if category == "prop" else "character"
     if mode == "RGBA" and payload.get("alpha_operation") == "MASK_CUTOUT_V1":
@@ -805,7 +828,8 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
     if (
         width > 2048
         or height > 2048
-        or ((width > 1024 or height > 1024) and not payload.get("validation_only") and not has_2k_capability)
+        or (not is_moss and (width > 1024 or height > 1024)
+            and not payload.get("validation_only") and not has_2k_capability)
     ):
         _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "IMAGE_2K_NOT_LOCALLY_VERIFIED")
         return
@@ -829,11 +853,22 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
             # A validation-only task is the evidence that clears the production
             # family gate. Sending it through the production resolver would
             # make first validation impossible (a circular readiness check).
-            runtime_kind = "validation" if payload.get("validation_only") else "production"
-            resolved = image_execution.resolve_runtime(factory, settings, family, kind=runtime_kind)
+            resolved = _resolve_image_engine(factory, settings, payload, family, renderer)
             config = resolved["config"]
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
             clients["client"] = client
+            if is_moss:
+                candidate = _run_moss_stages(
+                    factory, settings, task_id, worker_id, payload, client, renderer, lease_id, resolved,
+                    width=width, height=height, seed=int(seed), expected_state=expected_state,
+                )
+                if candidate:
+                    _save_candidate(
+                        factory, settings, task_id, payload, candidate["content"], candidate["graph_sha"],
+                        resolved["fingerprint"], candidate["prompt_id"], renderer, candidate["attempt_id"],
+                        elapsed_seconds=max(0, round(time.monotonic() - started_mono)),
+                    )
+                return
             object_info = resolved.get("object_info")
             style_loras = resolve_live_image_loras(
                 factory, settings, payload,
@@ -1023,6 +1058,9 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
                     details={"error_type": type(exc).__name__, "renderer_gone": gone},
                 )
     except Exception as exc:  # noqa: BLE001 - no external submission has happened before _open_attempt
+        if is_moss:
+            _finish_interrupted_sheet(factory, task_id, worker_id, "MOSS_KREA2", exc)
+            return
         with factory.begin() as db:
             task = db.get(LibraryRenderTask, task_id)
             if (
@@ -1068,8 +1106,12 @@ def _open_sheet_step_attempt(
     lease_id: str,
     prompt_inputs: dict[str, Any],
     expected_state: int,
+    stage: GraphStage | None = None,
+    attempt_offset: int = 0,
+    task_fingerprint: str | None = None,
 ) -> tuple[str, int]:
-    attempt_no = step_index + 1
+    attempt_no = step_index + attempt_offset + 1
+    output_node = stage.output_node if stage else qwen_workflow.OUTPUT_NODE
     mode = str(payload.get("mode") or "I2I")
     with factory.begin() as db:
         task = db.get(LibraryRenderTask, task_id)
@@ -1086,12 +1128,12 @@ def _open_sheet_step_attempt(
             .order_by(LibraryTaskAttempt.attempt_no.desc())
             .limit(1)
         )
-        if step_index == 0:
+        if attempt_no == 1:
             if previous is not None or task.external_outcome != "NOT_SENT" or task.submit_intent_at is not None:
                 raise RuntimeError("LIBRARY_TASK_ALREADY_SUBMITTED")
         elif (
             previous is None
-            or previous.attempt_no != step_index
+            or previous.attempt_no != attempt_no - 1
             or previous.submit_stage != "STEP_HARVESTED"
             or previous.external_outcome != "SUCCEEDED"
             or task.external_outcome != "SUCCEEDED"
@@ -1106,7 +1148,7 @@ def _open_sheet_step_attempt(
                 "attempt_no": attempt_no,
                 "graph_sha256": graph_sha,
                 "runtime_fingerprint": fingerprint,
-                "output_node_id": qwen_workflow.OUTPUT_NODE,
+                "output_node_id": output_node,
                 "seed": seed,
                 "width": width,
                 "height": height,
@@ -1126,11 +1168,13 @@ def _open_sheet_step_attempt(
                 "step_index": step_index,
                 "graph_sha256": graph_sha,
                 "runtime_fingerprint": fingerprint,
-                "output_node_id": qwen_workflow.OUTPUT_NODE,
+                "output_node_id": output_node,
                 "output_class_type": qwen_workflow.OUTPUT_CLASS_TYPE,
-                "model_revision": qwen_workflow.MODEL_REVISION,
-                "template_commit": qwen_workflow.TEMPLATE_COMMIT if mode == "T2I" else QWEN_EDIT_COMMIT,
-                "adapter_hash": None if mode == "T2I" else qwen_edit_adapter_hash(mode),
+                "model_revision": None if stage else qwen_workflow.MODEL_REVISION,
+                "template_commit": (None if stage else qwen_workflow.TEMPLATE_COMMIT if mode == "T2I"
+                                    else QWEN_EDIT_COMMIT),
+                "adapter_hash": None if stage or mode == "T2I" else qwen_edit_adapter_hash(mode),
+                **({"stage": stage.key, "image_engine": ENGINE_MOSS_KREA2} if stage else {}),
                 "seed": seed,
                 "width": width,
                 "height": height,
@@ -1148,7 +1192,7 @@ def _open_sheet_step_attempt(
         task.external_prompt_id = None
         task.lease_owner = lease_id
         task.workflow_revision_hash = graph_sha
-        task.runtime_fingerprint = fingerprint
+        task.runtime_fingerprint = task_fingerprint or fingerprint
         task.payload = {
             **(task.payload or {}),
             progress_field: {
@@ -1686,9 +1730,17 @@ def _run_sheet_step(
     total_steps: int,
     completed_steps: list[dict[str, Any]],
     expected_state: int,
+    stage: GraphStage | None = None,
+    attempt_offset: int = 0,
+    task_fingerprint: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     graph_sha = graph_hash(graph)
     prompt_node_key = "474" if "474" in graph else qwen_workflow.TEXT_ENCODE_NODE
+    prompt_inputs = (
+        {"prompt": graph[stage.positive_node]["inputs"]["text"],
+         "negative_prompt": graph[stage.negative_node]["inputs"]["text"]}
+        if stage else graph[prompt_node_key]["inputs"]
+    )
     attempt_id, expected_state = _open_sheet_step_attempt(
         factory,
         task_id,
@@ -1708,8 +1760,11 @@ def _run_sheet_step(
         seed=seed,
         renderer=renderer,
         lease_id=lease_id,
-        prompt_inputs=graph[prompt_node_key]["inputs"],
+        prompt_inputs=prompt_inputs,
         expected_state=expected_state,
+        stage=stage,
+        attempt_offset=attempt_offset,
+        task_fingerprint=task_fingerprint,
     )
     try:
         response = client.queue_prompt(
@@ -1765,7 +1820,10 @@ def _run_sheet_step(
         return False, {}
     try:
         history_entry = _poll_with_heartbeat(client, factory, task_id, worker_id, next_state, prompt_id)
-        content, source = image_execution._harvest(client, history_entry)
+        content, source = (
+            image_execution._harvest(client, history_entry, output_node=stage.output_node)
+            if stage else image_execution._harvest(client, history_entry)
+        )
         content_type = verify_upload("image", f"{step_key}.png", content, settings.max_upload_bytes)
         media_info = probe_upload("image", content, content_type)
         if (media_info.width, media_info.height) != (width, height):
@@ -1780,15 +1838,23 @@ def _run_sheet_step(
             "seed": seed,
             "width": media_info.width,
             "height": media_info.height,
-            "uses_lora": bool(payload.get("style_loras")),
+            "uses_lora": (any(node["class_type"] == "LoraLoaderModelOnly" for node in graph.values())
+                          if stage else bool(payload.get("style_loras"))),
             "sampling": payload.get("style_sampling") or {},
         }
-        updated_completed = [*completed_steps, record]
         with factory.begin() as db:
             attempt = db.get(LibraryTaskAttempt, attempt_id)
             task = db.get(LibraryRenderTask, task_id)
             if attempt is None or task is None or task.state_version != next_state:
                 raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
+            if stage == moss_krea2.STAGE1:
+                media = service.create_media(
+                    db, settings, content=content, filename=f"moss-stage1-{task_id[:8]}.png", kind="image",
+                    purpose=moss_krea2.INTERMEDIATE_PURPOSE, actor="shine-worker", source_type="moss_stage1",
+                    license_kind="Apache-2.0", scope="technical", statement="MOSS 起底过程图", subject="",
+                    allowed_project_ids=[], permitted_uses=[], commercial_allowed=False, expires_at=None,
+                )
+                record.update(media_id=media.id, purpose=media.purpose)
             attempt.status = "SUCCEEDED"
             attempt.external_outcome = "SUCCEEDED"
             attempt.output_sha256 = step_sha
@@ -1800,7 +1866,7 @@ def _run_sheet_step(
                 progress_field: {
                     "current_step": step_key,
                     "current_step_label": step_label,
-                    "completed_steps": updated_completed,
+                    "completed_steps": [*completed_steps, record],
                     "total_steps": total_steps,
                 },
             }
@@ -1816,6 +1882,7 @@ def _run_sheet_step(
             "sha256": step_sha,
             "prompt_id": prompt_id,
             "graph_sha": graph_sha,
+            "attempt_id": attempt_id,
             "record": record,
             "expected_state": next_expected,
         }
@@ -1851,6 +1918,121 @@ def _run_sheet_step(
         return False, {}
 
 
+def _moss_provenance(db, task: LibraryRenderTask) -> dict:
+    params = task.payload["engine_params"]
+    attempts = db.scalars(select(LibraryTaskAttempt).where(LibraryTaskAttempt.task_id == task.id)).all()
+    stages = {(row.payload or {}).get("stage"): row for row in attempts}
+    stage2 = stages[moss_krea2.STAGE2.key]
+    result = {
+        "image_engine": ENGINE_MOSS_KREA2,
+        "execution_topology": moss_krea2.SPEC.execution_topology if task.mode == "T2I" else "single_lease_refine",
+        "output_node_id": qwen_workflow.OUTPUT_NODE
+        if task.payload.get("character_sheet_mode") or task.payload.get("scene_sheet_mode") else moss_krea2.OUTPUT_NODE,
+        "model_revision": None,
+        "template_commit": moss_krea2.ADAPTER_REVISION,
+        "stage2_graph_sha256": stage2.payload["graph_sha256"],
+        **params,
+    }
+    if task.mode == "T2I":
+        stage1 = stages[moss_krea2.STAGE1.key]
+        record = stage1.payload["step_record"]
+        result.update(intermediate_stage1=record, stage1_moss_media_id=record["media_id"],
+                      stage1_graph_sha256=stage1.payload["graph_sha256"])
+    return result
+
+
+def _release_between_stages(factory, task_id: str, worker_id: str, state: int, client, label: str) -> None:
+    with factory.begin() as db:
+        task = db.get(LibraryRenderTask, task_id)
+        if (task is None or task.status != "RUNNING" or task.worker_id != worker_id or task.state_version != state):
+            raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
+        progress = task.payload["image_engine_progress"]
+        task.payload = {**task.payload, "image_engine_progress": {
+            **progress, "current_step": "free_models", "current_step_label": label,
+        }}
+        task.updated_at = task.heartbeat_at = utcnow()
+    try:
+        client.free_models()
+    except Exception as exc:
+        raise image_execution.ImageExecutionError("IMAGE_MODEL_SWITCH_RELEASE_UNCONFIRMED") from exc
+    _heartbeat(factory, task_id, worker_id, state)
+
+
+def _run_moss_stages(
+    factory, settings, task_id: str, worker_id: str, payload: dict, client, renderer: dict, lease_id: str,
+    resolved: dict, *, width: int, height: int, seed: int, expected_state: int,
+) -> dict | None:
+    from shine.comfyops.loras import KREA_IMAGE_LORA_BASE
+    from shine.materialprep.prompt_source import apply_image_lora_prompts
+
+    mode = payload["mode"]
+    category = payload["category"]
+    family = "character" if category == "costume" else category
+    prompt = str(payload.get("prompt") or "")
+    params = payload["engine_params"]
+    negative_prompt = str(payload.get("negative_prompt") or "")
+    common = dict(names=resolved["names"], params=params, width=width, height=height, seed=seed)
+    style_loras = resolve_live_image_loras(factory, settings, payload, object_info=resolved["object_info"],
+                                         base_model=KREA_IMAGE_LORA_BASE) if payload.get("style_loras") else ()
+    completed = []
+
+    def run(stage: GraphStage, graph: dict, label: str) -> dict | None:
+        if not moss_krea2.verify_graph(stage, graph, resolved["object_info"])["complete"]:
+            raise image_execution.ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=stage.key)
+        ok, step = _run_sheet_step(
+            factory=factory, settings=settings, task_id=task_id, worker_id=worker_id,
+            payload={**payload, "style_loras": []} if stage == moss_krea2.STAGE1 and style_loras else payload,
+            operation=moss_krea2.SPEC.execution_topology, client=client, lease_id=lease_id, renderer=renderer,
+            fingerprint=resolved["fingerprint"], graph=graph, width=width, height=height, seed=seed,
+            step_index=len(completed), step_key=stage.key, step_label=label, progress_field="image_engine_progress",
+            total_steps=2 if mode == "T2I" else 1, completed_steps=completed, expected_state=expected_state,
+            stage=stage,
+        )
+        return step if ok else None
+
+    _verify_parent_snapshot(factory, settings, payload)
+    if mode == "T2I":
+        graph = moss_krea2.moss_stage1_graph(
+            **common, prompt=moss_krea2.adapt_prompt(prompt, family, refine=False), negative_prompt=negative_prompt,
+        )
+        stage1 = run(moss_krea2.STAGE1, graph, moss_krea2.STAGE1.label)
+        if stage1 is None:
+            return None
+        completed.append(stage1["record"])
+        expected_state = stage1["expected_state"]
+        _release_between_stages(factory, task_id, worker_id, expected_state, client, "显存切换 · 加载 Krea 2")
+        with factory() as db:
+            from shine.media.output_layout import output_root
+
+            media = db.get(LibraryMedia, stage1["record"]["media_id"])
+            if not media or media.sha256 != stage1["sha256"]:
+                raise RuntimeError("MOSS_STAGE1_MEDIA_CHANGED")
+            contents = service.media_bytes(settings, media, root=output_root(db, settings))
+            content_type = media.content_type
+        digest = stage1["sha256"]
+    else:
+        (reference,) = payload["references"]
+        contents, content_type = _read_reference(factory, settings, reference)
+        digest = reference["sha256"]
+
+    extension = mimetypes.guess_extension(content_type) or ".png"
+    upload = client.upload_image(f"{digest}{extension}", contents, subfolder="", content_type=content_type)
+    name = str(upload.get("name") or "")
+    if not name or "/" in name or "\\" in name or upload.get("subfolder"):
+        raise RuntimeError("COMFY_INPUT_UPLOAD_RESPONSE_INVALID")
+    if mode == "I2I":
+        _read_reference(factory, settings, reference)
+    _verify_parent_snapshot(factory, settings, payload)
+    refined_prompt = moss_krea2.adapt_prompt(prompt, family, refine=True) if mode == "T2I" else prompt
+    refined_prompt, refined_negative = apply_image_lora_prompts(
+        refined_prompt, negative_prompt, [lora.canonical_dict() for lora in style_loras],
+    )
+    graph = moss_krea2.krea2_refine_graph(
+        **common, prompt=refined_prompt, negative_prompt=refined_negative, uploaded_name=name, style_loras=style_loras,
+    )
+    return run(moss_krea2.STAGE2, graph, moss_krea2.STAGE2.label if mode == "T2I" else "Krea 2 质感精修")
+
+
 def _finish_interrupted_sheet(factory, task_id: str, worker_id: str, kind: str, exc: Exception) -> None:
     with factory.begin() as db:
         task = db.get(LibraryRenderTask, task_id)
@@ -1862,7 +2044,8 @@ def _finish_interrupted_sheet(factory, task_id: str, worker_id: str, kind: str, 
             .order_by(LibraryTaskAttempt.attempt_no.desc())
             .limit(1)
         )
-        code = f"{kind}_{type(exc).__name__}"
+        code = (exc.details.get("code_detail") or exc.code) if isinstance(exc, image_execution.ImageExecutionError) \
+            else f"{kind}_{type(exc).__name__}"
         if pending is not None and pending.status in {"SUBMIT_INTENT", "SUBMITTED"}:
             task.status = "UNKNOWN"
             task.external_outcome = "UNKNOWN"
@@ -1900,6 +2083,7 @@ def _execute_t2i_character_sheet(
     width = int((payload.get("output") or {}).get("width", 1024))
     height = int((payload.get("output") or {}).get("height", 1024))
     note = str(payload.get("character_sheet_note") or "")
+    is_moss = payload.get("image_engine") == ENGINE_MOSS_KREA2
     clients: dict[str, Any] = {}
 
     def release_models() -> None:
@@ -1917,7 +2101,7 @@ def _execute_t2i_character_sheet(
             factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
         ) as lease_id:
             renderer = image_execution._ensure_renderer(factory, settings, "character")
-            resolved = image_execution.resolve_runtime(factory, settings, "character", kind="production")
+            resolved = _resolve_image_engine(factory, settings, payload, "character", renderer)
             config = resolved["config"]
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
             clients["client"] = client
@@ -1944,40 +2128,54 @@ def _execute_t2i_character_sheet(
             step_records: list[dict[str, Any]] = []
 
             # Step 0: T2I seed portrait
-            t2i_prompt = image_execution.image_prompts.ImagePrompt(
-                prompt=str(payload.get("prompt") or ""),
-                negative_prompt=str(payload.get("negative_prompt") or ""),
-                template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
-                sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
-            )
-            t2i_graph = image_execution._build_graph(
-                config, t2i_prompt, seed=base_seed, width=width, height=height
-            )
-            ok, seed_res = _run_sheet_step(
-                factory=factory,
-                settings=settings,
-                task_id=task_id,
-                worker_id=worker_id,
-                payload=payload,
-                operation=CHARACTER_SHEET_OPERATION,
-                client=client,
-                lease_id=lease_id,
-                renderer=renderer,
-                fingerprint=resolved["fingerprint"],
-                graph=t2i_graph,
-                width=width,
-                height=height,
-                seed=base_seed,
-                step_index=0,
-                step_key="t2i_seed_portrait",
-                step_label="基础角色定妆图",
-                progress_field="character_sheet_progress",
-                total_steps=total_steps,
-                completed_steps=step_records,
-                expected_state=expected_state,
-            )
-            if not ok:
-                return
+            if is_moss:
+                seed_res = _run_moss_stages(
+                    factory, settings, task_id, worker_id, payload, client, renderer, lease_id, resolved,
+                    width=width, height=height, seed=base_seed, expected_state=expected_state,
+                )
+                if seed_res is None:
+                    return
+                _release_between_stages(
+                    factory, task_id, worker_id, seed_res["expected_state"], client, "显存切换 · 加载 Qwen 多视角",
+                )
+                seed_res["record"] = {**seed_res["record"], "step_key": "t2i_seed_portrait", "label": "基础角色定妆图",
+                        "image_engine": ENGINE_MOSS_KREA2}
+            else:
+                t2i_prompt = image_execution.image_prompts.ImagePrompt(
+                    prompt=str(payload.get("prompt") or ""),
+                    negative_prompt=str(payload.get("negative_prompt") or ""),
+                    template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
+                    sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
+                )
+                t2i_graph = image_execution._build_graph(
+                    config, t2i_prompt, seed=base_seed, width=width, height=height
+                )
+                ok, seed_res = _run_sheet_step(
+                    factory=factory,
+                    settings=settings,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    payload=payload,
+                    operation=CHARACTER_SHEET_OPERATION,
+                    client=client,
+                    lease_id=lease_id,
+                    renderer=renderer,
+                    fingerprint=resolved["fingerprint"],
+                    graph=t2i_graph,
+                    width=width,
+                    height=height,
+                    seed=base_seed,
+                    step_index=0,
+                    step_key="t2i_seed_portrait",
+                    step_label="基础角色定妆图",
+                    progress_field="character_sheet_progress",
+                    total_steps=total_steps,
+                    completed_steps=step_records,
+                    expected_state=expected_state,
+                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
+                )
+                if not ok:
+                    return
             expected_state = seed_res["expected_state"]
             step_records.append(seed_res["record"])
             seed_bytes = seed_res["content"]
@@ -2037,7 +2235,7 @@ def _execute_t2i_character_sheet(
                     client=client,
                     lease_id=lease_id,
                     renderer=renderer,
-                    fingerprint=resolved["fingerprint"],
+                    fingerprint=resolved.get("qwen_fingerprint", resolved["fingerprint"]),
                     graph=graph,
                     width=step_w,
                     height=step_h,
@@ -2049,6 +2247,7 @@ def _execute_t2i_character_sheet(
                     total_steps=total_steps,
                     completed_steps=step_records,
                     expected_state=expected_state,
+                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
                 )
                 if not ok:
                     return
@@ -2140,6 +2339,7 @@ def _execute_t2i_scene_sheet(
         base_seed = int.from_bytes(hashlib.sha256(task_id.encode()).digest()[:8], "big")
     base_seed = int(base_seed)
     note = str(payload.get("scene_sheet_note") or "")
+    is_moss = payload.get("image_engine") == ENGINE_MOSS_KREA2
     clients: dict[str, Any] = {}
 
     def release_models() -> None:
@@ -2157,7 +2357,7 @@ def _execute_t2i_scene_sheet(
             factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
         ) as lease_id:
             renderer = image_execution._ensure_renderer(factory, settings, "scene")
-            resolved = image_execution.resolve_runtime(factory, settings, "scene", kind="production")
+            resolved = _resolve_image_engine(factory, settings, payload, "scene", renderer)
             config = resolved["config"]
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
             clients["client"] = client
@@ -2184,40 +2384,54 @@ def _execute_t2i_scene_sheet(
             step_records: list[dict[str, Any]] = []
 
             # Step 0: front_wide T2I (1344x768)
-            t2i_prompt = image_execution.image_prompts.ImagePrompt(
-                prompt=str(payload.get("prompt") or ""),
-                negative_prompt=str(payload.get("negative_prompt") or ""),
-                template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
-                sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
-            )
-            t2i_graph = image_execution._build_graph(
-                config, t2i_prompt, seed=base_seed, width=SCENE_VIEW_WIDTH, height=SCENE_VIEW_HEIGHT
-            )
-            ok, front_res = _run_sheet_step(
-                factory=factory,
-                settings=settings,
-                task_id=task_id,
-                worker_id=worker_id,
-                payload=payload,
-                operation=SCENE_SHEET_OPERATION,
-                client=client,
-                lease_id=lease_id,
-                renderer=renderer,
-                fingerprint=resolved["fingerprint"],
-                graph=t2i_graph,
-                width=SCENE_VIEW_WIDTH,
-                height=SCENE_VIEW_HEIGHT,
-                seed=base_seed,
-                step_index=0,
-                step_key=FRONT_STEP_SPEC.key,
-                step_label=FRONT_STEP_SPEC.label,
-                progress_field="scene_sheet_progress",
-                total_steps=total_steps,
-                completed_steps=step_records,
-                expected_state=expected_state,
-            )
-            if not ok:
-                return
+            if is_moss:
+                front_res = _run_moss_stages(
+                    factory, settings, task_id, worker_id, payload, client, renderer, lease_id, resolved,
+                    width=SCENE_VIEW_WIDTH, height=SCENE_VIEW_HEIGHT, seed=base_seed, expected_state=expected_state,
+                )
+                if front_res is None:
+                    return
+                _release_between_stages(
+                    factory, task_id, worker_id, front_res["expected_state"], client, "显存切换 · 加载 Qwen 多视角",
+                )
+                front_res["record"] = {**front_res["record"], "step_key": FRONT_STEP_SPEC.key,
+                                       "label": FRONT_STEP_SPEC.label, "image_engine": ENGINE_MOSS_KREA2}
+            else:
+                t2i_prompt = image_execution.image_prompts.ImagePrompt(
+                    prompt=str(payload.get("prompt") or ""),
+                    negative_prompt=str(payload.get("negative_prompt") or ""),
+                    template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
+                    sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
+                )
+                t2i_graph = image_execution._build_graph(
+                    config, t2i_prompt, seed=base_seed, width=SCENE_VIEW_WIDTH, height=SCENE_VIEW_HEIGHT
+                )
+                ok, front_res = _run_sheet_step(
+                    factory=factory,
+                    settings=settings,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    payload=payload,
+                    operation=SCENE_SHEET_OPERATION,
+                    client=client,
+                    lease_id=lease_id,
+                    renderer=renderer,
+                    fingerprint=resolved["fingerprint"],
+                    graph=t2i_graph,
+                    width=SCENE_VIEW_WIDTH,
+                    height=SCENE_VIEW_HEIGHT,
+                    seed=base_seed,
+                    step_index=0,
+                    step_key=FRONT_STEP_SPEC.key,
+                    step_label=FRONT_STEP_SPEC.label,
+                    progress_field="scene_sheet_progress",
+                    total_steps=total_steps,
+                    completed_steps=step_records,
+                    expected_state=expected_state,
+                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
+                )
+                if not ok:
+                    return
             expected_state = front_res["expected_state"]
             step_records.append(front_res["record"])
             view_bytes: dict[str, bytes] = {FRONT_STEP_SPEC.angle_key: front_res["content"]}
@@ -2258,7 +2472,7 @@ def _execute_t2i_scene_sheet(
                     client=client,
                     lease_id=lease_id,
                     renderer=renderer,
-                    fingerprint=resolved["fingerprint"],
+                    fingerprint=resolved.get("qwen_fingerprint", resolved["fingerprint"]),
                     graph=graph,
                     width=spec.target_width,
                     height=spec.target_height,
@@ -2270,6 +2484,7 @@ def _execute_t2i_scene_sheet(
                     total_steps=total_steps,
                     completed_steps=step_records,
                     expected_state=expected_state,
+                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
                 )
                 if not ok:
                     return
@@ -2556,7 +2771,9 @@ def reconcile_completed_history(
         or payload.get("i2i_operation") == CHARACTER_SHEET_OPERATION
         else ""
     )
-    if sheet_kind:
+    if sheet_kind or attempt_payload.get("stage") == moss_krea2.STAGE1.key:
+        is_character_sheet = sheet_kind == "CHARACTER_SHEET"
+        sheet_kind = sheet_kind or "MOSS_KREA2"
         with factory.begin() as db:
             task = db.get(LibraryRenderTask, task_id)
             if task is None or task.state_version != expected_state or task.external_prompt_id != prompt_id:
@@ -2583,7 +2800,8 @@ def reconcile_completed_history(
                 "local-user",
                 (
                     "LIBRARY_SCENE_SHEET_STEP_RECONCILED" if is_scene_sheet
-                    else "LIBRARY_CHARACTER_SHEET_STEP_RECONCILED"
+                    else "LIBRARY_CHARACTER_SHEET_STEP_RECONCILED" if is_character_sheet
+                    else "LIBRARY_TASK_RECONCILIATION_PENDING"
                 ),
                 "library_render_task",
                 task_id,
@@ -2632,7 +2850,10 @@ def reconcile_completed_history(
         )
 
     try:
-        content, harvest = image_execution._harvest(client, history)
+        if attempt_payload.get("stage") == moss_krea2.STAGE2.key:
+            content, harvest = image_execution._harvest(client, history, output_node=moss_krea2.OUTPUT_NODE)
+        else:
+            content, harvest = image_execution._harvest(client, history)
         renderer = {
             "renderer_owned": bool(attempt_payload.get("renderer_owned")),
             "renderer_instance_id": attempt_payload.get("renderer_instance_id"),

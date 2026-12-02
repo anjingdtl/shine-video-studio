@@ -50,6 +50,8 @@ from shine.comfyops.models import PLAN_PURPOSE_ASSET_PREPARATION, AssetRequireme
 from shine.comfyops.scheduler import resource_slot
 from shine.materialprep import brief, image_prompts, qwen_workflow, runtime
 from shine.materialprep.contracts import MaterialImageBrief, MaterialVisualDirection
+from shine.materialprep.engines import qwen21
+from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
 from shine.materialprep.ledger import touch_item
 from shine.materialprep.models import MaterialImageAttempt, MaterialItem, MaterialRun
 from shine.materialprep.states import (
@@ -260,6 +262,9 @@ def resolve_runtime(
     *,
     kind: str,
     object_info: dict[str, Any] | None = None,
+    engine_id: str = ENGINE_QWEN_2_1,
+    engine_payload: dict | None = None,
+    renderer_owned: bool = False,
 ) -> dict[str, Any]:
     """Prove the runtime may really render this family, or refuse by name.
 
@@ -274,6 +279,32 @@ def resolve_runtime(
     base_url = require_loopback_url(
         config.base_url, allow_remote=bool(getattr(settings, "allow_remote_comfyui", False))
     )
+    if engine_id == ENGINE_MOSS_KREA2:
+        from shine.api_asset_center import _capabilities, _moss_request_capability
+
+        if not renderer_owned or engine_payload is None:
+            raise ImageExecutionError("IMAGE_RUNTIME_NOT_READY", code_detail="IMAGE_MANAGED_RENDERER_REQUIRED")
+        require_loopback_url(base_url, allow_remote=False)
+        if object_info is None:
+            object_info = ComfyUIClient(base_url, max_retries=0).object_info()
+        with factory.begin() as db:
+            report = _capabilities(db, settings, engine_params=engine_payload["engine_params"],
+                                   object_info=object_info, renderer_owned=True)
+            capability, can_queue = _moss_request_capability(report, engine_payload)
+        engine = report["image_engines"]["engines"][engine_id]
+        evidence = engine["mode_runtimes"][engine_payload["mode"]]
+        if not can_queue or evidence["layer"] != runtime.LAYER_GRAPH_VERIFIED:
+            blockers = evidence["blockers"]
+            raise ImageExecutionError(
+                "IMAGE_RUNTIME_NOT_READY",
+                code_detail=blockers[0]["code"] if blockers else "IMAGE_CAPABILITY_NOT_READY",
+                problems=blockers, reason=capability["reason"], family=family,
+            )
+        sealed = (engine_payload.get("capability") or {}).get("runtime_fingerprint")
+        if sealed and sealed != evidence["fingerprint"]:
+            raise ImageExecutionError("IMAGE_RUNTIME_NOT_READY", code_detail="IMAGE_RUNTIME_FINGERPRINT_CHANGED")
+        return {**evidence, "config": config, "base_url": base_url, "object_info": object_info,
+                "qwen_fingerprint": report["t2i_runtime"]["fingerprint"]}
     files = runtime.verify_model_files(config, settings=settings)
     runtime.persist_verification(settings, config, files)
     if not files["complete"]:
@@ -315,7 +346,7 @@ def resolve_runtime(
 
 def _build_graph(config, prompt: image_prompts.ImagePrompt, *, seed: int, width: int, height: int,
                  style_loras=(), style_sampling: dict | None = None) -> dict[str, Any]:
-    graph = qwen_workflow.base_graph()
+    graph = qwen21.base_graph()
     values = {
         "prompt": prompt.prompt,
         "negative_prompt": prompt.negative_prompt,
@@ -488,9 +519,20 @@ def _poll(client: ComfyUIClient, prompt_id: str) -> dict[str, Any]:
     raise ImageExecutionError("IMAGE_OUTCOME_RECONCILIATION_REQUIRED", prompt_id=prompt_id)
 
 
-def _harvest(client: ComfyUIClient, history_entry: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+def _harvest(
+    client: ComfyUIClient, history_entry: dict[str, Any], *, output_node: str = qwen_workflow.OUTPUT_NODE,
+) -> tuple[bytes, dict[str, Any]]:
     """Download the ONE declared output image."""
-    entry = qwen_workflow.declared_output_slot(history_entry)
+    if output_node == qwen_workflow.OUTPUT_NODE:
+        entry = qwen21.declared_output_slot(history_entry)
+    else:
+        outputs = history_entry.get("outputs") or {}
+        producing = {key for key, value in outputs.items() if isinstance(value, dict) and value.get("images")}
+        images = (outputs.get(output_node) or {}).get("images") if producing == {output_node} else None
+        if (not isinstance(images, list) or len(images) != 1
+                or not isinstance(images[0], dict) or not images[0].get("filename")):
+            raise ComfyWorkflowError("IMAGE_OUTPUT_NODE_MISMATCH", details={"expected_node": output_node})
+        entry = images[0]
     filename = str(entry["filename"])
     subfolder = str(entry.get("subfolder") or "")
     file_type = str(entry.get("type") or "output")
