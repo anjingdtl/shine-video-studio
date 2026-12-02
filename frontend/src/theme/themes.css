@@ -11,20 +11,22 @@
   --font-mono: "DM Mono", ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
 
   /* shape / motion */
-  --radius-card: 14px;
-  --radius-dialog: 18px;
-  --radius-control: 9px;
+  --radius-card: 16px;
+  --radius-dialog: 20px;
+  --radius-control: 10px;
   --motion-fast: 150ms;
   --motion-normal: 240ms;
-  --glass-blur: 14px;
-  --glass-blur-strong: 20px;
-  --ui-card-border-width: 1px;
+  --glass-blur: 8px;
+  --glass-blur-strong: 12px;
+  --ui-card-border-width: 1.5px;
   --ui-card-shadow: var(--ui-shadow-1);
 
-  /* restrained guofeng ornament density (L1/L2/L3) */
-  --ornament-opacity-canvas: 0.045;
-  --ornament-opacity-corner: 0.2;
-  --ornament-opacity-watermark: 0.085;
+  /* V2 华彩织锦满饰可见度（严禁 3% 隐形） */
+  --ornament-opacity-canvas: 0.72;
+  --ornament-opacity-corner: 0.86;
+  --ornament-opacity-watermark: 0.88;
+  --card-crown-height: 36px;
+  --card-crown-height-sm: 28px;
 }
 
 /* ---------- 01 青黛月华 · qingdai (默认主题) ---------- */
@@ -76,8 +78,16 @@ html[data-theme='qingdai'] {
   --ornament-gold: #d1a156;
   --ornament-gold-soft: rgba(209, 161, 86, 0.36);
   --ornament-gold-glow: rgba(209, 161, 86, 0.16);
-  --ornament-plaque-bg: rgba(30, 44, 71, 0.9);
-  --ornament-plaque-text: #f6eedb;
+  --ornament-plaque-bg: rgba(24, 44, 82, 0.88);
+  --ornament-plaque-text: #f8efd6;
+  --asset-bg-silk: url("/themes/qingdai/bg-silk.webp");
+  --asset-brocade: url("/themes/qingdai/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/qingdai/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/qingdai/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/qingdai/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff7dc 0%, #e8c57b 54%, #c69342 100%);
+  --gild-border-gradient: linear-gradient(135deg, #e8c984 0%, #c69342 48%, #f4dfaa 100%);
+  --silk-bg-veil: rgba(243, 240, 231, 0.36);
 
   --ui-shadow-1: 0 8px 24px rgba(30, 44, 71, 0.06);
   --ui-shadow-2: 0 20px 56px rgba(30, 44, 71, 0.14);
@@ -105,10 +115,10 @@ html[data-theme='qingdai'] {
   --status-info-bg: #e9f0fa;
   --status-info-border: #bdcee8;
 
-  --glass-panel: rgba(250, 248, 242, 0.9);
-  --glass-panel-raised: rgba(252, 251, 247, 0.95);
-  --glass-sidebar: rgba(246, 243, 234, 0.94);
-  --glass-topbar: rgba(250, 248, 242, 0.88);
+  --glass-panel: rgba(250, 248, 242, 0.87);
+  --glass-panel-raised: rgba(252, 251, 247, 0.92);
+  --glass-sidebar: rgba(246, 243, 234, 0.88);
+  --glass-topbar: rgba(250, 248, 242, 0.82);
   --glass-menu: rgba(252, 251, 247, 0.98);
   --glass-dialog: rgba(252, 251, 247, 0.98);
   --glass-border: rgba(181, 152, 98, 0.34);
@@ -193,8 +203,16 @@ html[data-theme='danxia'] {
   --ornament-gold: #d59b44;
   --ornament-gold-soft: rgba(213, 155, 68, 0.42);
   --ornament-gold-glow: rgba(213, 155, 68, 0.18);
-  --ornament-plaque-bg: rgba(74, 45, 38, 0.92);
-  --ornament-plaque-text: #fae8cb;
+  --ornament-plaque-bg: rgba(84, 24, 18, 0.88);
+  --ornament-plaque-text: #fcecc9;
+  --asset-bg-silk: url("/themes/danxia/bg-silk.webp");
+  --asset-brocade: url("/themes/danxia/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/danxia/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/danxia/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/danxia/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff4c8 0%, #ebc06a 52%, #c9892e 100%);
+  --gild-border-gradient: linear-gradient(135deg, #f3d184 0%, #c98a32 48%, #fce3a6 100%);
+  --silk-bg-veil: rgba(244, 231, 210, 0.34);
 
   --ui-shadow-1: 0 8px 24px rgba(74, 45, 38, 0.08);
   --ui-shadow-2: 0 20px 56px rgba(74, 45, 38, 0.16);
@@ -222,10 +240,10 @@ html[data-theme='danxia'] {
   --status-info-bg: #ebf0f7;
   --status-info-border: #bed0e6;
 
-  --glass-panel: rgba(251, 244, 232, 0.9);
-  --glass-panel-raised: rgba(253, 248, 240, 0.95);
-  --glass-sidebar: rgba(246, 233, 212, 0.94);
-  --glass-topbar: rgba(251, 244, 232, 0.88);
+  --glass-panel: rgba(251, 244, 232, 0.87);
+  --glass-panel-raised: rgba(253, 248, 240, 0.92);
+  --glass-sidebar: rgba(246, 233, 212, 0.88);
+  --glass-topbar: rgba(251, 244, 232, 0.82);
   --glass-menu: rgba(253, 248, 240, 0.98);
   --glass-dialog: rgba(253, 248, 240, 0.98);
   --glass-border: rgba(196, 139, 62, 0.38);
@@ -310,8 +328,16 @@ html[data-theme='cuiyu'] {
   --ornament-gold: #c29b58;
   --ornament-gold-soft: rgba(194, 155, 88, 0.38);
   --ornament-gold-glow: rgba(143, 183, 160, 0.2);
-  --ornament-plaque-bg: rgba(35, 51, 46, 0.92);
-  --ornament-plaque-text: #f3ead4;
+  --ornament-plaque-bg: rgba(18, 66, 56, 0.88);
+  --ornament-plaque-text: #f6edd4;
+  --asset-bg-silk: url("/themes/cuiyu/bg-silk.webp");
+  --asset-brocade: url("/themes/cuiyu/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/cuiyu/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/cuiyu/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/cuiyu/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff6d4 0%, #dfbe74 54%, #b58b42 100%);
+  --gild-border-gradient: linear-gradient(135deg, #e5c882 0%, #b38a44 48%, #f2dfac 100%);
+  --silk-bg-veil: rgba(241, 231, 214, 0.36);
 
   --ui-shadow-1: 0 8px 24px rgba(35, 51, 46, 0.06);
   --ui-shadow-2: 0 20px 56px rgba(35, 51, 46, 0.14);
@@ -339,10 +365,10 @@ html[data-theme='cuiyu'] {
   --status-info-bg: #e8f1f8;
   --status-info-border: #b9d0e6;
 
-  --glass-panel: rgba(250, 245, 235, 0.9);
-  --glass-panel-raised: rgba(252, 249, 242, 0.95);
-  --glass-sidebar: rgba(244, 236, 222, 0.94);
-  --glass-topbar: rgba(250, 245, 235, 0.88);
+  --glass-panel: rgba(250, 245, 235, 0.87);
+  --glass-panel-raised: rgba(252, 249, 242, 0.92);
+  --glass-sidebar: rgba(244, 236, 222, 0.88);
+  --glass-topbar: rgba(250, 245, 235, 0.82);
   --glass-menu: rgba(252, 249, 242, 0.98);
   --glass-dialog: rgba(252, 249, 242, 0.98);
   --glass-border: rgba(122, 90, 59, 0.28);
@@ -427,8 +453,16 @@ html[data-theme='ziyuan'] {
   --ornament-gold: #d7bf8a;
   --ornament-gold-soft: rgba(196, 165, 105, 0.4);
   --ornament-gold-glow: rgba(215, 191, 138, 0.2);
-  --ornament-plaque-bg: rgba(53, 36, 61, 0.92);
-  --ornament-plaque-text: #f5ecdc;
+  --ornament-plaque-bg: rgba(64, 38, 76, 0.88);
+  --ornament-plaque-text: #f8efdd;
+  --asset-bg-silk: url("/themes/ziyuan/bg-silk.webp");
+  --asset-brocade: url("/themes/ziyuan/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/ziyuan/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/ziyuan/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/ziyuan/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff8e2 0%, #e7d09d 54%, #be9b5b 100%);
+  --gild-border-gradient: linear-gradient(135deg, #ecd8a8 0%, #bc9b5e 48%, #f7e8c4 100%);
+  --silk-bg-veil: rgba(239, 232, 224, 0.36);
 
   --ui-shadow-1: 0 8px 24px rgba(53, 36, 61, 0.07);
   --ui-shadow-2: 0 20px 56px rgba(53, 36, 61, 0.15);
@@ -456,10 +490,10 @@ html[data-theme='ziyuan'] {
   --status-info-bg: #eaeff8;
   --status-info-border: #becde6;
 
-  --glass-panel: rgba(249, 245, 240, 0.9);
-  --glass-panel-raised: rgba(252, 249, 246, 0.95);
-  --glass-sidebar: rgba(242, 236, 229, 0.94);
-  --glass-topbar: rgba(249, 245, 240, 0.88);
+  --glass-panel: rgba(249, 245, 240, 0.87);
+  --glass-panel-raised: rgba(252, 249, 246, 0.92);
+  --glass-sidebar: rgba(242, 236, 229, 0.88);
+  --glass-topbar: rgba(249, 245, 240, 0.82);
   --glass-menu: rgba(252, 249, 246, 0.98);
   --glass-dialog: rgba(252, 249, 246, 0.98);
   --glass-border: rgba(186, 158, 114, 0.36);
@@ -545,8 +579,16 @@ html[data-theme='hupo'] {
   --ornament-gold: #c98a2e;
   --ornament-gold-soft: rgba(201, 138, 46, 0.42);
   --ornament-gold-glow: rgba(201, 138, 46, 0.2);
-  --ornament-plaque-bg: rgba(51, 37, 27, 0.92);
-  --ornament-plaque-text: #f9e6c4;
+  --ornament-plaque-bg: rgba(64, 42, 20, 0.88);
+  --ornament-plaque-text: #fbe9c6;
+  --asset-bg-silk: url("/themes/hupo/bg-silk.webp");
+  --asset-brocade: url("/themes/hupo/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/hupo/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/hupo/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/hupo/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff4c6 0%, #e9ba5c 52%, #bd7e22 100%);
+  --gild-border-gradient: linear-gradient(135deg, #f2cb78 0%, #be8024 48%, #fbe09f 100%);
+  --silk-bg-veil: rgba(243, 222, 192, 0.35);
 
   --ui-shadow-1: 0 8px 24px rgba(51, 37, 27, 0.08);
   --ui-shadow-2: 0 20px 56px rgba(51, 37, 27, 0.16);
@@ -574,10 +616,10 @@ html[data-theme='hupo'] {
   --status-info-bg: #e8eff4;
   --status-info-border: #b8cbdc;
 
-  --glass-panel: rgba(251, 242, 227, 0.91);
-  --glass-panel-raised: rgba(253, 247, 236, 0.96);
-  --glass-sidebar: rgba(244, 226, 198, 0.94);
-  --glass-topbar: rgba(251, 242, 227, 0.89);
+  --glass-panel: rgba(251, 242, 227, 0.88);
+  --glass-panel-raised: rgba(253, 247, 236, 0.93);
+  --glass-sidebar: rgba(244, 226, 198, 0.88);
+  --glass-topbar: rgba(251, 242, 227, 0.83);
   --glass-menu: rgba(253, 247, 236, 0.98);
   --glass-dialog: rgba(253, 247, 236, 0.98);
   --glass-border: rgba(182, 126, 48, 0.38);
@@ -663,8 +705,16 @@ html[data-theme='baoxiang'] {
   --ornament-gold: #c96b4d;
   --ornament-gold-soft: rgba(199, 149, 74, 0.42);
   --ornament-gold-glow: rgba(201, 107, 77, 0.18);
-  --ornament-plaque-bg: rgba(37, 50, 61, 0.93);
-  --ornament-plaque-text: #f6e7c8;
+  --ornament-plaque-bg: rgba(18, 66, 72, 0.88);
+  --ornament-plaque-text: #f9ecc9;
+  --asset-bg-silk: url("/themes/baoxiang/bg-silk.webp");
+  --asset-brocade: url("/themes/baoxiang/brocade-tile.webp");
+  --asset-corner-floral: url("/themes/baoxiang/corner-floral.png");
+  --asset-cloud-ornament: url("/themes/baoxiang/cloud-ornament.png");
+  --asset-plaque-frame: url("/themes/baoxiang/plaque-frame.png");
+  --gild-title-gradient: linear-gradient(180deg, #fff5cc 0%, #e7be6a 54%, #bf8336 100%);
+  --gild-border-gradient: linear-gradient(135deg, #eecc82 0%, #c2883a 48%, #f7df9e 100%);
+  --silk-bg-veil: rgba(231, 215, 179, 0.36);
 
   --ui-shadow-1: 0 8px 24px rgba(37, 50, 61, 0.08);
   --ui-shadow-2: 0 20px 56px rgba(37, 50, 61, 0.16);
@@ -692,10 +742,10 @@ html[data-theme='baoxiang'] {
   --status-info-bg: #e6eff6;
   --status-info-border: #b4cde0;
 
-  --glass-panel: rgba(246, 238, 224, 0.92);
-  --glass-panel-raised: rgba(250, 244, 232, 0.96);
-  --glass-sidebar: rgba(235, 221, 191, 0.95);
-  --glass-topbar: rgba(246, 238, 224, 0.9);
+  --glass-panel: rgba(246, 238, 224, 0.88);
+  --glass-panel-raised: rgba(250, 244, 232, 0.93);
+  --glass-sidebar: rgba(235, 221, 191, 0.89);
+  --glass-topbar: rgba(246, 238, 224, 0.84);
   --glass-menu: rgba(250, 244, 232, 0.98);
   --glass-dialog: rgba(250, 244, 232, 0.98);
   --glass-border: rgba(168, 134, 78, 0.4);

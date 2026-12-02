@@ -18,6 +18,13 @@
         document.documentElement.dataset.theme = id;
         document.documentElement.dataset.appearance = 'light';
         document.documentElement.style.colorScheme = 'light';
+        var base = '/themes/' + id;
+        var s = document.documentElement.style;
+        s.setProperty('--asset-bg-silk', 'url("' + base + '/bg-silk.webp")');
+        s.setProperty('--asset-brocade', 'url("' + base + '/brocade-tile.webp")');
+        s.setProperty('--asset-corner-floral', 'url("' + base + '/corner-floral.png")');
+        s.setProperty('--asset-cloud-ornament', 'url("' + base + '/cloud-ornament.png")');
+        s.setProperty('--asset-plaque-frame', 'url("' + base + '/plaque-frame.png")');
       })();
     </script>
   </head>

@@ -18,7 +18,7 @@ import {
 import type { CapabilityReport, ImageGraphReport, LibraryAsset, LibraryTask, LibraryVersion } from './api';
 import { MaterialGenerationProgress } from '../components/MaterialGenerationProgress';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
-import { ThemeWatermark } from '../components/ornaments/GuofengOrnaments';
+import { PlaqueHeader, ThemeWatermark } from '../components/ornaments/GuofengOrnaments';
 import { ThemeSwitcher } from '../components/ornaments/ThemeSwitcher';
 import './assets.css';
 
@@ -219,7 +219,7 @@ export function AssetsWorkspace({
           <span className="gf-topbar-watermark-clip" aria-hidden="true">
             <ThemeWatermark placement="topbar" />
           </span>
-          <div><div className="asset-eyebrow">SHINE ASSETS · 独立素材空间</div><h1>{title}</h1></div>
+          <PlaqueHeader compact as="h1" kicker="SHINE ASSETS · 独立素材空间" title={title} className="asset-header-plaque" />
           <div className="asset-center-header-actions">
             <span className="asset-local-badge"><i />本机素材库</span>
             <ThemeSwitcher />

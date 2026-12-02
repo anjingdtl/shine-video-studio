@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_THEME_ID,
+  getThemeAssetCssVars,
   getThemeDefinition,
   parseThemeId,
   resolveActiveTheme,
   THEME_IDS,
   ThemeRegistry,
   THEMES,
-} from '../theme/themes';
+} from '../theme/guofengThemes';
 
 describe('six-theme Guofeng registry', () => {
   it('contains exactly the six stable Guofeng ids with qingdai as default', () => {
@@ -35,6 +36,14 @@ describe('six-theme Guofeng registry', () => {
       expect(theme.preview.text).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.preview.onAccent).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.ornament.motifLabel.trim()).not.toBe('');
+      expect(theme.assets.bgSilk).toBe(`/themes/${theme.id}/bg-silk.webp`);
+      expect(theme.assets.brocadeTile).toBe(`/themes/${theme.id}/brocade-tile.webp`);
+      expect(theme.assets.cornerFloral).toBe(`/themes/${theme.id}/corner-floral.png`);
+      expect(theme.assets.cloudOrnament).toBe(`/themes/${theme.id}/cloud-ornament.png`);
+      expect(theme.assets.plaqueFrame).toBe(`/themes/${theme.id}/plaque-frame.png`);
+      const cssVars = getThemeAssetCssVars(theme.id);
+      expect(cssVars['--asset-bg-silk']).toContain(`/themes/${theme.id}/bg-silk.webp`);
+      expect(cssVars['--asset-plaque-frame']).toContain(`/themes/${theme.id}/plaque-frame.png`);
     }
     expect(new Set(THEMES.map((theme) => theme.name)).size).toBe(6);
     expect(new Set(THEMES.map((theme) => theme.preview.background)).size).toBe(6);

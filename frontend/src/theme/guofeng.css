@@ -1,6 +1,9 @@
 /* ==========================================================================
-   Shine 国风工作台视觉壳层（L1 氛围层 / L2 容器层 / L3 核心创作层）
-   6 套主题共享同一结构与装饰原语，只通过 CSS Custom Properties 换色。
+   Shine 国风工作台视觉壳层（V2 · 华彩织锦满饰版 · Asset-Driven Ornate UI）
+   全站 6 套主题共享同一套满饰原语，通过 guofengThemes.ts 与 themes.css
+   统一下发的 5 类真实高清资产 CSS 变量驱动：
+     --asset-bg-silk / --asset-brocade / --asset-corner-floral /
+     --asset-cloud-ornament / --asset-plaque-frame
    ========================================================================== */
 
 /* ---------- 排版层级（衬线展示 / 无衬线正文 / 等宽提示词与参数） ---------- */
@@ -15,6 +18,9 @@
 .section-heading h2,
 .first-run h2,
 .help-modal h2,
+.wizard-modal h2,
+.editor-modal h2,
+.m4-modal-dialog h2,
 .asset-center-header h1,
 .asset-welcome h2,
 .asset-section-heading h2,
@@ -27,13 +33,17 @@
 .director-sidebar-brand b,
 .asset-center-brand b {
   font-family: var(--font-serif);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
 }
 
 .journey-label,
-.m4-stage-tab-head > span:first-child {
+.m4-stage-tab-head > span:first-child,
+.portfolio-table thead th,
+.setup-tools th,
+.m4-table th,
+.shot-table th {
   font-family: var(--font-serif);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
 }
 
 code,
@@ -44,7 +54,7 @@ pre,
   font-family: var(--font-mono);
 }
 
-/* ---------- 全局最底层：绫绢/宣纸微肌理（严格 3%–6%，零性能负担） ---------- */
+/* ---------- 全局主背景：流金薄纱织锦大背景 + 柔和丝绢蒙版（肉眼清晰可见） ---------- */
 .app-shell,
 .asset-center-shell {
   position: relative;
@@ -56,16 +66,18 @@ pre,
 .asset-center-shell::before {
   content: "";
   position: fixed;
-  inset: -6%;
+  inset: 0;
   z-index: 0;
   pointer-events: none;
-  background:
-    radial-gradient(52% 42% at 8% 0%, var(--ambient-a) 0%, transparent 64%),
-    radial-gradient(46% 38% at 94% 4%, var(--ambient-b) 0%, transparent 62%),
-    radial-gradient(58% 44% at 54% 100%, var(--ambient-c) 0%, transparent 72%);
+  background-color: var(--ui-bg);
+  background-image: var(--asset-bg-silk);
+  background-size: cover;
+  background-position: center top;
+  background-repeat: no-repeat;
+  opacity: var(--ornament-opacity-canvas);
 }
 
-/* 极轻量 SVG 绫绢斜织纹（仅最外层页面背景，opacity 0.045） */
+/* 25%–45% 柔和浅绢蒙版 + 暖金径向光晕：保留丝绸流光与大花清晰度，同时烘托前景色卡 */
 .app-shell::after,
 .asset-center-shell::after {
   content: "";
@@ -73,9 +85,15 @@ pre,
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  opacity: var(--ornament-opacity-canvas);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Cg fill='none' stroke='%235a4630' stroke-width='0.6'%3E%3Cpath d='M0 16h64M0 32h64M0 48h64M16 0v64M32 0v64M48 0v64' opacity='0.45'/%3E%3Cpath d='M0 64L64 0M-16 16L16 -16M48 80L80 48' opacity='0.35'/%3E%3C/g%3E%3C/svg%3E");
-  background-size: 64px 64px;
+  background:
+    radial-gradient(62% 48% at 14% 6%, var(--ornament-gold-glow) 0%, transparent 66%),
+    radial-gradient(54% 44% at 88% 12%, var(--ambient-a) 0%, transparent 64%),
+    linear-gradient(
+      180deg,
+      var(--silk-bg-veil) 0%,
+      rgba(252, 248, 240, 0.28) 46%,
+      var(--silk-bg-veil) 100%
+    );
 }
 
 .main-content,
@@ -84,35 +102,32 @@ pre,
   z-index: 1;
 }
 
-/* ---------- L1 氛围层：侧边栏与顶栏 ---------- */
-.sidebar,
-.director-sidebar,
-.asset-center-sidebar {
-  background: var(--glass-sidebar);
-  border-right: 1px solid var(--glass-border);
-  box-shadow: inset -1px 0 0 var(--glass-inner-highlight);
-  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.06);
-  backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.06);
-}
-
-.director-sidebar,
-.asset-center-sidebar {
-  overflow-x: hidden;
-}
-
+/* ---------- 顶部导航栏：织锦暗纹底面 + 下边缘双层鎏金细线 + 祥云金饰 ---------- */
 .topbar,
 .director-topbar,
 .asset-center-header {
   position: sticky;
   top: 0;
   z-index: 12;
-  background: var(--glass-topbar);
-  border-bottom: 1px solid var(--glass-border);
+  background-color: var(--ui-bg-elevated);
+  background-image:
+    linear-gradient(
+      90deg,
+      var(--glass-topbar) 0%,
+      rgba(255, 250, 240, 0.72) 52%,
+      rgba(255, 250, 240, 0.64) 100%
+    ),
+    var(--asset-brocade);
+  background-size: auto, 220px 220px;
+  background-position: center, center;
+  background-repeat: no-repeat, repeat;
+  border-bottom: 1.5px solid var(--ornament-gold);
   box-shadow:
-    inset 0 -1px 0 var(--ornament-gold-soft),
-    0 2px 12px rgba(24, 24, 24, 0.04);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.05);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.05);
+    inset 0 -3px 0 0 var(--ornament-gold-soft),
+    inset 0 1px 0 rgba(255, 252, 242, 0.78),
+    0 6px 20px -8px var(--theme-glow);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.08);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.08);
 }
 
 .director-topbar,
@@ -134,115 +149,338 @@ pre,
   z-index: 1;
 }
 
-/* ---------- L1 原语：主题专属暗纹水印（透明度 5%–12%） ---------- */
+.topbar .help-button,
+.topbar .icon-button,
+.asset-center-header .asset-icon-button {
+  background: var(--glass-panel-raised);
+  border: 1px solid var(--ornament-gold-soft);
+  color: var(--ui-text-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 253, 246, 0.86);
+}
+
+.topbar .help-button:hover,
+.topbar .icon-button:hover,
+.asset-center-header .asset-icon-button:hover {
+  border-color: var(--ornament-gold);
+  background: var(--control-hover);
+  box-shadow: 0 4px 12px -6px var(--theme-glow);
+}
+
+/* ---------- 侧边栏：顶部织锦冠带 + 大幅主题工笔花卉枝蔓 + 双金线选中态 ---------- */
+.sidebar,
+.director-sidebar,
+.asset-center-sidebar {
+  position: fixed;
+  background-color: var(--ui-bg-raised);
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.08) 0px,
+      rgba(255, 250, 240, 0.24) 24px,
+      var(--glass-sidebar) 46px,
+      var(--glass-sidebar) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 220px 54px;
+  background-position: top left, top center;
+  background-repeat: no-repeat, repeat-x;
+  border-right: 1.5px solid var(--ornament-gold);
+  box-shadow:
+    inset -3px 0 0 0 var(--ornament-gold-soft),
+    inset 0 38px 0 -37px var(--ornament-gold),
+    6px 0 24px -14px var(--theme-glow);
+  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.08);
+  backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.08);
+}
+
+.asset-center-sidebar {
+  position: sticky;
+}
+
+.director-sidebar,
+.asset-center-sidebar {
+  overflow-x: hidden;
+  padding-top: 46px;
+}
+
+.director-sidebar > :not(.gf-watermark),
+.asset-center-sidebar > :not(.gf-watermark) {
+  position: relative;
+  z-index: 2;
+}
+
+.director-sidebar-nav button,
+.asset-center-nav button {
+  position: relative;
+  border: 1px solid transparent;
+  transition:
+    background var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    box-shadow var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.director-sidebar-nav button.active,
+.asset-center-nav button.active {
+  background:
+    linear-gradient(90deg, var(--ui-accent-soft) 0%, var(--ornament-gold-glow) 60%, rgba(255, 250, 240, 0.65) 100%);
+  border: 1px solid var(--ornament-gold);
+  color: var(--ui-text-strong);
+  font-weight: 650;
+  padding-left: 18px;
+  box-shadow:
+    inset 0 0 0 1.5px var(--ornament-gold-soft),
+    0 4px 14px -6px var(--theme-glow);
+}
+
+.director-sidebar-nav button.active::before,
+.asset-center-nav button.active::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  transform: translateY(-50%) rotate(45deg);
+  background: var(--gild-border-gradient);
+  border: 1px solid var(--ui-accent);
+  box-shadow: 0 0 6px var(--ornament-gold);
+}
+
+/* ---------- 真实高清资产氛围层（<ThemeWatermark />） ---------- */
 .gf-watermark {
   position: absolute;
   pointer-events: none;
-  color: var(--ornament-tint);
-  opacity: var(--ornament-opacity-watermark);
   user-select: none;
 }
 
 .gf-watermark.is-topbar {
+  inset: 0;
+  opacity: var(--ornament-opacity-watermark);
+}
+
+.gf-watermark-brocade {
+  position: absolute;
   top: 0;
   right: 0;
-  width: 260px;
+  width: 340px;
   height: 100%;
-  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.85) 55%, #000 100%);
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.85) 55%, #000 100%);
+  background-image: var(--asset-brocade);
+  background-size: 180px 180px;
+  background-repeat: repeat;
+  opacity: 0.42;
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.72) 54%, #000 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.72) 54%, #000 100%);
+}
+
+.gf-watermark-topbar-cloud {
+  position: absolute;
+  right: 12px;
+  bottom: 2px;
+  height: 22px;
+  width: auto;
+  opacity: 0.78;
+  filter: drop-shadow(0 1px 4px var(--theme-glow));
 }
 
 .gf-watermark.is-sidebar {
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 120px;
-  opacity: 0.07;
-  mask-image: linear-gradient(180deg, transparent 0%, #000 100%);
-  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 100%);
+  right: -10px;
+  bottom: 6px;
+  width: 164px;
+  height: 164px;
+  z-index: 1;
+  opacity: 0.62;
+}
+
+.director-sidebar .sidebar-monitors,
+.director-sidebar .director-sidebar-foot {
+  background: var(--glass-panel-raised);
+  border: 1px solid var(--ornament-gold-soft);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.gf-watermark-floral {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 4px 12px var(--theme-glow));
 }
 
 .gf-watermark.is-hero {
   inset: 0;
-  opacity: 0.075;
+  overflow: hidden;
+  z-index: 0;
 }
 
-.gf-watermark svg {
-  display: block;
-  width: 100%;
-  height: 100%;
+.gf-watermark-silk {
+  position: absolute;
+  inset: 0;
+  background-image: var(--asset-bg-silk);
+  background-size: cover;
+  background-position: center;
+  opacity: 0.24;
 }
 
-/* ---------- L1 原语：祥云匾额标题框（<PlaqueHeader />） ---------- */
+.gf-watermark-hero-floral {
+  position: absolute;
+  bottom: -10px;
+  width: 154px;
+  height: 154px;
+  object-fit: contain;
+  opacity: 0.82;
+  filter: drop-shadow(0 6px 14px var(--theme-glow));
+}
+
+.gf-watermark-hero-floral.is-right {
+  right: -6px;
+}
+
+.gf-watermark-hero-floral.is-left {
+  left: -6px;
+  transform: scaleX(-1);
+}
+
+/* ---------- 立体鎏金祥云匾额标题框（<PlaqueHeader />，九宫格 plaque-frame.png + 上下祥云） ---------- */
 .gf-plaque {
   position: relative;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 3px;
-  padding: 10px 26px 9px;
-  border-radius: 10px;
-  background: var(--ornament-plaque-bg);
+  padding: 16px 38px 15px;
+  margin: 12px 0 10px;
+  border-style: solid;
+  border-width: 18px 24px;
+  border-image-source: var(--asset-plaque-frame);
+  border-image-slice: 56 64 56 64 fill;
+  border-image-width: 22px 28px;
+  border-image-repeat: stretch;
+  background-color: var(--ornament-plaque-bg);
   color: var(--ornament-plaque-text);
-  border: 1px solid var(--ornament-gold);
-  box-shadow:
-    inset 0 0 0 2px rgba(209, 161, 86, 0.28),
-    0 8px 20px -10px rgba(24, 24, 24, 0.35);
+  border-radius: 12px;
+  filter: drop-shadow(0 10px 22px rgba(20, 14, 10, 0.24));
 }
 
 .gf-plaque.is-compact {
   flex-direction: row;
   align-items: center;
   gap: 10px;
-  padding: 6px 16px;
+  padding: 6px 22px;
+  margin: 6px 0 4px;
+  border-width: 12px 18px;
+  border-image-width: 16px 22px;
 }
 
-.gf-plaque-crest {
+.gf-plaque-crest-img {
   position: absolute;
-  top: -7px;
+  top: -22px;
   left: 50%;
   transform: translateX(-50%);
-  color: var(--ornament-gold);
-  line-height: 0;
+  height: 28px;
+  width: auto;
+  max-width: 112px;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 8px rgba(240, 194, 96, 0.55));
 }
 
-.gf-plaque-foot {
+.gf-plaque.is-compact .gf-plaque-crest-img {
+  top: -15px;
+  height: 20px;
+}
+
+.gf-plaque-foot-img {
   position: absolute;
-  bottom: -6px;
+  bottom: -18px;
   left: 50%;
-  transform: translateX(-50%);
-  color: var(--ornament-gold);
-  line-height: 0;
+  transform: translateX(-50%) scaleY(-1);
+  height: 20px;
+  width: auto;
+  max-width: 82px;
+  pointer-events: none;
+  opacity: 0.94;
+  filter: drop-shadow(0 2px 6px rgba(240, 194, 96, 0.45));
 }
 
 .gf-plaque-kicker {
   font-family: var(--font-mono);
   font-size: 10px;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: var(--ornament-gold);
-  opacity: 0.92;
+  color: #f6dfaa;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
 }
 
 .gf-plaque-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--ornament-plaque-text);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
   letter-spacing: 0.08em;
+  color: var(--ornament-plaque-text);
+  background-image: var(--gild-title-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.48));
+}
+
+.gf-plaque-title em {
+  font-style: normal;
+  -webkit-text-fill-color: #fff4cc;
 }
 
 .gf-plaque.is-compact .gf-plaque-title {
-  font-size: 14px;
+  font-size: 15px;
 }
 
-/* ---------- L2 原语：极简祥云分割线（<CloudDivider />） ---------- */
+.director-page-head .director-stage-plaque,
+.welcome-row .director-stage-plaque {
+  align-items: flex-start;
+  margin-top: 10px;
+  margin-bottom: 12px;
+}
+
+.director-page-head .gf-plaque-title,
+.welcome-row .gf-plaque-title {
+  font-size: clamp(19px, 2.2vw, 24px);
+}
+
+.director-page-head .module-guide,
+.welcome-row > div > p {
+  background: var(--glass-panel);
+  border: 1px solid var(--ornament-gold-soft);
+  border-radius: 12px;
+  padding: 9px 14px;
+  box-shadow: inset 0 1px 0 var(--glass-inner-highlight);
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
+}
+
+.m4-header-plaque {
+  align-items: flex-start;
+  margin: 8px 0 8px;
+  padding: 12px 28px 11px;
+}
+
+.m4-header-plaque .m4-title {
+  font-size: 20px;
+  color: var(--ornament-plaque-text);
+}
+
+.asset-header-plaque {
+  margin: 4px 0;
+}
+
+/* ---------- 立体祥云分割线（<CloudDivider /> & hr） ---------- */
 .gf-cloud-divider {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
-  margin: 12px 0;
+  margin: 16px 0;
   color: var(--ornament-gold);
 }
 
@@ -250,58 +488,51 @@ pre,
 .gf-cloud-divider::after {
   content: "";
   flex: 1;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--ornament-gold-soft) 50%, var(--ornament-gold) 100%);
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--ornament-gold-soft) 36%,
+    var(--ornament-gold) 100%
+  );
+  border-radius: 2px;
 }
 
 .gf-cloud-divider::after {
-  background: linear-gradient(90deg, var(--ornament-gold) 0%, var(--ornament-gold-soft) 50%, transparent);
+  background: linear-gradient(
+    90deg,
+    var(--ornament-gold) 0%,
+    var(--ornament-gold-soft) 64%,
+    transparent 100%
+  );
 }
 
 .gf-cloud-divider-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-family: var(--font-serif);
   font-size: var(--fs-caption);
-  color: var(--ui-text-muted);
-  letter-spacing: 0.08em;
+  color: var(--ui-text-secondary);
+  letter-spacing: 0.1em;
   white-space: nowrap;
 }
 
-/* ---------- L2 原语：花饰卡片（<OrnateCard />） ---------- */
-.gf-ornate-card {
-  position: relative;
-  background: var(--glass-panel);
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-card);
-  box-shadow:
-    inset 0 0 0 1px var(--glass-inner-highlight),
-    var(--ui-card-shadow);
+.gf-cloud-divider-img {
+  height: 22px;
+  width: auto;
+  display: block;
+  filter: drop-shadow(0 1px 5px var(--theme-glow));
 }
 
-.gf-ornate-card.is-hero {
-  background:
-    linear-gradient(125deg, var(--ui-accent-soft-2) 0%, var(--glass-panel) 54%, var(--ui-bg-raised) 100%);
-  border-color: var(--ornament-gold-soft);
+hr {
+  border: 0;
+  height: 2px;
+  margin: 16px 0;
+  background: linear-gradient(90deg, transparent, var(--ornament-gold), transparent);
 }
 
-.gf-corner {
-  position: absolute;
-  width: 18px;
-  height: 18px;
-  pointer-events: none;
-  color: var(--ornament-gold);
-  opacity: var(--ornament-opacity-corner);
-  z-index: 1;
-}
-
-.gf-corner.tl { top: 6px; left: 6px; }
-.gf-corner.tr { top: 6px; right: 6px; transform: scaleX(-1); }
-.gf-corner.bl { bottom: 6px; left: 6px; transform: scaleY(-1); }
-.gf-corner.br { bottom: 6px; right: 6px; transform: scale(-1, -1); }
-
-/* ---------- L2 结构容器：主面板卡片、步骤条与分组 ---------- */
+/* ---------- 全站核心卡片 / 面板 / 分镜卡：顶部织锦花冠带 + 流纱过渡 + 鎏金双线框 + 工笔角花 ---------- */
 .card,
 .metric-card,
 .action-rail,
@@ -312,54 +543,301 @@ pre,
 .m4-header-card,
 .m4-panel,
 .m4-run-progress,
-.asset-card {
-  background: var(--glass-panel);
-  border: var(--ui-card-border-width) solid var(--glass-border);
+.m4-ep-card,
+.m4-mat-card,
+.asset-card,
+.asset-welcome,
+.asset-shortcut,
+.segment-card,
+.stage-dock,
+.gf-ornate-card {
+  position: relative;
+  background-color: var(--ui-bg-elevated);
+  /* 上半截清晰织锦花冠带 -> 流纱羽化过渡 -> 半透明磨砂浅绢正文区 */
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.04) 0px,
+      rgba(255, 250, 240, 0.18) 20px,
+      rgba(255, 250, 240, 0.72) 34px,
+      var(--glass-panel) 44px,
+      var(--glass-panel) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 210px 48px;
+  background-position: top left, top center;
+  background-repeat: no-repeat, repeat-x;
+  border: var(--ui-card-border-width) solid var(--ornament-gold);
   border-radius: var(--radius-card);
   box-shadow:
-    inset 0 0 0 1px var(--glass-inner-highlight),
+    inset 0 0 0 2px var(--ornament-gold-soft),
+    inset 0 38px 0 -37px var(--ornament-gold),
+    0 12px 28px -14px var(--theme-glow),
     var(--ui-card-shadow);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.04);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.04);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.06);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.06);
+}
+
+/* 给主卡片/面板预留顶部织锦花冠观赏区，保证文字落在高对比浅绢内容区 */
+.card,
+.action-rail,
+.llm-manager,
+.agent-routing,
+.m4-header-card,
+.m4-panel,
+.asset-card,
+.asset-welcome {
+  padding-top: 44px;
+}
+
+.metric-card,
+.llm-model-card,
+.journey-rail,
+.m4-run-progress,
+.m4-ep-card,
+.m4-mat-card,
+.asset-shortcut,
+.segment-card {
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.05) 0px,
+      rgba(255, 250, 240, 0.22) 16px,
+      rgba(255, 250, 240, 0.78) 26px,
+      var(--glass-panel) 34px,
+      var(--glass-panel) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 190px 36px;
+  box-shadow:
+    inset 0 0 0 1.5px var(--ornament-gold-soft),
+    inset 0 28px 0 -27px var(--ornament-gold),
+    0 10px 22px -12px var(--theme-glow),
+    var(--ui-card-shadow);
+  padding-top: 34px;
+}
+
+.stage-dock {
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.06) 0px,
+      rgba(255, 250, 240, 0.28) 18px,
+      var(--glass-panel) 34px,
+      var(--glass-panel) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 200px 36px;
+}
+
+.stage-dock > summary {
+  padding-top: 34px;
+}
+
+/* 卡片右下角挂载主题专属透明底工笔角花（肉眼清晰可见，不遮挡交互） */
+.card::after,
+.m4-panel::after,
+.m4-header-card::after,
+.asset-card::after,
+.asset-welcome::after,
+.help-modal::after,
+.wizard-modal::after,
+.editor-modal::after,
+.m4-modal-dialog::after,
+.gf-switcher-popover::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 92px;
+  height: 92px;
+  pointer-events: none;
+  z-index: 0;
+  background-image: var(--asset-corner-floral);
+  background-size: contain;
+  background-position: right bottom;
+  background-repeat: no-repeat;
+  opacity: 0.78;
+}
+
+.card > :not(.modal-close),
+.m4-panel > :not(.modal-close),
+.m4-header-card > :not(.modal-close),
+.asset-card > :not(.modal-close),
+.asset-welcome > :not(.modal-close),
+.help-modal > :not(.modal-close),
+.wizard-modal > :not(.modal-close),
+.editor-modal > :not(.modal-close),
+.m4-modal-dialog > :not(.modal-close),
+.gf-switcher-popover > :not(.modal-close) {
+  position: relative;
+  z-index: 1;
+}
+
+.help-modal > .modal-close,
+.wizard-modal > .modal-close,
+.editor-modal > .modal-close,
+.m4-modal-dialog > .modal-close {
+  position: absolute;
+  top: 44px;
+  right: 16px;
+  z-index: 3;
+}
+
+/* OrnateCard 显式花饰容器 */
+.gf-ornate-card {
+  overflow: hidden;
+}
+
+.gf-card-crown {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--card-crown-height);
+  background-image:
+    linear-gradient(180deg, rgba(255, 250, 240, 0) 0%, rgba(255, 250, 240, 0.34) 68%, var(--glass-panel) 100%),
+    var(--asset-brocade);
+  background-size: 100% 100%, 200px 52px;
+  background-repeat: no-repeat, repeat-x;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.gf-card-floral {
+  position: absolute;
+  width: 108px;
+  height: 108px;
+  object-fit: contain;
+  pointer-events: none;
+  opacity: var(--ornament-opacity-corner);
+  z-index: 0;
+}
+
+.gf-card-floral.is-tr {
+  top: 6px;
+  right: 6px;
+  transform: scaleY(-1);
+}
+
+.gf-card-floral.is-br {
+  right: 6px;
+  bottom: 6px;
+}
+
+.gf-ornate-card-body {
+  position: relative;
+  z-index: 1;
 }
 
 .accent-metric {
   background: var(--ui-contrast);
-  border-color: var(--ornament-gold-soft);
+  border-color: var(--ornament-gold);
   color: var(--ui-on-contrast);
-  background-image: none;
+  background-image:
+    linear-gradient(180deg, rgba(24, 18, 14, 0.25) 0px, rgba(24, 18, 14, 0.72) 28px, var(--ui-contrast) 42px),
+    var(--asset-brocade);
+  background-size: 100% 100%, 190px 44px;
+  background-repeat: no-repeat, repeat-x;
 }
 
 .pref-block {
+  position: relative;
   background: var(--glass-panel-raised);
-  border: 1px solid var(--glass-border);
-  border-radius: 12px;
+  border: 1px solid var(--ornament-gold-soft);
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--glass-inner-highlight);
 }
 
 .pref-option {
   border-radius: var(--radius-control);
+  border-color: var(--ornament-gold-soft);
+}
+
+.pref-option.active {
+  border-color: var(--ornament-gold);
+  box-shadow: 0 0 0 2px var(--ornament-gold-glow);
 }
 
 .portfolio-create {
   background: var(--ui-accent-soft-2);
-  border-color: var(--ornament-gold-soft);
+  border: 1px solid var(--ornament-gold-soft);
   border-radius: var(--radius-control);
 }
 
-.director-sidebar-nav button.active,
-.asset-center-nav button.active {
-  box-shadow: inset 2px 0 0 var(--ornament-gold);
+/* ---------- 步骤条与标签页（director7 七阶段 & manual4 四阶段：鎏金匾额激活态 + 金丝云纹连接线） ---------- */
+.journey-link {
+  flex: 0 0 18px;
+  height: 2px;
+  position: relative;
+  background: linear-gradient(90deg, var(--ornament-gold-soft), var(--ornament-gold), var(--ornament-gold-soft));
+}
+
+.journey-link::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: var(--ornament-gold);
+  box-shadow: 0 0 6px var(--ornament-gold);
+}
+
+.journey-stage {
+  border: 1px solid var(--ornament-gold-soft);
+  background: rgba(255, 252, 245, 0.76);
 }
 
 .journey-stage.active,
 .m4-stage-tab.active {
-  border-color: var(--ui-accent);
+  background-color: var(--ui-accent);
+  background-image:
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--ui-accent) 76%, transparent) 0%,
+      color-mix(in srgb, var(--ui-accent-hover) 82%, transparent) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 160px 160px;
+  border: 1.5px solid var(--ornament-gold);
+  color: var(--ui-on-accent);
   box-shadow:
-    0 0 0 1px var(--ornament-gold-soft),
-    0 6px 18px -10px var(--theme-glow);
+    inset 0 0 0 1.5px rgba(255, 244, 206, 0.45),
+    0 8px 20px -8px var(--theme-glow);
 }
 
-/* ---------- 按钮与流金微光交互态 ---------- */
+.journey-stage.active .journey-label,
+.journey-stage.active .journey-icon,
+.m4-stage-tab.active .m4-stage-tab-head,
+.m4-stage-tab.active .m4-stage-status,
+.m4-stage-tab.active .m4-stage-meta {
+  color: var(--ui-on-accent);
+}
+
+.journey-stage.active .journey-index {
+  background: var(--gild-border-gradient);
+  border-color: #fff3c8;
+  color: var(--ui-text-strong);
+  box-shadow: 0 0 8px rgba(255, 232, 162, 0.7);
+}
+
+.m4-stage-tab {
+  border: 1px solid var(--ornament-gold-soft);
+  background: var(--glass-panel-raised);
+}
+
+/* ---------- 按钮：Primary 织锦暗纹 + 立体鎏金双描边 + 迷你云纹饰件 + Hover 流金扫光 ---------- */
+@keyframes gf-gold-sweep {
+  0% {
+    background-position: -180% 0, 0 0, center;
+  }
+  100% {
+    background-position: 220% 0, 0 0, center;
+  }
+}
+
 .btn-primary,
 .btn-secondary,
 .btn-danger,
@@ -374,20 +852,66 @@ pre,
 }
 
 .btn-primary {
-  background: var(--ui-accent);
-  border: 1px solid var(--ui-accent);
+  position: relative;
+  overflow: hidden;
+  background-color: var(--ui-accent);
+  background-image:
+    linear-gradient(
+      115deg,
+      transparent 0%,
+      transparent 40%,
+      rgba(255, 244, 204, 0.36) 50%,
+      transparent 60%,
+      transparent 100%
+    ),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--ui-accent) 74%, transparent) 0%,
+      color-mix(in srgb, var(--ui-accent-hover) 82%, transparent) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 220% 100%, 100% 100%, 150px 150px;
+  background-position: -180% 0, 0 0, center;
+  border: 1.5px solid var(--ornament-gold);
   color: var(--ui-on-accent);
+  text-shadow: 0 1px 2px rgba(14, 10, 8, 0.45);
   box-shadow:
-    inset 0 1px 0 rgba(255, 250, 238, 0.28),
-    0 8px 18px -12px var(--ui-accent);
+    inset 0 0 0 1.5px rgba(255, 242, 198, 0.38),
+    0 8px 20px -10px var(--ui-accent),
+    0 4px 14px -6px var(--theme-glow);
+}
+
+.btn-primary::before,
+.btn-primary::after {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  flex: none;
+  background-image: var(--asset-cloud-ornament);
+  background-size: contain;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.btn-primary::before {
+  margin-right: 4px;
+}
+
+.btn-primary::after {
+  margin-left: 4px;
+  transform: scaleX(-1);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--ui-accent-hover);
-  border-color: var(--ornament-gold);
+  background-color: var(--ui-accent-hover);
+  border-color: #f4d68c;
+  animation: gf-gold-sweep 0.9s ease-out 1;
   box-shadow:
-    inset 0 1px 0 rgba(255, 250, 238, 0.34),
-    0 8px 20px -10px var(--theme-glow);
+    inset 0 0 0 1.5px rgba(255, 246, 210, 0.62),
+    0 10px 24px -8px var(--theme-glow);
 }
 
 .btn-primary:active:not(:disabled) {
@@ -395,14 +919,24 @@ pre,
 }
 
 .btn-secondary {
-  background: var(--control-bg);
-  border: 1px solid var(--control-border);
+  position: relative;
+  background-color: var(--control-bg);
+  background-image:
+    radial-gradient(circle at 4px 4px, var(--ornament-gold) 0 1.5px, transparent 2px),
+    radial-gradient(circle at calc(100% - 4px) 4px, var(--ornament-gold) 0 1.5px, transparent 2px),
+    radial-gradient(circle at 4px calc(100% - 4px), var(--ornament-gold) 0 1.5px, transparent 2px),
+    radial-gradient(circle at calc(100% - 4px) calc(100% - 4px), var(--ornament-gold) 0 1.5px, transparent 2px);
+  border: 1px solid var(--ornament-gold-soft);
   color: var(--control-text);
+  box-shadow: inset 0 1px 0 rgba(255, 253, 246, 0.85);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: var(--control-hover);
+  background-color: var(--control-hover);
   border-color: var(--ornament-gold);
+  box-shadow:
+    inset 0 0 0 1px var(--ornament-gold-soft),
+    0 6px 14px -8px var(--theme-glow);
 }
 
 .btn-danger {
@@ -424,10 +958,17 @@ pre,
 .btn-danger:disabled,
 .btn-text:disabled {
   background: var(--control-disabled-bg);
+  background-image: none;
   border-color: var(--control-border);
   color: var(--control-disabled-text);
+  text-shadow: none;
   box-shadow: none;
   opacity: 1;
+}
+
+.btn-primary:disabled::before,
+.btn-primary:disabled::after {
+  opacity: 0.35;
 }
 
 .btn-primary:focus-visible,
@@ -443,29 +984,33 @@ pre,
   box-shadow: 0 0 0 4px var(--ui-focus-halo);
 }
 
-/* ---------- 表单控件（L3 可读性零底纹） ---------- */
+/* ---------- 表单控件（温润绢白底 + 精细金线描边 + 聚焦鎏金光晕；内容区零底纹） ---------- */
 input:not([type="file"]):not([type="checkbox"]):not([type="radio"]),
 select,
 textarea {
   background: var(--control-bg);
   background-image: none;
-  border: 1px solid var(--control-border);
+  border: 1px solid var(--ornament-gold-soft);
   border-radius: var(--radius-control);
   color: var(--control-text);
+  box-shadow: inset 0 1px 2px rgba(40, 30, 18, 0.04);
+  transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
 }
 
 input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):hover,
 select:hover,
 textarea:hover {
-  border-color: var(--ui-border-strong);
+  border-color: var(--ornament-gold);
 }
 
 input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):focus,
 select:focus,
 textarea:focus {
-  border-color: var(--ui-focus);
+  border-color: var(--ornament-gold);
   outline: none;
-  box-shadow: 0 0 0 3px var(--ui-focus-halo);
+  box-shadow:
+    0 0 0 3px var(--ornament-gold-glow),
+    inset 0 0 0 1px var(--ornament-gold-soft);
 }
 
 input::placeholder,
@@ -491,38 +1036,53 @@ input[type="file"] {
   color: var(--ui-text-secondary);
 }
 
-/* ---------- 弹窗（L1 边框 + 清晰底面） ---------- */
+/* ---------- 弹窗（顶部织锦冠带 + 鎏金双线框 + 右下角工笔角花） ---------- */
 .help-modal,
 .wizard-modal,
 .editor-modal,
 .media-preview-dialog,
 .m4-modal-dialog {
-  background: var(--glass-dialog);
-  border: 1px solid var(--ornament-gold-soft);
+  position: relative;
+  background-color: var(--ui-bg-elevated);
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.04) 0px,
+      rgba(255, 250, 240, 0.24) 22px,
+      var(--glass-dialog) 42px,
+      var(--glass-dialog) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 210px 48px;
+  background-position: top left, top center;
+  background-repeat: no-repeat, repeat-x;
+  padding-top: 46px;
+  border: 2px solid var(--ornament-gold);
   border-radius: var(--radius-dialog);
   box-shadow:
-    inset 0 0 0 1px var(--glass-inner-highlight),
+    inset 0 0 0 2px var(--ornament-gold-soft),
+    inset 0 38px 0 -37px var(--ornament-gold),
     var(--ui-shadow-2);
-  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.06);
-  backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.06);
+  -webkit-backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.08);
+  backdrop-filter: blur(var(--glass-blur-strong)) saturate(1.08);
 }
 
 .modal-overlay,
 .m4-modal-backdrop {
   background: var(--glass-scrim);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
 }
 
 .media-preview-dialog::backdrop {
   background: var(--glass-scrim);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
 }
 
 .modal-close {
   background: var(--ui-bg-raised);
-  border-color: var(--ui-border);
+  border: 1px solid var(--ornament-gold-soft);
   color: var(--ui-text-secondary);
   border-radius: var(--radius-control);
 }
@@ -530,25 +1090,128 @@ input[type="file"] {
 .modal-close:hover {
   border-color: var(--ornament-gold);
   color: var(--ui-text);
+  box-shadow: 0 0 10px var(--ornament-gold-glow);
 }
 
-/* ---------- 表格（L3 高对比零底纹） ---------- */
+/* ---------- 表格（表头织锦底纹 + 鎏金下边线 + 衬线表头字；行悬停鎏金微光） ---------- */
+.portfolio-table-wrap,
+.m4-table-wrap {
+  border: 1px solid var(--ornament-gold-soft);
+  border-radius: 12px;
+  background: var(--glass-panel-raised);
+}
+
 .portfolio-table thead th,
 .setup-tools th,
 .m4-table th,
 .shot-table th {
-  background: var(--table-header);
-  color: var(--ui-text-secondary);
-  border-color: var(--ui-border);
+  background-color: var(--table-header);
+  background-image:
+    linear-gradient(180deg, rgba(255, 250, 240, 0.72) 0%, rgba(255, 250, 240, 0.84) 100%),
+    var(--asset-brocade);
+  background-size: 100% 100%, 180px 180px;
+  color: var(--ui-text-strong);
+  font-weight: 700;
+  border-bottom: 2px solid var(--ornament-gold);
+  box-shadow: inset 0 -1px 0 var(--ornament-gold-soft);
 }
 
 .portfolio-table tbody tr:hover,
-.setup-tools tbody tr:hover {
-  background: var(--table-row-hover);
+.setup-tools tbody tr:hover,
+.m4-table tbody tr:hover {
+  background: linear-gradient(90deg, var(--table-row-hover) 0%, var(--ornament-gold-glow) 50%, var(--table-row-hover) 100%);
 }
 
 .portfolio-table tbody tr.current {
   background: var(--table-selected);
+}
+
+/* ---------- 空状态与加载态（居中主题工笔大花徽章 + 祥云匾额文案 + 鎏金旋转光环） ---------- */
+.gf-empty-state,
+.m4-empty-box,
+.asset-empty,
+.asset-empty-small {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 20px;
+  border: 1.5px solid var(--ornament-gold-soft);
+  border-radius: 14px;
+  background:
+    radial-gradient(60% 60% at 50% 40%, var(--ornament-gold-glow) 0%, transparent 72%),
+    var(--glass-panel-raised);
+  text-align: center;
+}
+
+.m4-empty-box::before,
+.asset-empty::before {
+  content: "";
+  display: block;
+  width: 84px;
+  height: 84px;
+  background-image: var(--asset-corner-floral);
+  background-size: contain;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: 0.92;
+  filter: drop-shadow(0 6px 14px var(--theme-glow));
+}
+
+.gf-empty-medallion {
+  width: 108px;
+  height: 108px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1.5px solid var(--ornament-gold);
+  background:
+    radial-gradient(circle, rgba(255, 250, 238, 0.94) 0%, var(--ornament-gold-glow) 100%);
+  box-shadow:
+    inset 0 0 0 3px var(--ornament-gold-soft),
+    0 8px 22px -8px var(--theme-glow);
+}
+
+.gf-empty-floral {
+  width: 84px;
+  height: 84px;
+  object-fit: contain;
+}
+
+.gf-empty-desc {
+  margin: 0;
+  max-width: 460px;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+
+.first-run-art {
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  border: 2px solid var(--ornament-gold);
+  background-color: var(--ui-bg-elevated);
+  background-image:
+    var(--asset-corner-floral),
+    radial-gradient(circle, rgba(255, 250, 238, 0.82) 0%, rgba(255, 250, 238, 0.48) 72%, rgba(255, 250, 238, 0.15) 100%),
+    var(--asset-brocade);
+  background-size: 92% 92%, cover, cover;
+  background-position: 64% 64%, center, center;
+  background-repeat: no-repeat;
+  box-shadow:
+    inset 0 0 0 3px var(--ornament-gold-soft),
+    0 8px 22px -8px var(--theme-glow);
+}
+
+.first-run-art svg {
+  opacity: 0;
+}
+
+.spin {
+  filter: drop-shadow(0 0 6px var(--ornament-gold));
 }
 
 :where(a, button, summary, [tabindex]):focus-visible {
@@ -561,7 +1224,7 @@ input[type="file"] {
   color: var(--ui-text-strong);
 }
 
-/* ---------- L1 顶栏主题切换器 + 六套圆拱色卡 ---------- */
+/* ---------- 顶栏主题切换器 + 参考图同款六组「圆拱形织锦色卡」 ---------- */
 .gf-switcher {
   position: relative;
   display: inline-flex;
@@ -572,23 +1235,36 @@ input[type="file"] {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--ornament-gold-soft);
+  height: 32px;
+  padding: 0 11px 0 6px;
+  border: 1.5px solid var(--ornament-gold);
   border-radius: 999px;
-  background: var(--control-bg);
-  color: var(--ui-text);
+  background: var(--glass-panel-raised);
+  color: var(--ui-text-strong);
   font-size: var(--fs-caption);
-  font-weight: 600;
+  font-weight: 650;
   cursor: pointer;
   white-space: nowrap;
+  box-shadow:
+    inset 0 0 0 1px var(--ornament-gold-soft),
+    0 4px 12px -6px var(--theme-glow);
   transition: border-color var(--motion-fast) ease, background var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
 }
 
 .gf-switcher-trigger:hover {
-  border-color: var(--ornament-gold);
+  border-color: var(--ui-accent);
   background: var(--control-hover);
-  box-shadow: 0 4px 12px -6px var(--theme-glow);
+  box-shadow: 0 6px 16px -6px var(--theme-glow);
+}
+
+.gf-switcher-swatch-chip {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background-size: cover;
+  background-position: center;
+  border: 1.5px solid var(--ornament-gold);
+  flex: none;
 }
 
 .gf-switcher-dots {
@@ -601,26 +1277,38 @@ input[type="file"] {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  border: 1px solid rgba(30, 30, 30, 0.22);
+  border: 1px solid rgba(30, 30, 30, 0.24);
 }
 
 .gf-switcher-name {
   font-family: var(--font-serif);
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
 }
 
 .gf-switcher-popover {
   position: absolute;
-  top: calc(100% + 8px);
+  top: calc(100% + 10px);
   right: 0;
   z-index: 50;
-  width: min(560px, 92vw);
-  padding: 16px 16px 14px;
-  border: 1px solid var(--ornament-gold);
+  width: min(640px, 94vw);
+  padding: 44px 18px 18px;
+  border: 2px solid var(--ornament-gold);
   border-radius: var(--radius-dialog);
-  background: var(--glass-dialog);
+  background-color: var(--ui-bg-elevated);
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(255, 250, 240, 0.05) 0px,
+      rgba(255, 250, 240, 0.28) 22px,
+      var(--glass-dialog) 40px,
+      var(--glass-dialog) 100%
+    ),
+    var(--asset-brocade);
+  background-size: 100% 100%, 210px 48px;
+  background-position: top left, top center;
+  background-repeat: no-repeat, repeat-x;
   box-shadow:
-    inset 0 0 0 1px var(--glass-inner-highlight),
+    inset 0 0 0 2px var(--ornament-gold-soft),
     var(--ui-shadow-2);
 }
 
@@ -629,25 +1317,25 @@ input[type="file"] {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .gf-switcher-pop-hint {
   margin: 0;
-  color: var(--ui-text-muted);
+  color: var(--ui-text-secondary);
   font-size: var(--fs-caption);
 }
 
-/* 六套圆拱色卡网格（顶栏弹窗与高级设置面板共用同一组件） */
+/* 六组圆拱形织锦色卡网格（复刻参考图底部色卡） */
 .theme-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 14px;
 }
 
 .theme-grid.is-popover {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 9px;
+  gap: 11px;
 }
 
 .theme-card,
@@ -655,15 +1343,19 @@ input[type="file"] {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 0;
   min-width: 0;
-  padding: 8px 8px 10px;
-  border: 1px solid var(--ui-border);
-  border-radius: 44px 44px 14px 14px;
+  padding: 6px 6px 12px;
+  border: 1.5px solid var(--ornament-gold);
+  border-radius: 76px 76px 26px 26px;
   background: var(--ui-bg-elevated);
   color: var(--ui-text);
   text-align: center;
   cursor: pointer;
+  overflow: hidden;
+  box-shadow:
+    inset 0 0 0 2px rgba(255, 246, 218, 0.65),
+    0 8px 20px -10px rgba(32, 24, 16, 0.22);
   transition:
     transform var(--motion-fast) ease,
     border-color var(--motion-fast) ease,
@@ -672,67 +1364,66 @@ input[type="file"] {
 
 .theme-card:hover,
 .gf-arch-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--ornament-gold);
-  box-shadow: 0 10px 22px -12px var(--theme-glow);
+  transform: translateY(-3px);
+  box-shadow:
+    inset 0 0 0 2px rgba(255, 246, 218, 0.85),
+    0 14px 28px -10px var(--theme-glow);
 }
 
 .theme-card.active,
 .gf-arch-card.active {
-  border-color: var(--ui-accent);
   box-shadow:
-    0 0 0 2px var(--ui-focus-halo),
-    inset 0 0 0 1px var(--ornament-gold-soft);
+    0 0 0 2.5px var(--ornament-gold),
+    0 0 20px var(--theme-glow),
+    inset 0 0 0 2px rgba(255, 244, 206, 0.88);
 }
 
 .gf-arch-window {
   position: relative;
-  height: 76px;
+  height: 102px;
   width: 100%;
   overflow: hidden;
-  border-radius: 38px 38px 10px 10px;
-  border: 1px solid var(--ornament-gold-soft);
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  padding: 8px;
-}
-
-.gf-arch-pattern {
-  position: absolute;
-  inset: 0;
-  opacity: 0.28;
-  pointer-events: none;
-}
-
-.gf-arch-pattern svg {
-  width: 100%;
-  height: 100%;
+  border-radius: 70px 70px 14px 14px;
+  border: 1px solid var(--ornament-gold);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
   display: block;
 }
 
-.gf-arch-swatches {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  justify-content: center;
-  gap: 6px;
+.theme-grid.is-popover .gf-arch-window {
+  height: 88px;
 }
 
-.gf-arch-swatch {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 1px solid rgba(30, 30, 30, 0.24);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+.gf-arch-floral {
+  position: absolute;
+  right: 4px;
+  bottom: 8px;
+  width: 66px;
+  height: 66px;
+  object-fit: contain;
+  opacity: 0.94;
+  filter: drop-shadow(0 2px 6px rgba(16, 12, 8, 0.42));
+  pointer-events: none;
+}
+
+/* 流纱波浪过渡带 */
+.gf-arch-silk-wave {
+  position: absolute;
+  left: -6%;
+  right: -6%;
+  bottom: -1px;
+  height: 34px;
+  border-radius: 50% 50% 0 0 / 18px 18px 0 0;
+  pointer-events: none;
 }
 
 .gf-arch-body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  padding: 0 2px;
+  gap: 5px;
+  padding: 10px 6px 2px;
 }
 
 .theme-card-title,
@@ -742,25 +1433,40 @@ input[type="file"] {
   justify-content: center;
   gap: 5px;
   flex-wrap: wrap;
-  font-size: var(--fs-body);
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 700;
   color: var(--ui-text-strong);
 }
 
 .gf-arch-motif {
-  font-size: 10px;
-  color: var(--ui-text-faint);
-  letter-spacing: 0.06em;
+  font-size: 11px;
+  color: var(--ui-text-muted);
+  letter-spacing: 0.05em;
+}
+
+.gf-arch-swatches {
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 3px;
+}
+
+.gf-arch-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(196, 152, 74, 0.72);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18);
 }
 
 .theme-card-current {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: var(--ui-accent-soft);
-  color: var(--ui-accent-strong);
+  background: var(--ui-accent);
+  color: var(--ui-on-accent);
   font-family: var(--font-sans);
   font-size: 10px;
   font-weight: 650;
@@ -769,6 +1475,8 @@ input[type="file"] {
 
 .theme-card-desc {
   display: block;
+  margin-top: 6px;
+  padding: 0 6px;
   color: var(--ui-text-muted);
   font-size: var(--fs-caption);
   line-height: 1.48;
@@ -779,7 +1487,7 @@ input[type="file"] {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  margin: 10px 0 0;
+  margin: 12px 0 0;
   color: var(--ui-text-muted);
   font-size: var(--fs-caption);
   line-height: 1.55;
@@ -803,11 +1511,11 @@ input[type="file"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .gf-switcher-popover {
-    width: min(360px, 94vw);
+    width: min(380px, 94vw);
   }
 }
 
-/* ---------- L3 核心创作层：媒体画布与编辑器严格纯净 ---------- */
+/* ---------- 唯一纯净保留区（护眼与校色底线）：画内零遮挡零滤镜、画外鎏金画框 ---------- */
 .media-preview-dialog img,
 .media-preview-dialog video,
 .asset-preview-image,
@@ -835,6 +1543,10 @@ video {
 .media-preview-button {
   background: var(--media-stage);
   background-image: none;
+  border: 1.5px solid var(--ornament-gold);
+  box-shadow:
+    0 0 0 1px var(--ornament-gold-soft),
+    0 8px 20px -10px rgba(16, 12, 8, 0.4);
 }
 
 .editor-field textarea,
@@ -864,7 +1576,7 @@ video {
   .editor-modal,
   .media-preview-dialog,
   .m4-modal-dialog {
-    background: var(--glass-fallback);
+    background-color: var(--glass-fallback);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -874,7 +1586,7 @@ video {
   .topbar,
   .director-topbar,
   .asset-center-header {
-    background: var(--ui-bg-elevated);
+    background-color: var(--ui-bg-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -898,7 +1610,7 @@ video {
   .editor-modal,
   .media-preview-dialog,
   .m4-modal-dialog {
-    background: var(--glass-fallback);
+    background-color: var(--glass-fallback);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -908,7 +1620,7 @@ video {
   .topbar,
   .director-topbar,
   .asset-center-header {
-    background: var(--ui-bg-elevated);
+    background-color: var(--ui-bg-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
@@ -923,6 +1635,7 @@ video {
   .btn-danger,
   .btn-text {
     transition: none;
+    animation: none;
   }
   .theme-card:hover,
   .gf-arch-card:hover {

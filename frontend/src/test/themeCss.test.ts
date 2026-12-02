@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_THEME_ID, THEMES, THEME_IDS, type ThemeId } from '../theme/themes';
+import { DEFAULT_THEME_ID, THEME_ASSET_FILES, THEMES, THEME_IDS, type ThemeId } from '../theme/guofengThemes';
 
 const readCss = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
 const themesCss = readCss('../theme/themes.css');
@@ -60,6 +60,14 @@ const REQUIRED_TOKENS = [
   '--ornament-tint',
   '--ornament-gold',
   '--ornament-gold-soft',
+  '--asset-bg-silk',
+  '--asset-brocade',
+  '--asset-corner-floral',
+  '--asset-cloud-ornament',
+  '--asset-plaque-frame',
+  '--gild-title-gradient',
+  '--gild-border-gradient',
+  '--silk-bg-veil',
   '--status-ok-bg',
   '--status-ok-text',
   '--status-warning-bg',
@@ -129,13 +137,29 @@ describe('six-theme Guofeng CSS contract', () => {
     }
   });
 
-  it('does not rely on !important overrides and keeps canvas texture strictly within 3%-6%', () => {
+  it('does not rely on !important overrides and keeps V2 silk background clearly visible', () => {
     expect(themesCss).not.toContain('!important');
     expect(guofengCss).not.toContain('!important');
     const rootTokens = declarations(themesCss.slice(0, themesCss.indexOf("html[data-theme='qingdai']")));
     const canvasOpacity = Number(rootTokens.get('--ornament-opacity-canvas'));
-    expect(canvasOpacity).toBeGreaterThanOrEqual(0.03);
-    expect(canvasOpacity).toBeLessThanOrEqual(0.06);
+    expect(canvasOpacity).toBeGreaterThanOrEqual(0.5);
+    expect(canvasOpacity).toBeLessThanOrEqual(1);
+    const cornerOpacity = Number(rootTokens.get('--ornament-opacity-corner'));
+    expect(cornerOpacity).toBeGreaterThanOrEqual(0.75);
+  });
+
+  it('ships all 5 real visual asset files in public/themes/<id>/ for every Guofeng theme', () => {
+    for (const theme of THEMES) {
+      for (const file of THEME_ASSET_FILES) {
+        expect(readCss(`../../public/themes/${theme.id}/${file}`).length, `missing public/themes/${theme.id}/${file}`).toBeGreaterThan(1024);
+      }
+      const values = declarations(blockFor(theme.id));
+      expect(values.get('--asset-bg-silk')).toContain(`/themes/${theme.id}/bg-silk.webp`);
+      expect(values.get('--asset-brocade')).toContain(`/themes/${theme.id}/brocade-tile.webp`);
+      expect(values.get('--asset-corner-floral')).toContain(`/themes/${theme.id}/corner-floral.png`);
+      expect(values.get('--asset-cloud-ornament')).toContain(`/themes/${theme.id}/cloud-ornament.png`);
+      expect(values.get('--asset-plaque-frame')).toContain(`/themes/${theme.id}/plaque-frame.png`);
+    }
   });
 
   it('resolves every CSS variable used across all workbench stylesheets', () => {

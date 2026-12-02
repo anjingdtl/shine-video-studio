@@ -638,8 +638,7 @@ function App() {
   const directorPageIntro = (kicker: string, title: ReactNode, desc: string, aside?: ReactNode) => (
     <header className="director-page-head">
       <div className="director-page-head-copy">
-        <div className="eyebrow"><span className="eyebrow-line" /> {kicker}</div>
-        <h1>{title}</h1>
+        <PlaqueHeader as="h1" kicker={kicker} title={title} className="director-stage-plaque" />
         <ModuleGuide what={desc} why={DIRECTOR_STAGE_WHY[kicker]} />
       </div>
       {aside && <div className="director-page-head-aside">{aside}</div>}
@@ -933,8 +932,7 @@ function App() {
             {directorPage === 'projects' && <div className="director-page">
               <section className="welcome-row">
                 <div>
-                  <div className="eyebrow"><span className="eyebrow-line" /> 项目管理</div>
-                  <h1>每一部作品，<em>都清清楚楚。</em></h1>
+                  <PlaqueHeader as="h1" kicker="项目管理 · SHINE STUDIO" title={<>每一部作品，<em>都清清楚楚。</em></>} className="director-stage-plaque" />
                   <p>{isManual4
                     ? '当前选中的是四阶 H3 自主制片作品；点右侧按钮进入四阶段工作台。'
                     : journeyState !== 'ready' || !journey

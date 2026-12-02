@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Clapperboard, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
 import { SETUP_CAPABILITY_LABEL } from '../api';
 import './styles/manual4.css';
 import {
@@ -13,7 +13,7 @@ import { StoryboardStagePage } from './pages/StoryboardStagePage';
 import { MaterialsStagePage } from './pages/MaterialsStagePage';
 import { ScheduleProduceStagePage } from './pages/ScheduleProduceStagePage';
 import { DeliveryStagePage } from './pages/DeliveryStagePage';
-import { CloudDivider } from '../components/ornaments/GuofengOrnaments';
+import { CloudDivider, PlaqueHeader } from '../components/ornaments/GuofengOrnaments';
 
 type Props = {
   projectId: string;
@@ -123,11 +123,13 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
       <header className="m4-header-card">
         <div className="m4-header-top">
           <div className="m4-title-group">
-            <span className="m4-eyebrow">
-              <Clapperboard size={13} aria-hidden="true" />
-              H3 自主制片 · 四阶段独立生产线
-            </span>
-            <h1 className="m4-title">{overview?.project.title ?? '正在读取四阶作品…'}</h1>
+            <PlaqueHeader
+              as="h1"
+              kicker="H3 自主制片 · 四阶段独立生产线"
+              title={overview?.project.title ?? '正在读取四阶作品…'}
+              titleClassName="m4-title"
+              className="m4-header-plaque"
+            />
             <p className="m4-subtitle">
               {environment
                 ? `ComfyUI ${comfyUI} · H3 ${h3} · Qwen 出图${image}`

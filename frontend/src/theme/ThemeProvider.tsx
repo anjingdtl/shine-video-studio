@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { bootstrapTheme, getTheme, setTheme, subscribeTheme } from './themeStore';
-import { getThemeDefinition, THEMES, type ThemeDefinition, type ThemeId } from './themes';
+import { getThemeDefinition, THEMES, type ThemeDefinition, type ThemeId } from './guofengThemes';
 
 export type ThemeContextValue = {
   theme: ThemeId;

@@ -1,4 +1,10 @@
-import { DEFAULT_THEME_ID, getThemeDefinition, parseThemeId, type ThemeId } from './themes';
+import {
+  applyThemeAssetsToRoot,
+  DEFAULT_THEME_ID,
+  getThemeDefinition,
+  parseThemeId,
+  type ThemeId,
+} from './guofengThemes';
 
 const STORAGE_KEY = 'shine-theme';
 const THEME_COLOR_KEY = 'theme-color';
@@ -49,6 +55,7 @@ export function applyThemeToDocument(id: ThemeId): void {
   root.dataset.theme = id;
   root.dataset.appearance = definition.appearance;
   root.style.colorScheme = definition.appearance;
+  applyThemeAssetsToRoot(root, id);
   updateThemeColor(id);
 }
 

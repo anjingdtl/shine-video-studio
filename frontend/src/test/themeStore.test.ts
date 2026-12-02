@@ -109,6 +109,9 @@ describe('single Guofeng theme store', () => {
     expect(document.documentElement.dataset.theme).toBe('cuiyu');
     expect(document.documentElement.dataset.appearance).toBe('light');
     expect(document.documentElement.style.colorScheme).toBe('light');
+    expect(document.documentElement.style.getPropertyValue('--asset-bg-silk')).toContain('/themes/cuiyu/bg-silk.webp');
+    expect(document.documentElement.style.getPropertyValue('--asset-brocade')).toContain('/themes/cuiyu/brocade-tile.webp');
+    expect(document.documentElement.style.getPropertyValue('--asset-corner-floral')).toContain('/themes/cuiyu/corner-floral.png');
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#f1e7d6');
   });
 });
