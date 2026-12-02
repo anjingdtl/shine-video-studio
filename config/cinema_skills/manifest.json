@@ -54,7 +54,7 @@
             "action",
             "prop"
           ],
-          "sha256": "5e61fd4932b3b47c68afea24e39715de038c8848966c7d1ff5fa321606ead350"
+          "sha256": "2eb03c35ba9ef1488f9a8350922a8ae97ca33d396bcb8fc34ea5ee4e96559a03"
         }
       ],
       "sha256": "6475ff16685315a5c813f53f6d7a101982d6dd397da91938c2d78f2e089e21be"
@@ -156,9 +156,10 @@
           "tags": [
             "camera_movement",
             "orbit",
-            "two_shot"
+            "two_shot",
+            "voiceover"
           ],
-          "sha256": "84db7835ac3524ffed812f39651dabdcad4bfeacf37f8750f67d50934a410527"
+          "sha256": "592d1e84b1e2dd54d32df52848b9c66f5d343ca13704e21c7d06ab56cdfeccfb"
         }
       ],
       "sha256": "89d1ab6b860cb4b65f846ea999024633a68bb972d250e91b0ce80810640a1078"

@@ -293,8 +293,8 @@ def test_prompt_to_storyboard_timeline_fallback_missing_duration_prefill_and_fre
                 mdb.query(M4ManualPromptRevision).filter_by(shot_id=s.id, status="DRAFT").one()
                 for s in db_shots
             ]
-            # save_prompt_draft normalized <d> in shot 1 while preserving verbatim prompt wording
-            assert "<d>[Chinese] 你来了？</d>" in revs[0].prompt_text
+            # Prefill keeps the imported dialogue as written.
+            assert "<d>你来了？</d>" in revs[0].prompt_text
             assert "[0-4s] <Subject 1> stands under the eaves in heavy rain." in revs[0].prompt_text
             assert revs[1].prompt_text == "[0:00-0:07] Wide shot of the wet stone bridge under warm lanterns."
             assert revs[2].prompt_text == "Silence falls over the empty alley for a long moment."

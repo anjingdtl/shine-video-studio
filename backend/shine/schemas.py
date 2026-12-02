@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
+from shine.comfy.graph_compiler import MAX_MOTION_LORAS, MotionLoraSpec
+
 
 class APIModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -854,12 +856,20 @@ class RenderRequest(APIModel):
     #: Frozen dynamic-compilation strategy when this request renders a
     #: per-shot compiled graph instead of a registered static profile.
     strategy: dict | None = None
+    motion_loras: list[MotionLoraSpec] = Field(default_factory=list, max_length=MAX_MOTION_LORAS)
     seed: int | None = Field(default=None, ge=0)
     expected_duration_s: float = Field(ge=4, le=15)
     output_width: int | None = Field(default=None, ge=256, le=2048)
     output_height: int | None = Field(default=None, ge=256, le=2048)
     self_review_scope: Literal["full", "basic"] = "full"
     basic_review_resolution: BasicReviewResolution | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_motion_loras(self, handler):
+        data = handler(self)
+        if not self.motion_loras and isinstance(data, dict):
+            data.pop("motion_loras", None)
+        return data
 
     @field_validator("output_width", "output_height")
     @classmethod

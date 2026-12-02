@@ -10,6 +10,7 @@ import {
   freezeM4Prompt,
   openM4JobFolder,
   parseM4BulkPrompts,
+  previewM4PromptDraft,
   previewM4Snapshot,
   reconcileM4Job,
   retakeM4Shot,
@@ -20,6 +21,7 @@ import {
   type M4Job,
   type M4LlmOption,
   type M4Overview,
+  type M4PromptPreview,
   type M4ProductionShot,
   type M4ProductionState,
   type M4RunConfigInput,
@@ -138,6 +140,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [draftTexts, setDraftTexts] = useState<Record<string, string>>({});
+  const [promptPreview, setPromptPreview] = useState<{
+    shotId: string; source: string; result: M4PromptPreview;
+  } | null>(null);
   const [retakeConfirmShotId, setRetakeConfirmShotId] = useState<string | null>(null);
   const promptTextareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const [batchNotice, setBatchNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -301,6 +306,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     draftTexts[shot.id] ?? (shot.draft_prompt ?? shot.active_prompt)?.prompt_text ?? '';
 
   const clearDraftEdits = (shotIds: string[]) => {
+    setPromptPreview((prev) => prev && shotIds.includes(prev.shotId) ? null : prev);
     setDraftTexts((prev) => {
       const next = { ...prev };
       for (const id of shotIds) delete next[id];
@@ -311,12 +317,28 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const handleSaveDraft = async (shot: M4ProductionShot) => {
     setBusyKey(`draft:${shot.id}`);
     try {
-      const res = await saveM4PromptDraft(projectId, shot.id, promptTextForShot(shot));
+      const source = promptTextForShot(shot);
+      const preview = promptPreview?.shotId === shot.id && promptPreview.source === source
+        ? promptPreview.result : null;
+      const res = await saveM4PromptDraft(projectId, shot.id, preview?.prompt_text ?? source, Boolean(preview));
       clearDraftEdits([shot.id]);
       await applyState(res.state);
       onMessage?.(`已保存 H3 提示词草稿（版本 ${res.prompt.revision}）。`);
     } catch (err) {
       onMessage?.(`保存草稿失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePromptPreview = async (shot: M4ProductionShot) => {
+    const source = promptTextForShot(shot);
+    setBusyKey(`preview:${shot.id}`);
+    try {
+      const { preview } = await previewM4PromptDraft(projectId, shot.id, source);
+      setPromptPreview({ shotId: shot.id, source, result: preview });
+    } catch (err) {
+      onMessage?.(`生成预览失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setBusyKey(null);
     }
@@ -338,9 +360,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
 
   const batchFreezeTargets = (state?.episodes ?? []).flatMap((ep) =>
     ep.shots.flatMap((sh) => {
-      const text = promptTextForShot(sh).trim();
-      if (!text) return [];
-      const frozenText = (sh.frozen_prompt?.prompt_text ?? '').trim();
+      const text = promptTextForShot(sh);
+      if (!text.trim()) return [];
+      const frozenText = sh.frozen_prompt?.prompt_text ?? '';
       if (sh.prompt_valid_for_run && text === frozenText) return [];
       return [{ shot_id: sh.id, prompt_text: text }];
     }),
@@ -995,8 +1017,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
               const lj = sh.latest_job;
               const currentText = promptTextForShot(sh);
               const editingPrompt = sh.draft_prompt ?? sh.active_prompt;
+              const preview = promptPreview?.shotId === sh.id && promptPreview.source === currentText
+                ? promptPreview.result : null;
               const frozenText = sh.frozen_prompt?.prompt_text ?? '';
-              const hasUnfrozenEdits = currentText.trim() !== frozenText.trim();
+              const hasUnfrozenEdits = currentText !== frozenText;
               const isRetake = lj !== null;
               return (
                 <div key={sh.id} className="m4-mat-card">
@@ -1077,13 +1101,22 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     placeholder="填写这一镜提交给 MiniMax-H3 的人工原文提示词（如 subject_definitions / detailed_description 等）"
                     value={currentText}
                     disabled={busyKey !== null || bulkBusy}
-                    onChange={(e) => setDraftTexts((prev) => ({ ...prev, [sh.id]: e.target.value }))}
+                    onChange={(e) => {
+                      if (promptPreview?.shotId === sh.id) setPromptPreview(null);
+                      setDraftTexts((prev) => ({ ...prev, [sh.id]: e.target.value }));
+                    }}
                   />
 
-                  {editingPrompt && editingPrompt.warnings.length > 0 && (
+                  {preview && (
+                    <label>
+                      {preview.tier === 'A' ? '格式微修草稿' : '补缺建议草稿'}
+                      <textarea className="m4-textarea" value={preview.prompt_text} readOnly />
+                    </label>
+                  )}
+                  {(preview?.warnings ?? editingPrompt?.warnings ?? []).length > 0 && (
                     <div className="m4-footer-note">
                       格式参考建议（不阻塞提交）：
-                      {editingPrompt.warnings.map((w) => w.message).join('；')}
+                      {(preview?.warnings ?? editingPrompt?.warnings ?? []).map((w) => w.message).join('；')}
                     </div>
                   )}
 
@@ -1094,12 +1127,20 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       disabled={busyKey !== null}
                       onClick={() => void handleSaveDraft(sh)}
                     >
-                      保存草稿
+                      {preview ? '确认并保存草稿' : '保存草稿'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busyKey !== null || bulkBusy || !currentText.trim()}
+                      onClick={() => preview ? setPromptPreview(null) : void handlePromptPreview(sh)}
+                    >
+                      {preview ? '取消预览' : '格式微修'}
                     </button>
                     <button
                       type="button"
                       className="btn-primary"
-                      disabled={busyKey !== null}
+                      disabled={busyKey !== null || preview !== null}
                       onClick={() => void handleFreezePrompt(sh)}
                     >
                       冻结当前提示词

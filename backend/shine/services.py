@@ -1767,6 +1767,7 @@ def make_render_request(
         # checkpoint) and every named refusal (limits, unverified recipes,
         # video references without a proven loader) fires at request time -
         # the Worker re-compiles the same deterministic graph before submit.
+        from shine.comfyops.loras import resolve_h3_motion_loras
         from shine.foundation.h3 import (
             DEFAULT_LOW_VRAM_ATTENTION_TOKEN_THRESHOLD,
             GraphCompileError,
@@ -1807,6 +1808,9 @@ def make_render_request(
             **counts,
         )
         try:
+            motion_loras = resolve_h3_motion_loras(
+                spec.camera, db=db, settings=settings, variant_id=strategy.model_variant_id,
+            ) if not resolution.manual and not offline else ()
             compiled_strategy_graph = compile_h3_ref2va_graph(
                 variant_id=strategy.model_variant_id,
                 accelerator_id=strategy.accelerator_id,
@@ -1815,6 +1819,7 @@ def make_render_request(
                 low_vram_attention=low_vram_decision.enabled,
                 low_vram_decision=low_vram_decision,
                 style_loras=resolved_loras,
+                motion_loras=motion_loras,
                 **counts,
             )
         except (GraphCompileError, H3ExecutionError) as exc:
@@ -1837,6 +1842,7 @@ def make_render_request(
             else "MiniMax-H3-Base"
         ),
         strategy=strategy.model_dump() if strategy is not None else None,
+        motion_loras=list(compiled_strategy_graph.motion_loras) if compiled_strategy_graph is not None else [],
         project_language=project.language,
         idempotency_key=idempotency_key or uuid4().hex,
         shot_id=shot.id,

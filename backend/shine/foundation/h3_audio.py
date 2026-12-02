@@ -225,6 +225,14 @@ _ANTIPITFALL_INTERNAL_TOKEN_RE = re.compile(
 )
 _SUBJECT_TAG_RE = re.compile(r"<Subject \d+>")
 _QUOTED_TEXT_RE = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|「[^」]*」|『[^』]*』", flags=re.S)
+_OFFSCREEN_VOICE_RE = re.compile(r"\boff[ -]screen\s+(?:narrator|voice[ -]?over)\b|画外音|旁白", re.I)
+_CLOSED_LIPS_RE = re.compile(
+    r"\b(?:lips?|mouths?)\s+(?:(?:remain|stay|press)(?:s)?\s+|(?:is|are|pressed)\s+)?"
+    r"(?:completely\s+|firmly\s+)?closed\b"
+    r"|\b(?:lips?|mouths?)\s+(?:remain|stay)(?:s)?\s+(?:sealed|shut)\b|闭嘴|闭唇",
+    re.I,
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[!?。！？\n]+|(?<!\d)\.|\.(?!\d)")
 _SOUNDSCAPE_SECTION_STRIP_RE = re.compile(
     r"(?is)\b(?:overall_soundscape|non_diegetic_music)\s*:.*$"
 )
@@ -237,7 +245,7 @@ def _match_case_replacement(match: re.Match[str], replacement: str) -> str:
     return replacement
 
 
-def sanitize_h3_camera_and_motion_text(text: str) -> str:
+def sanitize_h3_camera_and_motion_text(text: str, *, preserve_prose: bool = False) -> str:
     """Rewrite H3 camera constant-state disclaimers & bare negations into positive prose.
 
     Replacement-style negations (``instead of ...``, ``rather than ...``,
@@ -245,17 +253,34 @@ def sanitize_h3_camera_and_motion_text(text: str) -> str:
     """
     raw = str(text or "")
     if not raw.strip():
-        return raw.strip()
+        return raw if preserve_prose else raw.strip()
     protected: list[str] = []
 
     def _mask(match: re.Match[str]) -> str:
         protected.append(match.group(0))
         return f"\x01{len(protected) - 1}\x01"
 
-    working = _REPLACEMENT_NEGATION_RE.sub(_mask, raw.replace("\x01", ""))
+    working = raw.replace("\x01", "")
+    if preserve_prose:
+        working = _D_TAG_PRESENT_RE.sub(_mask, working)
+        working = _QUOTED_TEXT_RE.sub(_mask, working)
+    working = _REPLACEMENT_NEGATION_RE.sub(_mask, working)
+
+    def _rewrite(match: re.Match[str], replacement: str) -> str:
+        if preserve_prose:
+            # Manual prose may describe a still actor as well as a still camera.
+            phrase = match.group().lower()
+            camera_context = re.split(r"[.!?;\n]", match.string[:match.start()])[-1]
+            if not ("camera" in phrase or "focal" in phrase
+                    or ("shak" in phrase and re.match(r"\s*(?:the\s+)?camera\b", camera_context, re.I))):
+                return match.group()
+        return _match_case_replacement(match, replacement)
+
     for pattern, repl in _CAMERA_POSITIVE_SUBS:
-        working = pattern.sub(lambda m, r=repl: _match_case_replacement(m, r), working)
+        working = pattern.sub(lambda m, r=repl: _rewrite(m, r), working)
     working = _MASK_PLACEHOLDER_RE.sub(lambda m: protected[int(m.group(1))], working)
+    if preserve_prose:
+        return working
     working = re.sub(r"[ \t]{2,}", " ", working)
     return working.strip()
 
@@ -291,6 +316,7 @@ def find_h3_antipitfall_findings(
     - ``H3_NEGATION``: Bare negations / camera constant-state disclaimers (allowing replacement negations).
     - ``H3_SUBJECT_BACKREF``: Defined ``<Subject N>`` in ``subject_definitions`` missing from ``detailed_description``.
     - ``H3_INTERNAL_TOKEN``: Internal versioning/status tokens (``final version``, ``v2``, ``定稿``).
+    - ``H3_VOICEOVER_LIPS``: Off-screen speech without a nearby closed-mouth picture cue.
     """
     findings: list[dict[str, str]] = []
     text = (prompt or "").strip()
@@ -367,6 +393,18 @@ def find_h3_antipitfall_findings(
             "field": "subject_definitions",
             "message": f"提示词混入内部状态或版本词（{token_hit.group(0)}），请移除避免干扰 H3 识别参考主体",
         })
+
+    sentences = _SENTENCE_BOUNDARY_RE.split(_QUOTED_TEXT_RE.sub("", non_dialogue_prompt))
+    for index, sentence in enumerate(sentences):
+        if _OFFSCREEN_VOICE_RE.search(sentence) and not any(
+            _CLOSED_LIPS_RE.search(neighbor) for neighbor in sentences[max(0, index - 1):index + 2]
+        ):
+            findings.append({
+                "code": "H3_VOICEOVER_LIPS",
+                "field": "prompt",
+                "message": "旁白或画外音期间，建议注明画内演员保持闭嘴，例如 while keeping lips closed。",
+            })
+            break
 
     return findings
 

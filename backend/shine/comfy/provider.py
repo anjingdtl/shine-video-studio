@@ -25,6 +25,7 @@ from shine.comfy.media import (
     transfer_from_profile,
 )
 from shine.comfy.vram_guard import (
+    comfy_history_error_code,
     extract_comfy_history_error,
     format_comfy_history_error,
 )
@@ -92,6 +93,13 @@ def prepare_workflow_submission(
 ) -> PreparedSubmission:
     """Materialize the exact graph both production lines submit."""
     parameter_map = profile.parameter_map
+    triggers = dict.fromkeys(spec.trigger_word for spec in getattr(profile, "motion_loras", ()) if spec.trigger_word)
+    if triggers:
+        # This caption belongs to the executed graph. The compiled source,
+        # dialogue, audio sections and the frozen prompt SHA remain untouched.
+        visual, separator, audio = prompt.rpartition("\n\noverall_soundscape:\n")
+        if separator:
+            prompt = f"{visual}\n{', '.join(triggers)}{separator}{audio}"
     values = generic_h3_parameters(
         prompt=prompt, seed=seed, duration_s=duration_s, references=references, width=width, height=height,
     )
@@ -717,7 +725,7 @@ class ComfyUIRenderService:
                 return ComfyResult(
                     status="failed",
                     error=error_text,
-                    error_code="COMFY_EXECUTION_ERROR",
+                    error_code=comfy_history_error_code(error_info),
                     error_details=error_info,
                 )
             if output:

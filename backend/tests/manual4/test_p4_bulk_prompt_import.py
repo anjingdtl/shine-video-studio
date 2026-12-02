@@ -262,10 +262,11 @@ def test_bulk_parse_and_apply_preserves_storyboard_truth_and_blocks_over_2s(tmp_
         assert app_body["blocked"][0]["shot_id"] == s2["id"]
         assert app_body["blocked"][0]["code"] == "M4_PROMPT_DURATION_MISMATCH"
 
-        # Verify save_prompt_draft normalized <d> tags and saved drafts, without touching s2 or storyboard
+        # Import saves the confirmed source verbatim and leaves s2 and the storyboard alone.
         with app.state.m4_session_factory() as mdb:
             s1_draft = mdb.query(M4ManualPromptRevision).filter_by(shot_id=s1["id"], status="DRAFT").one()
-            assert "<d>[Chinese] 你好</d>" in s1_draft.prompt_text
+            assert s1_draft.prompt_text == seg1["prompt_text"]
+            assert "<d>你好</d>" in s1_draft.prompt_text
             assert mdb.query(M4ManualPromptRevision).filter_by(shot_id=s2["id"]).count() == 0
 
             rev_after = mdb.query(M4StoryboardRevision).filter_by(project_id=pid, status="CONFIRMED").one()

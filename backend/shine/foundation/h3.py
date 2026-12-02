@@ -36,6 +36,7 @@ from shine.comfy.graph_compiler import (
     VIDEO_REFERENCE_LIMIT,
     CompiledWorkflow,
     GraphCompileError,
+    MotionLoraSpec,
     SecondPassSpec,
     StyleLoraSpec,
     compile_ref2va_workflow,
@@ -56,6 +57,7 @@ from shine.comfy.vram_guard import (
     H3TokenEstimate,
     LowVramAttentionDecision,
     align_h3_frame_count,
+    comfy_history_error_code,
     decide_low_vram_attention,
     estimate_h3_attention_tokens,
     extract_comfy_history_error,
@@ -224,6 +226,7 @@ def compile_h3_ref2va_graph(
     low_vram_attention: bool | None = None,
     low_vram_decision: LowVramAttentionDecision | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
     _legacy_realism_lora: bool = False,
 ) -> CompiledWorkflow:
     """Compile the single Ref2VA definition for the frozen reference layout."""
@@ -240,6 +243,7 @@ def compile_h3_ref2va_graph(
             low_vram_attention=low_vram_attention,
             low_vram_decision=low_vram_decision,
             style_loras=style_loras,
+            motion_loras=motion_loras,
             _legacy_realism_lora=_legacy_realism_lora,
         )
     except GraphCompileError as exc:
@@ -581,7 +585,7 @@ class ComfyH3Executor:
                         prompt_id=matched_id or prompt_id,
                         prompt_graph_sha256=final_graph_sha,
                         model_identity=current_compiled.model_identity,
-                        error_code="COMFY_EXECUTION_ERROR",
+                        error_code=comfy_history_error_code(error_info),
                         error=error_text,
                         error_details=error_info,
                         low_vram_attention_used=current_decision.enabled,
@@ -671,6 +675,7 @@ __all__ = [
     "apply_style_lora_triggers",
     "canonical_h3_language",
     "compile_h3_ref2va_graph",
+    "comfy_history_error_code",
     "continuity_first_frame_guide_slot",
     "decide_low_vram_attention",
     "enforce_h3_render_audio_contract",

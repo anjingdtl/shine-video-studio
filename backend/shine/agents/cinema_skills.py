@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from shine.literary.requests import estimate_tokens
+from shine.script_labels import is_narrator_speaker
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +364,8 @@ _ORBIT_KEYWORDS: tuple[str, ...] = (
     "环绕", "360", "整圈", "orbit", "360-degree",
 )
 _GATED_SPECIALTY_REF_TAGS = frozenset({"combat", "vfx"})
-_BOOSTED_SPECIALTY_REF_TAGS = frozenset({"combat", "vfx", "orbit"})
+_BOOSTED_SPECIALTY_REF_TAGS = frozenset({"combat", "vfx", "orbit", "voiceover"})
+_TAGGED_REFERENCE_SECTION = re.compile(r"\n\n<!-- requires: ([a-z_, ]+) -->\n(.*?)\n<!-- end -->", re.S)
 
 
 def _skills_enabled_from_env() -> bool:
@@ -434,6 +436,11 @@ def derive_task_tags(
                     continue
                 if beat.get("dialogue"):
                     has_dialogue = True
+                    if any(
+                        is_narrator_speaker(str(line.get("speaker_id") or ""))
+                        for line in beat["dialogue"] if isinstance(line, dict)
+                    ):
+                        tags.add("voiceover")
                 if len(beat.get("characters") or []) >= 2:
                     tags.update({"two_shot", "multi_character"})
                 if str(beat.get("beat_energy") or "").strip().lower() in {"erupt", "pressure"}:
@@ -516,6 +523,7 @@ def _format_skill_block(
     skill: CinemaSkill,
     matched_refs: list[SkillReference],
     *,
+    task_tags: set[str],
     include_refs: bool = True,
     compact: bool = False,
 ) -> str:
@@ -524,7 +532,12 @@ def _format_skill_block(
     parts = [f"### Skill: {skill.id} ({skill.version})\n{skill.body}"]
     if include_refs:
         for ref in matched_refs:
-            parts.append(f"#### Reference ({Path(ref.path).name})\n{ref.body}")
+            body = _TAGGED_REFERENCE_SECTION.sub(
+                lambda match: "\n\n" + match[2]
+                if all(tag.strip() in task_tags for tag in match[1].split(",")) else "",
+                ref.body,
+            )
+            parts.append(f"#### Reference ({Path(ref.path).name})\n{body}")
     return "\n\n".join(parts)
 
 
@@ -621,15 +634,15 @@ def select_skills_for_role(
         candidate_variants: list[tuple[str, tuple[dict[str, str], ...]]] = []
         if matched_refs:
             candidate_variants.append((
-                _format_skill_block(skill, matched_refs, include_refs=True, compact=False),
+                _format_skill_block(skill, matched_refs, task_tags=tag_set),
                 tuple({"path": r.path, "sha256": r.sha256} for r in matched_refs),
             ))
         candidate_variants.append((
-            _format_skill_block(skill, [], include_refs=False, compact=False),
+            _format_skill_block(skill, [], task_tags=tag_set, include_refs=False),
             (),
         ))
         candidate_variants.append((
-            _format_skill_block(skill, [], include_refs=False, compact=True),
+            _format_skill_block(skill, [], task_tags=tag_set, include_refs=False, compact=True),
             (),
         ))
 

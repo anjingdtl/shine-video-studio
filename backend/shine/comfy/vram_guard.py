@@ -264,6 +264,9 @@ def extract_comfy_history_error(record: dict[str, Any] | None) -> dict[str, Any]
             tb_summary = "\n".join(lines[-4:])[:600]
     elif isinstance(raw_tb, str) and raw_tb.strip():
         tb_summary = raw_tb.strip()[-600:]
+    if (is_dynamic_vram_pinned_memory_error(error_text=str(raw_tb))
+            and not is_dynamic_vram_pinned_memory_error(error_text=tb_summary)):
+        tb_summary = f"HostBuffer.read_file_slice failed\n{tb_summary or ''}"[:600]
 
     return {
         "node_id": str(payload["node_id"]) if payload.get("node_id") is not None else None,
@@ -300,6 +303,8 @@ def format_comfy_history_error(
         parts.append(str(exc_type))
     elif exc_msg:
         parts.append(str(exc_msg))
+    if is_dynamic_vram_pinned_memory_error(error_info):
+        parts.insert(0, _DYNAMIC_VRAM_ADVICE)
     return " | ".join(parts)[:500] if parts else fallback
 
 
@@ -311,6 +316,32 @@ _OOM_PHRASES = (
     "cuda error: out of memory",
     "mps backend out of memory",
 )
+_DYNAMIC_VRAM_SIGNATURE = "hostbuffer.read_file_slice failed"
+_DYNAMIC_VRAM_ADVICE = (
+    "DynamicVRAM 的锁页内存读取失败。可在 ComfyUI 启动参数中加入 "
+    "--disable-dynamic-vram --disable-pinned-memory，或降低单镜帧数或分辨率。"
+)
+
+
+def _execution_error_text(error_info: dict[str, Any] | None, message: str | None) -> str:
+    details = error_info if isinstance(error_info, dict) else {}
+    return " ".join(str(value) for value in (
+        details.get("exception_type"), details.get("exception_message"), details.get("traceback_summary"), message,
+    ) if value).casefold()
+
+
+def is_dynamic_vram_pinned_memory_error(
+    error_info: dict[str, Any] | None = None,
+    error_text: str | None = None,
+) -> bool:
+    """Identify the host-buffer failure even if ComfyUI reports a subsequent CUDA OOM."""
+    return _DYNAMIC_VRAM_SIGNATURE in _execution_error_text(error_info, error_text)
+
+
+def comfy_history_error_code(error_info: dict[str, Any] | None) -> str:
+    if is_dynamic_vram_pinned_memory_error(error_info):
+        return "COMFY_DYNAMIC_VRAM_PINNED_MEMORY"
+    return "COMFY_EXECUTION_ERROR"
 
 
 def is_cuda_oom_error(
@@ -318,21 +349,13 @@ def is_cuda_oom_error(
     message: str | None = None,
 ) -> bool:
     """Return True only when the error clearly indicates GPU/CUDA out-of-memory."""
-    exc_type = ""
-    fields: list[str] = []
-    if isinstance(error_info, dict):
-        exc_type = str(error_info.get("exception_type") or "")
-        for key in ("exception_type", "exception_message", "traceback_summary"):
-            val = error_info.get(key)
-            if val:
-                fields.append(str(val))
-    if message:
-        fields.append(str(message))
-
-    if "outofmemoryerror" in exc_type.lower():
+    if is_dynamic_vram_pinned_memory_error(error_info, message):
+        return False
+    combined = _execution_error_text(error_info, message)
+    exc_type = str(error_info.get("exception_type") or "") if isinstance(error_info, dict) else ""
+    if "outofmemoryerror" in exc_type.casefold() or "torch.cuda.outofmemoryerror" in combined:
         return True
 
-    combined = " ".join(fields).lower()
     if not combined:
         return False
     if any(phrase in combined for phrase in _OOM_PHRASES):
@@ -353,11 +376,13 @@ __all__ = [
     "H3TokenEstimate",
     "LowVramAttentionDecision",
     "align_h3_frame_count",
+    "comfy_history_error_code",
     "decide_low_vram_attention",
     "estimate_h3_attention_tokens",
     "extract_comfy_history_error",
     "format_comfy_history_error",
     "is_cuda_oom_error",
+    "is_dynamic_vram_pinned_memory_error",
     "low_vram_threshold_from_env",
     "video_latent_frames",
 ]

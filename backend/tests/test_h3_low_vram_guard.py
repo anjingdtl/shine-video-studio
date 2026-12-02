@@ -27,6 +27,7 @@ from shine.comfy.vram_guard import (
     estimate_h3_attention_tokens,
     extract_comfy_history_error,
     is_cuda_oom_error,
+    is_dynamic_vram_pinned_memory_error,
     video_latent_frames,
 )
 from shine.comfy.workflow import validate_against_object_info, validate_graph
@@ -463,6 +464,22 @@ def test_comfy_executor_oom_fallback_and_no_double_retry(tmp_path: Path):
     assert r3.status == "failed"
     assert r3.oom_fallback_triggered is False
     assert len(client_val.submitted_prompts) == 1
+
+    class HostBufferClient(_ScriptedOOMComfyClient):
+        def queue_prompt(self, prompt, *, extra_data=None):
+            result = super().queue_prompt(prompt, extra_data=extra_data)
+            payload = self.history_map[result["prompt_id"]]["status"]["messages"][0][1]
+            payload["traceback"] = ["RuntimeError: HostBuffer.read_file_slice failed"] + ["CUDA frame"] * 8
+            return result
+
+    buffer_client = HostBufferClient(["oom", "ok"])
+    pinned = ComfyH3Executor().execute(buffer_client, req, poll_interval_s=0.05)
+    assert pinned.status == "failed" and pinned.error_code == "COMFY_DYNAMIC_VRAM_PINNED_MEMORY"
+    assert is_dynamic_vram_pinned_memory_error(pinned.error_details)
+    assert not is_cuda_oom_error(pinned.error_details, pinned.error)
+    assert is_cuda_oom_error(None, "torch.cuda.OutOfMemoryError")
+    assert "--disable-dynamic-vram --disable-pinned-memory" in pinned.error
+    assert pinned.oom_fallback_triggered is False and len(buffer_client.submitted_prompts) == 1
 
 
 def test_manual4_worker_persists_two_attempts_on_oom_fallback(tmp_path: Path):

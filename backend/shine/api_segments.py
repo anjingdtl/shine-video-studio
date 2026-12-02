@@ -174,6 +174,7 @@ def _same_render_binding(source: dict, retake: dict, key: str) -> bool:
                 accelerator_id=strategy.accelerator_id,
                 second_pass=strategy.second_pass_spec(),
                 style_loras=strategy.style_lora_specs(),
+                motion_loras=RenderRequest.model_validate(request).motion_loras if request.get("motion_loras") else (),
                 **render_reference_counts(manifest),
             )
             for request in (source, retake)
@@ -429,7 +430,7 @@ def regenerate(project_id: str, shot_id: str, body: SegmentAction, actor: Operat
         strategy=source.request.get("strategy"),
     ), settings=resolve_runtime(db, request.app.state.settings), offline=request.app.state.settings.offline_simulation)
     binding_keys = ("style_version_id", "style_hash", "rulepack_id", "rulepack_hash", "prompt_skill_hash",
-                    "workflow_profile_hash", "model_checkpoint_id", "reference_manifest", "shot_spec")
+                    "workflow_profile_hash", "model_checkpoint_id", "reference_manifest", "shot_spec", "motion_loras")
     retired = bool(shot and source.shot_revision < shot.revision)
     if job is not None:
         # 修订重拍允许同时修正镜头规格与角色绑定（如剔除未出场角色）；同修订重拍仍锁死全套绑定。

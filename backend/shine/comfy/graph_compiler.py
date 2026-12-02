@@ -1103,6 +1103,7 @@ def resolve_frozen_graph_execution_form(
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> tuple[bool, bool, int | None] | None:
     """Resolve ``(low_vram_attention, legacy_realism_lora, guide_slot)`` for a frozen hash."""
     if not frozen_graph_sha256:
@@ -1116,6 +1117,7 @@ def resolve_frozen_graph_execution_form(
         "audio_count": audio_count,
         "video_count": video_count,
         "style_loras": normalized_loras,
+        "motion_loras": motion_loras,
     }
     guide_candidates = (first_frame_guide_slot, None) if first_frame_guide_slot is not None else (None,)
     for candidate_guide in guide_candidates:
@@ -1129,7 +1131,7 @@ def resolve_frozen_graph_execution_form(
                 == frozen_graph_sha256
             ):
                 return (form, False, candidate_guide)
-    if not normalized_loras and (variant_id or INT8_VARIANT_ID) != W6A8_VARIANT_ID:
+    if not normalized_loras and not motion_loras and (variant_id or INT8_VARIANT_ID) != W6A8_VARIANT_ID:
         for candidate_guide in guide_candidates:
             for form in (True, False):
                 if (
@@ -1156,6 +1158,7 @@ def resolve_frozen_graph_form(
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> tuple[bool, bool] | None:
     """Resolve ``(low_vram_attention, legacy_realism_lora)`` for a frozen graph hash.
 
@@ -1174,6 +1177,7 @@ def resolve_frozen_graph_form(
         video_count=video_count,
         first_frame_guide_slot=first_frame_guide_slot,
         style_loras=style_loras,
+        motion_loras=motion_loras,
     )
     return (resolved[0], resolved[1]) if resolved is not None else None
 
@@ -1189,6 +1193,7 @@ def low_vram_attention_form_of_graph(
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> bool | None:
     """Name which ``MiniMaxLowVRAMAttention`` form a frozen graph hash is.
 
@@ -1209,6 +1214,7 @@ def low_vram_attention_form_of_graph(
         video_count=video_count,
         first_frame_guide_slot=first_frame_guide_slot,
         style_loras=style_loras,
+        motion_loras=motion_loras,
     )
     return resolved[0] if resolved is not None else None
 
@@ -1225,6 +1231,7 @@ def is_low_vram_guard_variant(
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> bool:
     """Verify ``actual_graph_sha256`` is the exact LowVRAM-enabled variant of this shot."""
     if not actual_graph_sha256:
@@ -1243,6 +1250,7 @@ def is_low_vram_guard_variant(
             video_count=video_count,
             first_frame_guide_slot=first_frame_guide_slot,
             style_loras=normalized_loras,
+            motion_loras=motion_loras,
         )
         if resolved is None:
             return False
@@ -1258,6 +1266,7 @@ def is_low_vram_guard_variant(
         first_frame_guide_slot=effective_guide_slot,
         low_vram_attention=True,
         style_loras=normalized_loras,
+        motion_loras=motion_loras,
         _legacy_realism_lora=legacy_mode,
     )
     if actual_graph_sha256 != guarded.graph_sha256:
@@ -1273,6 +1282,7 @@ def is_low_vram_guard_variant(
             first_frame_guide_slot=effective_guide_slot,
             low_vram_attention=False,
             style_loras=normalized_loras,
+            motion_loras=motion_loras,
             _legacy_realism_lora=legacy_mode,
         )
         if unguarded.recipe_sha256 != guarded.recipe_sha256:

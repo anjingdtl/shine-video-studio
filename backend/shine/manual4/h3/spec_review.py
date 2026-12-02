@@ -10,6 +10,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from shine.foundation.h3_audio import find_h3_antipitfall_findings
+
 BASE_SECTION_ORDER = ("integrated_multimodal_description", "overall_soundscape", "non_diegetic_music")
 REF_SECTION_ORDER = (
     "subject_definitions",
@@ -24,9 +26,10 @@ NARRATOR_SPEAKER_NAMES = {"旁白", "画外音", "narrator", "voiceover", "voice
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _QUOTED_OR_DIALOGUE = re.compile(
-    r"<d>.*?</d>|\"[^\"]*\"|\u201c[^\u201d]*\u201d|「[^」]*」|『[^』]*』",
-    re.S,
+    r"<\s*d\s*>.*?<\s*/\s*d\s*>|\"[^\"]*\"|\u201c[^\u201d]*\u201d|「[^」]*」|『[^』]*』",
+    re.I | re.S,
 )
+_SUBJECT_PICTURE = re.compile(r"(?m)^[ \t]*(<Subject \d+>)[^<.\r\n]*(<Picture \d+>)")
 _TIMESTAMP = re.compile(r"At (\d{2}):(\d{2}\.\d{3})")
 MAX_PROMPT_CHARS = 12000
 
@@ -50,19 +53,33 @@ def section_order_for(mode: str = "Ref2VA") -> tuple[str, ...]:
 
 def split_h3_sections(prompt: str, mode: str = "Ref2VA") -> dict[str, str]:
     order = section_order_for(mode)
-    text = (prompt or "").strip()
-    if not text:
+    text = prompt or ""
+    if not text.strip():
         return {}
-    pattern = re.compile(r"(?m)^\s*(" + "|".join(re.escape(name) for name in order) + r")\s*:\s*$")
-    matches = list(pattern.finditer(text))
+    pattern = re.compile(
+        r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(" + "|".join(order)
+        + r")(?:\*\*)?[ \t]*[:：](?:\*\*)?[ \t]*(?:\r?\n)?",
+        re.I | re.M,
+    )
+    # Preserve offsets and skip anything that looks like a header inside verbatim speech.
+    structural_text = _QUOTED_OR_DIALOGUE.sub(lambda match: "\0" * len(match.group()), text)
+    matches = list(pattern.finditer(structural_text))
+    primary = order[3] if order is REF_SECTION_ORDER else order[0]
     if not matches:
-        primary = order[3] if order is REF_SECTION_ORDER else order[0]
         return {primary: text}
     sections: dict[str, str] = {}
+    preamble = text[:matches[0].start()].rstrip("\r\n")
+    if preamble.strip():
+        sections[primary] = preamble
     for index, match in enumerate(matches):
         start = match.end()
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        sections[match.group(1)] = text[start:end].strip()
+        name = match.group(1).lower()
+        body = text[start:end].strip("\r\n")
+        if name in sections and sections[name]:
+            sections[name] += "\n\n" + body
+        else:
+            sections[name] = body
     return sections
 
 
@@ -73,6 +90,7 @@ def review_h3_prompt(
     dialogue: Iterable[Any] = (),
     duration_s: float | None = None,
     defined_labels: set[str] | None = None,
+    reference_manifest: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     text = (prompt or "").strip()
@@ -157,10 +175,28 @@ def review_h3_prompt(
             if any(t <= 0 or t >= float(duration_s) for t in times):
                 findings.append(_finding("H3_TIMING", "有时间戳超出了当前镜时长。"))
 
-    if defined_labels is not None:
-        used = {match.group(0) for match in LABEL_PATTERN.finditer(text)}
-        unresolved = sorted(used - set(defined_labels))
+    pictures = {
+        item["h3_label"]: f"<Picture {item['image_slot']}>"
+        for item in (reference_manifest or ()) if item.get("image_slot")
+    }
+    labels = defined_labels if reference_manifest is None else (
+        {item["h3_label"] for item in reference_manifest} | set(pictures.values())
+    )
+    if labels is not None:
+        used = {match.group(0) for match in LABEL_PATTERN.finditer(descriptive)}
+        unresolved = sorted(used - labels)
         if unresolved:
             findings.append(_finding("H3_LABELS", "引用了未绑定参考标签：" + "、".join(unresolved)))
+        definitions = _QUOTED_OR_DIALOGUE.sub("", sections.get("subject_definitions", ""))
+        for subject, picture in _SUBJECT_PICTURE.findall(definitions):
+            expected = pictures.get(subject)
+            if expected and picture != expected:
+                findings.append(_finding(
+                    "H3_LABELS", f"{subject} 绑定到 {expected}，请核对原文中的 {picture}。",
+                    field="subject_definitions",
+                ))
+
+    for row in find_h3_antipitfall_findings(text, sections, mode=mode):
+        findings.append(_finding(row["code"], row["message"], field=row["field"]))
 
     return findings

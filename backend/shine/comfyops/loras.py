@@ -201,12 +201,7 @@ def _motion_lora_search_roots(
             _add(item)
         return roots
 
-    base = _comfyops_dir(settings)
-    if base is not None:
-        _add(base / "isolated-packages")
-        _add(base / "isolated-packages" / "minimax-h3-lora")
-        _add(base / "models" / "loras")
-    for root in _known_lora_roots(db, settings, base_model=H3_LORA_BASE):
+    for root in _known_lora_roots(db, settings, include_probe_roots=False):
         _add(root)
     return roots
 
@@ -228,15 +223,30 @@ def _find_specialized_motion_lora_file(
                     continue
                 if candidate.name.casefold() in forbidden_names or candidate.stem.casefold() in forbidden_names:
                     return None
-                rel = candidate.relative_to(root).as_posix()
+                rel = str(candidate.relative_to(root))
                 return candidate, rel
         except OSError:
             continue
     return None
 
 
+def _motion_lora_file(name: str, roots: Sequence[Path]) -> Path | None:
+    relative = Path(name)
+    if not relative.parts or relative.anchor or ".." in relative.parts:
+        return None
+    matches = set()
+    for root in roots:
+        candidate = root / relative
+        try:
+            if candidate.resolve() == candidate and candidate.is_file():
+                matches.add(candidate)
+        except OSError:
+            continue
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def resolve_h3_motion_loras(
-    motion_intent: str | None,
+    motion_intent: str | Mapping[str, str] | None,
     *,
     settings: Any | None = None,
     db: Session | None = None,
@@ -252,13 +262,21 @@ def resolve_h3_motion_loras(
     - Missing/uninstalled safetensors silently fall back to native H3 (empty tuple),
       never raising or blocking production.
     """
-    intent = str(motion_intent or "").strip().lower()
-    if not intent or intent in {"none", "static", "default"}:
-        return ()
     if variant_id != INT8_VARIANT_ID:
         return ()
+    values = (
+        [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
+        if isinstance(motion_intent, Mapping) else [motion_intent]
+    )
+    intents = [str(value).strip().lower() for value in values if value]
+    if not intents:
+        return ()
     catalog = h3_motion_lora_presets()
-    preset = (catalog.get("presets") or {}).get(intent)
+    if catalog.get("policy") != "specialized_only_fallback_native":
+        return ()
+    presets = catalog.get("presets") or {}
+    intent = next((value for value in intents if value in presets), "")
+    preset = presets.get(intent)
     if not isinstance(preset, Mapping):
         return ()
     entries = preset.get("loras") or []
@@ -280,7 +298,7 @@ def resolve_h3_motion_loras(
         if not stem:
             continue
         found = _find_specialized_motion_lora_file(stem, roots, forbidden)
-        if found is None:
+        if found is None or _motion_lora_file(found[1], roots) != found[0]:
             if entry.get("required", True):
                 return ()
             continue
@@ -305,6 +323,27 @@ def resolve_h3_motion_loras(
             )
         )
     return tuple(resolved_specs)
+
+
+def verify_frozen_motion_loras(
+    db: Session, settings: Any, specs: Sequence[MotionLoraSpec], *, object_info: dict[str, Any],
+) -> None:
+    """Verify the frozen choice against the selected installation without rerouting it."""
+    roots = _motion_lora_search_roots(db, settings)
+    visible = set(extract_comfy_lora_names(object_info) or ())
+    for spec in specs:
+        path = _motion_lora_file(spec.lora_name, roots)
+        if path is None or spec.lora_name not in visible:
+            raise StyleLoraError(
+                "LORA_NOT_VISIBLE_IN_COMFYUI", "冻结的专用 Motion LoRA 已无法从本机受管渲染器读取。",
+                details={"lora_id": spec.lora_id},
+            )
+        sha, _size = _validate_safetensors_and_hash(path)
+        if sha != spec.sha256:
+            raise StyleLoraError(
+                "LORA_HASH_MISMATCH", "冻结的专用 Motion LoRA 文件内容已变化。",
+                details={"lora_id": spec.lora_id},
+            )
 
 
 def _image_lora_components() -> list[dict]:
@@ -587,6 +626,7 @@ def _sanitize_lora_filename(filename: str) -> str:
 
 def _known_lora_roots(
     db: Session | None, settings: Any | None, base_model: StyleLoraBase = H3_LORA_BASE,
+    *, include_probe_roots: bool = True,
 ) -> list[Path]:
     roots: list[Path] = []
     seen: set[str] = set()
@@ -628,8 +668,9 @@ def _known_lora_roots(
         except Exception:  # noqa: BLE001 - best-effort root discovery
             pass
 
-    for probe_root in getattr(settings, "comfy_probe_roots", ()) or ():
-        _add(Path(str(probe_root)) / "models" / "loras")
+    if include_probe_roots:
+        for probe_root in getattr(settings, "comfy_probe_roots", ()) or ():
+            _add(Path(str(probe_root)) / "models" / "loras")
 
     return roots
 

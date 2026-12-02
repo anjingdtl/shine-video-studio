@@ -9179,7 +9179,7 @@
   ],
   "digests": {
     "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
-    "api_schema": "5e1e5797589c27b2d212e6457b8587f221a20dbc26dd81735640ccdaa8904338",
+    "api_schema": "ae92bccd5422cf650702776aa0228ca1b1f6cfa21d6a051d2beaaf97579dca76",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [

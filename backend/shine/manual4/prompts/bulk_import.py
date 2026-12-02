@@ -554,15 +554,12 @@ def parse_bulk_prompts_for_project(
             planned_seconds: float | None = float(shot.target_seconds)
             duration_check = evaluate_prompt_duration_mismatch(parsed_seconds, planned_seconds)
             manifest = build_shot_reference_manifest(m4_db, shot)
-            labels = {m["h3_label"] for m in manifest} | {
-                f"<Picture {m['image_slot']}>" for m in manifest if m.get("image_slot")
-            }
             h3_warnings = review_h3_prompt(
                 prompt_text,
                 mode="Ref2VA",
                 dialogue=shot.dialogue,
                 duration_s=shot.target_seconds,
-                defined_labels=labels,
+                reference_manifest=manifest,
             )
             existing_status = active_status_by_shot.get(shot.id)
             will_overwrite = existing_status == "DRAFT"

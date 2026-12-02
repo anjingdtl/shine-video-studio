@@ -5,15 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.foundation.h3_audio import canonical_h3_language, sanitize_h3_dialogue_text
+from shine.foundation.h3_audio import sanitize_h3_camera_and_motion_text, strip_h3_markdown_formatting
 from shine.manual4.contracts.schemas import canonical_digest
-from shine.manual4.h3.spec_review import review_h3_prompt
+from shine.manual4.h3.spec_review import REF_SECTION_ORDER, review_h3_prompt, split_h3_sections
 from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.models import (
     M4AssetVersion,
@@ -242,26 +242,86 @@ def _get_confirmed_shot(m4_db: Session, project: M4Project, shot_id: str) -> tup
     return confirmed, shot
 
 
-_D_BLOCK_RE = re.compile(r"<d\s*>(.*?)</d\s*>", flags=re.IGNORECASE | re.DOTALL)
-_LANG_TAG_PREFIX_RE = re.compile(r"^\s*\[([^\[\]]{1,32})\]\s*(.*)$", flags=re.DOTALL)
+_SPATIAL_CUE = re.compile(
+    r"\b(?:left|right|toward|across|along|behind|beside|foreground|background|doorway|in front of)\b"
+    r"|左|右|朝|沿着|穿过|面向|背后|身旁|前景|后景|门口",
+    re.I,
+)
+_PHYSICAL_CUE = re.compile(
+    r"\b(?:walk|step|turn|lift|lower|reach|hold|stop|lean|settle|open|close|shift|move|push|pull|"
+    r"cross|sit|stand|look|glance|run)(?:s|ed|ing)?\b|走|迈|转|抬|放下|伸|握|停|靠|推|拉|坐|站|看|跑",
+    re.I,
+)
+_D_BLOCK_RE = re.compile(r"<\s*d\s*>.*?<\s*/\s*d\s*>", flags=re.I | re.S)
 
 
-def _normalize_explicit_d_tags(text: str) -> str:
-    if "<d" not in (text or "").lower():
-        return text
+def classify_m4_prompt_completeness(prompt_text: str) -> Literal["A", "B", "C"]:
+    """Decide what an explicitly requested Stage 3 preview may suggest."""
+    sections = split_h3_sections(prompt_text)
+    populated = {name for name, body in sections.items() if body.strip()}
+    visual = _D_BLOCK_RE.sub("", sections.get("detailed_description", "")).strip()
+    if "overall_soundscape" in populated and (
+        (_SPATIAL_CUE.search(visual) and _PHYSICAL_CUE.search(visual))
+        or (len(visual) >= 180 and set(REF_SECTION_ORDER).issubset(sections))
+    ):
+        return "A"
+    if populated == {"detailed_description"} and 0 < len(visual) <= 160:
+        sentences = [part for part in re.split(r"[!?。！？\n]+|\.(?!\d)", visual) if part.strip()]
+        if 1 <= len(sentences) <= 2:
+            return "C"
+    return "B"
 
-    def _rewrite(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        m_lang = _LANG_TAG_PREFIX_RE.match(inner)
-        if m_lang:
-            lang = canonical_h3_language(m_lang.group(1))
-            body = sanitize_h3_dialogue_text(m_lang.group(2))
-        else:
-            lang = "Chinese"
-            body = sanitize_h3_dialogue_text(inner)
-        return f"<d>[{lang}] {body}</d>" if body else ""
 
-    return _D_BLOCK_RE.sub(_rewrite, text).strip()
+def preview_prompt_draft(
+    m4_db: Session, project: M4Project, shot_id: str, *, prompt_text: str,
+) -> dict[str, Any]:
+    """Return an editable-by-confirmation proposal without creating a revision."""
+    _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
+    if not prompt_text.strip():
+        raise HTTPException(422, {"code": "M4_PROMPT_EMPTY", "message": "请先填写镜头提示词。"})
+    tier = classify_m4_prompt_completeness(prompt_text)
+    manifest = build_shot_reference_manifest(m4_db, shot)
+    sections = split_h3_sections(prompt_text)
+    suggestions: dict[str, str] = {}
+    if tier == "A":
+        sections = {name: strip_h3_markdown_formatting(body) for name, body in sections.items()}
+        sections["detailed_description"] = sanitize_h3_camera_and_motion_text(
+            sections["detailed_description"], preserve_prose=True,
+        )
+    else:
+        if tier == "C":
+            suggestions["detailed_description"] = (
+                sections["detailed_description"].rstrip("\r\n")
+                + "\nKeep the described positions or movement readable against a fixed landmark. "
+                "Establish the opening physical state, show the stated change within the shot, "
+                "then let the resulting state settle."
+            )
+        if not sections.get("overall_soundscape", "").strip():
+            suggestions["overall_soundscape"] = (
+                "Use the pictured location's ambience and time the foley to the visible actions."
+            )
+        if tier == "B" and manifest:
+            if not sections.get("subject_definitions", "").strip():
+                suggestions["subject_definitions"] = "\n".join(
+                    f"{item['h3_label']} is shown in <Picture {item['image_slot']}>."
+                    for item in manifest if item["use_as"] == "image" and item["h3_label"].startswith("<Subject ")
+                )
+            if not sections.get("summary", "").strip():
+                labels = ", ".join(item["h3_label"] for item in manifest)
+                suggestions["summary"] = f"[reference generation] Reference labels used: {labels}."
+            if not sections.get("retention_analysis", "").strip():
+                suggestions["retention_analysis"] = "Keep the identities and objects assigned to the bound references."
+    if not sections.get("non_diegetic_music", "").strip():
+        suggestions["non_diegetic_music"] = "N/A"
+    sections.update(suggestions)
+    text = "\n\n".join(f"{name}:\n{sections.get(name, '')}" for name in REF_SECTION_ORDER)
+    return {
+        "tier": tier,
+        "prompt_text": text,
+        "warnings": review_h3_prompt(
+            text, dialogue=shot.dialogue, duration_s=shot.target_seconds, reference_manifest=manifest,
+        ),
+    }
 
 
 def save_prompt_draft(
@@ -271,19 +331,17 @@ def save_prompt_draft(
     *,
     actor: str,
     prompt_text: str,
+    new_revision: bool = False,
 ) -> dict[str, Any]:
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
-    text = _normalize_explicit_d_tags((prompt_text or "").strip())
+    text = prompt_text
     manifest = build_shot_reference_manifest(m4_db, shot)
-    labels = {m["h3_label"] for m in manifest} | {
-        f"<Picture {m['image_slot']}>" for m in manifest if m.get("image_slot")
-    }
     warnings = review_h3_prompt(
         text,
         mode="Ref2VA",
         dialogue=shot.dialogue,
         duration_s=shot.target_seconds,
-        defined_labels=labels,
+        reference_manifest=manifest,
     )
 
     draft = m4_db.scalar(
@@ -295,6 +353,12 @@ def save_prompt_draft(
     now = m4_utcnow()
     p_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     m_sha = manifest_digest(manifest)
+    if new_revision and draft is not None:
+        if (draft.prompt_sha256, draft.shot_revision, draft.reference_manifest_sha256) == (p_sha, shot.revision, m_sha):
+            return _serialize_prompt(draft)
+        draft.status = "SUPERSEDED"
+        draft.updated_at = now
+        draft = None
     if draft is None:
         latest_rev = m4_db.scalar(
             select(M4ManualPromptRevision.revision)
@@ -362,7 +426,7 @@ def freeze_prompt(
         )
 
     if prompt_text is not None:
-        text = _normalize_explicit_d_tags(prompt_text.strip())
+        text = prompt_text
     else:
         draft = m4_db.scalar(
             select(M4ManualPromptRevision)
@@ -370,20 +434,17 @@ def freeze_prompt(
             .order_by(M4ManualPromptRevision.revision.desc())
             .limit(1)
         )
-        text = _normalize_explicit_d_tags((draft.prompt_text if draft else "").strip())
+        text = draft.prompt_text if draft else ""
 
-    if not text:
+    if not text.strip():
         raise HTTPException(422, {"code": "M4_PROMPT_EMPTY", "message": "人工 H3 提示词不能为空，请填写后冻结。"})
 
-    labels = {m["h3_label"] for m in manifest} | {
-        f"<Picture {m['image_slot']}>" for m in manifest if m.get("image_slot")
-    }
     warnings = review_h3_prompt(
         text,
         mode="Ref2VA",
         dialogue=shot.dialogue,
         duration_s=shot.target_seconds,
-        defined_labels=labels,
+        reference_manifest=manifest,
     )
 
     now = m4_utcnow()

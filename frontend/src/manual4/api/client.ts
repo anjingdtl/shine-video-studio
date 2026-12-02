@@ -720,11 +720,30 @@ export function saveM4PromptDraft(
   projectId: string,
   shotId: string,
   promptText: string,
+  newRevision = false,
 ): Promise<{ prompt: M4PromptRevision; state: M4ProductionState }> {
+  return m4PromptDraft(projectId, shotId, promptText, newRevision ? 'save_revision' : 'save');
+}
+
+export type M4PromptPreview = {
+  tier: 'A' | 'B' | 'C';
+  prompt_text: string;
+  warnings: M4PromptRevision['warnings'];
+};
+
+export function previewM4PromptDraft(projectId: string, shotId: string, promptText: string): Promise<{
+  preview: M4PromptPreview;
+}> {
+  return m4PromptDraft(projectId, shotId, promptText, 'preview');
+}
+
+function m4PromptDraft<T>(
+  projectId: string, shotId: string, promptText: string, operation: 'save' | 'preview' | 'save_revision',
+): Promise<T> {
   return m4Request(`/manual4/projects/${projectId}/shots/${shotId}/prompt/draft`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt_text: promptText }),
+    body: JSON.stringify({ prompt_text: promptText, operation }),
   });
 }
 

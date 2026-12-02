@@ -39,14 +39,17 @@ from shine.foundation.h3 import (
     StyleLoraError,
     StyleLoraSpec,
     apply_style_lora_triggers,
+    comfy_history_error_code,
     compile_h3_ref2va_graph,
     decide_low_vram_attention,
     enforce_h3_render_audio_contract,
     evaluate_h3_technical_qc,
     evaluate_style_lora_selection,
+    extract_comfy_history_error,
     extract_comfy_prompt_texts,
     extract_last_frame_png,
     extract_video_output,
+    format_comfy_history_error,
     low_vram_threshold_from_env,
     reconcile_submission,
 )
@@ -390,15 +393,18 @@ def reconcile_stalled_m4_runs(
             j = db.get(M4Job, job_id)
             a = db.get(M4JobAttempt, att_id)
             if state == "failed":
+                error_info = extract_comfy_history_error(rec)
+                code = comfy_history_error_code(error_info)
                 if j:
                     j.status = "FAILED"
-                    j.failure_code = "COMFY_EXECUTION_ERROR"
+                    j.failure_code = code
+                    j.failure_detail = format_comfy_history_error(error_info)
                     j.state_version += 1
                     j.updated_at = m4_utcnow()
                 if a:
                     a.prompt_id = a.prompt_id or matched_id
                     a.status = "FAILED"
-                    a.error_code = "COMFY_EXECUTION_ERROR"
+                    a.error_code = code
                     a.updated_at = m4_utcnow()
             else:
                 if j:

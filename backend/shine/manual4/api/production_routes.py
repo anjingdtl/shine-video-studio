@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -30,6 +30,7 @@ from shine.manual4.prompts.service import (
     apply_bulk_prompt_import,
     batch_freeze_prompts,
     freeze_prompt,
+    preview_prompt_draft,
     save_prompt_draft,
     update_shot_render_options,
 )
@@ -53,6 +54,7 @@ class M4PromptDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prompt_text: str
+    operation: Literal["save", "preview", "save_revision"] = "save"
 
 
 class M4PromptFreezeBody(BaseModel):
@@ -168,8 +170,15 @@ def m4_save_prompt_draft(
     platform_db: PlatformDB,
     m4_db: M4DB,
 ) -> dict[str, Any]:
+    if body.operation != "preview":
+        begin_m4_write(m4_db)
     project = _project(project_id, platform_db, m4_db)
-    prompt = save_prompt_draft(m4_db, project, shot_id, actor=actor, prompt_text=body.prompt_text)
+    if body.operation == "preview":
+        return {"preview": preview_prompt_draft(m4_db, project, shot_id, prompt_text=body.prompt_text)}
+    prompt = save_prompt_draft(
+        m4_db, project, shot_id, actor=actor, prompt_text=body.prompt_text,
+        new_revision=body.operation == "save_revision",
+    )
     m4_db.commit()
     settings = getattr(request.app.state, "settings", None)
     return {"prompt": prompt, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}

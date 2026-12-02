@@ -2735,6 +2735,7 @@ def _run_comfy_job(
         # transaction (it reads the live renderer's object_info over HTTP) and
         # is fully deterministic - the same strategy and manifest re-compile
         # to the same graph hash that the request builder already recorded.
+        from shine.comfyops.loras import verify_frozen_motion_loras
         from shine.foundation.h3 import (
             GraphCompileError,
             H3ExecutionError,
@@ -2792,15 +2793,16 @@ def _run_comfy_job(
         try:
             resolved_loras = ()
             frozen_specs = strategy.style_lora_specs()
-            if strategy.style_loras:
+            motion_loras = request.motion_loras
+            if strategy.style_loras or motion_loras:
                 with session_factory() as ro_db:
-                    resolved_loras = evaluate_style_lora_selection(
-                        ro_db,
-                        settings,
-                        strategy.style_loras,
-                        variant_id=strategy.model_variant_id,
-                        object_info=live_object_info,
-                    )
+                    if strategy.style_loras:
+                        resolved_loras = evaluate_style_lora_selection(
+                            ro_db, settings, strategy.style_loras,
+                            variant_id=strategy.model_variant_id, object_info=live_object_info,
+                        )
+                    if motion_loras:
+                        verify_frozen_motion_loras(ro_db, settings, motion_loras, object_info=live_object_info)
             ref_counts = render_reference_counts(manifest)
             guide_slot = continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
             low_vram_decision = decide_low_vram_attention(
@@ -2823,6 +2825,7 @@ def _run_comfy_job(
                 second_pass=strategy.second_pass_spec(),
                 first_frame_guide_slot=guide_slot,
                 style_loras=resolved_loras,
+                motion_loras=motion_loras,
                 **ref_counts,
             )
             if resolved_form is None and frozen_specs and resolved_loras != frozen_specs:
@@ -2833,6 +2836,7 @@ def _run_comfy_job(
                     second_pass=strategy.second_pass_spec(),
                     first_frame_guide_slot=guide_slot,
                     style_loras=frozen_specs,
+                    motion_loras=motion_loras,
                     **ref_counts,
                 )
             frozen_form = resolved_form[0] if resolved_form is not None else None
@@ -2851,6 +2855,7 @@ def _run_comfy_job(
                 low_vram_attention=low_vram_decision.enabled,
                 low_vram_decision=low_vram_decision,
                 style_loras=resolved_loras,
+                motion_loras=motion_loras,
                 _legacy_realism_lora=legacy_realism_lora,
                 **ref_counts,
             )
@@ -2871,6 +2876,7 @@ def _run_comfy_job(
                     low_vram_attention=low_vram_decision.enabled,
                     low_vram_decision=low_vram_decision,
                     style_loras=frozen_specs,
+                    motion_loras=motion_loras,
                     _legacy_realism_lora=legacy_realism_lora,
                     **ref_counts,
                 )
@@ -2884,6 +2890,7 @@ def _run_comfy_job(
                         second_pass=strategy.second_pass_spec(),
                         first_frame_guide_slot=effective_guide_slot,
                         style_loras=frozen_specs,
+                        motion_loras=motion_loras,
                         **ref_counts,
                     )
             if not hash_matches and is_oom_fallback_attempt and low_vram_decision.enabled:
@@ -2895,6 +2902,7 @@ def _run_comfy_job(
                     second_pass=strategy.second_pass_spec(),
                     first_frame_guide_slot=effective_guide_slot,
                     style_loras=resolved_loras,
+                    motion_loras=motion_loras,
                     **ref_counts,
                 )
             if not hash_matches or profile.checkpoint_id != request.model_checkpoint_id:

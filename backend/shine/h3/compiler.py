@@ -173,7 +173,9 @@ LEGACY_ANTIPITFALL_V214_COMPILER_VERSION = "shine-h3-compiler/2.14.0"
 # 2.15.0: preserve the reference shaft and visible face when holding a long prop.
 LEGACY_HELD_SHAFT_V215_COMPILER_VERSION = "shine-h3-compiler/2.15.0"
 # 2.16.0: preserve the whole shaft and attached head when the prop is resting on a surface.
-COMPILER_VERSION = "shine-h3-compiler/2.16.0"
+LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION = "shine-h3-compiler/2.16.0"
+# 2.17.0: use one subject identity per bound performer and close lips during off-screen speech.
+COMPILER_VERSION = "shine-h3-compiler/2.17.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -198,6 +200,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION,
     LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
+    LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -298,6 +301,10 @@ LEGACY_2150_VERSIONS = (
     *LEGACY_2140_VERSIONS,
     LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
 )
+LEGACY_2160_VERSIONS = (
+    *LEGACY_2150_VERSIONS,
+    LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -319,6 +326,7 @@ REF_SECTION_ORDER = (
     "non_diegetic_music",
 )
 LABEL_PATTERN = re.compile(r"<(Subject|Picture|Video|Audio) (\d+)>")
+SUBJECT_ALIAS_PATTERN = re.compile(r"<d>.*?</d>|<Subject \d+>", re.I | re.S)
 CHARACTER_TOKEN_PATTERN = re.compile(r"\{\{C\d+\}\}")
 
 
@@ -403,6 +411,8 @@ class _Context:
     antipitfall_v214: bool = False
     held_shaft_v215: bool = False
     grounded_shaft_v216: bool = False
+    subject_aliases: dict[str, str] = field(default_factory=dict)
+    voiceover_lips_v217: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -687,6 +697,24 @@ def _speaker_mapping(spec: ShotSpec) -> tuple[dict[str, str], list[str]]:
     return {speaker: f"S{index + 1}" for index, speaker in enumerate(order)}, order
 
 
+def _subject_aliases(manifest: list[ReferenceManifestItem]) -> dict[str, str]:
+    primary_by_entity: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for item in manifest:
+        if item.use_as == ReferenceUse.SUBJECT and item.entity_id and item.entity_id.strip():
+            primary = primary_by_entity.setdefault(item.entity_id, item.label)
+            if primary != item.label:
+                aliases[item.label] = primary
+    return aliases
+
+
+def _subjects(ctx: _Context) -> list[ReferenceManifestItem]:
+    return [
+        item for item in ctx.manifest
+        if item.use_as == ReferenceUse.SUBJECT and item.label not in ctx.subject_aliases
+    ]
+
+
 def _label_for_character(character: str, ctx: _Context) -> str | None:
     images = [item for item in ctx.manifest if item.use_as in {ReferenceUse.SUBJECT, ReferenceUse.PICTURE}]
     if ctx.legacy_style:
@@ -698,7 +726,8 @@ def _label_for_character(character: str, ctx: _Context) -> str | None:
                or [item for item in pool if item.role == character]
                or [item for item in pool if item.entity_id == character]
                or [item for item in pool if character_reference_matches(character, item.entity_id)])
-    return matches[0].label if len(matches) == 1 else None
+    labels = {ctx.subject_aliases.get(item.label, item.label) for item in matches}
+    return next(iter(labels)) if len(labels) == 1 else None
 
 
 def _validate_dialogue(ctx: _Context, mode: GenerationMode) -> None:
@@ -809,7 +838,7 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
             f"<d>[{language}] {spoken_line}</d>"
         )
     if ctx.camera_world_v210:
-        bound_subjects = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+        bound_subjects = _subjects(ctx)
         if len(bound_subjects) >= 2 and len(labels) == 1:
             sentence += f" while the silent performer keeps mouth firmly closed and gaze fixed on {labels[0]}"
     if ctx.acting_v211:
@@ -817,6 +846,8 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
         if visible_voices:
             lips = "the speaker's lips" if visible_voices == 1 else "the speakers' lips"
             sentence += f". At the end of the line, {lips} close."
+    if ctx.voiceover_lips_v217 and all(is_narrator_speaker(name) for name in speakers):
+        sentence += ". The visible performers continue the pictured action while keeping lips closed."
     return sentence
 
 
@@ -924,7 +955,7 @@ def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
     if not setup:
         return ""
     subjects = (
-        [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+        [item.label for item in _subjects(ctx)]
         if ctx is not None
         else []
     )
@@ -1481,7 +1512,7 @@ def _normalize_descriptive_environment_text(text: str) -> str:
 def _solo_lateral_track_anchor(ctx: _Context) -> str:
     if not ctx.antipitfall_v214:
         return ""
-    subjects = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+    subjects = [item.label for item in _subjects(ctx)]
     if len(subjects) != 1:
         return ""
     camera = ctx.spec.camera or {}
@@ -1885,6 +1916,8 @@ def _shot_text_thin(ctx: _Context) -> str:
             )
         if any(is_narrator_speaker(speaker) for speaker in ctx.speaker_order):
             blocks[0].append(narrator_sentence())
+            if ctx.voiceover_lips_v217:
+                blocks[0].append("During narration-only lines, the visible performers keep their lips closed.")
         # Interleave timeline windows and timed dialogue chronologically per [Shot N]
         # block. On equal start_s, dialogue (kind_order=0) precedes the concurrent
         # continuation window (kind_order=1), while a pre-speech beat ending at
@@ -2438,6 +2471,8 @@ def _subject_definitions(ctx: _Context) -> str:
     subject_index = 0
     for item in ctx.manifest:
         if item.use_as == ReferenceUse.SUBJECT:
+            if item.label in ctx.subject_aliases:
+                continue
             role = item.role or item.entity_id or ""
             if re.search(r"[\u3400-\u9fff]", role):
                 # The prompt is English; a Chinese name/role cannot be written
@@ -2452,8 +2487,14 @@ def _subject_definitions(ctx: _Context) -> str:
                 # face and the costume, so the prompt spends no words
                 # re-describing appearance that could compete with it.
                 if ctx.anchored_v21:
+                    pictures = [f"<Picture {positions[id(item)]}>"]
+                    pictures.extend(
+                        f"<Picture {positions[id(view)]}>" for view in ctx.manifest
+                        if ctx.subject_aliases.get(view.label) == item.label
+                    )
+                    appearance = ", ".join(pictures)
                     lines.append(
-                        f"{item.label} is {identity}, shown in <Picture {positions[id(item)]}>; "
+                        f"{item.label} is {identity}, shown in {appearance}; "
                         "keep that exact reference appearance, face, hairstyle and outfit throughout."
                     )
                 else:
@@ -2602,7 +2643,7 @@ def _cast_order(ctx: _Context) -> str:
     order.  Saying so is what stops the model from handing one performer's face
     to another when several subjects appear together.
     """
-    subjects = [item for item in ctx.manifest if item.use_as == ReferenceUse.SUBJECT]
+    subjects = _subjects(ctx)
     if len(subjects) < 2:
         return ""
     if ctx.thin_shell:
@@ -2650,7 +2691,7 @@ def _summary(ctx: _Context) -> str:
     if any(item.use_as == ReferenceUse.AUDIO for item in ctx.manifest):
         # The product references timbre/ambience; it never copies the source signal.
         task_types.append("audio reference")
-    labels = ", ".join(item.label for item in ctx.manifest)
+    labels = ", ".join(item.label for item in ctx.manifest if item.label not in ctx.subject_aliases)
     medium = ""
     if not ctx.legacy_style and ctx.style.film_type is not None:
         if ctx.thin_shell:
@@ -2681,6 +2722,8 @@ def _retention(ctx: _Context) -> str:
     lines: list[str] = []
     subject_index = 0
     for item in ctx.manifest:
+        if item.label in ctx.subject_aliases:
+            continue
         marker = "reference" if item.use_as == ReferenceUse.AUDIO else "fully_preserved"
         if item.use_as == ReferenceUse.SUBJECT:
             if ctx.thin_shell:
@@ -2856,6 +2899,8 @@ class H3PromptCompiler:
         antipitfall_v214 = compiler_version not in LEGACY_2130_VERSIONS
         _validate_manifest(manifest)
         mode = _infer_mode(manifest, mode_hint)
+        v217 = compiler_version not in LEGACY_2160_VERSIONS and mode == GenerationMode.REF2VA
+        aliases = _subject_aliases(manifest) if v217 else {}
         _check_frame_roles(mode, [item for item in manifest if item.use_as == ReferenceUse.PICTURE])
         speaker_labels, speaker_order = _speaker_mapping(spec)
         # The prompt is English.  The spoken language is therefore stated in its
@@ -2869,7 +2914,7 @@ class H3PromptCompiler:
             spec=spec,
             style=style,
             manifest=manifest,
-            label_to_asset={item.label: item.asset_id for item in manifest},
+            label_to_asset={item.label: item.asset_id for item in manifest if item.label not in aliases},
             asset_roles={item.asset_id: item.role or "" for item in manifest},
             speaker_labels=speaker_labels,
             speaker_order=speaker_order,
@@ -2897,6 +2942,11 @@ class H3PromptCompiler:
             antipitfall_v214=antipitfall_v214,
             held_shaft_v215=compiler_version not in LEGACY_2140_VERSIONS,
             grounded_shaft_v216=compiler_version not in LEGACY_2150_VERSIONS,
+            subject_aliases=aliases,
+            voiceover_lips_v217=v217 and (
+                any(item.use_as == ReferenceUse.SUBJECT for item in manifest)
+                or any(not is_narrator_speaker(name) for name in spec.characters if name.strip())
+            ),
         )
         if language_fallback:
             ctx.warnings.append(
@@ -2915,6 +2965,8 @@ class H3PromptCompiler:
 
         sections: dict[str, str] = {}
         shots = _shot_text_thin(ctx) if thin_shell else _shot_text(ctx)
+        if aliases:
+            shots = SUBJECT_ALIAS_PATTERN.sub(lambda match: aliases.get(match.group(), match.group()), shots)
         if mode in {GenerationMode.T2VA, GenerationMode.I2VA, GenerationMode.FL2VA, GenerationMode.L2VA}:
             sections["integrated_multimodal_description"] = shots
             sections["overall_soundscape"] = _soundscape(
