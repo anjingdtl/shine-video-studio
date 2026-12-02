@@ -6,7 +6,7 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -63,3 +63,20 @@ def m4_session_scope(factory: sessionmaker[Session]) -> Generator[Session, None,
         yield session
     finally:
         session.close()
+
+
+def begin_m4_write(session: Session) -> None:
+    """Acquire SQLite's RESERVED write lock up front so WAL busy_timeout applies.
+
+    Prevents DEFERRED read-then-SAVEPOINT/write upgrades from failing immediately
+    with SQLITE_BUSY_SNAPSHOT when worker-m4 writes heartbeats concurrently.
+    """
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != "sqlite":
+        return
+    if session.in_nested_transaction():
+        return
+    raw = session.connection().connection
+    dbapi_conn = getattr(raw, "dbapi_connection", raw)
+    if not getattr(dbapi_conn, "in_transaction", False):
+        session.execute(text("BEGIN IMMEDIATE"))

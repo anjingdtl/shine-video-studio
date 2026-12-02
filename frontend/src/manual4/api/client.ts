@@ -272,6 +272,17 @@ export type M4AssetVersion = {
   media_url: string;
 };
 
+export type M4MaterialSourceChoice = '' | 'generate' | 'import_center' | 'upload' | 'reuse' | 'decline';
+
+export type M4MaterialTask = {
+  task_id: string;
+  status: string;
+  external_outcome?: string | null;
+  external_prompt_id?: string | null;
+  error_code?: string | null;
+  updated_at?: string | null;
+};
+
 export type M4MaterialRequirement = {
   id: string;
   project_id: string;
@@ -285,7 +296,8 @@ export type M4MaterialRequirement = {
   status: string;
   bound_asset_version_id: string | null;
   pending_task_id?: string | null;
-  pending_task?: { task_id: string; status: string; error_code?: string | null } | null;
+  pending_task?: M4MaterialTask | null;
+  source_choice?: M4MaterialSourceChoice;
   user_declined: boolean;
   bound_asset: M4AssetVersion | null;
   candidates: M4AssetVersion[];
@@ -315,9 +327,32 @@ export type M4MaterialShot = {
   ref2va_blocker?: { code: string; message: string } | null;
 };
 
+export type M4DirectorStyleOption = {
+  id: string;
+  name_zh: string;
+  version: string;
+  summary_zh: string;
+  categories: string[];
+  sha256: string;
+  source: string;
+  technique_count: number;
+};
+
+export type M4DirectorStyleBindingSummary = {
+  profile_id: string;
+  profile_version: string;
+  strength: 'subtle' | 'balanced' | 'strong' | string;
+  resolution_sha256: string;
+  name_zh?: string;
+  summary_zh?: string;
+  film_type?: string | null;
+};
+
 export type M4MaterialsState = {
   confirmed_revision: { id: string; revision: number } | null;
-  slot_limits?: { image: number; audio: number; video: number };
+  director_style?: M4DirectorStyleBindingSummary | null;
+  available_director_styles?: M4DirectorStyleOption[];
+  slot_limits?: { image: number; audio: number; video: number; total?: number };
   requirements: M4MaterialRequirement[];
   assets: M4AssetVersion[];
   shots: M4MaterialShot[];
@@ -362,7 +397,7 @@ export function fetchM4LlmOptions(projectId: string): Promise<M4LlmOption[]> {
   return m4Request<M4LlmOption[]>(`/manual4/projects/${projectId}/llm-options`, { cache: 'no-store' });
 }
 
-export function fetchM4MaterialTask(projectId: string, taskId: string): Promise<{ task_id: string; status: string; error_code?: string | null }> {
+export function fetchM4MaterialTask(projectId: string, taskId: string): Promise<M4MaterialTask> {
   return m4Request(`/manual4/projects/${projectId}/materials/tasks/${taskId}`, { cache: 'no-store' });
 }
 
@@ -393,11 +428,23 @@ export function fetchM4Materials(projectId: string): Promise<M4MaterialsState> {
   return m4Request<M4MaterialsState>(`/manual4/projects/${projectId}/materials/requirements`, { cache: 'no-store' });
 }
 
+export function setM4DirectorStyle(
+  projectId: string,
+  body: { profile_id: string | null; strength?: 'subtle' | 'balanced' | 'strong'; film_type?: string | null },
+): Promise<{ director_style: M4DirectorStyleBindingSummary | null; state: M4MaterialsState }> {
+  return m4Request(`/manual4/projects/${projectId}/director-style`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export function selectOrGenerateM4Material(
   projectId: string,
   reqId: string,
   body: {
-    mode: 'generate' | 'reuse';
+    mode: 'generate' | 'reuse' | 'set_source';
+    source_choice?: M4MaterialSourceChoice;
     asset_version_id?: string;
     prompt?: string;
     width?: number;
@@ -405,7 +452,14 @@ export function selectOrGenerateM4Material(
     seed?: number;
     steps?: number;
   },
-): Promise<{ mode: string; status?: string; task_id?: string | null; asset: M4AssetVersion | null; state: M4MaterialsState }> {
+): Promise<{
+  mode: string;
+  status?: string;
+  source_choice?: M4MaterialSourceChoice;
+  task_id?: string | null;
+  asset: M4AssetVersion | null;
+  state: M4MaterialsState;
+}> {
   return m4Request(`/manual4/projects/${projectId}/materials/${reqId}/select-or-generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

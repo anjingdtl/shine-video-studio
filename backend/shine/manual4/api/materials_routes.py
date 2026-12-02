@@ -8,6 +8,7 @@ from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from shine.foundation.director_styles import list_director_styles
 from shine.foundation.materials import get_library_task_status
 from shine.manual4.api.deps import (
     M4DB,
@@ -28,6 +29,7 @@ from shine.manual4.materials.service import (
     resolve_m4_asset_file,
     search_m4_library_assets,
     select_or_generate_material,
+    set_m4_project_director_style,
     sync_m4_material_tasks,
     upload_m4_asset,
 )
@@ -39,6 +41,7 @@ class M4SelectOrGenerateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: str = "generate"
+    source_choice: str | None = None
     asset_version_id: str | None = None
     prompt: str = ""
     width: int = Field(default=1024, ge=256, le=2048)
@@ -92,6 +95,44 @@ class M4BatchRequirementsBody(BaseModel):
     reason: str = ""
 
 
+class M4DirectorStyleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile_id: str | None = None
+    strength: str = "balanced"
+    film_type: str | None = None
+
+
+@materials_router.get("/director-styles")
+def m4_list_director_styles() -> list[dict[str, Any]]:
+    return list_director_styles()
+
+
+@materials_router.put("/projects/{project_id}/director-style")
+def m4_set_director_style(
+    project_id: str,
+    body: M4DirectorStyleBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = set_m4_project_director_style(
+        m4_db,
+        project,
+        actor=actor,
+        profile_id=body.profile_id,
+        strength=body.strength,
+        film_type=body.film_type,
+    )
+    m4_db.commit()
+    return {
+        **result,
+        "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings),
+    }
+
+
 @materials_router.get("/projects/{project_id}/materials/requirements")
 def m4_materials_requirements(
     project_id: str,
@@ -127,6 +168,7 @@ def m4_select_or_generate(
         req_id,
         actor=actor,
         mode=body.mode,
+        source_choice=body.source_choice,
         asset_version_id=body.asset_version_id,
         prompt=body.prompt,
         width=body.width,

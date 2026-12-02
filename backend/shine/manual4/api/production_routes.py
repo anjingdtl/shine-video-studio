@@ -33,6 +33,7 @@ from shine.manual4.prompts.service import (
     save_prompt_draft,
     update_shot_render_options,
 )
+from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.files import safe_m4_path
 from shine.manual4.storage.models import M4Job
 from shine.manual4.storyboard.parser import MAX_DOCUMENT_BYTES
@@ -184,6 +185,7 @@ def m4_freeze_prompt(
     m4_db: M4DB,
     body: M4PromptFreezeBody | None = None,
 ) -> dict[str, Any]:
+    begin_m4_write(m4_db)
     project = _project(project_id, platform_db, m4_db)
     prompt = freeze_prompt(
         m4_db,
@@ -206,6 +208,7 @@ def m4_batch_freeze_prompts(
     platform_db: PlatformDB,
     m4_db: M4DB,
 ) -> dict[str, Any]:
+    begin_m4_write(m4_db)
     project = _project(project_id, platform_db, m4_db)
     result = batch_freeze_prompts(
         m4_db,
@@ -276,6 +279,7 @@ def m4_bulk_apply_prompts(
     platform_db: PlatformDB,
     m4_db: M4DB,
 ) -> dict[str, Any]:
+    begin_m4_write(m4_db)
     project = _project(project_id, platform_db, m4_db)
     result = apply_bulk_prompt_import(
         m4_db,

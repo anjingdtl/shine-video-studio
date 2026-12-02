@@ -256,9 +256,9 @@ def test_p3_decline_preserved_across_storyboard_reconfirm_and_slot_limit_enforce
         assert len(ref_blockers) == 1 and ref_blockers[0]["shot_id"] == shot1_id
         assert unbind.json()["state"]["shots"][1]["ref2va_ready"] is True
 
-        # Enforce H3 MAX_IMAGE_SLOTS = 6
+        # Enforce H3 MAX_IMAGE_SLOTS = 9 (allow 9, reject 10)
         promoted_ids = []
-        for idx in range(7):
+        for idx in range(10):
             p = client.post(
                 f"/api/v1/manual4/projects/{pid}/assets/upload",
                 headers=LOCAL_ACTION_HEADERS,
@@ -271,6 +271,19 @@ def test_p3_decline_preserved_across_storyboard_reconfirm_and_slot_limit_enforce
                 json={},
             )
             promoted_ids.append(p["id"])
+        nine_ok = client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{shot1_id}/bindings",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "bindings": [
+                    {"asset_version_id": aid, "use_as": "image", "role_label": f"r{i}"}
+                    for i, aid in enumerate(promoted_ids[:9])
+                ]
+            },
+        )
+        assert nine_ok.status_code == 200, nine_ok.text
+        assert nine_ok.json()["state"]["slot_limits"] == {"image": 9, "audio": 3, "video": 3, "total": 12}
+
         too_many = client.put(
             f"/api/v1/manual4/projects/{pid}/shots/{shot1_id}/bindings",
             headers=LOCAL_ACTION_HEADERS,
@@ -561,3 +574,315 @@ def test_p3_canonical_reference_manifest_orders_subjects_by_cast_before_scenes(t
         assert graph["40"]["inputs"]["image"] == f"shine/{spy.uploads[0][0]}"
         assert graph["41"]["inputs"]["image"] == f"shine/{spy.uploads[1][0]}"
         assert graph["42"]["inputs"]["image"] == f"shine/{spy.uploads[2][0]}"
+
+
+def test_p3_material_source_choice_persists_and_recovers_from_declined(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    png_bytes = _minimal_png(16, 16)
+    app.state.m4_image_provider = lambda **_kw: {"bytes": png_bytes, "is_mock": True, "provider": "stub"}
+
+    with TestClient(app) as client:
+        pid, mat_state = _confirm_sample_storyboard(client, "素材来源持久化测试")
+        assert mat_state["slot_limits"] == {"image": 9, "audio": 3, "video": 3, "total": 12}
+        reqs = {(r["family"], r["entity_name"]): r for r in mat_state["requirements"]}
+        linwan_id = reqs[("character", "林晚")]["id"]
+        alley_id = reqs[("scene", "雨夜窄巷")]["id"]
+
+        # 1. Set source_choice = generate persists across reloads without falling back
+        set_gen = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{linwan_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "set_source", "source_choice": "generate"},
+        )
+        assert set_gen.status_code == 200, set_gen.text
+        reloaded = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        linwan_after = next(r for r in reloaded["requirements"] if r["id"] == linwan_id)
+        assert linwan_after["source_choice"] == "generate"
+        assert linwan_after["user_declined"] is False
+
+        # 2. Decline records source_choice = decline; switching back to generate restores active state
+        dec = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{alley_id}/decline",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"reason": "暂不需要"},
+        )
+        assert dec.status_code == 200
+        alley_dec = next(r for r in dec.json()["state"]["requirements"] if r["id"] == alley_id)
+        assert alley_dec["user_declined"] is True
+        assert alley_dec["source_choice"] == "decline"
+
+        restore = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{alley_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "set_source", "source_choice": "generate"},
+        )
+        assert restore.status_code == 200, restore.text
+        alley_restored = next(r for r in restore.json()["state"]["requirements"] if r["id"] == alley_id)
+        assert alley_restored["user_declined"] is False
+        assert alley_restored["status"] == "missing"
+        assert alley_restored["source_choice"] == "generate"
+
+        # 3. Batch generate all requirements planned as generate succeeds through single batch executor
+        batch = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/batch",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"action": "generate", "requirement_ids": [linwan_id, alley_id]},
+        )
+        assert batch.status_code == 200, batch.text
+        assert set(batch.json()["applied_ids"]) == {linwan_id, alley_id}
+        for rid in (linwan_id, alley_id):
+            row = next(r for r in batch.json()["state"]["requirements"] if r["id"] == rid)
+            assert row["source_choice"] == "generate"
+            assert len(row["candidates"]) == 1
+
+
+def test_p3_material_retry_preserves_pending_unknown_across_prompt_changes(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from shine.asset_center.models import LibraryRenderTask
+
+    monkeypatch.setenv("SHINE_ENABLE_LOCAL_EXECUTION", "1")
+    monkeypatch.setattr("shine.foundation.materials.check_capability", lambda *args, **kwargs: {"status": "ready"})
+    app, _ = _setup_m4_client(tmp_path)
+
+    with TestClient(app) as client:
+        pid, state = _confirm_sample_storyboard(client)
+        req = next(row for row in state["requirements"] if row["family"] == "prop")
+        endpoint = f"/api/v1/manual4/projects/{pid}/materials/{req['id']}/select-or-generate"
+        body = {"mode": "generate", "prompt": "油纸伞，雨后水珠"}
+
+        original = client.post(endpoint, headers=LOCAL_ACTION_HEADERS, json=body)
+        assert original.status_code == 200, original.text
+        first_id = original.json()["task_id"]
+        with app.state.session_factory.begin() as db:
+            first_task = db.get(LibraryRenderTask, first_id)
+            assert first_task.external_outcome == "NOT_SENT"
+            base_key = first_task.idempotency_key
+            first_task.status = "FAILED"
+
+        retry = client.post(endpoint, headers=LOCAL_ACTION_HEADERS, json=body)
+        assert retry.status_code == 200, retry.text
+        retry_id = retry.json()["task_id"]
+        assert retry_id != first_id
+        repeated = client.post(endpoint, headers=LOCAL_ACTION_HEADERS, json=body)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["task_id"] == retry_id
+
+        with app.state.session_factory.begin() as db:
+            task = db.get(LibraryRenderTask, retry_id)
+            assert task.idempotency_key == f"{base_key}-r2"
+            task.status = "FAILED"
+
+        batch_endpoint = f"/api/v1/manual4/projects/{pid}/materials/batch"
+        batch_body = {
+            "action": "generate",
+            "requirement_ids": [req["id"]],
+            "prompts_by_req": {req["id"]: body["prompt"]},
+        }
+        batch = client.post(batch_endpoint, headers=LOCAL_ACTION_HEADERS, json=batch_body)
+        assert batch.status_code == 200, batch.text
+        assert batch.json()["applied_ids"] == [req["id"]]
+        updated = next(row for row in batch.json()["state"]["requirements"] if row["id"] == req["id"])
+        batch_id = updated["pending_task_id"]
+        with app.state.session_factory.begin() as db:
+            task = db.get(LibraryRenderTask, batch_id)
+            assert task.idempotency_key == f"{base_key}-r3"
+            task.status = "UNKNOWN"
+            task.external_outcome = "UNKNOWN"
+
+        for prompt in (body["prompt"], "换成深色伞面"):
+            blocked = client.post(endpoint, headers=LOCAL_ACTION_HEADERS, json={**body, "prompt": prompt})
+            assert blocked.status_code == 409, blocked.text
+            assert blocked.json()["detail"]["code"] == "M4_MATERIAL_TASK_UNKNOWN_RECONCILE_REQUIRED"
+
+        blocked_batch = client.post(batch_endpoint, headers=LOCAL_ACTION_HEADERS, json=batch_body)
+        assert blocked_batch.status_code == 200, blocked_batch.text
+        assert blocked_batch.json()["applied_ids"] == []
+        assert blocked_batch.json()["errors"][0]["code"] == "M4_MATERIAL_TASK_UNKNOWN_RECONCILE_REQUIRED"
+        state = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        pending = next(row for row in state["requirements"] if row["id"] == req["id"])["pending_task"]
+        assert (pending["task_id"], pending["status"]) == (batch_id, "UNKNOWN")
+        with app.state.session_factory() as db:
+            assert set(db.scalars(select(LibraryRenderTask.id))) == {first_id, retry_id, batch_id}
+
+
+def test_p3_manual4_reuses_shared_director_style_in_material_generation(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    png_bytes = _minimal_png(16, 16)
+    seen_prompts: list[tuple[str, str]] = []
+
+    def spy_provider(**kw):
+        seen_prompts.append((kw["requirement"].family, kw["prompt"]))
+        return {"bytes": png_bytes, "is_mock": True, "provider": "stub"}
+
+    app.state.m4_image_provider = spy_provider
+
+    with TestClient(app) as client:
+        styles = client.get("/api/v1/manual4/director-styles")
+        assert styles.status_code == 200, styles.text
+        style_ids = {s["id"] for s in styles.json()}
+        assert "wong-kar-wai" in style_ids
+
+        pid, mat_state = _confirm_sample_storyboard(client, "四阶复用导演风格测试")
+        assert mat_state["director_style"] is None
+        assert any(s["id"] == "wong-kar-wai" for s in mat_state["available_director_styles"])
+
+        applied = client.put(
+            f"/api/v1/manual4/projects/{pid}/director-style",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"profile_id": "wong-kar-wai", "strength": "balanced"},
+        )
+        assert applied.status_code == 200, applied.text
+        assert applied.json()["director_style"]["profile_id"] == "wong-kar-wai"
+        assert applied.json()["state"]["director_style"]["profile_id"] == "wong-kar-wai"
+
+        reqs = {(r["family"], r["entity_name"]): r for r in applied.json()["state"]["requirements"]}
+        char_id = reqs[("character", "林晚")]["id"]
+        scene_id = reqs[("scene", "雨夜窄巷")]["id"]
+
+        for rid in (char_id, scene_id):
+            gen = client.post(
+                f"/api/v1/manual4/projects/{pid}/materials/{rid}/select-or-generate",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"mode": "generate"},
+            )
+            assert gen.status_code == 200, gen.text
+            assert gen.json()["asset"]["provenance"]["director_style"]["profile_id"] == "wong-kar-wai"
+
+        char_prompt = next(p for fam, p in seen_prompts if fam == "character")
+        scene_prompt = next(p for fam, p in seen_prompts if fam == "scene")
+        # Scene gets lighting + no-people framing; character keeps neutral light.
+        assert "warm practical source" in scene_prompt.lower()
+        assert "warm practical source" not in char_prompt.lower()
+        assert "no people, figures or silhouettes" in scene_prompt.lower()
+        assert "portrait" not in scene_prompt.lower()
+        assert "facial" not in scene_prompt.lower()
+        assert "skin" not in scene_prompt.lower()
+        assert "wong-kar-wai" not in char_prompt  # uses English technique instructions, not raw profile id
+
+        cleared = client.put(
+            f"/api/v1/manual4/projects/{pid}/director-style",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"profile_id": None},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["director_style"] is None
+
+
+def test_p3_prop_and_scene_prompts_never_inject_portrait_or_human_terms(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    png_bytes = _minimal_png(16, 16)
+    app.state.m4_image_provider = lambda **_kw: {"bytes": png_bytes, "is_mock": True, "provider": "stub"}
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/v1/platform/manual4-projects",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"title": "道具场景防串类测试"},
+        ).json()["id"]
+        imp = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": "第1集：测试\n第1镜（5s）：江南雨夜。\n"},
+        ).json()["draft"]
+        payload = imp["payload"]
+        payload["episodes"][0]["shots"][0]["requested_assets"] = [
+            {"family": "prop", "name": "纸灯笼", "variant": "暗红色"},
+            {"family": "scene", "name": "石拱桥", "variant": "雨中湿灰石阶"},
+        ]
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload, "expected_revision": imp["revision"]},
+        ).json()["draft"]
+        client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": saved["revision"]},
+        )
+        client.put(
+            f"/api/v1/manual4/projects/{pid}/director-style",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"profile_id": "wong-kar-wai", "strength": "balanced"},
+        )
+        mat = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        by_fam = {r["family"]: r["id"] for r in mat["requirements"]}
+
+        prop_gen = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{by_fam['prop']}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate"},
+        )
+        assert prop_gen.status_code == 200, prop_gen.text
+        prop_prov = prop_gen.json()["asset"]["provenance"]
+        assert "one complete object" in prop_prov["prompt"].lower()
+        assert "portrait" not in prop_prov["prompt"].lower()
+        assert "skin" not in prop_prov["prompt"].lower()
+        assert "facial" not in prop_prov["prompt"].lower()
+        assert "person" in prop_prov["negative_prompt"].lower()
+        assert "portrait" in prop_prov["negative_prompt"].lower()
+
+        scene_gen = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{by_fam['scene']}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate"},
+        )
+        assert scene_gen.status_code == 200, scene_gen.text
+        scene_prov = scene_gen.json()["asset"]["provenance"]
+        assert "no people, figures or silhouettes" in scene_prov["prompt"].lower()
+        assert "portrait" not in scene_prov["prompt"].lower()
+        assert "skin" not in scene_prov["prompt"].lower()
+        assert "facial" not in scene_prov["prompt"].lower()
+        assert "people" in scene_prov["negative_prompt"].lower()
+        assert "human figure" in scene_prov["negative_prompt"].lower()
+
+
+def test_p3_promote_parenthesized_entity_name_never_500s_on_reconcile(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    png_bytes = _minimal_png(16, 16)
+    app.state.m4_image_provider = lambda **_kw: {"bytes": png_bytes, "is_mock": True, "provider": "stub"}
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/v1/platform/manual4-projects",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"title": "带括号实体晋升回归"},
+        ).json()["id"]
+        raw_text = "第1集：括号实体\n第1镜（5s）：人物站在石桥上。\n"
+        imp = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": raw_text},
+        ).json()["draft"]
+        payload = imp["payload"]
+        payload["episodes"][0]["shots"][0]["requested_assets"] = [
+            {"family": "character", "name": "年轻东亚女性(浅灰)亚麻连衣裙", "variant": ""}
+        ]
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload, "expected_revision": imp["revision"]},
+        ).json()["draft"]
+        client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": saved["revision"]},
+        )
+        mat0 = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        req_id = mat0["requirements"][0]["id"]
+        gen = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{req_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate"},
+        )
+        assert gen.status_code == 200, gen.text
+        batch = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/batch",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"action": "promote_latest", "requirement_ids": [req_id]},
+        )
+        assert batch.status_code == 200, batch.text
+        assert batch.json()["applied_ids"] == [req_id]
+        reloaded = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements")
+        assert reloaded.status_code == 200, reloaded.text
+        assert reloaded.json()["shots"][0]["ref2va_ready"] is True

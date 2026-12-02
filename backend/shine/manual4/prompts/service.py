@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from shine.foundation.h3_audio import canonical_h3_language, sanitize_h3_dialogue_text
 from shine.manual4.contracts.schemas import canonical_digest
 from shine.manual4.h3.spec_review import review_h3_prompt
+from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.models import (
     M4AssetVersion,
     M4AuditEvent,
@@ -471,6 +472,7 @@ def batch_freeze_prompts(
             {"code": "M4_PROMPT_BATCH_EMPTY", "message": "当前没有可批量冻结的已填提示词镜头。"},
         )
 
+    begin_m4_write(m4_db)
     shots_by_id = {
         s.id: s
         for s in m4_db.scalars(
@@ -538,6 +540,7 @@ def apply_bulk_prompt_import(
             {"code": "M4_PROMPT_BATCH_EMPTY", "message": "当前没有可批量导入的提示词项。"},
         )
 
+    begin_m4_write(m4_db)
     confirmed = m4_db.scalar(
         select(M4StoryboardRevision)
         .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")

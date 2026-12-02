@@ -54,7 +54,13 @@ from shine.foundation.materials import resolve_library_version_file
 from shine.manual4.comfy.managed_instance import managed_m4_comfyui, reconcile_m4_renderer
 from shine.manual4.delivery.technical_qc import M4TechnicalExpectations, run_m4_technical_qc
 from shine.manual4.prompts.service import validate_frozen_prompt_for_shot
-from shine.manual4.storage.db import make_m4_engine, make_m4_session_factory, manual4_data_root, manual4_database_url
+from shine.manual4.storage.db import (
+    begin_m4_write,
+    make_m4_engine,
+    make_m4_session_factory,
+    manual4_data_root,
+    manual4_database_url,
+)
 from shine.manual4.storage.files import safe_m4_filename, safe_m4_path, sha256_bytes, store_m4_bytes
 from shine.manual4.storage.migrations import MANUAL4_RUNTIME_VERSION, ensure_m4_schema
 from shine.manual4.storage.models import (
@@ -101,6 +107,7 @@ def register_m4_worker(m4_factory: sessionmaker, worker_id: str, *, status: str 
     def _write() -> None:
         now = m4_utcnow()
         with m4_factory.begin() as db:
+            begin_m4_write(db)
             row = db.get(M4WorkerInstance, worker_id)
             if row is None:
                 row = M4WorkerInstance(
@@ -130,6 +137,7 @@ def heartbeat_m4_worker(
     def _write() -> None:
         now = m4_utcnow()
         with m4_factory.begin() as db:
+            begin_m4_write(db)
             row = db.get(M4WorkerInstance, worker_id)
             if row is not None:
                 row.last_heartbeat_at = now

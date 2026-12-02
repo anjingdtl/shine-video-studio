@@ -10,7 +10,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.director_styles import (
+    build_director_style_binding,
+    compose_material_image_prompt,
+    list_director_styles,
+    summarize_director_style,
+)
+from shine.foundation.h3 import MAX_AUDIO_SLOTS, MAX_IMAGE_SLOTS, MAX_TOTAL_SLOTS, MAX_VIDEO_SLOTS
 from shine.foundation.materials import (
+    LIBRARY_IMAGE_RETRYABLE_STATUSES,
     authorize_library_version_for_project,
     backfill_m4_asset_to_library,
     enqueue_library_image_generation,
@@ -33,6 +41,7 @@ from shine.manual4.prompts.service import (
     order_m4_shot_bindings,
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness, evaluate_shot_ref2va_bindings
+from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.files import (
     ALLOWED_M4_EXTENSIONS,
     safe_m4_filename,
@@ -59,10 +68,40 @@ from shine.manual4.storyboard.parser import (
 )
 
 VALID_FAMILIES = {"character", "scene", "prop", "voice", "reference_video"}
-MAX_IMAGE_SLOTS = 6
-MAX_VIDEO_SLOTS = 2
-MAX_AUDIO_SLOTS = 2
+VALID_SOURCE_CHOICES = {"", "generate", "import_center", "upload", "reuse", "decline"}
 DEFAULT_IMAGE_EXT = ".png"
+
+
+def _effective_source_choice(
+    req: M4MaterialRequirement,
+    candidates: list[dict[str, Any]],
+    bound_asset: dict[str, Any] | None,
+) -> str:
+    """Single authoritative projection of a requirement's material source choice."""
+    if req.user_declined or req.status == "declined":
+        return "decline"
+    stored = str(getattr(req, "source_choice", "") or "").strip().lower()
+    if stored in VALID_SOURCE_CHOICES and stored:
+        return stored
+    if req.pending_task_id:
+        return "generate"
+    if bound_asset is not None:
+        sk = str(bound_asset.get("source_kind") or "")
+        if sk == "library_adopt":
+            return "import_center"
+        if sk == "upload":
+            return "upload"
+        if sk in {"qwen_t2i", "mock_t2i"}:
+            return "generate"
+    if candidates:
+        sk = str(candidates[0].get("source_kind") or "")
+        if sk in {"qwen_t2i", "mock_t2i"}:
+            return "generate"
+        if sk == "upload":
+            return "upload"
+        if sk == "library_adopt":
+            return "import_center"
+    return ""
 
 
 def _canonical_key(entity_name: str, variant_name: str = "") -> str:
@@ -175,6 +214,15 @@ def _enforce_slot_caps(counts: dict[str, int]) -> None:
             {
                 "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
                 "message": f"单镜音频参考槽位超过 H3 上限（{counts['audio']}/{MAX_AUDIO_SLOTS}）。",
+            },
+        )
+    total = counts["image"] + counts["video"] + counts["audio"]
+    if total > MAX_TOTAL_SLOTS:
+        raise HTTPException(
+            422,
+            {
+                "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
+                "message": f"单镜总参考槽位超过 H3 上限（{total}/{MAX_TOTAL_SLOTS}）。",
             },
         )
 
@@ -349,7 +397,11 @@ def sync_m4_material_tasks(
             if not req.user_declined and req.status == "missing":
                 req.status = "candidate"
             req.updated_at = m4_utcnow()
-        elif status in {"FAILED", "CANCELLED", "EXPIRED"} and req is not None:
+        elif (
+            req is not None
+            and status in LIBRARY_IMAGE_RETRYABLE_STATUSES
+            and task_info.get("external_outcome") != "UNKNOWN"
+        ):
             req.pending_task_id = None
             req.updated_at = m4_utcnow()
     return task_map
@@ -511,12 +563,21 @@ def reconcile_m4_confirmed_entities(m4_db: Session, project: M4Project) -> bool:
                 surviving_by_key[key] = new_req
 
     surviving_ids = {s.id for s in surviving_by_key.values()}
+    surviving_by_id = {s.id: s for s in surviving_by_key.values()}
+    surviving_bound_asset_ids = {
+        s.bound_asset_version_id for s in surviving_by_key.values() if s.bound_asset_version_id
+    }
     orphan_reqs = [r for r in reqs if r.id not in surviving_ids]
     broken_asset_ids: set[str] = set()
     all_assets = m4_db.scalars(
         select(M4AssetVersion).where(M4AssetVersion.project_id == project.id)
     ).all()
     for ast in all_assets:
+        if ast.id in surviving_bound_asset_ids:
+            continue
+        owner_surv = surviving_by_id.get(ast.requirement_id) if ast.requirement_id else None
+        if owner_surv is not None and ast.entity_name == owner_surv.entity_name:
+            continue
         if _has_broken_bracket(ast.entity_name) or (
             ast.requirement_id and ast.requirement_id not in surviving_ids and ast.status != "promoted"
         ):
@@ -544,13 +605,17 @@ def reconcile_m4_confirmed_entities(m4_db: Session, project: M4Project) -> bool:
             .order_by(M4ShotAssetBinding.ordinal)
         ).all()
         changed_this_shot = False
+        deleted_any = False
         kept_asset_ids: set[str] = set()
         for lnk in list(sh_links):
             if lnk.asset_version_id in broken_asset_ids:
                 m4_db.delete(lnk)
                 changed_this_shot = True
+                deleted_any = True
             else:
                 kept_asset_ids.add(lnk.asset_version_id)
+        if deleted_any:
+            m4_db.flush()
 
         for req_item in sh.requested_assets or []:
             k = (req_item["family"], _canonical_key(req_item["name"], req_item.get("variant", "")))
@@ -670,6 +735,7 @@ def get_materials_state(
                 or (a.family == req.family and _canonical_key(a.entity_name, a.variant_name) == req.canonical_key)
             ]
             reusable = [a for a in promoted_assets if a["family"] == req.family]
+            bound_asset = asset_map.get(req.bound_asset_version_id) if req.bound_asset_version_id else None
             requirements_data.append(
                 {
                     "id": req.id,
@@ -685,8 +751,9 @@ def get_materials_state(
                     "bound_asset_version_id": req.bound_asset_version_id,
                     "pending_task_id": req.pending_task_id,
                     "pending_task": task_map.get(req.pending_task_id) if req.pending_task_id else None,
+                    "source_choice": _effective_source_choice(req, candidates, bound_asset),
                     "user_declined": bool(req.user_declined),
-                    "bound_asset": asset_map.get(req.bound_asset_version_id) if req.bound_asset_version_id else None,
+                    "bound_asset": bound_asset,
                     "candidates": candidates,
                     "reusable_assets": reusable,
                 }
@@ -751,16 +818,69 @@ def get_materials_state(
         }
         if confirmed
         else None,
+        "director_style": summarize_director_style(project.director_style_binding),
+        "available_director_styles": list_director_styles(),
         "slot_limits": {
             "image": MAX_IMAGE_SLOTS,
             "audio": MAX_AUDIO_SLOTS,
             "video": MAX_VIDEO_SLOTS,
+            "total": MAX_TOTAL_SLOTS,
         },
         "requirements": requirements_data,
         "assets": [asset_map[a.id] for a in assets],
         "shots": shots_data,
         "readiness": verdict.model_dump(),
     }
+
+
+def set_m4_project_director_style(
+    m4_db: Session,
+    project: M4Project,
+    *,
+    actor: str,
+    profile_id: str | None,
+    strength: str = "balanced",
+    film_type: str | None = None,
+) -> dict[str, Any]:
+    """Bind or clear the shared platform director style on an M4 project."""
+    clean_id = str(profile_id or "").strip()
+    if not clean_id:
+        project.director_style_binding = None
+        project.updated_at = m4_utcnow()
+        m4_db.add(
+            M4AuditEvent(
+                project_id=project.id,
+                actor=actor,
+                stage="materials",
+                event_type="M4_DIRECTOR_STYLE_CLEARED",
+                entity_type="m4_project",
+                entity_id=project.id,
+                payload={},
+            )
+        )
+        return {"director_style": None}
+
+    binding = build_director_style_binding(clean_id, strength=strength, film_type=film_type)
+    project.director_style_binding = binding
+    project.updated_at = m4_utcnow()
+    summary = summarize_director_style(binding)
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="materials",
+            event_type="M4_DIRECTOR_STYLE_UPDATED",
+            entity_type="m4_project",
+            entity_id=project.id,
+            payload={
+                "profile_id": binding["profile_id"],
+                "profile_version": binding["profile_version"],
+                "strength": binding["strength"],
+                "resolution_sha256": binding["resolution_sha256"],
+            },
+        )
+    )
+    return {"director_style": summary}
 
 
 def upload_m4_asset(
@@ -852,8 +972,11 @@ def upload_m4_asset(
     m4_db.add(asset)
     m4_db.flush()
 
-    if req is not None and not req.user_declined and req.status == "missing":
-        req.status = "candidate"
+    if req is not None:
+        req.source_choice = "upload"
+        req.user_declined = False
+        if req.status in {"missing", "declined"}:
+            req.status = "candidate"
         req.updated_at = m4_utcnow()
 
     m4_db.add(
@@ -886,6 +1009,7 @@ def select_or_generate_material(
     *,
     actor: str,
     mode: str = "generate",
+    source_choice: str | None = None,
     asset_version_id: str | None = None,
     prompt: str = "",
     width: int = DEFAULT_RESOLUTION,
@@ -895,11 +1019,56 @@ def select_or_generate_material(
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
+    op_mode = (mode or "generate").strip().lower()
+    if op_mode == "generate" and asset_version_id is None and image_provider is None:
+        begin_m4_write(m4_db)
     req = m4_db.get(M4MaterialRequirement, req_id)
     if req is None or req.project_id != project.id:
         raise HTTPException(404, {"code": "M4_REQUIREMENT_NOT_FOUND", "message": "素材需求不存在。"})
 
-    op_mode = (mode or "generate").strip().lower()
+    if op_mode == "set_source":
+        choice = str(source_choice or "").strip().lower()
+        if choice not in VALID_SOURCE_CHOICES:
+            raise HTTPException(422, {"code": "M4_SOURCE_CHOICE_INVALID", "message": f"不支持的素材来源：{choice}"})
+        if choice == "decline":
+            return decline_m4_requirement(m4_db, project, req.id, actor=actor, reason="用户明确跳过该素材需求")
+        if choice == "generate" and req.family in {"voice", "reference_video"}:
+            raise HTTPException(
+                422,
+                {
+                    "code": "M4_GENERATE_ONLY_SUPPORTS_IMAGE",
+                    "message": "音频/视频参考素材暂不支持 Qwen 图像生成，请直接上传或复用。",
+                },
+            )
+        req.source_choice = choice
+        if req.user_declined or req.status == "declined":
+            req.user_declined = False
+            if req.bound_asset_version_id:
+                req.status = "bound"
+            else:
+                has_cand = m4_db.scalar(
+                    select(M4AssetVersion.id)
+                    .where(
+                        M4AssetVersion.project_id == project.id,
+                        M4AssetVersion.requirement_id == req.id,
+                    )
+                    .limit(1)
+                )
+                req.status = "candidate" if has_cand else "missing"
+        req.updated_at = m4_utcnow()
+        m4_db.add(
+            M4AuditEvent(
+                project_id=project.id,
+                actor=actor,
+                stage="materials",
+                event_type="M4_MATERIAL_SOURCE_SET",
+                entity_type="m4_material_requirement",
+                entity_id=req.id,
+                payload={"source_choice": choice},
+            )
+        )
+        return {"mode": "set_source", "requirement_id": req.id, "source_choice": choice}
+
     if op_mode == "reuse" or asset_version_id:
         if not asset_version_id:
             raise HTTPException(422, {"code": "M4_REUSE_ASSET_REQUIRED", "message": "复用模式必须指定已有已晋升素材。"})
@@ -915,6 +1084,7 @@ def select_or_generate_material(
         old_bound = req.bound_asset_version_id
         req.bound_asset_version_id = asset.id
         req.status = "bound"
+        req.source_choice = "reuse"
         req.user_declined = False
         req.updated_at = m4_utcnow()
 
@@ -954,19 +1124,35 @@ def select_or_generate_material(
             },
         )
 
-    effective_prompt = (prompt or "").strip() or (
-        f"High quality reference portrait and clean neutral framing of {req.family} '{req.entity_name}'"
-        + (f", variant {req.variant_name}" if req.variant_name else "")
-        + (f", {req.description}" if req.description else "")
+    req.source_choice = "generate"
+    if req.user_declined or req.status == "declined":
+        req.user_declined = False
+        req.status = "missing"
+        req.updated_at = m4_utcnow()
+
+    composed = compose_material_image_prompt(
+        req.family,
+        subject=req.entity_name,
+        variant=req.variant_name,
+        description=req.description,
+        user_prompt=prompt or "",
+        binding=project.director_style_binding,
     )
+    effective_prompt = composed["prompt"]
+    effective_negative_prompt = composed["negative_prompt"]
+    template_version = composed["template_version"]
+    director_style_meta = composed["director_style"]
     is_mock = False
     provenance: dict[str, Any] = {
         "model_family": MODEL_FAMILY,
         "prompt": effective_prompt,
+        "negative_prompt": effective_negative_prompt,
+        "prompt_template_version": template_version,
         "width": width,
         "height": height,
         "seed": seed,
         "steps": steps,
+        **({"director_style": director_style_meta} if director_style_meta else {}),
     }
     filename = f"{req.family}_{req.id[:8]}_s{seed}{DEFAULT_IMAGE_EXT}"
 
@@ -987,8 +1173,12 @@ def select_or_generate_material(
             str(raw_out.get("provider", "test-provider")) if isinstance(raw_out, dict) else "test-provider"
         )
     else:
+        style_sig = (director_style_meta or {}).get("resolution_sha256", "")
         req_hash = hashlib.sha256(
-            f"{project.id}|{req.id}|{effective_prompt}|{int(width)}|{int(height)}|{int(seed)}".encode()
+            (
+                f"{project.id}|{req.id}|{template_version}|{effective_prompt}|"
+                f"{effective_negative_prompt}|{style_sig}|{int(width)}|{int(height)}|{int(seed)}"
+            ).encode()
         ).hexdigest()[:24]
         idem_key = f"m4-mat-{req.id[:12]}-{req_hash}"
         title = f"{req.entity_name}" + (f" ({req.variant_name})" if req.variant_name else "")
@@ -1002,10 +1192,14 @@ def select_or_generate_material(
                 family=req.family,
                 title=title,
                 prompt=effective_prompt,
+                negative_prompt=effective_negative_prompt,
+                prompt_template_version=template_version,
                 width=width,
                 height=height,
                 seed=seed,
                 idempotency_key=idem_key,
+                director_style=director_style_meta,
+                pending_task_id=req.pending_task_id,
             )
             req.pending_task_id = t["task_id"]
             req.updated_at = m4_utcnow()
@@ -1019,6 +1213,21 @@ def select_or_generate_material(
             with platform_factory() as own_p_db:
                 task = _queue_on(own_p_db)
                 own_p_db.commit()
+
+        if task.get("status") in LIBRARY_IMAGE_RETRYABLE_STATUSES:
+            err_code = str(task.get("error_code") or task.get("status") or "M4_MATERIAL_TASK_FAILED")
+            raise HTTPException(
+                409,
+                {
+                    "code": err_code,
+                    "message": (
+                        "本机 Qwen 出图尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），"
+                        "请先完成小样验证。"
+                        if err_code == "IMAGE_FAMILY_NOT_RENDER_VERIFIED"
+                        else f"素材生图任务未能启动或已失败（{err_code}）。"
+                    ),
+                },
+            )
 
         synced_asset: M4AssetVersion | None = None
         if task.get("result_version_id"):
@@ -1207,6 +1416,7 @@ def decline_m4_requirement(
             _invalidate_frozen_prompts_for_shots(m4_db, removed_shots, "M4_REFERENCE_MANIFEST_CHANGED")
 
     req.bound_asset_version_id = None
+    req.source_choice = "decline"
     req.user_declined = True
     req.status = "declined"
     req.updated_at = m4_utcnow()
@@ -1261,6 +1471,7 @@ def batch_operate_m4_requirements(
             {"code": "M4_MATERIAL_BATCH_EMPTY", "message": "请至少勾选 1 项素材需求。"},
         )
 
+    begin_m4_write(m4_db)
     reqs = {
         r.id: r
         for r in m4_db.scalars(
@@ -1301,18 +1512,10 @@ def batch_operate_m4_requirements(
                     }
                 )
                 continue
-            if req.pending_task_id:
-                skipped.append(
-                    {
-                        "requirement_id": req.id,
-                        "entity_name": req.entity_name,
-                        "reason": "已有排队中的生图任务",
-                    }
-                )
-                continue
+            pending_task_id = req.pending_task_id
             try:
                 with m4_db.begin_nested():
-                    select_or_generate_material(
+                    result = select_or_generate_material(
                         m4_db,
                         platform_factory,
                         m4_factory,
@@ -1326,7 +1529,16 @@ def batch_operate_m4_requirements(
                         image_provider=image_provider,
                         platform_db=platform_db,
                     )
-                applied_ids.append(req.id)
+                if pending_task_id and result.get("task_id") == pending_task_id and not result.get("asset"):
+                    skipped.append(
+                        {
+                            "requirement_id": req.id,
+                            "entity_name": req.entity_name,
+                            "reason": "已有在途生图任务",
+                        }
+                    )
+                else:
+                    applied_ids.append(req.id)
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
                 errors.append(
@@ -1666,6 +1878,7 @@ def adopt_library_version_for_m4(
         old_bound = req.bound_asset_version_id
         req.bound_asset_version_id = asset.id
         req.status = "bound"
+        req.source_choice = "import_center"
         req.user_declined = False
         req.updated_at = m4_utcnow()
         confirmed = m4_db.scalar(

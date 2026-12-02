@@ -57,6 +57,7 @@ class M4Project(M4Base):
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     language: Mapped[str] = mapped_column(String(32), default="Chinese", nullable=False)
     max_shot_seconds: Mapped[float] = mapped_column(Float, default=15.0, nullable=False)
+    director_style_binding: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, onupdate=m4_utcnow, nullable=False)
 
@@ -180,6 +181,7 @@ class M4MaterialRequirement(M4Base):
         ForeignKey("m4_asset_versions.id", ondelete="SET NULL"), nullable=True
     )
     pending_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source_choice: Mapped[str] = mapped_column(String(24), default="", nullable=False)
     user_declined: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, onupdate=m4_utcnow, nullable=False)

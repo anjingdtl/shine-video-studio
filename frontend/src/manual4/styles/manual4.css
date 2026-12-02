@@ -370,6 +370,30 @@
   border-top: 1px dashed var(--ui-border-soft);
 }
 
+.m4-thumb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  width: auto;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+
+.m4-thumb-btn:hover .m4-thumb,
+.m4-thumb-btn:hover .m4-thumb-sm {
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-accent) 25%, transparent);
+}
+
+.m4-thumb-btn:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+
 .m4-thumb {
   width: 56px;
   height: 56px;
@@ -486,6 +510,22 @@
 @keyframes m4-progress-stripe {
   from { background-position: 0 0; }
   to { background-position: 24px 0; }
+}
+
+.m4-material-progress-bar > i {
+  width: 32%;
+  animation: m4-material-progress 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes m4-material-progress {
+  from { transform: translateX(0); }
+  to { transform: translateX(210%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m4-material-progress-bar > i {
+    animation: none;
+  }
 }
 
 .m4-phase-steps {
@@ -654,4 +694,37 @@
   word-break: break-word;
   max-height: 180px;
   overflow-y: auto;
+}
+
+.m4-mat-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--status-info-border);
+  background: var(--status-info-bg);
+}
+
+.m4-mat-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.m4-declined-card {
+  border-style: dashed;
+  background: var(--ui-bg-raised);
+}
+
+.m4-mat-card.is-declined {
+  opacity: 0.86;
+}
+
+.m4-btn-active {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-soft);
+  color: var(--ui-text-strong);
 }

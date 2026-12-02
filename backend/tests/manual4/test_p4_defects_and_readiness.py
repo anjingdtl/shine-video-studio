@@ -456,7 +456,7 @@ def test_p4_stage2_ref2va_refuses_audio_only_and_enforces_slot_limits(tmp_path):
         )
         assert bound.status_code == 200
         mat_state = bound.json()["state"]
-        assert mat_state["slot_limits"] == {"image": 6, "audio": 2, "video": 2}
+        assert mat_state["slot_limits"] == {"image": 9, "audio": 3, "video": 3, "total": 12}
         assert mat_state["shots"][0]["ref2va_ready"] is False
         assert mat_state["shots"][0]["ref2va_blocker"]["code"] == "PROJECT_REQUIRES_REF2VA"
         stage2 = next(s for s in mat_state["readiness"]["stages"] if s["key"] == "materials")

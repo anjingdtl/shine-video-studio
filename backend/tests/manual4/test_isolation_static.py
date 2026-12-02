@@ -26,9 +26,11 @@ ALLOWED_EXTERNAL_SHINE_PREFIXES = (
 )
 
 # Foundation facades themselves must never depend on director7 business modules.
+# Note: ``shine.director_styles`` is a shared platform capability (built-in JSON
+# catalog + deterministic projection) reused by both seven-stage and manual4 via
+# ``shine.foundation.director_styles`` (one source of truth, no seven-stage DB tables).
 FOUNDATION_FORBIDDEN_PREFIXES = (
     "shine.director",
-    "shine.director_styles",
     "shine.literary",
     "shine.materialprep",
     "shine.agents",
@@ -53,7 +55,16 @@ def _is_allowed_m4_import(module_name: str) -> bool:
     )
 
 
+# Stateless prompt composition modules shared by both pipelines (zero seven-stage DB tables).
+FOUNDATION_ALLOWED_MODULES = (
+    "shine.materialprep.image_prompts",
+    "shine.materialprep.contracts",
+)
+
+
 def _is_forbidden_foundation_import(module_name: str) -> bool:
+    if module_name in FOUNDATION_ALLOWED_MODULES:
+        return False
     if module_name.startswith("shine.api_"):
         return True
     return any(

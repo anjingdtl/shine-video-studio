@@ -1072,3 +1072,46 @@ def test_p4_last_frame_continuity_injects_picture_slot_alignment_and_syncs_story
     assert "<Picture 2> ([Shot 1] first_frame frame): fully_preserved" in submitted_prompt
 
 
+def test_p4_batch_freeze_prompts_survives_concurrent_worker_heartbeat(tmp_path):
+    import threading
+    import time
+
+    from shine.manual4.worker import heartbeat_m4_worker, register_m4_worker
+
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        s1_id, s2_id = shots[0]["id"], shots[1]["id"]
+        register_m4_worker(app.state.m4_session_factory, "w-concurrent-hb", status="IDLE")
+
+        stop = threading.Event()
+        hb_errors: list[Exception] = []
+
+        def _spam_heartbeats() -> None:
+            while not stop.is_set():
+                try:
+                    heartbeat_m4_worker(app.state.m4_session_factory, "w-concurrent-hb", status="IDLE")
+                except Exception as exc:
+                    hb_errors.append(exc)
+                time.sleep(0.002)
+
+        t = threading.Thread(target=_spam_heartbeats, daemon=True)
+        t.start()
+        try:
+            for idx in range(10):
+                resp = client.post(
+                    f"/api/v1/manual4/projects/{pid}/prompts/batch-freeze",
+                    headers=LOCAL_ACTION_HEADERS,
+                    json={
+                        "items": [
+                            {"shot_id": s1_id, "prompt_text": f"detailed_description:\nShot 1 round {idx}"},
+                            {"shot_id": s2_id, "prompt_text": f"detailed_description:\nShot 2 round {idx}"},
+                        ]
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                assert resp.json()["frozen_shot_ids"] == [s1_id, s2_id]
+        finally:
+            stop.set()
+            t.join(timeout=5)
+        assert hb_errors == []

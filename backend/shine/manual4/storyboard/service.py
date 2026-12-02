@@ -928,6 +928,11 @@ def confirm_storyboard_plan(
                 shot_ids=req["shot_ids"],
                 status=req_status,
                 bound_asset_version_id=bound_id,
+                source_choice=(
+                    "decline"
+                    if (prior_req is not None and prior_req.user_declined)
+                    else (prior_req.source_choice if prior_req else "")
+                ),
                 user_declined=prior_req.user_declined if prior_req else False,
             )
         )

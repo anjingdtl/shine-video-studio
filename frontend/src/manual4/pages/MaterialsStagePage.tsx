@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
+import { ImagePreview } from '../../shared/ImagePreview';
 import {
   adoptM4LibraryVersion,
   batchM4Requirements,
@@ -10,11 +11,13 @@ import {
   putM4ShotBindings,
   searchM4Library,
   selectOrGenerateM4Material,
+  setM4DirectorStyle,
   uploadM4Asset,
   type M4AssetVersion,
   type M4LibraryItem,
   type M4MaterialBatchAction,
   type M4MaterialRequirement,
+  type M4MaterialSourceChoice,
   type M4MaterialsState,
   type M4Overview,
   type M4StageSummary,
@@ -36,15 +39,77 @@ const FAMILY_LABELS: Record<string, string> = {
   reference_video: '视频参考',
 };
 
+const TERMINAL_TASK_FAILURE_STATUSES = new Set([
+  'FAILED',
+  'QC_FAILED',
+  'BLOCKED_CAPABILITY',
+  'CANCELLED',
+  'EXPIRED',
+]);
+
+function effectiveSourceChoice(req: M4MaterialRequirement): M4MaterialSourceChoice {
+  if (req.user_declined || req.status === 'declined') return 'decline';
+  if (req.source_choice) return req.source_choice;
+  if (req.pending_task_id) return 'generate';
+  return '';
+}
+
+function isPlannedAiGeneratePending(req: M4MaterialRequirement): boolean {
+  return (
+    !req.user_declined &&
+    effectiveSourceChoice(req) === 'generate' &&
+    req.family !== 'voice' &&
+    req.family !== 'reference_video' &&
+    !req.pending_task_id &&
+    !req.bound_asset &&
+    req.candidates.length === 0
+  );
+}
+
+function describeGenProgress(
+  req: M4MaterialRequirement,
+  isSubmitting: boolean,
+): { working: boolean; tone: 'busy' | 'warn'; label: string } | null {
+  if (isSubmitting) {
+    return { working: true, tone: 'busy', label: '正在提交 Qwen 生图任务…' };
+  }
+  if (!req.pending_task_id) return null;
+  const st = generationTaskStatus(req.pending_task);
+  if (st === 'UNKNOWN') {
+    return { working: false, tone: 'warn', label: '生图结果待核对' };
+  }
+  if (st === 'RECONCILING') {
+    return { working: true, tone: 'busy', label: '正在核对出图结果…' };
+  }
+  if (st === 'RUNNING') {
+    const label = req.pending_task?.external_prompt_id ? 'Qwen 已接收出图任务…' : '正在准备 Qwen 出图…';
+    return { working: true, tone: 'busy', label };
+  }
+  return {
+    working: true,
+    tone: 'busy',
+    label: st === 'QUEUED' ? '排队等待出图…' : '正在读取生图任务状态…',
+  };
+}
+
+function generationTaskStatus(task: M4MaterialRequirement['pending_task']): string {
+  const status = task?.status?.toUpperCase() ?? '';
+  if (task?.external_outcome === 'UNKNOWN' && status !== 'RECONCILING') return 'UNKNOWN';
+  return status;
+}
+
 export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, onMessage }: Props) {
   const projectId = overview.project.id;
   const [state, setState] = useState<M4MaterialsState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [submittingGenIds, setSubmittingGenIds] = useState<string[]>([]);
   const [promptsByReq, setPromptsByReq] = useState<Record<string, string>>({});
   const [reuseByReq, setReuseByReq] = useState<Record<string, string>>({});
   const [selectedReqIds, setSelectedReqIds] = useState<string[]>([]);
   const [batchAction, setBatchAction] = useState<M4MaterialBatchAction>('generate');
+  const [styleProfileId, setStyleProfileId] = useState('');
+  const [styleStrength, setStyleStrength] = useState<'subtle' | 'balanced' | 'strong'>('balanced');
 
   // Standalone asset upload state (e.g. extra voice or shot-level Ref2VA upload)
   const [extraFamily, setExtraFamily] = useState('character');
@@ -68,6 +133,10 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         searchM4Library(projectId).catch(() => ({ items: [] as M4LibraryItem[], total: 0 })),
       ]);
       setState(data);
+      setStyleProfileId(data.director_style?.profile_id ?? '');
+      setStyleStrength(
+        (data.director_style?.strength as 'subtle' | 'balanced' | 'strong' | undefined) ?? 'balanced',
+      );
       setLibItems(lib.items ?? []);
     } catch (err) {
       onMessage?.(`读取四阶素材状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -83,6 +152,10 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const applyNewState = useCallback(
     async (nextState: M4MaterialsState) => {
       setState(nextState);
+      setStyleProfileId(nextState.director_style?.profile_id ?? '');
+      if (nextState.director_style?.strength) {
+        setStyleStrength(nextState.director_style.strength as 'subtle' | 'balanced' | 'strong');
+      }
       await onRefresh();
     },
     [onRefresh],
@@ -98,41 +171,95 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       void (async () => {
         try {
           let settled = false;
+          let failedCode: string | null = null;
           for (const taskId of pendingTaskIds) {
             const res = await fetchM4MaterialTask(projectId, taskId);
-            if (res.status === 'CANDIDATE_READY' || res.status === 'FAILED') {
+            const st = generationTaskStatus(res);
+            if (st === 'CANDIDATE_READY') {
               settled = true;
+            } else if (TERMINAL_TASK_FAILURE_STATUSES.has(st)) {
+              settled = true;
+              failedCode = res.error_code || st;
             }
           }
           const latest = await fetchM4Materials(projectId);
           setState(latest);
           if (settled) {
+            if (failedCode) {
+              const readable =
+                failedCode === 'IMAGE_FAMILY_NOT_RENDER_VERIFIED'
+                  ? '本机 Qwen 出图尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），请先完成本地小样验证'
+                  : failedCode;
+              onMessage?.(`部分素材生成未通过（${readable}），请检查并重试。`, 'error');
+            } else if (!(latest.requirements ?? []).some((r) => r.pending_task_id)) {
+              onMessage?.('候选图已刷新，请核对后晋升为主素材。', 'success');
+            }
             await onRefresh();
           }
         } catch {
           // Next poll tick retries quietly
         }
       })();
-    }, 3000);
+    }, 2500);
     return () => window.clearInterval(timer);
-  }, [projectId, pendingTaskIds.join(','), onRefresh]);
+  }, [projectId, pendingTaskIds.join(','), onRefresh, onMessage]);
+
+  const handleSaveDirectorStyle = async () => {
+    setBusyKey('director-style');
+    try {
+      const res = await setM4DirectorStyle(projectId, {
+        profile_id: styleProfileId || null,
+        strength: styleStrength,
+      });
+      await applyNewState(res.state);
+      if (res.director_style) {
+        onMessage?.(`已应用导演风格「${res.director_style.name_zh ?? res.director_style.profile_id}」，后续 Qwen 生图将自动注入该风格视觉约束。`, 'success');
+      } else {
+        onMessage?.('已清除项目导演风格，后续 Qwen 生图将使用中性基线。', 'success');
+      }
+    } catch (err) {
+      onMessage?.(`保存导演风格失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSetSourceChoice = async (reqId: string, choice: M4MaterialSourceChoice) => {
+    setBusyKey(`source:${reqId}`);
+    try {
+      const res = await selectOrGenerateM4Material(projectId, reqId, {
+        mode: 'set_source',
+        source_choice: choice,
+      });
+      await applyNewState(res.state);
+      if (choice === 'generate') {
+        onMessage?.('已将素材来源设为 Qwen 生成；可点击单卡生成，或点击顶部「一键启动 AI 生成」。', 'success');
+      }
+    } catch (err) {
+      onMessage?.(`保存素材来源失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleGenerate = async (reqId: string) => {
     setBusyKey(`gen:${reqId}`);
+    setSubmittingGenIds([reqId]);
     try {
       const res = await selectOrGenerateM4Material(projectId, reqId, {
         mode: 'generate',
         prompt: promptsByReq[reqId] ?? '',
       });
       await applyNewState(res.state);
-      if (res.status === 'QUEUED' || res.task_id) {
-        onMessage?.('已加入公共素材中心 Qwen 生图队列，完成后自动刷新候选图。', 'success');
-      } else {
+      if (res.asset) {
         onMessage?.('已生成候选参考图，请核对后晋升为主素材。', 'success');
+      } else if (res.task_id) {
+        onMessage?.('已记录 Qwen 生图任务，完成后自动刷新候选图。', 'success');
       }
     } catch (err) {
       onMessage?.(`生成失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
+      setSubmittingGenIds([]);
       setBusyKey(null);
     }
   };
@@ -315,8 +442,29 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
 
   const facts = stage?.facts ?? {};
   const requirements = state?.requirements ?? [];
+  const activeRequirements = requirements.filter((r) => !r.user_declined);
+  const declinedRequirements = requirements.filter((r) => r.user_declined);
   const validSelectedIds = selectedReqIds.filter((id) => requirements.some((r) => r.id === id));
   const allSelected = requirements.length > 0 && validSelectedIds.length === requirements.length;
+  const allActiveSelected =
+    activeRequirements.length > 0 &&
+    validSelectedIds.length === activeRequirements.length &&
+    activeRequirements.every((r) => validSelectedIds.includes(r.id));
+  const plannedGenerateIds = activeRequirements.filter(isPlannedAiGeneratePending).map((r) => r.id);
+  const pendingStatuses = requirements
+    .filter((r) => r.pending_task_id)
+    .map((r) => generationTaskStatus(r.pending_task));
+  const submittingSet = new Set(submittingGenIds);
+  const hasActiveGeneration = submittingGenIds.length > 0 || pendingStatuses.some((status) => status !== 'UNKNOWN');
+  const generationSummary = [
+    ['RUNNING', '执行中'],
+    ['QUEUED', '排队中'],
+    ['RECONCILING', '核对中'],
+    ['UNKNOWN', '待核对'],
+  ].flatMap(([status, label]) => {
+    const count = pendingStatuses.filter((value) => value === status).length;
+    return count > 0 ? [`${label} ${count} 项`] : [];
+  }).join(' · ');
   const promotedAssets: M4AssetVersion[] = (state?.assets ?? []).filter((a) => a.status === 'promoted');
   const shotCodeMap = new Map((state?.shots ?? []).map((s) => [s.id, s.shot_code]));
   const shotsTotal = Number(facts.shots_total ?? state?.shots.length ?? 0);
@@ -335,31 +483,297 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     setSelectedReqIds(checked ? requirements.map((r) => r.id) : []);
   };
 
-  const handleApplyBatch = async () => {
-    if (validSelectedIds.length === 0) return;
-    setBusyKey(`batch:${batchAction}`);
+  const toggleSelectNonDeclined = () => {
+    if (allActiveSelected) {
+      setSelectedReqIds([]);
+      return;
+    }
+    setSelectedReqIds(activeRequirements.map((r) => r.id));
+  };
+
+  const runBatchRequirements = async (
+    action: M4MaterialBatchAction,
+    targetIds: string[],
+    opts?: { clearSelection?: boolean; label?: string },
+  ) => {
+    if (targetIds.length === 0) return;
+    setBusyKey(`batch:${action}`);
+    if (action === 'generate') {
+      setSubmittingGenIds(targetIds);
+    }
     try {
       const res = await batchM4Requirements(projectId, {
-        action: batchAction,
-        requirement_ids: validSelectedIds,
-        prompts_by_req: batchAction === 'generate' ? promptsByReq : undefined,
+        action,
+        requirement_ids: targetIds,
+        prompts_by_req: action === 'generate' ? promptsByReq : undefined,
       });
       await applyNewState(res.state);
       const parts: string[] = [];
       if (res.applied_ids.length > 0) parts.push(`已处理 ${res.applied_ids.length} 项`);
       if (res.skipped.length > 0) parts.push(`跳过 ${res.skipped.length} 项（${res.skipped[0]?.reason ?? ''}）`);
       if (res.errors.length > 0) parts.push(`失败 ${res.errors.length} 项（${res.errors[0]?.message ?? ''}）`);
+      const prefix = opts?.label ?? '批量操作';
       if (res.errors.length > 0 && res.applied_ids.length === 0) {
-        onMessage?.(`批量操作未完成：${parts.join('；')}`, 'error');
+        onMessage?.(`${prefix}未完成：${parts.join('；')}`, 'error');
       } else {
-        setSelectedReqIds([]);
-        onMessage?.(`批量操作完成：${parts.join('，') || '已完成'}。`, 'success');
+        if (opts?.clearSelection) setSelectedReqIds([]);
+        onMessage?.(`${prefix}完成：${parts.join('，') || '已完成'}。`, 'success');
       }
     } catch (err) {
-      onMessage?.(`批量操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      onMessage?.(`${opts?.label ?? '批量操作'}失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
+      if (action === 'generate') {
+        setSubmittingGenIds([]);
+      }
       setBusyKey(null);
     }
+  };
+
+  const handleApplyBatch = async () => {
+    await runBatchRequirements(batchAction, validSelectedIds, { clearSelection: true, label: '批量操作' });
+  };
+
+  const handleStartPlannedAiGenerate = async () => {
+    await runBatchRequirements('generate', plannedGenerateIds, { label: '一键启动 AI 生成' });
+  };
+
+  const renderRequirementCard = (req: M4MaterialRequirement) => {
+    const isChecked = validSelectedIds.includes(req.id);
+    const sourceChoice = effectiveSourceChoice(req);
+    const isImageFamily = req.family !== 'voice' && req.family !== 'reference_video';
+    const progress = describeGenProgress(req, submittingSet.has(req.id));
+    const statusLabel = req.user_declined
+      ? '已放弃'
+      : req.status === 'bound' || req.status === 'promoted'
+        ? req.status
+        : req.pending_task_id
+          ? '生成中'
+          : req.status === 'candidate'
+            ? '待晋升'
+            : sourceChoice === 'generate'
+              ? '待 AI 生成'
+              : '待备料（不阻滞）';
+    return (
+      <div
+        key={req.id}
+        className={`m4-mat-card ${isChecked ? 'selected' : ''} ${req.user_declined ? 'is-declined' : ''}`}
+      >
+        <div className="m4-ep-head">
+          <div className="m4-req-title-row">
+            <input
+              type="checkbox"
+              checked={isChecked}
+              disabled={busyKey !== null}
+              aria-label={`选择需求 ${req.entity_name}`}
+              onChange={(e) => toggleSelectReq(req.id, e.target.checked)}
+            />
+            <div>
+              <strong>
+                [{FAMILY_LABELS[req.family] ?? req.family}] {req.entity_name}
+              </strong>
+              {req.variant_name && <span className="m4-footer-note"> · {req.variant_name}</span>}
+            </div>
+          </div>
+          <span
+            className={`m4-badge ${
+              req.status === 'bound' || req.status === 'promoted'
+                ? 'ok'
+                : req.pending_task_id
+                  ? 'busy'
+                  : req.user_declined
+                    ? ''
+                    : 'warn'
+            }`}
+          >
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className="m4-footer-note">
+          关联镜头：{req.shot_ids.map((id) => shotCodeMap.get(id) ?? id.slice(0, 6)).join('、') || '无'}
+        </div>
+
+        {req.bound_asset && (
+          <div className="m4-bound-preview">
+            {req.bound_asset.content_type.startsWith('image/') && (
+              <ImagePreview
+                thumbnail={req.bound_asset.media_url}
+                original={req.bound_asset.media_url}
+                label={req.entity_name}
+                buttonClassName="m4-thumb-btn"
+                imgClassName="m4-thumb"
+              />
+            )}
+            <div className="m4-footer-note">
+              已绑定主素材：{req.bound_asset.filename}
+              {req.bound_asset.is_mock ? '（Mock）' : ''}
+              {req.bound_asset.rights_status ? ` · 权属:${req.bound_asset.rights_status}` : ''}
+            </div>
+          </div>
+        )}
+
+        {progress && (
+          <div className="m4-mat-progress" role="status" aria-live="polite">
+            <div className="m4-mat-progress-head">
+              <span className={`m4-badge ${progress.tone}`}>{progress.label}</span>
+              {req.pending_task_id && (
+                <span className="m4-footer-note">任务 {req.pending_task_id.slice(0, 8)}…</span>
+              )}
+            </div>
+            {progress.working && (
+              <div
+                className="m4-run-progress-bar m4-material-progress-bar"
+                role="progressbar"
+                aria-label={`${req.entity_name} 素材生成进度`}
+              >
+                <i />
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="m4-toolbar">
+          <input
+            className="m4-input"
+            placeholder="可选：Qwen-Image-2.1 提示词"
+            value={promptsByReq[req.id] ?? ''}
+            onChange={(e) => setPromptsByReq((prev) => ({ ...prev, [req.id]: e.target.value }))}
+          />
+        </div>
+
+        <div className="m4-toolbar">
+          <label className="m4-source-field">
+            素材来源
+            <select
+              className="m4-input"
+              value={sourceChoice}
+              disabled={busyKey !== null}
+              onChange={(e) => {
+                const v = e.target.value as M4MaterialSourceChoice;
+                if (v === 'import_center') setCenterPickerReq(req);
+                else if (v === 'generate') void handleSetSourceChoice(req.id, 'generate');
+                else if (v === 'decline') void handleDecline(req.id);
+                else if (v === 'upload') uploadInputRefs.current[req.id]?.click();
+              }}
+            >
+              <option value="" disabled>
+                选择来源…
+              </option>
+              <option value="import_center">从素材中心导入…</option>
+              <option value="generate" disabled={!isImageFamily}>
+                Qwen 生成
+              </option>
+              <option value="upload">本地上传</option>
+              {sourceChoice === 'reuse' && <option value="reuse">复用已有主素材</option>}
+              <option value="decline">明确放弃</option>
+            </select>
+          </label>
+          <input
+            type="file"
+            hidden
+            accept="image/*,audio/*,video/*"
+            ref={(el) => {
+              uploadInputRefs.current[req.id] = el;
+            }}
+            onChange={(e) => {
+              void handleUploadForReq(req, e.target.files?.[0] ?? null);
+              e.target.value = '';
+            }}
+          />
+        </div>
+
+        <div className="m4-toolbar">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={busyKey !== null || Boolean(req.pending_task_id) || !isImageFamily}
+            onClick={() => void handleGenerate(req.id)}
+          >
+            {busyKey === `gen:${req.id}`
+              ? '提交中...'
+              : req.pending_task_id
+                ? '排队生成中...'
+                : 'Qwen 生成'}
+          </button>
+          <label className="btn-secondary m4-file-btn">
+            本地上传
+            <input
+              type="file"
+              accept="image/*,audio/*,video/*"
+              hidden
+              onChange={(e) => void handleUploadForReq(req, e.target.files?.[0] ?? null)}
+            />
+          </label>
+          {req.reusable_assets.length > 0 && (
+            <>
+              <select
+                className="m4-input"
+                style={{ maxWidth: 180 }}
+                value={reuseByReq[req.id] ?? ''}
+                onChange={(e) => setReuseByReq((prev) => ({ ...prev, [req.id]: e.target.value }))}
+              >
+                <option value="">选择可复用主素材…</option>
+                {req.reusable_assets.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.entity_name} ({a.filename})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busyKey !== null || !reuseByReq[req.id]}
+                onClick={() => void handleReuse(req.id)}
+              >
+                复用绑定
+              </button>
+            </>
+          )}
+          {!req.user_declined && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busyKey !== null}
+              onClick={() => void handleDecline(req.id)}
+            >
+              明确放弃
+            </button>
+          )}
+        </div>
+
+        {req.candidates.length > 0 && (
+          <div className="m4-cand-list">
+            {req.candidates.map((cand) => (
+              <div key={cand.id} className="m4-cand-row">
+                {cand.content_type.startsWith('image/') && (
+                  <ImagePreview
+                    thumbnail={cand.media_url}
+                    original={cand.media_url}
+                    label={`${req.entity_name} · ${cand.filename}`}
+                    buttonClassName="m4-thumb-btn"
+                    imgClassName="m4-thumb-sm"
+                  />
+                )}
+                <span className="m4-footer-note">
+                  {cand.filename} ({cand.status}
+                  {cand.is_mock ? ', Mock' : ''})
+                </span>
+                {cand.status !== 'promoted' && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busyKey !== null}
+                    onClick={() => void handlePromote(cand.id, req.id)}
+                  >
+                    晋升为主素材
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -390,9 +804,87 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         <div className="m4-empty-box">正在加载四阶素材清单...</div>
       ) : (
         <>
+          {(hasActiveGeneration || pendingStatuses.length > 0) && (
+            <div className="m4-run-progress" role="status" aria-live="polite" aria-label="素材生成进度">
+              <strong>
+                {submittingGenIds.length > 0
+                  ? `正在提交素材生成任务（${submittingGenIds.length} 项）…`
+                  : hasActiveGeneration ? '素材生成进行中' : '素材生图结果待核对'}
+              </strong>
+              {generationSummary && <div className="m4-footer-note">{generationSummary}</div>}
+              {hasActiveGeneration && (
+                <div
+                  className="m4-run-progress-bar m4-material-progress-bar"
+                  role="progressbar"
+                  aria-label="素材生成总进度"
+                >
+                  <i />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="m4-ep-card" role="region" aria-label="导演风格设置">
+            <div className="m4-ep-head">
+              <strong>导演风格（双线共用）</strong>
+              <span className="m4-footer-note">
+                {state?.director_style
+                  ? `当前生效：${state.director_style.name_zh ?? state.director_style.profile_id} · 强度 ${state.director_style.strength}`
+                  : '未选择（与七阶流水线共用同一套导演风格库，人物/道具注入色彩与质感，场景额外注入光影）'}
+              </span>
+            </div>
+            <div className="m4-toolbar">
+              <label className="m4-source-field">
+                导演风格
+                <select
+                  className="m4-input"
+                  aria-label="选择导演风格"
+                  value={styleProfileId}
+                  disabled={busyKey !== null}
+                  onChange={(e) => setStyleProfileId(e.target.value)}
+                >
+                  <option value="">不使用导演风格（中性基线）</option>
+                  {(state?.available_director_styles ?? []).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name_zh}（{opt.id}）
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="m4-source-field">
+                风格强度
+                <select
+                  className="m4-input"
+                  aria-label="导演风格强度"
+                  value={styleStrength}
+                  disabled={busyKey !== null || !styleProfileId}
+                  onChange={(e) => setStyleStrength(e.target.value as 'subtle' | 'balanced' | 'strong')}
+                >
+                  <option value="subtle">轻度（subtle）</option>
+                  <option value="balanced">均衡（balanced）</option>
+                  <option value="strong">强烈（strong）</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busyKey !== null}
+                onClick={() => void handleSaveDirectorStyle()}
+              >
+                {busyKey === 'director-style' ? '保存中...' : '应用导演风格'}
+              </button>
+            </div>
+            {state?.director_style?.summary_zh && (
+              <div className="m4-footer-note">{state.director_style.summary_zh}</div>
+            )}
+          </div>
+
           <div className="m4-ep-card">
             <div className="m4-ep-head">
-              <strong>归并素材需求（{requirements.length} 项）</strong>
+              <strong>
+                归并素材需求（活跃 {activeRequirements.length} / 共 {requirements.length} 项
+                {declinedRequirements.length > 0 ? ` · 已放弃 ${declinedRequirements.length} 项已下沉底部` : ''}）
+              </strong>
               <span className="m4-footer-note">
                 已晋升主素材：{promotedAssets.length} · 就绪镜头：{shotsReady} / {shotsTotal}
               </span>
@@ -415,6 +907,15 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                     />
                     全选
                   </label>
+                  <button
+                    type="button"
+                    className={`btn-secondary ${allActiveSelected ? 'm4-btn-active' : ''}`}
+                    disabled={busyKey !== null || activeRequirements.length === 0}
+                    aria-label="批量选择非放弃素材"
+                    onClick={toggleSelectNonDeclined}
+                  >
+                    批量选择非放弃素材（{activeRequirements.length}）
+                  </button>
                   <span className="m4-footer-note">已选 {validSelectedIds.length} 项</span>
                   <select
                     className="m4-input"
@@ -444,205 +945,27 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                   >
                     清空选择
                   </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busyKey !== null || plannedGenerateIds.length === 0}
+                    onClick={() => void handleStartPlannedAiGenerate()}
+                  >
+                    {busyKey === 'batch:generate' && submittingGenIds.length > 0
+                      ? '启动 AI 生成中...'
+                      : `一键启动 AI 生成（${plannedGenerateIds.length} 项）`}
+                  </button>
                 </div>
 
-                <div className="m4-mat-grid">
-                  {requirements.map((req) => {
-                    const isChecked = validSelectedIds.includes(req.id);
-                    const statusLabel = req.user_declined
-                      ? '已放弃'
-                      : req.status === 'bound' || req.status === 'promoted'
-                        ? req.status
-                        : req.status === 'candidate'
-                          ? '待晋升'
-                          : '待备料（不阻滞）';
-                    return (
-                    <div key={req.id} className={`m4-mat-card ${isChecked ? 'selected' : ''}`}>
-                      <div className="m4-ep-head">
-                        <div className="m4-req-title-row">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            disabled={busyKey !== null}
-                            aria-label={`选择需求 ${req.entity_name}`}
-                            onChange={(e) => toggleSelectReq(req.id, e.target.checked)}
-                          />
-                          <div>
-                            <strong>
-                              [{FAMILY_LABELS[req.family] ?? req.family}] {req.entity_name}
-                            </strong>
-                            {req.variant_name && <span className="m4-footer-note"> · {req.variant_name}</span>}
-                          </div>
-                        </div>
-                        <span
-                          className={`m4-badge ${
-                            req.status === 'bound' || req.status === 'promoted'
-                              ? 'ok'
-                              : req.user_declined
-                                ? ''
-                                : 'warn'
-                          }`}
-                        >
-                          {statusLabel}
-                        </span>
-                      </div>
-
-                    <div className="m4-footer-note">
-                      关联镜头：{req.shot_ids.map((id) => shotCodeMap.get(id) ?? id.slice(0, 6)).join('、') || '无'}
-                    </div>
-
-                    {req.bound_asset && (
-                      <div className="m4-bound-preview">
-                        {req.bound_asset.content_type.startsWith('image/') && (
-                          <img src={req.bound_asset.media_url} alt={req.entity_name} className="m4-thumb" />
-                        )}
-                        <div className="m4-footer-note">
-                          已绑定主素材：{req.bound_asset.filename}
-                          {req.bound_asset.is_mock ? '（Mock）' : ''}
-                          {req.bound_asset.rights_status ? ` · 权属:${req.bound_asset.rights_status}` : ''}
-                        </div>
-                      </div>
-                    )}
-
-                    {req.pending_task_id && (
-                      <div className="m4-footer-note">
-                        公共素材中心生图任务 {req.pending_task_id.slice(0, 8)}… · 状态：{req.pending_task?.status ?? 'QUEUED'}
-                      </div>
-                    )}
-
-                    <div className="m4-toolbar">
-                      <input
-                        className="m4-input"
-                        placeholder="可选：Qwen-Image-2.1 提示词"
-                        value={promptsByReq[req.id] ?? ''}
-                        onChange={(e) => setPromptsByReq((prev) => ({ ...prev, [req.id]: e.target.value }))}
-                      />
-                    </div>
-
-                    <div className="m4-toolbar">
-                      <label className="m4-source-field">素材来源
-                        <select
-                          className="m4-input"
-                          value=""
-                          disabled={busyKey !== null}
-                          onChange={(e) => {
-                            const v = e.target.value;
-                            e.target.value = '';
-                            if (v === 'import_center') setCenterPickerReq(req);
-                            else if (v === 'generate') void handleGenerate(req.id);
-                            else if (v === 'decline') void handleDecline(req.id);
-                            else if (v === 'upload') uploadInputRefs.current[req.id]?.click();
-                          }}
-                        >
-                          <option value="" disabled>选择来源…</option>
-                          <option value="import_center">从素材中心导入…</option>
-                          <option value="generate">Qwen 生成</option>
-                          <option value="upload">本地上传</option>
-                          <option value="decline">明确放弃</option>
-                        </select>
-                      </label>
-                      <input
-                        type="file"
-                        hidden
-                        accept="image/*,audio/*,video/*"
-                        ref={(el) => { uploadInputRefs.current[req.id] = el; }}
-                        onChange={(e) => { void handleUploadForReq(req, e.target.files?.[0] ?? null); e.target.value = ''; }}
-                      />
-                    </div>
-
-                    <div className="m4-toolbar">
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        disabled={
-                          busyKey !== null ||
-                          Boolean(req.pending_task_id) ||
-                          req.family === 'voice' ||
-                          req.family === 'reference_video'
-                        }
-                        onClick={() => void handleGenerate(req.id)}
-                      >
-                        {busyKey === `gen:${req.id}`
-                          ? '提交中...'
-                          : req.pending_task_id
-                            ? '排队生成中...'
-                            : 'Qwen 生成'}
-                      </button>
-                      <label className="btn-secondary m4-file-btn">
-                        本地上传
-                        <input
-                          type="file"
-                          accept="image/*,audio/*,video/*"
-                          hidden
-                          onChange={(e) => void handleUploadForReq(req, e.target.files?.[0] ?? null)}
-                        />
-                      </label>
-                      {req.reusable_assets.length > 0 && (
-                        <>
-                          <select
-                            className="m4-input"
-                            style={{ maxWidth: 180 }}
-                            value={reuseByReq[req.id] ?? ''}
-                            onChange={(e) => setReuseByReq((prev) => ({ ...prev, [req.id]: e.target.value }))}
-                          >
-                            <option value="">选择可复用主素材…</option>
-                            {req.reusable_assets.map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.entity_name} ({a.filename})
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            disabled={busyKey !== null || !reuseByReq[req.id]}
-                            onClick={() => void handleReuse(req.id)}
-                          >
-                            复用绑定
-                          </button>
-                        </>
-                      )}
-                      {!req.user_declined && (
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          disabled={busyKey !== null}
-                          onClick={() => void handleDecline(req.id)}
-                        >
-                          明确放弃
-                        </button>
-                      )}
-                    </div>
-
-                    {req.candidates.length > 0 && (
-                      <div className="m4-cand-list">
-                        {req.candidates.map((cand) => (
-                          <div key={cand.id} className="m4-cand-row">
-                            {cand.content_type.startsWith('image/') && (
-                              <img src={cand.media_url} alt={cand.filename} className="m4-thumb-sm" />
-                            )}
-                            <span className="m4-footer-note">
-                              {cand.filename} ({cand.status}
-                              {cand.is_mock ? ', Mock' : ''})
-                            </span>
-                            {cand.status !== 'promoted' && (
-                              <button
-                                type="button"
-                                className="btn-primary"
-                                disabled={busyKey !== null}
-                                onClick={() => void handlePromote(cand.id, req.id)}
-                              >
-                                晋升为主素材
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    </div>
-                    );
-                  })}
-                </div>
+                {activeRequirements.length === 0 ? (
+                  <div className="m4-empty-box">
+                    当前活跃素材需求为 0 项，已放弃的 {declinedRequirements.length} 项需求已下沉至页面底部「已放弃」框体。
+                  </div>
+                ) : (
+                  <div className="m4-mat-grid">
+                    {activeRequirements.map((req) => renderRequirementCard(req))}
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -757,7 +1080,13 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                 {libItems.slice(0, 8).map((item) => (
                   <div key={item.library_version_id} className="m4-cand-row">
                     {item.media_kind === 'image' && (
-                      <img src={item.media_url} alt={item.filename} className="m4-thumb-sm" />
+                      <ImagePreview
+                        thumbnail={item.media_url}
+                        original={item.media_url}
+                        label={item.title || item.filename}
+                        buttonClassName="m4-thumb-btn"
+                        imgClassName="m4-thumb-sm"
+                      />
                     )}
                     <span className="m4-footer-note">
                       {item.title || item.filename} ({item.media_kind} · {item.rights_status}
@@ -787,8 +1116,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                   <tr>
                     <th>镜号</th>
                     <th>
-                      已绑定参考（最多 {state?.slot_limits?.image ?? 6} 图 + {state?.slot_limits?.audio ?? 2} 音频 +{' '}
-                      {state?.slot_limits?.video ?? 2} 视频）
+                      已绑定参考（最多 {state?.slot_limits?.image ?? 9} 图 + {state?.slot_limits?.audio ?? 3} 音频 +{' '}
+                      {state?.slot_limits?.video ?? 3} 视频
+                      {state?.slot_limits?.total ? `，总计 ≤ ${state.slot_limits.total}` : ''}）
                     </th>
                     <th>添加主素材</th>
                     <th>Ref2VA 状态</th>
@@ -850,6 +1180,20 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
               </table>
             </div>
           </div>
+
+          {declinedRequirements.length > 0 && (
+            <div className="m4-ep-card m4-declined-card" role="region" aria-label="已放弃">
+              <div className="m4-ep-head">
+                <strong>已放弃（{declinedRequirements.length} 项）</strong>
+                <span className="m4-footer-note">
+                  已明确放弃的素材需求下沉至此；如需恢复，可直接修改「素材来源」或勾选操作。
+                </span>
+              </div>
+              <div className="m4-mat-grid">
+                {declinedRequirements.map((req) => renderRequirementCard(req))}
+              </div>
+            </div>
+          )}
         </>
       )}
 

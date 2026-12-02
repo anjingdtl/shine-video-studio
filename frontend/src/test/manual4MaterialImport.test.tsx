@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { MaterialsStagePage } from '../manual4/pages/MaterialsStagePage';
@@ -95,6 +95,211 @@ it('四阶归并素材需求支持全选/单选与批量操作菜单', async () 
     action: 'decline',
     requirement_ids: ['req-1', 'req-2'],
   });
+});
+
+it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源持久化不回退、一键启动 AI 生成与动态进度条及 9+3+3 表头', async () => {
+  const reqActive1 = {
+    ...REQUIREMENT,
+    id: 'req-a1',
+    entity_name: '林知远',
+    source_choice: '' as const,
+    user_declined: false,
+  };
+  const reqActive2 = {
+    ...REQUIREMENT,
+    id: 'req-a2',
+    family: 'scene',
+    entity_name: '江南雨巷',
+    canonical_key: '江南雨巷',
+    source_choice: 'generate' as const,
+    user_declined: false,
+  };
+  const reqDeclined = {
+    ...REQUIREMENT,
+    id: 'req-d1',
+    family: 'prop',
+    entity_name: '旧油纸伞',
+    canonical_key: '旧油纸伞',
+    status: 'declined',
+    source_choice: 'decline' as const,
+    user_declined: true,
+  };
+  let currentState: M4MaterialsState = {
+    confirmed_revision: { id: 'sb-1', revision: 1 },
+    slot_limits: { image: 9, audio: 3, video: 3, total: 12 },
+    requirements: [reqActive1, reqActive2, reqDeclined],
+    assets: [],
+    shots: [],
+    readiness: {} as M4MaterialsState['readiness'],
+  };
+
+  stub.restore();
+  stub = new StudioStub([
+    { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/requirements$/, respond: () => jsonResponse(currentState) },
+    { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/library/, respond: () => jsonResponse({ items: [], total: 0 }) },
+    {
+      method: 'POST',
+      pattern: /manual4\/projects\/p1\/materials\/req-a1\/select-or-generate$/,
+      respond: (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { mode?: string; source_choice?: string };
+        if (body.mode === 'set_source' && body.source_choice === 'generate') {
+          currentState = {
+            ...currentState,
+            requirements: currentState.requirements.map((r) =>
+              r.id === 'req-a1' ? { ...r, source_choice: 'generate' } : r,
+            ),
+          };
+          return jsonResponse({ mode: 'set_source', source_choice: 'generate', asset: null, state: currentState });
+        }
+        return jsonResponse({ mode: 'generate', status: 'QUEUED', task_id: 'task-1', asset: null, state: currentState });
+      },
+    },
+    {
+      method: 'POST',
+      pattern: /manual4\/projects\/p1\/materials\/batch$/,
+      respond: (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { action: string; requirement_ids: string[] };
+        currentState = {
+          ...currentState,
+          requirements: currentState.requirements.map((r) =>
+            body.requirement_ids.includes(r.id)
+              ? {
+                  ...r,
+                  pending_task_id: `task-${r.id}`,
+                  pending_task: { task_id: `task-${r.id}`, status: 'RUNNING', external_prompt_id: 'comfy-1' },
+                }
+              : r,
+          ),
+        };
+        return jsonResponse({
+          action: body.action,
+          applied_ids: body.requirement_ids,
+          skipped: [],
+          errors: [],
+          state: currentState,
+        });
+      },
+    },
+  ]);
+
+  const user = userEvent.setup();
+  const { within } = await import('@testing-library/react');
+  render(
+    <MaterialsStagePage
+      overview={{ project: { id: 'p1' } } as unknown as M4Overview}
+      onRefresh={async () => {}}
+      onNextStage={() => {}}
+    />,
+  );
+
+  // 4. 逐镜 Ref2VA 表头展示 9 图 + 3 音频 + 3 视频
+  expect(await screen.findByText(/最多 9 图 \+ 3 音频 \+ 3 视频/)).toBeInTheDocument();
+
+  // 2. 已放弃素材下沉到底部独立「已放弃」框体
+  const declinedRegion = screen.getByRole('region', { name: '已放弃' });
+  expect(within(declinedRegion).getByText(/旧油纸伞/)).toBeInTheDocument();
+
+  // 1. 批量选择非放弃素材：只勾选 2 项活跃素材，不含已放弃项
+  await user.click(screen.getByRole('button', { name: '批量选择非放弃素材' }));
+  expect(screen.getByText('已选 2 项')).toBeInTheDocument();
+  expect(screen.getByLabelText('选择需求 林知远')).toBeChecked();
+  expect(screen.getByLabelText('选择需求 江南雨巷')).toBeChecked();
+  expect(screen.getByLabelText('选择需求 旧油纸伞')).not.toBeChecked();
+
+  // 6. 点选「素材来源」为 Qwen 生成后持久化，不再回退为「选择来源…」
+  const selects = screen.getAllByLabelText('素材来源');
+  expect(selects[0]).toHaveValue('');
+  expect(selects[1]).toHaveValue('generate');
+  await user.selectOptions(selects[0], 'generate');
+  await waitFor(() => expect(stub.callsOf('POST', /req-a1\/select-or-generate$/)).toHaveLength(1));
+  expect(stub.callsOf('POST', /req-a1\/select-or-generate$/)[0].body).toMatchObject({
+    mode: 'set_source',
+    source_choice: 'generate',
+  });
+  await waitFor(() => expect(screen.getAllByLabelText('素材来源')[0]).toHaveValue('generate'));
+
+  // 5. 顶部一键启动 AI 生成覆盖全部已确定要 AI 生成的 2 项
+  const startAiBtn = screen.getByRole('button', { name: /一键启动 AI 生成（2 项）/ });
+  expect(startAiBtn).toBeEnabled();
+  await user.click(startAiBtn);
+
+  await waitFor(() => expect(stub.callsOf('POST', /materials\/batch$/)).toHaveLength(1));
+  expect(stub.callsOf('POST', /materials\/batch$/)[0].body).toMatchObject({
+    action: 'generate',
+    requirement_ids: ['req-a1', 'req-a2'],
+  });
+
+  // 3. 动态进度条显示（总进度条 + 单卡进度条）
+  const totalProgress = await screen.findByRole('progressbar', { name: '素材生成总进度' });
+  expect(totalProgress).not.toHaveAttribute('aria-valuenow');
+  expect(screen.getByRole('progressbar', { name: '林知远 素材生成进度' })).not.toHaveAttribute('aria-valuenow');
+  expect(screen.getByRole('progressbar', { name: '江南雨巷 素材生成进度' })).not.toHaveAttribute('aria-valuenow');
+  expect(screen.getByText('执行中 2 项')).toBeInTheDocument();
+});
+
+it('四阶素材页复用平台导演风格目录并持久化绑定', async () => {
+  const styleOpt = {
+    id: 'wong-kar-wai',
+    name_zh: '王家卫风格',
+    version: '1.0.0',
+    summary_zh: '霓虹潮湿夜景与胶片颗粒色彩。',
+    categories: ['live_action'],
+    sha256: 'a'.repeat(64),
+    source: 'builtin',
+    technique_count: 6,
+  };
+  let styledState: M4MaterialsState = {
+    ...STATE,
+    director_style: null,
+    available_director_styles: [styleOpt],
+  };
+  stub.restore();
+  stub = new StudioStub([
+    { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/requirements$/, respond: () => jsonResponse(styledState) },
+    { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/library/, respond: () => jsonResponse({ items: [], total: 0 }) },
+    {
+      method: 'PUT',
+      pattern: /manual4\/projects\/p1\/director-style$/,
+      respond: (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { profile_id: string | null; strength?: string };
+        styledState = {
+          ...styledState,
+          director_style: body.profile_id
+            ? {
+                profile_id: body.profile_id,
+                profile_version: '1.0.0',
+                strength: body.strength ?? 'balanced',
+                resolution_sha256: 'b'.repeat(64),
+                name_zh: '王家卫风格',
+                summary_zh: styleOpt.summary_zh,
+              }
+            : null,
+        };
+        return jsonResponse({ director_style: styledState.director_style, state: styledState });
+      },
+    },
+  ]);
+
+  const user = userEvent.setup();
+  render(
+    <MaterialsStagePage
+      overview={{ project: { id: 'p1' } } as unknown as M4Overview}
+      onRefresh={async () => {}}
+      onNextStage={() => {}}
+    />,
+  );
+
+  const styleSelect = await screen.findByLabelText('选择导演风格');
+  await user.selectOptions(styleSelect, 'wong-kar-wai');
+  await user.selectOptions(screen.getByLabelText('导演风格强度'), 'strong');
+  await user.click(screen.getByRole('button', { name: '应用导演风格' }));
+
+  await waitFor(() => expect(stub.callsOf('PUT', /manual4\/projects\/p1\/director-style$/)).toHaveLength(1));
+  expect(stub.callsOf('PUT', /manual4\/projects\/p1\/director-style$/)[0].body).toMatchObject({
+    profile_id: 'wong-kar-wai',
+    strength: 'strong',
+  });
+  expect(await screen.findByText(/当前生效：王家卫风格 · 强度 strong/)).toBeInTheDocument();
 });
 
 it('四阶排片生产支持一键批量冻结已输入提示词的镜头', async () => {
@@ -925,4 +1130,136 @@ it('Manual4App 在无 initialStage 时仅首次自动落到推荐阶段，手动
   await user.click(screen.getByRole('button', { name: /刷新四阶状态/ }));
   await waitFor(() => expect(overviewCalls).toBe(2));
   expect(screen.getByRole('button', { name: /③ 排片生产/ })).toHaveClass('active');
+});
+
+it('素材卡片已绑定主图与候选图支持点击放大预览并关闭弹窗', async () => {
+  const matState: M4MaterialsState = {
+    confirmed_revision: { id: 'sb-1', revision: 1 },
+    slot_limits: { image: 9, audio: 3, video: 3, total: 12 },
+    director_style: null,
+    available_director_styles: [],
+    assets: [],
+    requirements: [
+      {
+        id: 'req-prop-1',
+        project_id: 'p1',
+        storyboard_revision_id: 'sb-1',
+        family: 'prop',
+        entity_name: '纸灯笼',
+        variant_name: '暗红色',
+        canonical_key: '纸灯笼::暗红色',
+        description: '',
+        shot_ids: ['s1'],
+        status: 'ready',
+        bound_asset_version_id: 'asset-prop-1',
+        user_declined: false,
+        source_choice: 'generate',
+        pending_task_id: null,
+        pending_task: null,
+        bound_asset: {
+          id: 'asset-prop-1',
+          project_id: 'p1',
+          requirement_id: 'req-prop-1',
+          family: 'prop',
+          entity_name: '纸灯笼',
+          variant_name: '暗红色',
+          source_kind: 'qwen_t2i',
+          filename: 'lantern_master.png',
+          content_type: 'image/png',
+          sha256: 'abc123',
+          byte_size: 1024,
+          width: 1024,
+          height: 1024,
+          duration_s: null,
+          status: 'promoted',
+          is_mock: false,
+          promoted_by: 'local-user',
+          promoted_at: '2026-12-02T00:00:00Z',
+          provenance: {},
+          media_url: '/api/v1/manual4/projects/p1/assets/asset-prop-1/media',
+          created_at: '2026-12-02T00:00:00Z',
+        },
+        candidates: [
+          {
+            id: 'asset-prop-cand',
+            project_id: 'p1',
+            requirement_id: 'req-prop-1',
+            family: 'prop',
+            entity_name: '纸灯笼',
+            variant_name: '暗红色',
+            source_kind: 'qwen_t2i',
+            filename: 'lantern_cand.png',
+            content_type: 'image/png',
+            sha256: 'def456',
+            byte_size: 1024,
+            width: 1024,
+            height: 1024,
+            duration_s: null,
+            status: 'candidate',
+            is_mock: false,
+            promoted_by: null,
+            promoted_at: null,
+            provenance: {},
+            media_url: '/api/v1/manual4/projects/p1/assets/asset-prop-cand/media',
+            created_at: '2026-12-02T00:00:00Z',
+          },
+        ],
+        reusable_assets: [],
+      },
+    ],
+    shots: [
+      {
+        id: 's1',
+        episode_id: 'ep-1',
+        shot_no: 1,
+        shot_code: 'ep01-s01',
+        revision: 1,
+        target_seconds: 5,
+        summary: '江南雨夜',
+        ref2va_ready: true,
+        bindings: [],
+      },
+    ],
+    readiness: {
+      project_id: 'p1',
+      workflow_kind: 'manual4',
+      all_done: false,
+      next_stage: 'production',
+      can_confirm_storyboard: true,
+      can_start_production: false,
+      can_assemble_delivery: false,
+      summary: {},
+      stages: [],
+    },
+  };
+
+  stub.restore();
+  stub = new StudioStub([
+    { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/requirements$/, respond: () => jsonResponse(matState) },
+    { method: 'GET', pattern: /manual4\/projects\/p1\/library\/search/, respond: () => jsonResponse([]) },
+  ]);
+
+  const user = userEvent.setup();
+  render(
+    <MaterialsStagePage
+      overview={{ project: { id: 'p1', max_shot_seconds: 15 } } as unknown as M4Overview}
+      onRefresh={async () => {}}
+      onNextStage={() => {}}
+    />,
+  );
+
+  const zoomBtn = await screen.findByRole('button', { name: '放大查看 纸灯笼' });
+  await user.click(zoomBtn);
+  const dialog = await screen.findByRole('dialog', { name: '图片预览 纸灯笼' });
+  expect(dialog).toBeInTheDocument();
+  expect(within(dialog).getByRole('img', { name: '纸灯笼' })).toHaveAttribute(
+    'src',
+    '/api/v1/manual4/projects/p1/assets/asset-prop-1/media',
+  );
+  await user.click(within(dialog).getByRole('button', { name: '关闭预览' }));
+  expect(screen.queryByRole('dialog', { name: '图片预览 纸灯笼' })).not.toBeInTheDocument();
+
+  const candZoomBtn = screen.getByRole('button', { name: '放大查看 纸灯笼 · lantern_cand.png' });
+  await user.click(candZoomBtn);
+  expect(await screen.findByRole('dialog', { name: '图片预览 纸灯笼 · lantern_cand.png' })).toBeInTheDocument();
 });

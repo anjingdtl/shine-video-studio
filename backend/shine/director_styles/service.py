@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -285,6 +286,39 @@ IMAGE_STYLE_ALLOWED_TARGETS: dict[str, tuple[str, ...]] = {
     "prop": ("color", "texture"),
 }
 
+_NON_HUMAN_STYLE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\s+to separate moving figures\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+while retaining natural skin texture and stable facial identity\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+without clipping skin tones\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+and preserve readable facial detail\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+and sufficient facial detail\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+and natural(?:,\s*readable)? skin tones\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+or natural(?:,\s*readable)? skin tones\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+and readable faces\b", re.IGNORECASE), ""),
+    (re.compile(r"\s+and character identity\b", re.IGNORECASE), ""),
+    (re.compile(r"\bfaces and\s+", re.IGNORECASE), ""),
+    (re.compile(r"\bfacial and\s+", re.IGNORECASE), ""),
+    (re.compile(r"\bskin and\s+", re.IGNORECASE), ""),
+    (
+        re.compile(
+            r"\b(?:facial|skin|portrait|portraits|faces|face|character|characters|person|people|human|figures?)\b",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+)
+
+
+def _strip_non_human_style_clauses(text: str) -> str:
+    """Remove face/skin/character clauses when projecting style onto empty scenes or props."""
+    cleaned = text
+    for pattern, repl in _NON_HUMAN_STYLE_REPLACEMENTS:
+        cleaned = pattern.sub(repl, cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;])", r"\1", cleaned)
+    cleaned = re.sub(r"\b(?:and|or|with|while|without)\s*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" ,;.")
+
 
 def image_style_projection(
     binding: dict[str, Any] | None,
@@ -294,8 +328,10 @@ def image_style_projection(
     """Project a frozen director style binding onto static visual dimensions for one material family.
 
     Reuses ``resolve_frozen_binding`` (single adjudicator respecting ``strength``),
-    drops video-dynamic targets (camera, editing, sound), and withholds lighting
-    from character/prop stills so neutral #E8EAED studio lighting stays intact.
+    drops video-dynamic targets (camera, editing, sound), withholds lighting
+    from character/prop stills so neutral #E8EAED studio lighting stays intact,
+    and strips human/face/skin clauses from scene/prop stills so empty plates
+    and standalone objects never pull people into the frame.
     """
     if not isinstance(binding, dict) or not binding:
         return None
@@ -312,6 +348,8 @@ def image_style_projection(
         if not instructions:
             continue
         text = str(instructions[0] or "").strip().rstrip(".")
+        if family in ("scene", "prop") and text:
+            text = _strip_non_human_style_clauses(text)
         if not text:
             continue
         if target == "lighting":

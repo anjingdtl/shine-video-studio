@@ -13,7 +13,7 @@ import { StoryboardStagePage } from './pages/StoryboardStagePage';
 import { MaterialsStagePage } from './pages/MaterialsStagePage';
 import { ScheduleProduceStagePage } from './pages/ScheduleProduceStagePage';
 import { DeliveryStagePage } from './pages/DeliveryStagePage';
-import { CloudDivider, PlaqueHeader } from '../components/ornaments/GuofengOrnaments';
+import { CloudDivider, PlaqueHeader } from '../shared/GuofengOrnaments';
 
 type Props = {
   projectId: string;

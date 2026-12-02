@@ -533,3 +533,23 @@ def test_landed_shot_omits_director_camera_and_ambience_and_h3_213_replays_v212_
         for version in REPLAY_VERSIONS:
             replayed = _compile(case, version)
             assert replayed.prompt_sha256 == REPLAY_BASELINE[name][version], (name, version)
+
+
+def test_image_style_projection_strips_human_face_and_skin_terms_for_scene_and_prop():
+    import re
+
+    human_re = re.compile(
+        r"\b(?:face|faces|facial|skin|portrait|portraits|person|people|human|character|characters|figure|figures)\b",
+        re.IGNORECASE,
+    )
+    entries = DirectorStyleCatalog().list_latest()
+    assert entries
+    for entry in entries:
+        binding = make_binding(entry, "balanced", entry.profile.style_bible)
+        for family in ("scene", "prop"):
+            proj = image_style_projection(binding, family=family)
+            assert proj is not None
+            assert proj["applied_targets"], (entry.profile.id, family)
+            for field in ("lighting", "color", "texture"):
+                text = proj[field]
+                assert not human_re.search(text), (entry.profile.id, family, field, text)

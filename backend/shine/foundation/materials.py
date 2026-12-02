@@ -46,6 +46,7 @@ FAMILY_TO_CATEGORY = {
     "voice": "voice",
     "reference_video": "other",
 }
+LIBRARY_IMAGE_RETRYABLE_STATUSES = frozenset({"FAILED", "QC_FAILED", "BLOCKED_CAPABILITY", "CANCELLED", "EXPIRED"})
 
 
 @dataclass(frozen=True)
@@ -412,6 +413,17 @@ def resolve_library_version_file(
     return path, version.content_type, digest
 
 
+def _require_known_library_image_outcome(task: LibraryRenderTask) -> None:
+    if task.status == "UNKNOWN" or task.external_outcome == "UNKNOWN":
+        raise HTTPException(
+            409,
+            {
+                "code": "M4_MATERIAL_TASK_UNKNOWN_RECONCILE_REQUIRED",
+                "message": "该素材上一次生图结果处于待核对状态（UNKNOWN），请先核对。",
+            },
+        )
+
+
 def enqueue_library_image_generation(
     platform_db: Session,
     settings: Any,
@@ -426,8 +438,18 @@ def enqueue_library_image_generation(
     seed: int,
     idempotency_key: str,
     negative_prompt: str = "",
+    director_style: dict[str, Any] | None = None,
+    prompt_template_version: str = "shine-manual4-user-prompt-v1",
+    pending_task_id: str | None = None,
 ) -> dict[str, Any]:
     """Queue ONE authoritative LibraryRenderTask executed by asset_center.execution."""
+    pending = platform_db.get(LibraryRenderTask, pending_task_id) if pending_task_id else None
+    if pending is not None:
+        # The requirement's task pointer survives changes to the prompt-derived idempotency key.
+        _require_known_library_image_outcome(pending)
+        if pending.status not in LIBRARY_IMAGE_RETRYABLE_STATUSES:
+            return get_library_task_status(platform_db, settings, pending.id)
+
     local_enabled = (
         getattr(settings, "render_provider", "mock") == "comfyui"
         or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION", "").strip().lower() in {"1", "true", "yes"}
@@ -473,7 +495,7 @@ def enqueue_library_image_generation(
         "title": title[:200],
         "prompt": prompt,
         "negative_prompt": negative_prompt,
-        "prompt_template_version": "shine-manual4-user-prompt-v1",
+        "prompt_template_version": prompt_template_version,
         "output": {"width": int(width), "height": int(height)},
         "seed": int(seed),
         "candidate_index": 0,
@@ -481,18 +503,24 @@ def enqueue_library_image_generation(
         "requesting_project_id": project_id,
         "requested_by": actor,
         "capability": {"can_generate": True},
+        **({"director_style": director_style} if director_style else {}),
     }
     req_hash = canonical_hash({k: v for k, v in payload.items() if k != "capability"})
-    existing = platform_db.scalar(
-        select(LibraryRenderTask).where(LibraryRenderTask.idempotency_key == idempotency_key)
-    )
-    if existing is not None:
+    effective_key = idempotency_key
+    attempt_no = 1
+    while existing := platform_db.scalar(
+        select(LibraryRenderTask).where(LibraryRenderTask.idempotency_key == effective_key)
+    ):
         if existing.request_hash != req_hash:
             raise HTTPException(409, {"code": "IDEMPOTENCY_KEY_REUSED", "message": "同一生成幂等键被用于不同参数。"})
-        return get_library_task_status(platform_db, settings, existing.id)
+        _require_known_library_image_outcome(existing)
+        if existing.status not in LIBRARY_IMAGE_RETRYABLE_STATUSES:
+            return get_library_task_status(platform_db, settings, existing.id)
+        attempt_no += 1
+        effective_key = f"{idempotency_key[:88]}-r{attempt_no}"
 
     task = LibraryRenderTask(
-        idempotency_key=idempotency_key,
+        idempotency_key=effective_key,
         request_hash=req_hash,
         kind="image",
         mode="T2I",
@@ -503,13 +531,18 @@ def enqueue_library_image_generation(
     platform_db.add(task)
     try:
         platform_db.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
         platform_db.rollback()
         existing = platform_db.scalar(
-            select(LibraryRenderTask).where(LibraryRenderTask.idempotency_key == idempotency_key)
+            select(LibraryRenderTask).where(LibraryRenderTask.idempotency_key == effective_key)
         )
         if existing is None:
             raise
+        if existing.request_hash != req_hash:
+            raise HTTPException(
+                409, {"code": "IDEMPOTENCY_KEY_REUSED", "message": "同一生成幂等键被用于不同参数。"}
+            ) from exc
+        _require_known_library_image_outcome(existing)
         return get_library_task_status(platform_db, settings, existing.id)
 
     platform_db.add(

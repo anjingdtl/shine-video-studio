@@ -11,12 +11,14 @@ from sqlalchemy.orm import Session
 from shine.manual4.storage.db import M4Base, make_m4_session_factory
 from shine.manual4.storage.models import M4SchemaMeta, m4_utcnow
 
-MANUAL4_SCHEMA_VERSION = "2"
+MANUAL4_SCHEMA_VERSION = "4"
 MANUAL4_RUNTIME_VERSION = "manual4-runtime/2.0"
 
 _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("m4_projects", "director_style_binding", "JSON"),
     ("m4_shots", "content_sha256", "VARCHAR(64) NOT NULL DEFAULT ''"),
     ("m4_material_requirements", "pending_task_id", "VARCHAR(36)"),
+    ("m4_material_requirements", "source_choice", "VARCHAR(24) NOT NULL DEFAULT ''"),
     ("m4_asset_versions", "library_asset_id", "VARCHAR(36)"),
     ("m4_asset_versions", "library_version_id", "VARCHAR(36)"),
     ("m4_asset_versions", "library_rights_id", "VARCHAR(36)"),
