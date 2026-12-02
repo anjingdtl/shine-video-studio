@@ -221,19 +221,19 @@ describe('AI 管家配置页', () => {
     stub.restore();
   });
 
-  it('浅色与深色主题下都使用同一套配置界面', async () => {
+  it('不同国风主题下都使用同一套配置界面', async () => {
     const stub = new StudioStub(memoryRoutes());
-    document.documentElement.dataset.theme = 'dark';
-    document.documentElement.dataset.appearance = 'dark';
+    document.documentElement.dataset.theme = 'danxia';
+    document.documentElement.dataset.appearance = 'light';
     const { unmount } = render(<CopilotSettingsPage projects={[]} projectId="" />);
     expect(await screen.findByText('给管家一个名字，也告诉它怎么称呼你')).toBeInTheDocument();
-    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(document.documentElement.dataset.theme).toBe('danxia');
     unmount();
-    document.documentElement.dataset.theme = 'light';
+    document.documentElement.dataset.theme = 'qingdai';
     document.documentElement.dataset.appearance = 'light';
     render(<CopilotSettingsPage projects={[]} projectId="" />);
     expect(await screen.findByText('记忆留在本机，去向由你决定')).toBeInTheDocument();
-    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(document.documentElement.dataset.theme).toBe('qingdai');
     stub.restore();
   });
 });

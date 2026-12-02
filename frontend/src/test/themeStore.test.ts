@@ -18,38 +18,41 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/');
 });
 
-describe('single theme store', () => {
-  it('restores legacy light/dark preferences and falls back safely', () => {
-    window.localStorage.setItem('shine-theme', 'dark');
-    expect(getTheme()).toBe('dark');
+describe('single Guofeng theme store', () => {
+  it('defaults to qingdai and safely migrates legacy stored preferences', () => {
+    expect(getTheme()).toBe('qingdai');
 
     __resetThemeStoreForTests();
-    window.localStorage.setItem('shine-theme', 'legacy-unknown');
-    expect(getTheme()).toBe('light');
+    window.localStorage.setItem('shine-theme', 'dark');
+    expect(getTheme()).toBe('qingdai');
+
+    __resetThemeStoreForTests();
+    window.localStorage.setItem('shine-theme', 'cuiyu');
+    expect(getTheme()).toBe('cuiyu');
   });
 
   it('applies a theme immediately to the document, storage and subscribers', () => {
     const listener = vi.fn();
     const unsubscribe = subscribeTheme(listener);
-    setTheme('xianxia');
-    expect(getTheme()).toBe('xianxia');
-    expect(document.documentElement.dataset.theme).toBe('xianxia');
-    expect(document.documentElement.dataset.appearance).toBe('dark');
-    expect(document.documentElement.style.colorScheme).toBe('dark');
-    expect(window.localStorage.getItem('shine-theme')).toBe('xianxia');
-    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#0d262a');
+    setTheme('danxia');
+    expect(getTheme()).toBe('danxia');
+    expect(document.documentElement.dataset.theme).toBe('danxia');
+    expect(document.documentElement.dataset.appearance).toBe('light');
+    expect(document.documentElement.style.colorScheme).toBe('light');
+    expect(window.localStorage.getItem('shine-theme')).toBe('danxia');
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#f4e7d2');
     expect(listener).toHaveBeenCalledTimes(1);
 
-    setTheme('xianxia');
+    setTheme('danxia');
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
-    setTheme('comic');
+    setTheme('baoxiang');
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
   it('never changes the route or business URL while switching', () => {
     window.history.replaceState(null, '', '#d/creative');
-    setTheme('cinema');
+    setTheme('ziyuan');
     expect(window.location.hash).toBe('#d/creative');
   });
 
@@ -61,10 +64,10 @@ describe('single theme store', () => {
       throw new Error('blocked');
     });
     try {
-      expect(getTheme()).toBe('light');
-      expect(() => setTheme('cyberpunk')).not.toThrow();
-      expect(getTheme()).toBe('cyberpunk');
-      expect(document.documentElement.dataset.theme).toBe('cyberpunk');
+      expect(getTheme()).toBe('qingdai');
+      expect(() => setTheme('hupo')).not.toThrow();
+      expect(getTheme()).toBe('hupo');
+      expect(document.documentElement.dataset.theme).toBe('hupo');
     } finally {
       getItem.mockRestore();
       setItem.mockRestore();
@@ -72,25 +75,25 @@ describe('single theme store', () => {
   });
 
   it('restores the stored theme once at bootstrap', () => {
-    window.localStorage.setItem('shine-theme', 'cinema');
-    expect(bootstrapTheme()).toBe('cinema');
-    expect(document.documentElement.dataset.theme).toBe('cinema');
-    expect(window.localStorage.getItem('shine-theme')).toBe('cinema');
-    expect(bootstrapTheme()).toBe('cinema');
+    window.localStorage.setItem('shine-theme', 'ziyuan');
+    expect(bootstrapTheme()).toBe('ziyuan');
+    expect(document.documentElement.dataset.theme).toBe('ziyuan');
+    expect(window.localStorage.getItem('shine-theme')).toBe('ziyuan');
+    expect(bootstrapTheme()).toBe('ziyuan');
   });
 
   it('follows storage events from other tabs', () => {
     bootstrapTheme();
     const listener = vi.fn();
     subscribeTheme(listener);
-    window.dispatchEvent(new StorageEvent('storage', { key: 'shine-theme', newValue: 'comic' }));
-    expect(getTheme()).toBe('comic');
-    expect(document.documentElement.dataset.theme).toBe('comic');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'shine-theme', newValue: 'baoxiang' }));
+    expect(getTheme()).toBe('baoxiang');
+    expect(document.documentElement.dataset.theme).toBe('baoxiang');
     expect(listener).toHaveBeenCalledTimes(1);
 
     window.dispatchEvent(new StorageEvent('storage', { key: 'shine-theme', newValue: 'not-a-theme' }));
-    expect(getTheme()).toBe('light');
-    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(getTheme()).toBe('qingdai');
+    expect(document.documentElement.dataset.theme).toBe('qingdai');
   });
 
   it('ignores storage events for unrelated keys', () => {
@@ -101,11 +104,11 @@ describe('single theme store', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
-  it('applies appearance and browser colour without React', () => {
-    applyThemeToDocument('comic');
-    expect(document.documentElement.dataset.theme).toBe('comic');
+  it('applies silk-light appearance and browser colour without React', () => {
+    applyThemeToDocument('cuiyu');
+    expect(document.documentElement.dataset.theme).toBe('cuiyu');
     expect(document.documentElement.dataset.appearance).toBe('light');
     expect(document.documentElement.style.colorScheme).toBe('light');
-    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#fff4df');
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#f1e7d6');
   });
 });

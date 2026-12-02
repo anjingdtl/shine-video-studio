@@ -41,6 +41,8 @@ import { CopilotSettingsPage } from './components/CopilotSettingsPage';
 import type { Asset, Project, WorkflowKind } from './api';
 import { Manual4App } from './manual4/Manual4App';
 import type { M4StageKey } from './manual4/api/client';
+import { CloudDivider, PlaqueHeader, ThemeWatermark } from './components/ornaments/GuofengOrnaments';
+import { ThemeSwitcher } from './components/ornaments/ThemeSwitcher';
 
 /** 导演工作台是唯一入口。旧专业模式深链按用途映射到对应阶段或高级设置，
  *  不再保留第二套界面;安装器落地的 #setup 与旧 #v/… 书签都落到这里。 */
@@ -732,10 +734,14 @@ function App() {
           <i aria-hidden="true" className={`status-led ${apiOnline ? '' : systemChecked ? 'offline' : 'checking'}`} />
           <span>{apiOnline ? '本机服务在线' : systemChecked ? '本机服务失联' : '正在检查服务'}</span>
         </div>
+        <ThemeWatermark placement="sidebar" />
       </aside>
 
       <main className="main-content">
         <header className="topbar director-topbar">
+          <span className="gf-topbar-watermark-clip" aria-hidden="true">
+            <ThemeWatermark placement="topbar" />
+          </span>
           <div className="topbar-context">
             <nav className="breadcrumb" aria-label="当前位置">
               <span>工作区</span><span className="crumb-slash">/</span>
@@ -773,6 +779,7 @@ function App() {
               <EngineStatusEntry apiOnline={apiOnline} />
             </div>
             <div className="topbar-controls">
+              <ThemeSwitcher />
               <button className="icon-button" title="刷新全部数据" aria-label="刷新全部数据" onClick={() => refreshAll().catch((error: Error) => report(error.message, 'error'))}><RefreshCw size={15} /></button>
               <button className="help-button" onClick={() => setHelpOpen(true)} title="帮助"><CircleHelp size={15} /> <span>帮助</span></button>
             </div>
@@ -847,7 +854,9 @@ function App() {
           </>}
 
           <SchemaNotice />
-          {directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot' && !project && <section className="first-run card">
+          {directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot' && !project && <section className="first-run card gf-ornate-card is-hero">
+            <ThemeWatermark placement="hero" />
+            <PlaqueHeader compact as="span" kicker="SHINE" title="国风短剧工作台" />
             <div className="first-run-art"><Clapperboard size={30} /></div>
             {projectsLoaded ? <>
               <h2>创建我的第一部AI短剧</h2>
@@ -1262,8 +1271,9 @@ function App() {
       {helpOpen && <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="帮助" onClick={() => setHelpOpen(false)}>
         <div className="help-modal" onClick={(event) => event.stopPropagation()}>
           <button className="modal-close" aria-label="关闭帮助" onClick={() => setHelpOpen(false)}><X size={16} /></button>
-          <h2>三分钟看懂这个工作台</h2>
+          <PlaqueHeader title="三分钟看懂这个工作台" as="h2" />
           <p className="help-lead">这是一台装在你自己电脑上的「迷你制片厂」：你定剧本和分镜，AI 按你的安排一镜一镜生成视频。所有素材、记录都留在本机，不经过云端。</p>
+          <CloudDivider />
           <div className="help-section">
             <h3>制作七阶段（和顶部进度条一致）</h3>
             <ol className="help-steps">

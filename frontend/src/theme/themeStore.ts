@@ -1,9 +1,9 @@
-import { getThemeDefinition, parseThemeId, type ThemeId } from './themes';
+import { DEFAULT_THEME_ID, getThemeDefinition, parseThemeId, type ThemeId } from './themes';
 
 const STORAGE_KEY = 'shine-theme';
 const THEME_COLOR_KEY = 'theme-color';
 
-let current: ThemeId = 'light';
+let current: ThemeId = DEFAULT_THEME_ID;
 let initialized = false;
 let bootstrapped = false;
 const listeners = new Set<() => void>();
@@ -13,7 +13,7 @@ function readStoredTheme(): ThemeId {
     return parseThemeId(window.localStorage.getItem(STORAGE_KEY));
   } catch {
     // Private mode / blocked storage: keep the in-memory value and stay usable.
-    return 'light';
+    return DEFAULT_THEME_ID;
   }
 }
 
@@ -41,7 +41,7 @@ function updateThemeColor(id: ThemeId): void {
   meta.content = definition.preview.background;
 }
 
-/** Apply one theme to the document: stable id, appearance and browser colour. */
+/** Apply one theme to the document: stable id, silk-light appearance and browser colour. */
 export function applyThemeToDocument(id: ThemeId): void {
   if (typeof document === 'undefined') return;
   const definition = getThemeDefinition(id);
@@ -94,7 +94,7 @@ function handleStorage(event: StorageEvent): void {
 
 /**
  * One bootstrap for the whole workbench. Called from main.tsx before React
- * renders so the stored theme is restored without a light flash.
+ * renders so the stored theme is restored without a flash.
  */
 export function bootstrapTheme(): ThemeId {
   if (bootstrapped) return current;
@@ -108,7 +108,7 @@ export function bootstrapTheme(): ThemeId {
 
 /** Test-only hook: drop listeners and in-memory state without touching storage. */
 export function __resetThemeStoreForTests(): void {
-  current = 'light';
+  current = DEFAULT_THEME_ID;
   initialized = false;
   bootstrapped = false;
   listeners.clear();

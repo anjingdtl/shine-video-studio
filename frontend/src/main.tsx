@@ -3,10 +3,11 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import './styles.css';
 import './theme/themes.css';
-import './theme/glass.css';
+import './theme/guofeng.css';
 import { bootstrapTheme } from './theme/themeStore';
+import { ThemeProvider } from './theme/ThemeProvider';
 
-// Restore the one stored theme before the first React paint.
+// Restore the one stored Guofeng theme before the first React paint.
 bootstrapTheme();
 try {
   const savedZoom = window.localStorage.getItem('shine-font-zoom');
@@ -17,6 +18,8 @@ try {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ThemeProvider>
+      <App />
+    </ThemeProvider>
   </React.StrictMode>,
 );

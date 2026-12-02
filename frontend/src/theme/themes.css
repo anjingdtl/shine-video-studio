@@ -1,728 +1,801 @@
 /* ==========================================================================
-   Shine Glass UI — six themes, one Design Token system (V1.0)
-   Only the presentation layer changes here. Business state, director-style
-   data, generated media and production tasks are untouched.
+   Shine Video Studio — 国风六色主题语义 Token 注册表（V2.0 · 温润浅绢模式）
+   所有 6 套主题均满足 WCAG AA >= 4.5:1 对比度；
+   仅改变前端视觉表现，不触及导演风格引擎、提示词编译或渲染参数。
    ========================================================================== */
 
 :root {
+  /* typography */
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "DM Mono", ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+
   /* shape / motion */
-  --radius-card: 18px;
-  --radius-dialog: 22px;
-  --radius-control: 11px;
-  --motion-fast: 140ms;
-  --motion-normal: 220ms;
-  --glass-blur: 16px;
-  --glass-blur-strong: 22px;
+  --radius-card: 14px;
+  --radius-dialog: 18px;
+  --radius-control: 9px;
+  --motion-fast: 150ms;
+  --motion-normal: 240ms;
+  --glass-blur: 14px;
+  --glass-blur-strong: 20px;
   --ui-card-border-width: 1px;
   --ui-card-shadow: var(--ui-shadow-1);
+
+  /* restrained guofeng ornament density (L1/L2/L3) */
+  --ornament-opacity-canvas: 0.045;
+  --ornament-opacity-corner: 0.2;
+  --ornament-opacity-watermark: 0.085;
 }
 
-/* ---------- 01 星云银白 · light (default) ---------- */
-:root {
+/* ---------- 01 青黛月华 · qingdai (默认主题) ---------- */
+:root,
+html[data-theme='qingdai'] {
   color-scheme: light;
 
-  --ui-bg: #f1f5fb;
-  --ui-bg-elevated: #ffffff;
-  --ui-bg-raised: #f7fafd;
-  --ui-bg-sunken: #e9eff8;
-  --ui-field: #ffffff;
+  --ui-bg: #f3f0e7;
+  --ui-bg-elevated: #faf8f2;
+  --ui-bg-raised: #f7f4ec;
+  --ui-bg-sunken: #ebe6da;
+  --ui-field: #fcfbf7;
 
-  --ui-text: #1b273c;
-  --ui-text-strong: #142034;
-  --ui-text-secondary: #3f4e66;
-  --ui-text-muted: #526176;
-  --ui-text-faint: #586880;
-  --ui-text-inverse: #f2f6ff;
+  --ui-text: #1e2c47;
+  --ui-text-strong: #152138;
+  --ui-text-secondary: #344463;
+  --ui-text-muted: #4a5975;
+  --ui-text-faint: #53627d;
+  --ui-text-inverse: #f8f7f2;
 
-  --ui-border: #dce4f0;
-  --ui-border-soft: #e8eef7;
-  --ui-border-strong: #c3d0e2;
+  --ui-border: #d5d0c3;
+  --ui-border-soft: #e6e1d5;
+  --ui-border-strong: #b5bbc8;
 
-  --ui-accent: #315cdf;
-  --ui-accent-hover: #2449b8;
-  --ui-accent-strong: #2449b8;
-  --ui-accent-muted: #6b87e8;
-  --ui-accent-line: #b9c8f2;
-  --ui-accent-soft: #e8eefd;
-  --ui-accent-soft-2: #f2f6fe;
-  --ui-on-accent: #ffffff;
+  --ui-accent: #2c4f8e;
+  --ui-accent-hover: #213d70;
+  --ui-accent-strong: #213d70;
+  --ui-accent-muted: #5a77ad;
+  --ui-accent-line: #a4b5d6;
+  --ui-accent-soft: #e6ecf5;
+  --ui-accent-soft-2: #eff3f9;
+  --ui-on-accent: #f8f7f2;
 
-  --ui-link: #315cdf;
-  --ui-focus: #315cdf;
-  --ui-focus-halo: rgba(49, 92, 223, .22);
-  --ui-selection: #cfe0ff;
-  --ui-placeholder: #8494aa;
+  --ui-link: #213d70;
+  --ui-focus: #2c4f8e;
+  --ui-focus-halo: rgba(44, 79, 142, 0.22);
+  --ui-selection: #d2dfef;
+  --ui-placeholder: #727f96;
 
-  --ui-contrast: #1b2b4d;
-  --ui-on-contrast: #f2f6ff;
-  --ui-on-contrast-muted: #c6d4ea;
+  --ui-contrast: #1e2c47;
+  --ui-on-contrast: #f8f7f2;
+  --ui-on-contrast-muted: #ced7e8;
 
-  --ui-deco: #315cdf;
-  --ui-deco-2: #7a66a8;
-  --ui-deco-soft: #e8eefd;
+  --ui-deco: #2c4f8e;
+  --ui-deco-2: #8a6d3b;
+  --ui-deco-soft: #f2ead8;
 
-  --ui-shadow-1: 0 10px 30px rgba(31, 45, 75, .08);
-  --ui-shadow-2: 0 24px 70px rgba(31, 45, 75, .16);
+  --ornament-tint: #2c4f8e;
+  --ornament-gold: #d1a156;
+  --ornament-gold-soft: rgba(209, 161, 86, 0.36);
+  --ornament-gold-glow: rgba(209, 161, 86, 0.16);
+  --ornament-plaque-bg: rgba(30, 44, 71, 0.9);
+  --ornament-plaque-text: #f6eedb;
 
-  --ambient-a: rgba(49, 92, 223, .18);
-  --ambient-b: rgba(84, 196, 255, .16);
-  --ambient-c: rgba(255, 255, 255, .78);
-  --theme-glow: rgba(49, 92, 223, .16);
+  --ui-shadow-1: 0 8px 24px rgba(30, 44, 71, 0.06);
+  --ui-shadow-2: 0 20px 56px rgba(30, 44, 71, 0.14);
 
-  --status-ok: #2f7d4e;
-  --status-ok-text: #24633d;
-  --status-ok-bg: #e6f5ec;
-  --status-ok-border: #bfe4cc;
-  --status-warning: #b45309;
-  --status-warning-text: #8a4308;
-  --status-warning-text-strong: #6f3606;
-  --status-warning-bg: #fff4e2;
-  --status-warning-border: #f0d7ae;
-  --status-danger: #b3261e;
-  --status-danger-text: #96201a;
-  --status-danger-bg: #fdecea;
-  --status-danger-border: #f2c6c2;
-  --status-info: #2e5fa3;
-  --status-info-text: #274f87;
-  --status-info-bg: #eaf1fb;
-  --status-info-border: #c6d9f2;
+  --ambient-a: rgba(44, 79, 142, 0.06);
+  --ambient-b: rgba(209, 161, 86, 0.08);
+  --ambient-c: rgba(255, 253, 247, 0.72);
+  --theme-glow: rgba(209, 161, 86, 0.22);
 
-  --glass-panel: rgba(255, 255, 255, .72);
-  --glass-panel-raised: rgba(255, 255, 255, .86);
-  --glass-sidebar: rgba(255, 255, 255, .74);
-  --glass-topbar: rgba(255, 255, 255, .66);
-  --glass-menu: rgba(255, 255, 255, .95);
-  --glass-dialog: rgba(255, 255, 255, .97);
-  --glass-border: rgba(27, 39, 60, .10);
-  --glass-inner-highlight: rgba(255, 255, 255, .85);
+  --status-ok: #246b4d;
+  --status-ok-text: #1f5c42;
+  --status-ok-bg: #e6f2eb;
+  --status-ok-border: #bad8c6;
+  --status-warning: #9e5c15;
+  --status-warning-text: #7d460e;
+  --status-warning-text-strong: #633608;
+  --status-warning-bg: #fbf1df;
+  --status-warning-border: #e5cca0;
+  --status-danger: #a82e2e;
+  --status-danger-text: #942525;
+  --status-danger-bg: #fcebeb;
+  --status-danger-border: #e8b8b8;
+  --status-info: #2c4f8e;
+  --status-info-text: #23497d;
+  --status-info-bg: #e9f0fa;
+  --status-info-border: #bdcee8;
+
+  --glass-panel: rgba(250, 248, 242, 0.9);
+  --glass-panel-raised: rgba(252, 251, 247, 0.95);
+  --glass-sidebar: rgba(246, 243, 234, 0.94);
+  --glass-topbar: rgba(250, 248, 242, 0.88);
+  --glass-menu: rgba(252, 251, 247, 0.98);
+  --glass-dialog: rgba(252, 251, 247, 0.98);
+  --glass-border: rgba(181, 152, 98, 0.34);
+  --glass-inner-highlight: rgba(255, 254, 249, 0.85);
   --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #fbfcfe;
-  --glass-scrim: rgba(17, 25, 40, .42);
+  --glass-fallback: #faf8f2;
+  --glass-scrim: rgba(22, 31, 48, 0.44);
 
-  --control-bg: #ffffff;
+  --control-bg: #fcfbf7;
   --control-text: var(--ui-text);
-  --control-border: var(--ui-border);
-  --control-hover: #f7fafd;
-  --control-active: #eef3fc;
-  --control-disabled-bg: #f0f3f8;
-  --control-disabled-text: #5e6e85;
-  --table-header: #f2f6fc;
-  --table-row-hover: #f5f8fd;
-  --table-selected: #e8eefd;
-  --code-bg: #f4f7fc;
-  --media-stage: #0e1116;
-  --tooltip-bg: #1b273c;
-  --tooltip-text: #f2f6ff;
+  --control-border: #cfc8b8;
+  --control-hover: #f4f0e6;
+  --control-active: #e8ecf4;
+  --control-disabled-bg: #ece8de;
+  --control-disabled-text: #596780;
+  --table-header: #efeae0;
+  --table-row-hover: #f3efe6;
+  --table-selected: #e6ecf5;
+  --code-bg: #f4f1e8;
+  --media-stage: #14161a;
+  --tooltip-bg: #1e2c47;
+  --tooltip-text: #f8f7f2;
 
   --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(49, 92, 223, .08);
-  --sidebar-bg-3: rgba(49, 92, 223, .14);
-  --sidebar-line: rgba(27, 39, 60, .12);
-  --sidebar-ink: #1b273c;
-  --sidebar-ink-2: #3f4e66;
-  --sidebar-muted: #526176;
-  --sidebar-accent: #315cdf;
-  --sidebar-accent-2: #2449b8;
-  --sidebar-card: #e0e9fa;
-  --sidebar-card-ink: #1b273c;
+  --sidebar-bg-2: rgba(44, 79, 142, 0.07);
+  --sidebar-bg-3: rgba(44, 79, 142, 0.13);
+  --sidebar-line: rgba(181, 152, 98, 0.28);
+  --sidebar-ink: #1e2c47;
+  --sidebar-ink-2: #344463;
+  --sidebar-muted: #4a5975;
+  --sidebar-accent: #2c4f8e;
+  --sidebar-accent-2: #213d70;
+  --sidebar-card: #e6ecf5;
+  --sidebar-card-ink: #1e2c47;
 }
 
-/* ---------- 02 星际墨夜 · dark ---------- */
-html[data-theme='dark'] {
-  color-scheme: dark;
-
-  --ui-bg: #0d1424;
-  --ui-bg-elevated: #131d33;
-  --ui-bg-raised: #17223a;
-  --ui-bg-sunken: #0a101d;
-  --ui-field: #182440;
-
-  --ui-text: #eef4ff;
-  --ui-text-strong: #ffffff;
-  --ui-text-secondary: #c3d0e6;
-  --ui-text-muted: #9fb0cb;
-  --ui-text-faint: #8a9bb8;
-  --ui-text-inverse: #0b1530;
-
-  --ui-border: #26344f;
-  --ui-border-soft: #1c2942;
-  --ui-border-strong: #3a4b6c;
-
-  --ui-accent: #8fafff;
-  --ui-accent-hover: #afc7ff;
-  --ui-accent-strong: #c8d8ff;
-  --ui-accent-muted: #6f8bd9;
-  --ui-accent-line: #3c5380;
-  --ui-accent-soft: #1a2a4a;
-  --ui-accent-soft-2: #16233c;
-  --ui-on-accent: #0b1530;
-
-  --ui-link: #9dbcff;
-  --ui-focus: #8fafff;
-  --ui-focus-halo: rgba(143, 175, 255, .28);
-  --ui-selection: #24406e;
-  --ui-placeholder: #7c8daa;
-
-  --ui-contrast: #22375f;
-  --ui-on-contrast: #eef4ff;
-  --ui-on-contrast-muted: #c3d0e6;
-
-  --ui-deco: #8fafff;
-  --ui-deco-2: #9b8cff;
-  --ui-deco-soft: #1a2a4a;
-
-  --ui-shadow-1: 0 14px 38px rgba(0, 0, 0, .38);
-  --ui-shadow-2: 0 28px 80px rgba(0, 0, 0, .55);
-
-  --ambient-a: rgba(63, 107, 255, .22);
-  --ambient-b: rgba(84, 196, 255, .14);
-  --ambient-c: rgba(143, 175, 255, .08);
-  --theme-glow: rgba(143, 175, 255, .18);
-
-  --status-ok: #7fe0a5;
-  --status-ok-text: #7fe0a5;
-  --status-ok-bg: #12291f;
-  --status-ok-border: #2a5540;
-  --status-warning: #f0c17b;
-  --status-warning-text: #f0c17b;
-  --status-warning-text-strong: #ffd79b;
-  --status-warning-bg: #2c2214;
-  --status-warning-border: #5a4526;
-  --status-danger: #ff9e9e;
-  --status-danger-text: #ff9e9e;
-  --status-danger-bg: #2e171a;
-  --status-danger-border: #5c3038;
-  --status-info: #9dc4ff;
-  --status-info-text: #9dc4ff;
-  --status-info-bg: #15233a;
-  --status-info-border: #2d4770;
-
-  --glass-panel: rgba(19, 29, 51, .72);
-  --glass-panel-raised: rgba(23, 34, 58, .84);
-  --glass-sidebar: rgba(9, 15, 30, .78);
-  --glass-topbar: rgba(13, 20, 36, .78);
-  --glass-menu: rgba(19, 29, 51, .95);
-  --glass-dialog: rgba(19, 29, 51, .97);
-  --glass-border: rgba(143, 175, 255, .18);
-  --glass-inner-highlight: rgba(255, 255, 255, .08);
-  --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #111a2e;
-  --glass-scrim: rgba(2, 6, 16, .62);
-
-  --control-bg: #182440;
-  --control-text: var(--ui-text);
-  --control-border: #2a3a59;
-  --control-hover: #1d2c4a;
-  --control-active: #223352;
-  --control-disabled-bg: #141d30;
-  --control-disabled-text: #93a4c0;
-  --table-header: #16223a;
-  --table-row-hover: #182640;
-  --table-selected: #1a2a4a;
-  --code-bg: #101a2d;
-  --media-stage: #0e1116;
-  --tooltip-bg: #22375f;
-  --tooltip-text: #eef4ff;
-
-  --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(143, 175, 255, .08);
-  --sidebar-bg-3: rgba(143, 175, 255, .16);
-  --sidebar-line: rgba(143, 175, 255, .18);
-  --sidebar-ink: #eef4ff;
-  --sidebar-ink-2: #c3d0e6;
-  --sidebar-muted: #9fb0cb;
-  --sidebar-accent: #8fafff;
-  --sidebar-accent-2: #afc7ff;
-  --sidebar-card: #22375f;
-  --sidebar-card-ink: #eef4ff;
-}
-
-/* ---------- 03 云阙灵境 · xianxia ---------- */
-html[data-theme='xianxia'] {
-  color-scheme: dark;
-
-  --ui-bg: #0d262a;
-  --ui-bg-elevated: #123236;
-  --ui-bg-raised: #163b3e;
-  --ui-bg-sunken: #0a2023;
-  --ui-field: #14383c;
-
-  --ui-text: #effdf9;
-  --ui-text-strong: #ffffff;
-  --ui-text-secondary: #c6e8df;
-  --ui-text-muted: #a3cbc0;
-  --ui-text-faint: #99c2b7;
-  --ui-text-inverse: #092925;
-
-  --ui-border: #27514f;
-  --ui-border-soft: #1d423f;
-  --ui-border-strong: #3a6a63;
-
-  --ui-accent: #7bdcc3;
-  --ui-accent-hover: #98e8d3;
-  --ui-accent-strong: #a9f0df;
-  --ui-accent-muted: #5fb8a5;
-  --ui-accent-line: #3c7a6e;
-  --ui-accent-soft: #17423e;
-  --ui-accent-soft-2: #143a36;
-  --ui-on-accent: #092925;
-
-  --ui-link: #9fe8d6;
-  --ui-focus: #7bdcc3;
-  --ui-focus-halo: rgba(123, 220, 195, .28);
-  --ui-selection: #1f554e;
-  --ui-placeholder: #7fa69c;
-
-  --ui-contrast: #1b4a47;
-  --ui-on-contrast: #effdf9;
-  --ui-on-contrast-muted: #c6e8df;
-
-  --ui-deco: #d9bc81;
-  --ui-deco-2: #7bdcc3;
-  --ui-deco-soft: #2a3b30;
-
-  --ui-shadow-1: 0 14px 38px rgba(0, 0, 0, .36);
-  --ui-shadow-2: 0 28px 80px rgba(0, 0, 0, .52);
-
-  --ambient-a: rgba(123, 220, 195, .18);
-  --ambient-b: rgba(217, 188, 129, .12);
-  --ambient-c: rgba(79, 160, 150, .12);
-  --theme-glow: rgba(123, 220, 195, .18);
-
-  --status-ok: #93e6a8;
-  --status-ok-text: #93e6a8;
-  --status-ok-bg: #143026;
-  --status-ok-border: #2e5b3f;
-  --status-warning: #e8c57f;
-  --status-warning-text: #e8c57f;
-  --status-warning-text-strong: #f5d99a;
-  --status-warning-bg: #2e2718;
-  --status-warning-border: #5c4a28;
-  --status-danger: #f2a093;
-  --status-danger-text: #f2a093;
-  --status-danger-bg: #321d1b;
-  --status-danger-border: #61332e;
-  --status-info: #9fd8e8;
-  --status-info-text: #9fd8e8;
-  --status-info-bg: #123039;
-  --status-info-border: #2c5560;
-
-  --glass-panel: rgba(18, 50, 54, .72);
-  --glass-panel-raised: rgba(22, 59, 62, .84);
-  --glass-sidebar: rgba(8, 28, 30, .80);
-  --glass-topbar: rgba(13, 38, 42, .78);
-  --glass-menu: rgba(18, 50, 54, .95);
-  --glass-dialog: rgba(18, 50, 54, .97);
-  --glass-border: rgba(123, 220, 195, .20);
-  --glass-inner-highlight: rgba(255, 255, 255, .08);
-  --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #102e32;
-  --glass-scrim: rgba(3, 14, 15, .60);
-
-  --control-bg: #14383c;
-  --control-text: var(--ui-text);
-  --control-border: #2c5754;
-  --control-hover: #1a4144;
-  --control-active: #1f4c4e;
-  --control-disabled-bg: #112e31;
-  --control-disabled-text: #9cc4ba;
-  --table-header: #143336;
-  --table-row-hover: #173b3e;
-  --table-selected: #17423e;
-  --code-bg: #0f2b2e;
-  --media-stage: #0e1116;
-  --tooltip-bg: #1b4a47;
-  --tooltip-text: #effdf9;
-
-  --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(123, 220, 195, .08);
-  --sidebar-bg-3: rgba(123, 220, 195, .16);
-  --sidebar-line: rgba(123, 220, 195, .20);
-  --sidebar-ink: #effdf9;
-  --sidebar-ink-2: #c6e8df;
-  --sidebar-muted: #a3cbc0;
-  --sidebar-accent: #7bdcc3;
-  --sidebar-accent-2: #d9bc81;
-  --sidebar-card: #1b4a47;
-  --sidebar-card-ink: #effdf9;
-}
-
-/* ---------- 04 霓虹之城 · cyberpunk ---------- */
-html[data-theme='cyberpunk'] {
-  color-scheme: dark;
-
-  --ui-bg: #090b22;
-  --ui-bg-elevated: #101331;
-  --ui-bg-raised: #151a3d;
-  --ui-bg-sunken: #070919;
-  --ui-field: #141836;
-
-  --ui-text: #f6f3ff;
-  --ui-text-strong: #ffffff;
-  --ui-text-secondary: #cfc9f2;
-  --ui-text-muted: #a9a3d3;
-  --ui-text-faint: #918cc0;
-  --ui-text-inverse: #081522;
-
-  --ui-border: #2a2a55;
-  --ui-border-soft: #1e1f45;
-  --ui-border-strong: #41437a;
-
-  --ui-accent: #55e8ff;
-  --ui-accent-hover: #8bf0ff;
-  --ui-accent-strong: #a6f6ff;
-  --ui-accent-muted: #3fb6cc;
-  --ui-accent-line: #2f6b8a;
-  --ui-accent-soft: #102b42;
-  --ui-accent-soft-2: #0e2438;
-  --ui-on-accent: #081522;
-
-  --ui-link: #6ff0ff;
-  --ui-focus: #55e8ff;
-  --ui-focus-halo: rgba(85, 232, 255, .30);
-  --ui-selection: #1b3f66;
-  --ui-placeholder: #8480ac;
-
-  --ui-contrast: #17324f;
-  --ui-on-contrast: #f6f3ff;
-  --ui-on-contrast-muted: #cfc9f2;
-
-  --ui-deco: #ff4fbf;
-  --ui-deco-2: #8073ff;
-  --ui-deco-soft: #2a1236;
-
-  --ui-shadow-1: 0 14px 40px rgba(0, 0, 0, .42);
-  --ui-shadow-2: 0 28px 86px rgba(0, 0, 0, .58);
-
-  --ambient-a: rgba(85, 232, 255, .18);
-  --ambient-b: rgba(255, 79, 191, .16);
-  --ambient-c: rgba(128, 115, 255, .18);
-  --theme-glow: rgba(255, 79, 191, .20);
-
-  --status-ok: #63f0a8;
-  --status-ok-text: #63f0a8;
-  --status-ok-bg: #0f2a22;
-  --status-ok-border: #2a5a44;
-  --status-warning: #ffd166;
-  --status-warning-text: #ffd166;
-  --status-warning-text-strong: #ffe39b;
-  --status-warning-bg: #2e2414;
-  --status-warning-border: #5e4a22;
-  --status-danger: #ff7a9c;
-  --status-danger-text: #ff7a9c;
-  --status-danger-bg: #301521;
-  --status-danger-border: #5e2a3c;
-  --status-info: #7bd3ff;
-  --status-info-text: #7bd3ff;
-  --status-info-bg: #0e2536;
-  --status-info-border: #28506a;
-
-  --glass-panel: rgba(16, 19, 49, .74);
-  --glass-panel-raised: rgba(21, 26, 61, .86);
-  --glass-sidebar: rgba(7, 8, 28, .82);
-  --glass-topbar: rgba(9, 11, 34, .80);
-  --glass-menu: rgba(16, 19, 49, .96);
-  --glass-dialog: rgba(16, 19, 49, .98);
-  --glass-border: rgba(85, 232, 255, .18);
-  --glass-inner-highlight: rgba(255, 255, 255, .08);
-  --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #0f1230;
-  --glass-scrim: rgba(2, 3, 14, .66);
-
-  --control-bg: #141836;
-  --control-text: var(--ui-text);
-  --control-border: #303064;
-  --control-hover: #1a1f48;
-  --control-active: #1f2554;
-  --control-disabled-bg: #101329;
-  --control-disabled-text: #a9a3d3;
-  --table-header: #121536;
-  --table-row-hover: #161b41;
-  --table-selected: #102b42;
-  --code-bg: #0c0f26;
-  --media-stage: #0e1116;
-  --tooltip-bg: #17324f;
-  --tooltip-text: #f6f3ff;
-
-  --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(85, 232, 255, .08);
-  --sidebar-bg-3: rgba(255, 79, 191, .14);
-  --sidebar-line: rgba(85, 232, 255, .18);
-  --sidebar-ink: #f6f3ff;
-  --sidebar-ink-2: #cfc9f2;
-  --sidebar-muted: #a9a3d3;
-  --sidebar-accent: #55e8ff;
-  --sidebar-accent-2: #ff4fbf;
-  --sidebar-card: #17324f;
-  --sidebar-card-ink: #f6f3ff;
-}
-
-/* ---------- 05 胶片时光 · cinema ---------- */
-html[data-theme='cinema'] {
-  color-scheme: dark;
-
-  --ui-bg: #282320;
-  --ui-bg-elevated: #332c28;
-  --ui-bg-raised: #3a322d;
-  --ui-bg-sunken: #221e1b;
-  --ui-field: #352d28;
-
-  --ui-text: #fff0e3;
-  --ui-text-strong: #fff8f0;
-  --ui-text-secondary: #e3cdbb;
-  --ui-text-muted: #c6ad9b;
-  --ui-text-faint: #b79e8c;
-  --ui-text-inverse: #2d211a;
-
-  --ui-border: #4a3e36;
-  --ui-border-soft: #3c332d;
-  --ui-border-strong: #66554a;
-
-  --ui-accent: #d7a577;
-  --ui-accent-hover: #e6bb90;
-  --ui-accent-strong: #f0cda6;
-  --ui-accent-muted: #a87b55;
-  --ui-accent-line: #6b513c;
-  --ui-accent-soft: #3e2f26;
-  --ui-accent-soft-2: #3a2c24;
-  --ui-on-accent: #2d211a;
-
-  --ui-link: #e6bb90;
-  --ui-focus: #d7a577;
-  --ui-focus-halo: rgba(215, 165, 119, .28);
-  --ui-selection: #59412f;
-  --ui-placeholder: #a58c7b;
-
-  --ui-contrast: #46352b;
-  --ui-on-contrast: #fff0e3;
-  --ui-on-contrast-muted: #e3cdbb;
-
-  --ui-deco: #b78e95;
-  --ui-deco-2: #d7a577;
-  --ui-deco-soft: #3a2c2a;
-
-  --ui-shadow-1: 0 14px 38px rgba(0, 0, 0, .34);
-  --ui-shadow-2: 0 28px 80px rgba(0, 0, 0, .50);
-
-  --ambient-a: rgba(215, 165, 119, .16);
-  --ambient-b: rgba(183, 142, 149, .12);
-  --ambient-c: rgba(120, 90, 66, .14);
-  --theme-glow: rgba(215, 165, 119, .16);
-
-  --status-ok: #a9c99a;
-  --status-ok-text: #b7d6a8;
-  --status-ok-bg: #2a3325;
-  --status-ok-border: #46543c;
-  --status-warning: #e5c07b;
-  --status-warning-text: #e5c07b;
-  --status-warning-text-strong: #f2d69a;
-  --status-warning-bg: #332a1b;
-  --status-warning-border: #5c4b2c;
-  --status-danger: #e08a7d;
-  --status-danger-text: #eAA091;
-  --status-danger-bg: #36211e;
-  --status-danger-border: #5e3732;
-  --status-info: #a9bcc9;
-  --status-info-text: #bcd0dc;
-  --status-info-bg: #26323a;
-  --status-info-border: #40525e;
-
-  --glass-panel: rgba(51, 44, 40, .74);
-  --glass-panel-raised: rgba(58, 50, 45, .86);
-  --glass-sidebar: rgba(32, 27, 24, .84);
-  --glass-topbar: rgba(40, 35, 32, .80);
-  --glass-menu: rgba(51, 44, 40, .96);
-  --glass-dialog: rgba(51, 44, 40, .98);
-  --glass-border: rgba(255, 240, 227, .14);
-  --glass-inner-highlight: rgba(255, 255, 255, .07);
-  --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #312a26;
-  --glass-scrim: rgba(15, 11, 9, .62);
-
-  --control-bg: #352d28;
-  --control-text: var(--ui-text);
-  --control-border: #54463c;
-  --control-hover: #3d332d;
-  --control-active: #433831;
-  --control-disabled-bg: #2c2622;
-  --control-disabled-text: #c6ad9b;
-  --table-header: #322b26;
-  --table-row-hover: #382f2a;
-  --table-selected: #3e2f26;
-  --code-bg: #261f1b;
-  --media-stage: #0e1116;
-  --tooltip-bg: #46352b;
-  --tooltip-text: #fff0e3;
-
-  --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(215, 165, 119, .08);
-  --sidebar-bg-3: rgba(215, 165, 119, .16);
-  --sidebar-line: rgba(255, 240, 227, .14);
-  --sidebar-ink: #fff0e3;
-  --sidebar-ink-2: #e3cdbb;
-  --sidebar-muted: #c6ad9b;
-  --sidebar-accent: #d7a577;
-  --sidebar-accent-2: #e6bb90;
-  --sidebar-card: #46352b;
-  --sidebar-card-ink: #fff0e3;
-}
-
-/* ---------- 06 次元物语 · comic ---------- */
-html[data-theme='comic'] {
+/* ---------- 02 丹霞金缕 · danxia ---------- */
+html[data-theme='danxia'] {
   color-scheme: light;
 
-  --ui-bg: #fff4df;
-  --ui-bg-elevated: #ffffff;
-  --ui-bg-raised: #fff9ec;
-  --ui-bg-sunken: #ffefd2;
-  --ui-field: #ffffff;
+  --ui-bg: #f4e7d2;
+  --ui-bg-elevated: #fbf4e8;
+  --ui-bg-raised: #f7edd9;
+  --ui-bg-sunken: #ebd9be;
+  --ui-field: #fdf8f0;
 
-  --ui-text: #243044;
-  --ui-text-strong: #1a2436;
-  --ui-text-secondary: #44506a;
-  --ui-text-muted: #566079;
-  --ui-text-faint: #5c677d;
-  --ui-text-inverse: #fff4df;
+  --ui-text: #4a2d26;
+  --ui-text-strong: #361e19;
+  --ui-text-secondary: #5e3d34;
+  --ui-text-muted: #6e4c42;
+  --ui-text-faint: #76544a;
+  --ui-text-inverse: #fff8f0;
 
-  --ui-border: #e3d5bc;
-  --ui-border-soft: #f0e5d2;
-  --ui-border-strong: #c9b58f;
+  --ui-border: #dcc3a1;
+  --ui-border-soft: #e9d7bc;
+  --ui-border-strong: #c8a477;
 
-  --ui-accent: #b62e2b;
-  --ui-accent-hover: #97211f;
-  --ui-accent-strong: #8e1f1d;
-  --ui-accent-muted: #d4554f;
-  --ui-accent-line: #e9a9a2;
-  --ui-accent-soft: #ffe3da;
-  --ui-accent-soft-2: #fff0ea;
-  --ui-on-accent: #ffffff;
+  --ui-accent: #b9412e;
+  --ui-accent-hover: #963121;
+  --ui-accent-strong: #963121;
+  --ui-accent-muted: #cc6d59;
+  --ui-accent-line: #dfaa9c;
+  --ui-accent-soft: #f7e4dd;
+  --ui-accent-soft-2: #fbf0eb;
+  --ui-on-accent: #fff8f0;
 
-  --ui-link: #b62e2b;
-  --ui-focus: #b62e2b;
-  --ui-focus-halo: rgba(182, 46, 43, .24);
-  --ui-selection: #ffd9c9;
-  --ui-placeholder: #8a8f9f;
+  --ui-link: #963121;
+  --ui-focus: #b9412e;
+  --ui-focus-halo: rgba(185, 65, 46, 0.22);
+  --ui-selection: #f0d0c3;
+  --ui-placeholder: #8a6c60;
 
-  --ui-contrast: #243044;
-  --ui-on-contrast: #fff4df;
-  --ui-on-contrast-muted: #e8dcc4;
+  --ui-contrast: #4a2d26;
+  --ui-on-contrast: #fff8f0;
+  --ui-on-contrast-muted: #e6d1c3;
 
-  --ui-deco: #ff6659;
-  --ui-deco-2: #4b9ef5;
-  --ui-deco-soft: #fff0ea;
+  --ui-deco: #b9412e;
+  --ui-deco-2: #9b6b23;
+  --ui-deco-soft: #f5e6cc;
 
-  --ui-shadow-1: 4px 5px 0 rgba(36, 48, 68, .14);
-  --ui-shadow-2: 8px 10px 0 rgba(36, 48, 68, .18);
-  --ui-card-border-width: 2px;
-  --ui-card-shadow: 5px 6px 0 rgba(36, 48, 68, .14);
+  --ornament-tint: #b9412e;
+  --ornament-gold: #d59b44;
+  --ornament-gold-soft: rgba(213, 155, 68, 0.42);
+  --ornament-gold-glow: rgba(213, 155, 68, 0.18);
+  --ornament-plaque-bg: rgba(74, 45, 38, 0.92);
+  --ornament-plaque-text: #fae8cb;
 
-  --ambient-a: rgba(255, 102, 89, .18);
-  --ambient-b: rgba(75, 158, 245, .16);
-  --ambient-c: rgba(255, 204, 80, .22);
-  --theme-glow: rgba(255, 102, 89, .18);
+  --ui-shadow-1: 0 8px 24px rgba(74, 45, 38, 0.08);
+  --ui-shadow-2: 0 20px 56px rgba(74, 45, 38, 0.16);
 
-  --status-ok: #2f7d4e;
-  --status-ok-text: #24663f;
-  --status-ok-bg: #e7f6eb;
-  --status-ok-border: #b9e2c4;
-  --status-warning: #9a5b12;
-  --status-warning-text: #8a4f0c;
-  --status-warning-text-strong: #703f08;
-  --status-warning-bg: #fff2d6;
-  --status-warning-border: #efd39d;
-  --status-danger: #b3261e;
-  --status-danger-text: #96201a;
-  --status-danger-bg: #fde7e4;
-  --status-danger-border: #f3bdb7;
-  --status-info: #2f5fa8;
-  --status-info-text: #274f8c;
-  --status-info-bg: #e8f1fe;
-  --status-info-border: #bcd5f5;
+  --ambient-a: rgba(185, 65, 46, 0.06);
+  --ambient-b: rgba(213, 155, 68, 0.09);
+  --ambient-c: rgba(255, 250, 242, 0.72);
+  --theme-glow: rgba(213, 155, 68, 0.24);
 
-  --glass-panel: rgba(255, 255, 255, .88);
-  --glass-panel-raised: rgba(255, 255, 255, .96);
-  --glass-sidebar: rgba(255, 249, 236, .90);
-  --glass-topbar: rgba(255, 249, 236, .84);
-  --glass-menu: #ffffff;
-  --glass-dialog: #ffffff;
-  --glass-border: rgba(36, 48, 68, .18);
-  --glass-inner-highlight: rgba(255, 255, 255, .95);
+  --status-ok: #2b6b44;
+  --status-ok-text: #245b3a;
+  --status-ok-bg: #e8f2e6;
+  --status-ok-border: #bcd6b9;
+  --status-warning: #9e5a10;
+  --status-warning-text: #7e450a;
+  --status-warning-text-strong: #633405;
+  --status-warning-bg: #fbf0d9;
+  --status-warning-border: #e3c48e;
+  --status-danger: #9f221b;
+  --status-danger-text: #8c1d18;
+  --status-danger-bg: #fce8e6;
+  --status-danger-border: #d98e89;
+  --status-info: #2d5b8f;
+  --status-info-text: #264e7c;
+  --status-info-bg: #ebf0f7;
+  --status-info-border: #bed0e6;
+
+  --glass-panel: rgba(251, 244, 232, 0.9);
+  --glass-panel-raised: rgba(253, 248, 240, 0.95);
+  --glass-sidebar: rgba(246, 233, 212, 0.94);
+  --glass-topbar: rgba(251, 244, 232, 0.88);
+  --glass-menu: rgba(253, 248, 240, 0.98);
+  --glass-dialog: rgba(253, 248, 240, 0.98);
+  --glass-border: rgba(196, 139, 62, 0.38);
+  --glass-inner-highlight: rgba(255, 251, 244, 0.84);
   --glass-shadow: var(--ui-shadow-1);
-  --glass-fallback: #ffffff;
-  --glass-scrim: rgba(36, 48, 68, .38);
+  --glass-fallback: #fbf4e8;
+  --glass-scrim: rgba(48, 28, 22, 0.46);
 
-  --control-bg: #ffffff;
+  --control-bg: #fdf8f0;
   --control-text: var(--ui-text);
-  --control-border: #d9c8ab;
-  --control-hover: #fff9ec;
-  --control-active: #fff0ea;
-  --control-disabled-bg: #f4ecdd;
-  --control-disabled-text: #5f6b80;
-  --table-header: #fff2d6;
-  --table-row-hover: #fff8e8;
-  --table-selected: #ffe3da;
-  --code-bg: #fff8e8;
-  --media-stage: #0e1116;
-  --tooltip-bg: #243044;
-  --tooltip-text: #fff4df;
+  --control-border: #d4b995;
+  --control-hover: #f5e9d4;
+  --control-active: #f4dfd7;
+  --control-disabled-bg: #eedec6;
+  --control-disabled-text: #75584d;
+  --table-header: #f1e2c8;
+  --table-row-hover: #f7ebd7;
+  --table-selected: #f7e4dd;
+  --code-bg: #f6ead6;
+  --media-stage: #14161a;
+  --tooltip-bg: #4a2d26;
+  --tooltip-text: #fff8f0;
 
   --sidebar-bg: var(--glass-sidebar);
-  --sidebar-bg-2: rgba(182, 46, 43, .07);
-  --sidebar-bg-3: rgba(182, 46, 43, .12);
-  --sidebar-line: rgba(36, 48, 68, .16);
-  --sidebar-ink: #243044;
-  --sidebar-ink-2: #44506a;
-  --sidebar-muted: #566079;
-  --sidebar-accent: #b62e2b;
-  --sidebar-accent-2: #8e1f1d;
-  --sidebar-card: #ffe3da;
-  --sidebar-card-ink: #243044;
+  --sidebar-bg-2: rgba(185, 65, 46, 0.08);
+  --sidebar-bg-3: rgba(185, 65, 46, 0.14);
+  --sidebar-line: rgba(196, 139, 62, 0.32);
+  --sidebar-ink: #4a2d26;
+  --sidebar-ink-2: #5e3d34;
+  --sidebar-muted: #6e4c42;
+  --sidebar-accent: #b9412e;
+  --sidebar-accent-2: #963121;
+  --sidebar-card: #f5e4da;
+  --sidebar-card-ink: #4a2d26;
 }
 
-/* --------------------------------------------------------------------------
-   Legacy token compatibility layer.
-   Every old token used by the existing pages maps to one semantic token, so
-   six themes work without duplicating page CSS.
-   -------------------------------------------------------------------------- */
-:root {
+/* ---------- 03 翠羽流光 · cuiyu ---------- */
+html[data-theme='cuiyu'] {
+  color-scheme: light;
+
+  --ui-bg: #f1e7d6;
+  --ui-bg-elevated: #faf5eb;
+  --ui-bg-raised: #f6efe1;
+  --ui-bg-sunken: #e7dbc6;
+  --ui-field: #fcf9f2;
+
+  --ui-text: #23332e;
+  --ui-text-strong: #172420;
+  --ui-text-secondary: #364a43;
+  --ui-text-muted: #4b5e57;
+  --ui-text-faint: #546760;
+  --ui-text-inverse: #f7f5ee;
+
+  --ui-border: #d0c7b4;
+  --ui-border-soft: #e3dccd;
+  --ui-border-strong: #a7997f;
+
+  --ui-accent: #1f7c6d;
+  --ui-accent-hover: #165e52;
+  --ui-accent-strong: #165e52;
+  --ui-accent-muted: #559c8d;
+  --ui-accent-line: #8fb7a0;
+  --ui-accent-soft: #e2efe9;
+  --ui-accent-soft-2: #edf5f1;
+  --ui-on-accent: #f7f5ee;
+
+  --ui-link: #165e52;
+  --ui-focus: #1f7c6d;
+  --ui-focus-halo: rgba(31, 124, 109, 0.22);
+  --ui-selection: #cde4da;
+  --ui-placeholder: #6f7f79;
+
+  --ui-contrast: #23332e;
+  --ui-on-contrast: #f7f5ee;
+  --ui-on-contrast-muted: #c8dad3;
+
+  --ui-deco: #1f7c6d;
+  --ui-deco-2: #7a5a3b;
+  --ui-deco-soft: #efe6d4;
+
+  --ornament-tint: #1f7c6d;
+  --ornament-gold: #c29b58;
+  --ornament-gold-soft: rgba(194, 155, 88, 0.38);
+  --ornament-gold-glow: rgba(143, 183, 160, 0.2);
+  --ornament-plaque-bg: rgba(35, 51, 46, 0.92);
+  --ornament-plaque-text: #f3ead4;
+
+  --ui-shadow-1: 0 8px 24px rgba(35, 51, 46, 0.06);
+  --ui-shadow-2: 0 20px 56px rgba(35, 51, 46, 0.14);
+
+  --ambient-a: rgba(31, 124, 109, 0.06);
+  --ambient-b: rgba(143, 183, 160, 0.09);
+  --ambient-c: rgba(254, 251, 245, 0.72);
+  --theme-glow: rgba(194, 155, 88, 0.22);
+
+  --status-ok: #1f6f51;
+  --status-ok-text: #1c5b44;
+  --status-ok-bg: #e4f3ec;
+  --status-ok-border: #b3d8c6;
+  --status-warning: #9a5a14;
+  --status-warning-text: #7a460e;
+  --status-warning-text-strong: #613507;
+  --status-warning-bg: #faf0dd;
+  --status-warning-border: #e1c798;
+  --status-danger: #ad2d29;
+  --status-danger-text: #962320;
+  --status-danger-bg: #fceae8;
+  --status-danger-border: #e7b5b1;
+  --status-info: #285d8f;
+  --status-info-text: #234f7a;
+  --status-info-bg: #e8f1f8;
+  --status-info-border: #b9d0e6;
+
+  --glass-panel: rgba(250, 245, 235, 0.9);
+  --glass-panel-raised: rgba(252, 249, 242, 0.95);
+  --glass-sidebar: rgba(244, 236, 222, 0.94);
+  --glass-topbar: rgba(250, 245, 235, 0.88);
+  --glass-menu: rgba(252, 249, 242, 0.98);
+  --glass-dialog: rgba(252, 249, 242, 0.98);
+  --glass-border: rgba(122, 90, 59, 0.28);
+  --glass-inner-highlight: rgba(255, 253, 247, 0.84);
+  --glass-shadow: var(--ui-shadow-1);
+  --glass-fallback: #faf5eb;
+  --glass-scrim: rgba(24, 36, 32, 0.44);
+
+  --control-bg: #fcf9f2;
+  --control-text: var(--ui-text);
+  --control-border: #cabfa9;
+  --control-hover: #f3ebdc;
+  --control-active: #e2efe9;
+  --control-disabled-bg: #eae2d2;
+  --control-disabled-text: #566862;
+  --table-header: #eee5d4;
+  --table-row-hover: #f4ece0;
+  --table-selected: #e2efe9;
+  --code-bg: #f3ecde;
+  --media-stage: #14161a;
+  --tooltip-bg: #23332e;
+  --tooltip-text: #f7f5ee;
+
+  --sidebar-bg: var(--glass-sidebar);
+  --sidebar-bg-2: rgba(31, 124, 109, 0.08);
+  --sidebar-bg-3: rgba(31, 124, 109, 0.14);
+  --sidebar-line: rgba(122, 90, 59, 0.24);
+  --sidebar-ink: #23332e;
+  --sidebar-ink-2: #364a43;
+  --sidebar-muted: #4b5e57;
+  --sidebar-accent: #1f7c6d;
+  --sidebar-accent-2: #165e52;
+  --sidebar-card: #e2efe9;
+  --sidebar-card-ink: #23332e;
+}
+
+/* ---------- 04 紫苑烟岚 · ziyuan ---------- */
+html[data-theme='ziyuan'] {
+  color-scheme: light;
+
+  --ui-bg: #efe8e0;
+  --ui-bg-elevated: #f9f5f0;
+  --ui-bg-raised: #f5efe8;
+  --ui-bg-sunken: #e5dcd2;
+  --ui-field: #fcf9f6;
+
+  --ui-text: #35243d;
+  --ui-text-strong: #25172c;
+  --ui-text-secondary: #4b3654;
+  --ui-text-muted: #5d4866;
+  --ui-text-faint: #665170;
+  --ui-text-inverse: #faf7f4;
+
+  --ui-border: #d5c7cc;
+  --ui-border-soft: #e6dce0;
+  --ui-border-strong: #c9b7bc;
+
+  --ui-accent: #6c4a79;
+  --ui-accent-hover: #53355f;
+  --ui-accent-strong: #53355f;
+  --ui-accent-muted: #9374a1;
+  --ui-accent-line: #c4b0cc;
+  --ui-accent-soft: #efe7f2;
+  --ui-accent-soft-2: #f6f1f8;
+  --ui-on-accent: #faf7f4;
+
+  --ui-link: #53355f;
+  --ui-focus: #6c4a79;
+  --ui-focus-halo: rgba(108, 74, 121, 0.22);
+  --ui-selection: #e3d3e9;
+  --ui-placeholder: #7e6c85;
+
+  --ui-contrast: #35243d;
+  --ui-on-contrast: #faf7f4;
+  --ui-on-contrast-muted: #dacde0;
+
+  --ui-deco: #6c4a79;
+  --ui-deco-2: #9b814a;
+  --ui-deco-soft: #f3ecd9;
+
+  --ornament-tint: #6c4a79;
+  --ornament-gold: #d7bf8a;
+  --ornament-gold-soft: rgba(196, 165, 105, 0.4);
+  --ornament-gold-glow: rgba(215, 191, 138, 0.2);
+  --ornament-plaque-bg: rgba(53, 36, 61, 0.92);
+  --ornament-plaque-text: #f5ecdc;
+
+  --ui-shadow-1: 0 8px 24px rgba(53, 36, 61, 0.07);
+  --ui-shadow-2: 0 20px 56px rgba(53, 36, 61, 0.15);
+
+  --ambient-a: rgba(108, 74, 121, 0.06);
+  --ambient-b: rgba(215, 191, 138, 0.09);
+  --ambient-c: rgba(255, 252, 249, 0.72);
+  --theme-glow: rgba(215, 191, 138, 0.24);
+
+  --status-ok: #27694b;
+  --status-ok-text: #215a40;
+  --status-ok-bg: #e7f2ec;
+  --status-ok-border: #b9d7c7;
+  --status-warning: #9a5a15;
+  --status-warning-text: #7a460f;
+  --status-warning-text-strong: #613608;
+  --status-warning-bg: #faf0df;
+  --status-warning-border: #e1c79d;
+  --status-danger: #aa2c32;
+  --status-danger-text: #942428;
+  --status-danger-bg: #fbe9ea;
+  --status-danger-border: #e5b7ba;
+  --status-info: #315a94;
+  --status-info-text: #294c7e;
+  --status-info-bg: #eaeff8;
+  --status-info-border: #becde6;
+
+  --glass-panel: rgba(249, 245, 240, 0.9);
+  --glass-panel-raised: rgba(252, 249, 246, 0.95);
+  --glass-sidebar: rgba(242, 236, 229, 0.94);
+  --glass-topbar: rgba(249, 245, 240, 0.88);
+  --glass-menu: rgba(252, 249, 246, 0.98);
+  --glass-dialog: rgba(252, 249, 246, 0.98);
+  --glass-border: rgba(186, 158, 114, 0.36);
+  --glass-inner-highlight: rgba(255, 252, 249, 0.85);
+  --glass-shadow: var(--ui-shadow-1);
+  --glass-fallback: #f9f5f0;
+  --glass-scrim: rgba(38, 25, 44, 0.45);
+
+  --control-bg: #fcf9f6;
+  --control-text: var(--ui-text);
+  --control-border: #cfbfc5;
+  --control-hover: #f3ece4;
+  --control-active: #efe7f2;
+  --control-disabled-bg: #e9e1da;
+  --control-disabled-text: #65536e;
+  --table-header: #ede5dc;
+  --table-row-hover: #f4ede6;
+  --table-selected: #efe7f2;
+  --code-bg: #f3ece5;
+  --media-stage: #14161a;
+  --tooltip-bg: #35243d;
+  --tooltip-text: #faf7f4;
+
+  --sidebar-bg: var(--glass-sidebar);
+  --sidebar-bg-2: rgba(108, 74, 121, 0.08);
+  --sidebar-bg-3: rgba(108, 74, 121, 0.14);
+  --sidebar-line: rgba(186, 158, 114, 0.3);
+  --sidebar-ink: #35243d;
+  --sidebar-ink-2: #4b3654;
+  --sidebar-muted: #5d4866;
+  --sidebar-accent: #6c4a79;
+  --sidebar-accent-2: #53355f;
+  --sidebar-card: #efe7f2;
+  --sidebar-card-ink: #35243d;
+}
+
+/* ---------- 05 琥珀沉香 · hupo ---------- */
+html[data-theme='hupo'] {
+  color-scheme: light;
+
+  --ui-bg: #f3dec0;
+  --ui-bg-elevated: #fbf2e3;
+  --ui-bg-raised: #f7e9d2;
+  --ui-bg-sunken: #e9cfa8;
+  --ui-field: #fdf7ec;
+
+  --ui-text: #33251b;
+  --ui-text-strong: #231810;
+  --ui-text-secondary: #4c392b;
+  --ui-text-muted: #5e493a;
+  --ui-text-faint: #685242;
+  --ui-text-inverse: #fff9f0;
+
+  --ui-border: #d9bd93;
+  --ui-border-soft: #e8d3b2;
+  --ui-border-strong: #c49e67;
+
+  /* 主按钮使用秋赭 #A85D2A 配浅绢字（4.92:1），确保琥珀色系同样严格通过 AA */
+  --ui-accent: #a85d2a;
+  --ui-accent-hover: #86451b;
+  --ui-accent-strong: #86451b;
+  --ui-accent-muted: #c98a2e;
+  --ui-accent-line: #dcb57d;
+  --ui-accent-soft: #f6e7ce;
+  --ui-accent-soft-2: #fbf1e0;
+  --ui-on-accent: #fff9f0;
+
+  --ui-link: #86451b;
+  --ui-focus: #a85d2a;
+  --ui-focus-halo: rgba(168, 93, 42, 0.24);
+  --ui-selection: #edd2a8;
+  --ui-placeholder: #7c6452;
+
+  --ui-contrast: #4f5e67;
+  --ui-on-contrast: #fbf6ee;
+  --ui-on-contrast-muted: #d4dce0;
+
+  --ui-deco: #c98a2e;
+  --ui-deco-2: #4f5e67;
+  --ui-deco-soft: #e7ecef;
+
+  --ornament-tint: #a85d2a;
+  --ornament-gold: #c98a2e;
+  --ornament-gold-soft: rgba(201, 138, 46, 0.42);
+  --ornament-gold-glow: rgba(201, 138, 46, 0.2);
+  --ornament-plaque-bg: rgba(51, 37, 27, 0.92);
+  --ornament-plaque-text: #f9e6c4;
+
+  --ui-shadow-1: 0 8px 24px rgba(51, 37, 27, 0.08);
+  --ui-shadow-2: 0 20px 56px rgba(51, 37, 27, 0.16);
+
+  --ambient-a: rgba(201, 138, 46, 0.08);
+  --ambient-b: rgba(79, 94, 103, 0.06);
+  --ambient-c: rgba(255, 250, 240, 0.72);
+  --theme-glow: rgba(201, 138, 46, 0.26);
+
+  --status-ok: #266b45;
+  --status-ok-text: #21593a;
+  --status-ok-bg: #e7f1e5;
+  --status-ok-border: #bad4b7;
+  --status-warning: #944e0f;
+  --status-warning-text: #783e0a;
+  --status-warning-text-strong: #5d2e05;
+  --status-warning-bg: #faebd4;
+  --status-warning-border: #dfb982;
+  --status-danger: #a62520;
+  --status-danger-text: #911f1b;
+  --status-danger-bg: #fbe6e4;
+  --status-danger-border: #e3aaa6;
+  --status-info: #2f5b82;
+  --status-info-text: #264c6e;
+  --status-info-bg: #e8eff4;
+  --status-info-border: #b8cbdc;
+
+  --glass-panel: rgba(251, 242, 227, 0.91);
+  --glass-panel-raised: rgba(253, 247, 236, 0.96);
+  --glass-sidebar: rgba(244, 226, 198, 0.94);
+  --glass-topbar: rgba(251, 242, 227, 0.89);
+  --glass-menu: rgba(253, 247, 236, 0.98);
+  --glass-dialog: rgba(253, 247, 236, 0.98);
+  --glass-border: rgba(182, 126, 48, 0.38);
+  --glass-inner-highlight: rgba(255, 250, 240, 0.84);
+  --glass-shadow: var(--ui-shadow-1);
+  --glass-fallback: #fbf2e3;
+  --glass-scrim: rgba(40, 28, 19, 0.46);
+
+  --control-bg: #fdf7ec;
+  --control-text: var(--ui-text);
+  --control-border: #d2b386;
+  --control-hover: #f5e5cb;
+  --control-active: #f1dcc0;
+  --control-disabled-bg: #ecd8b9;
+  --control-disabled-text: #6a5443;
+  --table-header: #f0dec1;
+  --table-row-hover: #f6e8d1;
+  --table-selected: #f6e7ce;
+  --code-bg: #f5e6ce;
+  --media-stage: #14161a;
+  --tooltip-bg: #33251b;
+  --tooltip-text: #fff9f0;
+
+  --sidebar-bg: var(--glass-sidebar);
+  --sidebar-bg-2: rgba(168, 93, 42, 0.08);
+  --sidebar-bg-3: rgba(168, 93, 42, 0.15);
+  --sidebar-line: rgba(182, 126, 48, 0.32);
+  --sidebar-ink: #33251b;
+  --sidebar-ink-2: #4c392b;
+  --sidebar-muted: #5e493a;
+  --sidebar-accent: #a85d2a;
+  --sidebar-accent-2: #86451b;
+  --sidebar-card: #f2dfc3;
+  --sidebar-card-ink: #33251b;
+}
+
+/* ---------- 06 宝相华彩 · baoxiang ---------- */
+html[data-theme='baoxiang'] {
+  color-scheme: light;
+
+  --ui-bg: #e7d7b3;
+  --ui-bg-elevated: #f6eee0;
+  --ui-bg-raised: #efe4cc;
+  --ui-bg-sunken: #dcc89d;
+  --ui-field: #faf4e8;
+
+  --ui-text: #25323d;
+  --ui-text-strong: #19242d;
+  --ui-text-secondary: #364654;
+  --ui-text-muted: #485866;
+  --ui-text-faint: #50606e;
+  --ui-text-inverse: #fbf8f0;
+
+  --ui-border: #ccb992;
+  --ui-border-soft: #dfd0b0;
+  --ui-border-strong: #ae9a72;
+
+  /* 交互按钮使用加深宝相青 #1B6D76 配浅字（5.68:1），品牌装饰保留 #278C97 */
+  --ui-accent: #1b6d76;
+  --ui-accent-hover: #14555c;
+  --ui-accent-strong: #14555c;
+  --ui-accent-muted: #278c97;
+  --ui-accent-line: #8abdc2;
+  --ui-accent-soft: #dfeeef;
+  --ui-accent-soft-2: #ebf4f5;
+  --ui-on-accent: #fbf8f0;
+
+  --ui-link: #14555c;
+  --ui-focus: #1b6d76;
+  --ui-focus-halo: rgba(27, 109, 118, 0.24);
+  --ui-selection: #c8e3e6;
+  --ui-placeholder: #697885;
+
+  --ui-contrast: #25323d;
+  --ui-on-contrast: #fbf8f0;
+  --ui-on-contrast-muted: #cfd9e2;
+
+  --ui-deco: #278c97;
+  --ui-deco-2: #c96b4d;
+  --ui-deco-soft: #f5e5dd;
+
+  --ornament-tint: #278c97;
+  --ornament-gold: #c96b4d;
+  --ornament-gold-soft: rgba(199, 149, 74, 0.42);
+  --ornament-gold-glow: rgba(201, 107, 77, 0.18);
+  --ornament-plaque-bg: rgba(37, 50, 61, 0.93);
+  --ornament-plaque-text: #f6e7c8;
+
+  --ui-shadow-1: 0 8px 24px rgba(37, 50, 61, 0.08);
+  --ui-shadow-2: 0 20px 56px rgba(37, 50, 61, 0.16);
+
+  --ambient-a: rgba(39, 140, 151, 0.06);
+  --ambient-b: rgba(201, 107, 77, 0.07);
+  --ambient-c: rgba(252, 247, 236, 0.72);
+  --theme-glow: rgba(199, 149, 74, 0.26);
+
+  --status-ok: #226b49;
+  --status-ok-text: #1d593d;
+  --status-ok-bg: #e4f0e7;
+  --status-ok-border: #b3d4bc;
+  --status-warning: #975210;
+  --status-warning-text: #7a400b;
+  --status-warning-text-strong: #603106;
+  --status-warning-bg: #f9ebd2;
+  --status-warning-border: #ddbc85;
+  --status-danger: #a92824;
+  --status-danger-text: #94211e;
+  --status-danger-bg: #fae6e4;
+  --status-danger-border: #e2aaa7;
+  --status-info: #255a8a;
+  --status-info-text: #1f4b73;
+  --status-info-bg: #e6eff6;
+  --status-info-border: #b4cde0;
+
+  --glass-panel: rgba(246, 238, 224, 0.92);
+  --glass-panel-raised: rgba(250, 244, 232, 0.96);
+  --glass-sidebar: rgba(235, 221, 191, 0.95);
+  --glass-topbar: rgba(246, 238, 224, 0.9);
+  --glass-menu: rgba(250, 244, 232, 0.98);
+  --glass-dialog: rgba(250, 244, 232, 0.98);
+  --glass-border: rgba(168, 134, 78, 0.4);
+  --glass-inner-highlight: rgba(255, 251, 242, 0.84);
+  --glass-shadow: var(--ui-shadow-1);
+  --glass-fallback: #f6eee0;
+  --glass-scrim: rgba(26, 36, 44, 0.46);
+
+  --control-bg: #faf4e8;
+  --control-text: var(--ui-text);
+  --control-border: #c5b188;
+  --control-hover: #efe3c9;
+  --control-active: #dfeeef;
+  --control-disabled-bg: #e3d5b7;
+  --control-disabled-text: #51606e;
+  --table-header: #e8dab9;
+  --table-row-hover: #f0e4ca;
+  --table-selected: #dfeeef;
+  --code-bg: #efe3ca;
+  --media-stage: #14161a;
+  --tooltip-bg: #25323d;
+  --tooltip-text: #fbf8f0;
+
+  --sidebar-bg: var(--glass-sidebar);
+  --sidebar-bg-2: rgba(27, 109, 118, 0.08);
+  --sidebar-bg-3: rgba(27, 109, 118, 0.14);
+  --sidebar-line: rgba(168, 134, 78, 0.34);
+  --sidebar-ink: #25323d;
+  --sidebar-ink-2: #364654;
+  --sidebar-muted: #485866;
+  --sidebar-accent: #1b6d76;
+  --sidebar-accent-2: #14555c;
+  --sidebar-card: #dfeeef;
+  --sidebar-card-ink: #25323d;
+}
+
+/* ==========================================================================
+   语义 Token 别名层 + 全站历史变量统一桥接（一套事实）
+   ========================================================================== */
+:root,
+html[data-theme] {
+  /* 规范显式语义 Token */
+  --bg-canvas: var(--ui-bg);
+  --surface-card: var(--ui-bg-elevated);
+  --surface-raised: var(--ui-bg-raised);
+  --surface-sunken: var(--ui-bg-sunken);
+  --text-primary: var(--ui-text);
+  --text-secondary: var(--ui-text-secondary);
+  --text-muted: var(--ui-text-muted);
+  --accent-primary: var(--ui-accent);
+  --accent-gold: var(--ornament-gold);
+  --border-subtle: var(--ui-border-soft);
+  --border-gold: var(--glass-border);
+  --border: var(--ui-border);
+  --mono: var(--font-mono);
+
+  /* error 状态别名（对齐 manual4.css 等既有面板） */
+  --status-error-bg: var(--status-danger-bg);
+  --status-error-border: var(--status-danger-border);
+  --status-error-text: var(--status-danger-text);
+
+  /* 全站历史 styles.css 变量统一桥接 */
+  --bg: var(--ui-bg);
+  --paper: var(--ui-bg-elevated);
+  --panel: var(--ui-bg-elevated);
+  --surface: var(--ui-bg-raised);
+  --surface-2: var(--ui-bg-raised);
+  --surface-3: var(--ui-bg-sunken);
+  --surface-warm: var(--ui-bg-elevated);
+  --field: var(--ui-field);
+
   --ink: var(--ui-text);
-  --ink-soft: var(--ui-text-strong);
+  --ink-soft: var(--ui-text-secondary);
   --ink-mid: var(--ui-text-secondary);
-  --ink-2: var(--ui-text-secondary);
+  --ink-2: var(--ui-text-muted);
   --muted: var(--ui-text-muted);
   --muted-2: var(--ui-text-muted);
   --faint: var(--ui-text-faint);
   --faint-2: var(--ui-text-faint);
+
   --line: var(--ui-border);
   --line-soft: var(--ui-border-soft);
   --line-2: var(--ui-border);
   --line-strong: var(--ui-border-strong);
-  --paper: var(--ui-bg-elevated);
-  --bg: var(--ui-bg);
-  --surface: var(--ui-bg-sunken);
-  --surface-2: var(--ui-bg-raised);
-  --surface-3: var(--ui-bg-raised);
-  --field: var(--ui-field);
-  --surface-warm: var(--ui-bg-raised);
-  --border: var(--ui-border);
-  --panel: var(--ui-bg-elevated);
-  --paper-2: var(--ui-bg-elevated);
-  --surface-raised: var(--ui-bg-elevated);
 
+  --accent: var(--ui-accent);
   --olive: var(--ui-accent);
-  --olive-dark: var(--ui-accent);
+  --olive-dark: var(--ui-accent-strong);
   --olive-ink: var(--ui-accent-strong);
-  --olive-mid: var(--ui-accent);
+  --olive-mid: var(--ui-accent-strong);
   --olive-soft: var(--ui-accent-muted);
   --olive-faint: var(--ui-accent-line);
   --olive-line: var(--ui-accent-line);
   --olive-bg: var(--ui-accent-soft);
   --olive-bg-2: var(--ui-accent-soft-2);
-  --accent: var(--ui-accent);
+  --mint: var(--ui-accent-soft);
+  --mint-2: var(--ui-accent-soft-2);
 
-  --mint: var(--status-ok-bg);
-  --mint-2: var(--status-ok-bg);
   --ok: var(--status-ok);
+  --ok-2: var(--status-ok-text);
   --ok-ink: var(--status-ok-text);
   --ok-ink-2: var(--status-ok-text);
   --ok-strong: var(--status-ok-text);
@@ -807,11 +880,11 @@ html[data-theme='comic'] {
   --warn-dot-glow: var(--ui-focus-halo);
   --warn-select-ring: var(--ui-focus-halo);
   --scrim: var(--glass-scrim);
-  --scrim-soft: rgba(0, 0, 0, .55);
-  --poster-scrim: rgba(0, 0, 0, .66);
-  --poster-shadow: rgba(0, 0, 0, .60);
+  --scrim-soft: rgba(20, 22, 26, 0.58);
+  --poster-scrim: rgba(20, 22, 26, 0.68);
+  --poster-shadow: rgba(20, 22, 26, 0.6);
   --dialog-scrim: var(--glass-scrim);
-  --check-overlay: rgba(255, 255, 255, .86);
+  --check-overlay: rgba(252, 251, 247, 0.9);
   --fx-rgba12812812818: var(--ui-border-soft);
   --fx-rgba25325325094: var(--glass-topbar);
   --fx-rgba18519114325: var(--ui-focus-halo);
@@ -841,11 +914,12 @@ html[data-theme='comic'] {
   --btn-danger-solid: var(--status-danger);
   --btn-danger-solid-ink: var(--ui-text-inverse);
 
-  /* asset-centre compatibility (its CSS was previously using undefined vars) */
+  /* 素材中心兼容映射 */
   --asset-paper: var(--ui-bg);
   --asset-surface: var(--ui-bg-sunken);
   --asset-surface-2: var(--ui-bg-raised);
   --asset-card: var(--ui-bg-elevated);
+  --asset-card-bg: var(--ui-bg-elevated);
   --asset-line: var(--ui-border);
   --asset-line-2: var(--ui-border-soft);
   --asset-line-3: var(--ui-border-strong);
@@ -884,7 +958,7 @@ html[data-theme='comic'] {
   --asset-shadow-2: var(--ui-shadow-2);
 }
 
-/* Reduced transparency: swap glass for readable solid surfaces. */
+/* Reduced transparency: swap translucent panels for solid silk surfaces. */
 @media (prefers-reduced-transparency: reduce) {
   :root,
   html[data-theme] {

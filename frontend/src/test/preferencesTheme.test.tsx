@@ -2,12 +2,14 @@ import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import PreferencesPanel from '../components/PreferencesPanel';
+import { ThemeSwitcher } from '../components/ornaments/ThemeSwitcher';
+import { ThemeProvider } from '../theme/ThemeProvider';
 import { __resetThemeStoreForTests, getTheme, setTheme } from '../theme/themeStore';
 
 beforeEach(() => {
   window.localStorage.clear();
   __resetThemeStoreForTests();
-  setTheme('light');
+  setTheme('qingdai');
   document.documentElement.style.zoom = '';
 });
 
@@ -16,48 +18,82 @@ afterEach(() => {
   document.documentElement.style.zoom = '';
 });
 
-describe('six-theme preference picker', () => {
-  it('renders six visual theme cards and switches on click', async () => {
+describe('six-theme Guofeng preference picker & topbar switcher', () => {
+  it('renders six arch-swatch theme cards in PreferencesPanel and switches on click', async () => {
     const user = userEvent.setup();
-    render(<PreferencesPanel />);
+    render(
+      <ThemeProvider>
+        <PreferencesPanel />
+      </ThemeProvider>,
+    );
     const cards = document.querySelectorAll('.theme-card');
     expect(cards).toHaveLength(6);
-    expect(screen.getByText('星云银白')).toBeInTheDocument();
-    expect(screen.getByText('星际墨夜')).toBeInTheDocument();
-    expect(screen.getByText('云阙灵境')).toBeInTheDocument();
-    expect(screen.getByText('霓虹之城')).toBeInTheDocument();
-    expect(screen.getByText('胶片时光')).toBeInTheDocument();
-    expect(screen.getByText('次元物语')).toBeInTheDocument();
+    expect(screen.getByText('青黛月华')).toBeInTheDocument();
+    expect(screen.getByText('丹霞金缕')).toBeInTheDocument();
+    expect(screen.getByText('翠羽流光')).toBeInTheDocument();
+    expect(screen.getByText('紫苑烟岚')).toBeInTheDocument();
+    expect(screen.getByText('琥珀沉香')).toBeInTheDocument();
+    expect(screen.getByText('宝相华彩')).toBeInTheDocument();
 
-    const xianxia = screen.getByRole('button', { name: /云阙灵境主题/ });
-    await user.click(xianxia);
-    expect(getTheme()).toBe('xianxia');
-    expect(document.documentElement.dataset.theme).toBe('xianxia');
-    expect(window.localStorage.getItem('shine-theme')).toBe('xianxia');
-    expect(xianxia).toHaveAttribute('aria-pressed', 'true');
+    const danxia = screen.getByRole('button', { name: /丹霞金缕主题/ });
+    await user.click(danxia);
+    expect(getTheme()).toBe('danxia');
+    expect(document.documentElement.dataset.theme).toBe('danxia');
+    expect(window.localStorage.getItem('shine-theme')).toBe('danxia');
+    expect(danxia).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('当前')).toBeInTheDocument();
 
-    const comic = screen.getByRole('button', { name: /次元物语主题/ });
-    await user.click(comic);
-    expect(getTheme()).toBe('comic');
-    expect(comic).toHaveAttribute('aria-pressed', 'true');
-    expect(xianxia).toHaveAttribute('aria-pressed', 'false');
+    const baoxiang = screen.getByRole('button', { name: /宝相华彩主题/ });
+    await user.click(baoxiang);
+    expect(getTheme()).toBe('baoxiang');
+    expect(baoxiang).toHaveAttribute('aria-pressed', 'true');
+    expect(danxia).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('switches via topbar ThemeSwitcher arch popover and closes on selection or Escape', async () => {
+    const user = userEvent.setup();
+    render(
+      <ThemeProvider>
+        <ThemeSwitcher />
+      </ThemeProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: /切换国风主题，当前为青黛月华/ });
+    await user.click(trigger);
+    expect(screen.getByRole('dialog', { name: '切换国风主题' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /翠羽流光主题/ }));
+    expect(getTheme()).toBe('cuiyu');
+    expect(document.documentElement.dataset.theme).toBe('cuiyu');
+    expect(screen.queryByRole('dialog', { name: '切换国风主题' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /切换国风主题，当前为翠羽流光/ }));
+    expect(screen.getByRole('dialog', { name: '切换国风主题' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '切换国风主题' })).not.toBeInTheDocument();
   });
 
   it('switches with the keyboard and keeps a visible focus target', async () => {
     const user = userEvent.setup();
-    render(<PreferencesPanel />);
-    const card = screen.getByRole('button', { name: /胶片时光主题/ });
+    render(
+      <ThemeProvider>
+        <PreferencesPanel />
+      </ThemeProvider>,
+    );
+    const card = screen.getByRole('button', { name: /琥珀沉香主题/ });
     card.focus();
     expect(document.activeElement).toBe(card);
     await user.keyboard('{Enter}');
-    expect(getTheme()).toBe('cinema');
-    expect(document.documentElement.dataset.theme).toBe('cinema');
+    expect(getTheme()).toBe('hupo');
+    expect(document.documentElement.dataset.theme).toBe('hupo');
   });
 
   it('keeps the existing text-size preference and explains theme isolation', async () => {
     const user = userEvent.setup();
-    render(<PreferencesPanel />);
+    render(
+      <ThemeProvider>
+        <PreferencesPanel />
+      </ThemeProvider>,
+    );
     await user.click(screen.getByRole('button', { name: '大' }));
     expect(document.documentElement.style.zoom).toBe('1.12');
     expect(window.localStorage.getItem('shine-font')).toBe('large');

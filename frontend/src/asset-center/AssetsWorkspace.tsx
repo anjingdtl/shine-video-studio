@@ -18,6 +18,8 @@ import {
 import type { CapabilityReport, ImageGraphReport, LibraryAsset, LibraryTask, LibraryVersion } from './api';
 import { MaterialGenerationProgress } from '../components/MaterialGenerationProgress';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
+import { ThemeWatermark } from '../components/ornaments/GuofengOrnaments';
+import { ThemeSwitcher } from '../components/ornaments/ThemeSwitcher';
 import './assets.css';
 
 export type AssetCenterPage = 'home' | 'images' | 'voices' | 'library' | 'assignments';
@@ -210,12 +212,17 @@ export function AssetsWorkspace({
           <button onClick={() => onWorkspace('expert')}><ChevronDown size={14} />高级设置</button>
           <button onClick={() => onWorkspace('copilot')}><Sparkles size={14} />AI 管家配置</button>
         </div>
+        <ThemeWatermark placement="sidebar" />
       </aside>
       <main className="asset-center-main">
         <header className="asset-center-header">
+          <span className="gf-topbar-watermark-clip" aria-hidden="true">
+            <ThemeWatermark placement="topbar" />
+          </span>
           <div><div className="asset-eyebrow">SHINE ASSETS · 独立素材空间</div><h1>{title}</h1></div>
           <div className="asset-center-header-actions">
             <span className="asset-local-badge"><i />本机素材库</span>
+            <ThemeSwitcher />
             <button className="asset-icon-button" aria-label="重新读取能力状态" onClick={refreshCapabilities}><RefreshCw size={15} /></button>
           </div>
         </header>
@@ -255,6 +262,7 @@ function HomePage({ capabilities, onNavigate, projectId }: { capabilities: Capab
   ];
   return <>
     <section className="asset-welcome">
+      <ThemeWatermark placement="hero" />
       <div><div className="asset-eyebrow">不需要先创建影视项目</div><h2>把灵感先准备成可复用的素材。</h2>
         <p>导入、创作、审核并整理图片与声音。需要时再把选定版本分配给导演工作台中的作品。</p></div>
       <div className="asset-welcome-art"><div className="asset-art-card art-one"><FileImage size={23} /></div><div className="asset-art-card art-two"><AudioLines size={22} /></div><div className="asset-art-orbit" /></div>

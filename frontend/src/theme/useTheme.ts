@@ -1,8 +1,9 @@
-import { useSyncExternalStore } from 'react';
-import { getTheme, subscribeTheme } from './themeStore';
+import { useThemeContext } from './ThemeProvider';
 import type { ThemeId } from './themes';
 
-/** Subscribe any component to the one theme source. */
+/** Subscribe any component to the single Guofeng theme source. */
 export function useTheme(): ThemeId {
-  return useSyncExternalStore(subscribeTheme, getTheme, getTheme);
+  return useThemeContext().theme;
 }
+
+export { useThemeContext };

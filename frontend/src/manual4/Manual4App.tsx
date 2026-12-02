@@ -13,6 +13,7 @@ import { StoryboardStagePage } from './pages/StoryboardStagePage';
 import { MaterialsStagePage } from './pages/MaterialsStagePage';
 import { ScheduleProduceStagePage } from './pages/ScheduleProduceStagePage';
 import { DeliveryStagePage } from './pages/DeliveryStagePage';
+import { CloudDivider } from '../components/ornaments/GuofengOrnaments';
 
 type Props = {
   projectId: string;
@@ -146,6 +147,8 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
             </button>
           </div>
         </div>
+
+        <CloudDivider />
 
         <nav className="m4-stage-nav" aria-label="四阶段导航">
           {STAGE_ORDER.map((key) => {

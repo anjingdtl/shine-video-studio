@@ -1,44 +1,61 @@
 import { describe, expect, it } from 'vitest';
-import { getThemeDefinition, parseThemeId, THEME_IDS, THEMES } from '../theme/themes';
+import {
+  DEFAULT_THEME_ID,
+  getThemeDefinition,
+  parseThemeId,
+  resolveActiveTheme,
+  THEME_IDS,
+  ThemeRegistry,
+  THEMES,
+} from '../theme/themes';
 
-describe('six-theme registry', () => {
-  it('contains exactly the six stable ids', () => {
-    expect(THEME_IDS).toEqual(['light', 'dark', 'xianxia', 'cyberpunk', 'cinema', 'comic']);
+describe('six-theme Guofeng registry', () => {
+  it('contains exactly the six stable Guofeng ids with qingdai as default', () => {
+    expect(DEFAULT_THEME_ID).toBe('qingdai');
+    expect(THEME_IDS).toEqual(['qingdai', 'danxia', 'cuiyu', 'ziyuan', 'hupo', 'baoxiang']);
     expect(new Set(THEME_IDS).size).toBe(6);
+    expect(Object.keys(ThemeRegistry)).toEqual(THEME_IDS);
   });
 
-  it('keeps metadata and previews complete and unique', () => {
+  it('keeps metadata, four swatches, patterns and previews complete and unique', () => {
     for (const theme of THEMES) {
       expect(theme.name.trim()).not.toBe('');
+      expect(theme.subtitle.trim()).not.toBe('');
       expect(theme.description.trim()).not.toBe('');
+      expect(theme.appearance).toBe('light');
+      expect(theme.swatches).toHaveLength(4);
+      for (const swatch of theme.swatches) {
+        expect(swatch.name.trim()).not.toBe('');
+        expect(swatch.hex).toMatch(/^#[0-9a-f]{6}$/i);
+      }
       expect(theme.preview.background).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.preview.surface).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.preview.accent).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(theme.preview.gold).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.preview.text).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.preview.onAccent).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(theme.ornament.motifLabel.trim()).not.toBe('');
     }
     expect(new Set(THEMES.map((theme) => theme.name)).size).toBe(6);
     expect(new Set(THEMES.map((theme) => theme.preview.background)).size).toBe(6);
+    expect(new Set(THEMES.map((theme) => theme.ornament.patternId)).size).toBe(6);
   });
 
-  it('marks light and comic as light appearances and the rest as dark', () => {
-    expect(THEMES.filter((theme) => theme.appearance === 'light').map((theme) => theme.id))
-      .toEqual(['light', 'comic']);
-    expect(THEMES.filter((theme) => theme.appearance === 'dark').map((theme) => theme.id))
-      .toEqual(['dark', 'xianxia', 'cyberpunk', 'cinema']);
-  });
-
-  it('parses known ids and falls back to light for anything else', () => {
+  it('parses known Guofeng ids and falls back to qingdai for legacy or invalid values', () => {
     for (const id of THEME_IDS) expect(parseThemeId(id)).toBe(id);
-    expect(parseThemeId('sepia')).toBe('light');
-    expect(parseThemeId('')).toBe('light');
-    expect(parseThemeId(null)).toBe('light');
-    expect(parseThemeId(undefined)).toBe('light');
-    expect(parseThemeId(42)).toBe('light');
+    for (const legacy of ['light', 'dark', 'xianxia', 'cyberpunk', 'cinema', 'comic']) {
+      expect(parseThemeId(legacy)).toBe('qingdai');
+    }
+    expect(parseThemeId('')).toBe('qingdai');
+    expect(parseThemeId(null)).toBe('qingdai');
+    expect(parseThemeId(undefined)).toBe('qingdai');
+    expect(parseThemeId(42)).toBe('qingdai');
   });
 
-  it('returns the light definition for unknown lookups', () => {
-    expect(getThemeDefinition('light').id).toBe('light');
-    expect(getThemeDefinition('dark').name).toBe('星际墨夜');
+  it('resolves definitions cleanly from the single registry', () => {
+    expect(getThemeDefinition('qingdai').name).toBe('青黛月华');
+    expect(getThemeDefinition('danxia').name).toBe('丹霞金缕');
+    expect(resolveActiveTheme('hupo').name).toBe('琥珀沉香');
+    expect(resolveActiveTheme('unknown-id').id).toBe('qingdai');
   });
 });
