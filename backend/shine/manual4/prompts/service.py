@@ -290,12 +290,33 @@ def preview_prompt_draft(
         )
     else:
         if tier == "C":
+            detail_body = sections["detailed_description"].strip("\r\n")
             suggestions["detailed_description"] = (
-                sections["detailed_description"].rstrip("\r\n")
+                "A single continuous full-frame cinematic medium shot set in one unified scene, "
+                "framing the action in a single natural environment. "
+                + detail_body
                 + "\nKeep the described positions or movement readable against a fixed landmark. "
                 "Establish the opening physical state, show the stated change within the shot, "
                 "then let the resulting state settle."
             )
+            if manifest:
+                subject_lines = [
+                    f"{item['h3_label']} is shown in <Picture {item['image_slot']}>."
+                    for item in manifest
+                    if item["use_as"] == "image"
+                    and item["h3_label"].startswith("<Subject ")
+                    and item["h3_label"] in detail_body
+                ]
+                if subject_lines:
+                    suggestions["subject_definitions"] = "\n".join(subject_lines)
+                labels = ", ".join(item["h3_label"] for item in manifest)
+                suggestions["summary"] = (
+                    f"[reference generation] Single continuous full-frame shot using reference labels: {labels}."
+                )
+                suggestions["retention_analysis"] = (
+                    "Retain the bound subject's face and outfit from the reference image "
+                    "within one unified full-frame scene."
+                )
         if not sections.get("overall_soundscape", "").strip():
             suggestions["overall_soundscape"] = (
                 "Use the pictured location's ambience and time the foley to the visible actions."

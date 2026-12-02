@@ -2,6 +2,7 @@ import hashlib
 
 from fastapi.testclient import TestClient
 
+from shine.manual4.h3.spec_review import review_h3_prompt
 from shine.manual4.prompts.service import classify_m4_prompt_completeness
 from shine.manual4.storage.models import M4ManualPromptRevision
 from tests.manual4.test_p4_production import (
@@ -45,6 +46,7 @@ def test_stage3_microfix_only_saves_an_explicit_revision(tmp_path):
         candidate = preview["prompt_text"]
         assert preview["tier"] == "A"
         assert "Camera position stays locked at a single point. " + _VISUAL in candidate
+        assert "single continuous full-frame cinematic" not in candidate
         assert "subject_definitions:\n<Subject 1> is shown in <Picture 2>." in candidate
         assert "overall_soundscape:\n" + _SOUND in candidate
         assert candidate.endswith("non_diegetic_music:\nN/A")
@@ -83,15 +85,30 @@ def test_stage3_partial_and_outline_lock_written_content(tmp_path):
         assert classify_m4_prompt_completeness(partial) == "B"
         assert classify_m4_prompt_completeness(outline) == "C"
         candidates = {}
+        previews = {}
         for text in (partial, outline):
             res = client.put(path, headers=LOCAL_ACTION_HEADERS, json={"prompt_text": text, "operation": "preview"})
             assert res.status_code == 200, res.text
-            candidates[res.json()["preview"]["tier"]] = res.json()["preview"]["prompt_text"]
+            preview = res.json()["preview"]
+            previews[preview["tier"]] = preview
+            candidates[preview["tier"]] = preview["prompt_text"]
         assert "**Use the user's camera plan.**" in candidates["B"]
         assert _VISUAL in candidates["B"] and "time the foley to the visible actions" in candidates["B"]
+        assert "single continuous full-frame cinematic" not in candidates["B"]
         assert outline in candidates["C"]
+        assert (
+            "detailed_description:\nA single continuous full-frame cinematic medium shot set in one unified scene, "
+            "framing the action in a single natural environment. " + outline
+        ) in candidates["C"]
+        assert "subject_definitions:\n<Subject 1> is shown in <Picture 1>." in candidates["C"]
+        assert "[reference generation] Single continuous full-frame shot" in candidates["C"]
+        assert "within one unified full-frame scene." in candidates["C"]
         assert "fixed landmark" in candidates["C"] and "opening physical state" in candidates["C"]
         assert "time the foley to the visible actions" in candidates["C"]
         assert "non_diegetic_music:\nN/A" in candidates["C"]
+        before_codes = {w["code"] for w in review_h3_prompt(outline, mode="Ref2VA", duration_s=5.0)}
+        after_codes = {w["code"] for w in review_h3_prompt(candidates["C"], mode="Ref2VA", duration_s=5.0)}
+        assert after_codes <= before_codes
+        assert previews["C"]["warnings"] == []
         with app.state.m4_session_factory() as db:
             assert db.query(M4ManualPromptRevision).count() == 0
