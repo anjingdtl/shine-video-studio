@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from shine.director_styles.catalog import DirectorStyleCatalog, DirectorStyleCatalogError
+from shine.director_styles.catalog import DirectorStyleCatalog, DirectorStyleCatalogError, canonical_sha256
 from shine.director_styles.service import (
     binding_summary,
     image_style_projection,
@@ -89,13 +89,47 @@ def build_director_style_binding(
     return make_binding(entry, clean_strength, style)
 
 
+def build_neutral_film_type_binding(film_type: str) -> dict[str, Any]:
+    """Create a neutral (no director profile) binding carrying an explicit film_type."""
+    try:
+        resolved = FilmType(str(film_type).strip().lower())
+    except ValueError as exc:
+        raise HTTPException(
+            422, {"code": "INVALID_FILM_TYPE", "message": f"不支持的影片类型：{film_type}"}
+        ) from exc
+    return {
+        "schema_version": "director-style-neutral-film-type/1",
+        "source": "neutral",
+        "profile_id": "",
+        "profile_version": "",
+        "profile_sha256": None,
+        "strength": "balanced",
+        "style_bible_snapshot": {"film_type": resolved.value},
+        "resolution_sha256": canonical_sha256({"profile_id": "", "film_type": resolved.value}),
+    }
+
+
 def summarize_director_style(binding: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return a concise UI-ready summary of a persisted director-style binding."""
+    if not isinstance(binding, dict) or not binding:
+        return None
+    style_snap = binding.get("style_bible_snapshot") or {}
+    if binding.get("schema_version") == "director-style-neutral-film-type/1":
+        return {
+            "profile_id": "",
+            "profile_version": "",
+            "profile_sha256": None,
+            "source": "neutral",
+            "strength": "balanced",
+            "resolution_sha256": str(binding.get("resolution_sha256") or ""),
+            "name_zh": "中性基线（不使用导演风格）",
+            "summary_zh": "",
+            "film_type": style_snap.get("film_type"),
+        }
     summary = binding_summary(binding)
-    if summary is None or not isinstance(binding, dict):
+    if summary is None:
         return None
     profile_snap = binding.get("profile_snapshot") or {}
-    style_snap = binding.get("style_bible_snapshot") or {}
     return {
         **summary,
         "name_zh": str(profile_snap.get("name_zh") or summary["profile_id"]),
@@ -130,26 +164,35 @@ def compose_material_image_prompt(
         parts = [p for p in (subject.strip(), variant.strip(), description.strip()) if p]
         appearance = "，".join(parts) or norm_family
 
-    projection = image_style_projection(binding, family=norm_family) if isinstance(binding, dict) and binding else None
+    has_profile = isinstance(binding, dict) and bool(str(binding.get("profile_id") or "").strip())
+    projection = image_style_projection(binding, family=norm_family) if has_profile else None
     direction: MaterialVisualDirection | None = None
     film_style = ""
     director_meta: dict[str, Any] | None = None
+    style_snap = (binding or {}).get("style_bible_snapshot") or {} if isinstance(binding, dict) else {}
+    raw_film_type = style_snap.get("film_type")
+    if raw_film_type:
+        try:
+            film_style = material_film_type_sentence(FilmType(raw_film_type), family=norm_family)
+        except ValueError:
+            film_style = ""
     if projection:
         direction = MaterialVisualDirection(
             lighting=str(projection.get("lighting") or "") if norm_family == "scene" else "",
             palette=str(projection.get("color") or ""),
             texture=str(projection.get("texture") or ""),
         )
-        style_snap = (binding or {}).get("style_bible_snapshot") or {}
-        raw_film_type = style_snap.get("film_type")
-        if raw_film_type:
-            try:
-                film_style = material_film_type_sentence(FilmType(raw_film_type), family=norm_family)
-            except ValueError:
-                film_style = ""
         director_meta = {
             **projection,
             "name_zh": str(((binding or {}).get("profile_snapshot") or {}).get("name_zh") or projection["profile_id"]),
+            "film_type": raw_film_type,
+        }
+    elif raw_film_type:
+        director_meta = {
+            "profile_id": "",
+            "strength": "balanced",
+            "resolution_sha256": str((binding or {}).get("resolution_sha256") or ""),
+            "name_zh": "中性基线（不使用导演风格）",
             "film_type": raw_film_type,
         }
 

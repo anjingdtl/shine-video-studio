@@ -22,7 +22,7 @@ from shine.manual4.comfy.h3_adapter import (
     verified_variants_catalog,
 )
 from shine.manual4.h3.output_frame import frame_options, frame_size
-from shine.manual4.materials.service import reconcile_m4_confirmed_entities
+from shine.manual4.materials.service import _serialize_asset, reconcile_m4_confirmed_entities
 from shine.manual4.prompts.service import (
     _serialize_prompt,
     build_shot_reference_manifest,
@@ -31,6 +31,7 @@ from shine.manual4.prompts.service import (
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness
 from shine.manual4.storage.models import (
+    M4AssetVersion,
     M4AuditEvent,
     M4EpisodePlan,
     M4ExecutionSnapshot,
@@ -290,8 +291,17 @@ def get_production_state(
             "unverified_reason": live_acc.get("unverified_reason"),
             "blockers": live_acc.get("blockers") or [],
         })
+    promoted_assets = [
+        _serialize_asset(a)
+        for a in m4_db.scalars(
+            select(M4AssetVersion)
+            .where(M4AssetVersion.project_id == project.id, M4AssetVersion.status == "promoted")
+            .order_by(M4AssetVersion.created_at.desc())
+        ).all()
+    ]
     return {
         "confirmed_revision": {"id": confirmed.id, "revision": confirmed.revision} if confirmed else None,
+        "promoted_assets": promoted_assets,
         "episodes": episodes_data,
         "runs": [
             _serialize_run(

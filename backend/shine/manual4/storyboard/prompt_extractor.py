@@ -273,7 +273,9 @@ _REVERSE_EXTRACT_SYSTEM_PROMPT = (
     "1. NEVER rewrite, translate, or output prompt_text.\n"
     "2. NEVER output or guess target_seconds / durations.\n"
     "3. Extract only characters, scenes, and props actually present in each prompt segment. "
-    "Put entity name in 'name' and optional costume/appearance state in 'variant'.\n"
+    "Use ONE consistent canonical 'name' for the same entity across all shots. Keep 'variant' EMPTY (\"\") unless a "
+    "character genuinely changes costume/age across shots; NEVER put shot-specific actions, poses, expressions, "
+    "lighting, held props (e.g. holding an open/folded umbrella), or full appearance sentences into 'variant'.\n"
     "4. Preserve dialogue text verbatim; only infer speaker if explicitly clear in the prompt."
 )
 

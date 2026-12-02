@@ -270,6 +270,20 @@ def _segment_row(db, project_id, shot_id, position, *, root=None, episode_positi
                 "output_artifact_id": row.output_artifact_id,
                 "error_code": row.error_code,
             }
+    def _calc_elapsed(target_job: Job | None) -> int | None:
+        if not target_job or target_job.status not in {"PASSED", "FAILED", "NEEDS_REVIEW", "BLOCKED"}:
+            return None
+        latest_att = max(target_job.attempts, key=lambda a: a.attempt_no, default=None)
+        start_ts = (
+            (latest_att.submit_intent_at or getattr(latest_att, "started_at", None) or target_job.created_at)
+            if latest_att
+            else target_job.created_at
+        )
+        end_ts = target_job.updated_at
+        if start_ts is None or end_ts is None:
+            return None
+        return max(0, round((end_ts - start_ts).total_seconds()))
+
     return {
         "shot_id": shot_id,
         "position": position,
@@ -284,6 +298,7 @@ def _segment_row(db, project_id, shot_id, position, *, root=None, episode_positi
         "attempt_no": attempt.attempt_no if attempt else None,
         "status": job.status if job else (item.status if item else batch_status or "PLANNED"),
         "artifact_id": job.artifact_id if job else None,
+        "elapsed_seconds": _calc_elapsed(job),
         "upscale": upscale,
         "blocker": reason,
         "can_regenerate": reason is None,
@@ -294,6 +309,7 @@ def _segment_row(db, project_id, shot_id, position, *, root=None, episode_positi
             pending.status if pending
             else (pending_series.status if replacement and pending_series else None)
         ),
+        "replacement_elapsed_seconds": _calc_elapsed(pending),
         # 重拍进度读既有 attempt 台账，不另建状态；页面据此画进度条。
         "replacement_progress": (max(pending.attempts, key=lambda a: a.attempt_no).progress
                                  if pending and pending.attempts else None),

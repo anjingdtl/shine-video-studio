@@ -125,6 +125,147 @@ function parseAssetsText(raw: string): M4RequestedAsset[] {
   return out;
 }
 
+type MaterialReviewItem = {
+  key: string;
+  family: 'character' | 'scene' | 'prop';
+  name: string;
+  variant: string;
+  baseKey: string;
+  shotCodes: string[];
+};
+
+type DuplicateMaterialGroup = {
+  id: string;
+  family: 'character' | 'scene' | 'prop';
+  items: MaterialReviewItem[];
+  sameBase: boolean;
+};
+
+const M4_FAMILY_LABELS: Record<'character' | 'scene' | 'prop', string> = {
+  character: '人物',
+  scene: '场景',
+  prop: '道具',
+};
+
+function canonicalAssetKey(name: string, variant = ''): string {
+  const base = name.trim().replace(/\s+/g, ' ').toLowerCase();
+  const v = variant.trim().replace(/\s+/g, ' ').toLowerCase();
+  return v ? `${base}::${v}` : base;
+}
+
+function normalizeNameForSimilarity(name: string): string {
+  return name.replace(/[\s_\-·()（）\[\]【】<>,，。:：;；/]+/g, '').toLowerCase();
+}
+
+function nameBigrams(name: string): Set<string> {
+  const clean = normalizeNameForSimilarity(name);
+  if (clean.length < 2) return clean ? new Set([clean]) : new Set();
+  const out = new Set<string>();
+  for (let i = 0; i < clean.length - 1; i += 1) out.add(clean.slice(i, i + 2));
+  return out;
+}
+
+function namesLookSimilar(a: string, b: string): boolean {
+  const na = normalizeNameForSimilarity(a);
+  const nb = normalizeNameForSimilarity(b);
+  if (!na || !nb || na === nb) return false;
+  const [shorter, longer] = na.length <= nb.length ? [na, nb] : [nb, na];
+  if (shorter.length >= 2 && longer.includes(shorter)) return true;
+  const ba = nameBigrams(na);
+  const bb = nameBigrams(nb);
+  if (ba.size === 0 || bb.size === 0) return false;
+  let inter = 0;
+  for (const tok of ba) if (bb.has(tok)) inter += 1;
+  const union = ba.size + bb.size - inter;
+  return inter >= 2 && inter / union >= 0.45;
+}
+
+function buildMaterialReview(episodes: M4DraftEpisode[]): {
+  items: MaterialReviewItem[];
+  duplicateGroups: DuplicateMaterialGroup[];
+} {
+  const map = new Map<string, MaterialReviewItem>();
+  for (const ep of episodes) {
+    for (const sh of ep.shots) {
+      for (const raw of sh.requested_assets ?? []) {
+        const fam = raw.family;
+        const name = (raw.name ?? '').trim();
+        const variant = (raw.variant ?? '').trim();
+        if (!name) continue;
+        const ckey = canonicalAssetKey(name, variant);
+        const key = `${fam}::${ckey}`;
+        let item = map.get(key);
+        if (!item) {
+          item = {
+            key,
+            family: fam,
+            name,
+            variant,
+            baseKey: `${fam}::${canonicalAssetKey(name, '')}`,
+            shotCodes: [],
+          };
+          map.set(key, item);
+        }
+        if (sh.shot_code && !item.shotCodes.includes(sh.shot_code)) {
+          item.shotCodes.push(sh.shot_code);
+        }
+      }
+    }
+  }
+  const familyOrder: Record<string, number> = { character: 0, scene: 1, prop: 2 };
+  const items = Array.from(map.values()).sort(
+    (a, b) =>
+      (familyOrder[a.family] ?? 9) - (familyOrder[b.family] ?? 9)
+      || a.name.localeCompare(b.name, 'zh-CN')
+      || a.variant.localeCompare(b.variant, 'zh-CN'),
+  );
+
+  const duplicateGroups: DuplicateMaterialGroup[] = [];
+  for (const fam of ['character', 'scene', 'prop'] as const) {
+    const famItems = items.filter((it) => it.family === fam);
+    if (famItems.length < 2) continue;
+    const parent = famItems.map((_, idx) => idx);
+    const find = (x: number): number => {
+      let cur = x;
+      while (parent[cur] !== cur) {
+        parent[cur] = parent[parent[cur]];
+        cur = parent[cur];
+      }
+      return cur;
+    };
+    const union = (x: number, y: number) => {
+      const rx = find(x);
+      const ry = find(y);
+      if (rx !== ry) parent[ry] = rx;
+    };
+    for (let i = 0; i < famItems.length; i += 1) {
+      for (let j = i + 1; j < famItems.length; j += 1) {
+        if (famItems[i].baseKey === famItems[j].baseKey || namesLookSimilar(famItems[i].name, famItems[j].name)) {
+          union(i, j);
+        }
+      }
+    }
+    const clusters = new Map<number, MaterialReviewItem[]>();
+    famItems.forEach((it, idx) => {
+      const root = find(idx);
+      const arr = clusters.get(root) ?? [];
+      arr.push(it);
+      clusters.set(root, arr);
+    });
+    for (const [root, group] of clusters.entries()) {
+      if (group.length < 2) continue;
+      const baseKeys = new Set(group.map((g) => g.baseKey));
+      duplicateGroups.push({
+        id: `${fam}-${root}`,
+        family: fam,
+        items: group,
+        sameBase: baseKeys.size === 1,
+      });
+    }
+  }
+  return { items, duplicateGroups };
+}
+
 export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, onMessage }: Props) {
   const [importMode, setImportMode] = useState<'storyboard' | 'prompts'>('storyboard');
   const [pasteText, setPasteText] = useState('');
@@ -136,6 +277,9 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [prefillPromptDrafts, setPrefillPromptDrafts] = useState(true);
   const [prefillFeedback, setPrefillFeedback] = useState('');
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
+  const [selectedMaterialKeys, setSelectedMaterialKeys] = useState<string[]>([]);
+  const [mergeTargetName, setMergeTargetName] = useState('');
+  const [groupTargetById, setGroupTargetById] = useState<Record<string, string>>({});
   const [operation, setOperation] = useState<'paste' | 'file' | 'save' | 'confirm' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
@@ -306,6 +450,147 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         },
       ],
     });
+  };
+
+  const removeShot = (epIdx: number, shIdx: number) => {
+    const targetShot = payload.episodes[epIdx]?.shots[shIdx];
+    setPayload((prev) => {
+      const nextEpisodes = prev.episodes.map((ep, idx) =>
+        idx === epIdx ? { ...ep, shots: ep.shots.filter((_, j) => j !== shIdx) } : ep,
+      );
+      const remainingCodes = new Set(
+        nextEpisodes.flatMap((ep) => ep.shots.map((s) => s.shot_code)),
+      );
+      return {
+        ...prev,
+        episodes: nextEpisodes,
+        ambiguities: (prev.ambiguities ?? []).filter(
+          (amb) => !amb.shot_code || remainingCodes.has(amb.shot_code),
+        ),
+      };
+    });
+    if (targetShot) {
+      setExpandedPrompts((prev) => {
+        if (!(targetShot.shot_code in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetShot.shot_code];
+        return next;
+      });
+      onMessage?.(`已删除镜头 ${targetShot.shot_code}（保存草稿或冻结后生效）。`, 'success');
+    }
+  };
+
+  const removeEpisode = (epIdx: number) => {
+    const targetEp = payload.episodes[epIdx];
+    setPayload((prev) => {
+      const nextEpisodes = prev.episodes.filter((_, idx) => idx !== epIdx);
+      const remainingCodes = new Set(
+        nextEpisodes.flatMap((ep) => ep.shots.map((s) => s.shot_code)),
+      );
+      return {
+        ...prev,
+        episodes: nextEpisodes,
+        ambiguities: (prev.ambiguities ?? []).filter(
+          (amb) => !amb.shot_code || remainingCodes.has(amb.shot_code),
+        ),
+      };
+    });
+    if (targetEp) {
+      onMessage?.(`已删除分集 ${targetEp.title}（${targetEp.episode_code}）。`, 'success');
+    }
+  };
+
+  const { items: materialReviewItems, duplicateGroups } = buildMaterialReview(payload.episodes);
+  const selectedMaterialItems = materialReviewItems.filter((it) => selectedMaterialKeys.includes(it.key));
+  const selectedFamilies = new Set(selectedMaterialItems.map((it) => it.family));
+  const canMergeSelected = selectedMaterialItems.length >= 2 && selectedFamilies.size === 1;
+
+  const mergeMaterialKeys = (
+    keysToMerge: string[],
+    targetFamily: 'character' | 'scene' | 'prop',
+    targetName: string,
+    targetVariant = '',
+  ) => {
+    const cleanName = targetName.trim();
+    const cleanVariant = targetVariant.trim();
+    if (!cleanName || keysToMerge.length < 2) return;
+    const keySet = new Set(keysToMerge);
+    setPayload((prev) => ({
+      ...prev,
+      episodes: prev.episodes.map((ep) => ({
+        ...ep,
+        shots: ep.shots.map((sh) => {
+          const rebuilt: M4RequestedAsset[] = [];
+          const seen = new Set<string>();
+          for (const asset of sh.requested_assets ?? []) {
+            const k = `${asset.family}::${canonicalAssetKey(asset.name, asset.variant ?? '')}`;
+            const nextAsset: M4RequestedAsset = keySet.has(k)
+              ? { family: targetFamily, name: cleanName, variant: cleanVariant }
+              : asset;
+            const nk = `${nextAsset.family}::${canonicalAssetKey(nextAsset.name, nextAsset.variant ?? '')}`;
+            if (seen.has(nk)) continue;
+            seen.add(nk);
+            rebuilt.push(nextAsset);
+          }
+          return { ...sh, requested_assets: rebuilt };
+        }),
+      })),
+    }));
+    setSelectedMaterialKeys((prev) => prev.filter((k) => !keySet.has(k)));
+    onMessage?.(
+      `已将 ${keysToMerge.length} 项${M4_FAMILY_LABELS[targetFamily]}定义合并为「${cleanName}${cleanVariant ? `（${cleanVariant}）` : ''}」（保存或冻结后生效）。`,
+      'success',
+    );
+  };
+
+  const removeMaterialKeyFromAllShots = (item: MaterialReviewItem) => {
+    setPayload((prev) => ({
+      ...prev,
+      episodes: prev.episodes.map((ep) => ({
+        ...ep,
+        shots: ep.shots.map((sh) => ({
+          ...sh,
+          requested_assets: (sh.requested_assets ?? []).filter(
+            (asset) => `${asset.family}::${canonicalAssetKey(asset.name, asset.variant ?? '')}` !== item.key,
+          ),
+        })),
+      })),
+    }));
+    setSelectedMaterialKeys((prev) => prev.filter((k) => k !== item.key));
+    onMessage?.(`已从全部分镜移除素材定义「${item.name}${item.variant ? `（${item.variant}）` : ''}」。`, 'success');
+  };
+
+  const handleMergeAllSameBase = () => {
+    const sameBaseGroups = duplicateGroups.filter((g) => g.sameBase);
+    if (sameBaseGroups.length === 0) return;
+    const replaceByKey = new Map<string, M4RequestedAsset>();
+    for (const group of sameBaseGroups) {
+      const canonicalName = group.items[0].name;
+      for (const it of group.items) {
+        replaceByKey.set(it.key, { family: group.family, name: canonicalName, variant: '' });
+      }
+    }
+    setPayload((prev) => ({
+      ...prev,
+      episodes: prev.episodes.map((ep) => ({
+        ...ep,
+        shots: ep.shots.map((sh) => {
+          const rebuilt: M4RequestedAsset[] = [];
+          const seen = new Set<string>();
+          for (const asset of sh.requested_assets ?? []) {
+            const k = `${asset.family}::${canonicalAssetKey(asset.name, asset.variant ?? '')}`;
+            const eff = replaceByKey.get(k) ?? asset;
+            const nk = `${eff.family}::${canonicalAssetKey(eff.name, eff.variant ?? '')}`;
+            if (seen.has(nk)) continue;
+            seen.add(nk);
+            rebuilt.push(eff);
+          }
+          return { ...sh, requested_assets: rebuilt };
+        }),
+      })),
+    }));
+    setSelectedMaterialKeys([]);
+    onMessage?.(`已一键合并 ${sameBaseGroups.length} 组同名变体素材定义（保存或冻结后生效）。`, 'success');
   };
 
   const handleSaveDraft = async () => {
@@ -543,9 +828,20 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           <div key={ep.episode_code} className="m4-ep-card">
             <div className="m4-ep-head">
               <strong>{ep.title}（{ep.episode_code}）· 合计 {plannedSum.toFixed(1)}s</strong>
-              <button type="button" className="btn-secondary" disabled={busy} onClick={() => addShot(epIdx)}>
-                + 新增镜头
-              </button>
+              <div className="m4-toolbar">
+                <button type="button" className="btn-secondary" disabled={busy} onClick={() => addShot(epIdx)}>
+                  + 新增镜头
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  aria-label={`删除分集 ${ep.episode_code}`}
+                  onClick={() => removeEpisode(epIdx)}
+                >
+                  删除本集
+                </button>
+              </div>
             </div>
             <div className="m4-table-wrap">
               <table className="m4-table">
@@ -555,9 +851,17 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                     <th>秒数</th>
                     <th>画面摘要（人工原文）</th>
                     <th>素材需求（人物/场景/道具）</th>
+                    <th style={{ width: 76 }}>操作</th>
                   </tr>
                 </thead>
                 <tbody>
+                  {ep.shots.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="m4-footer-note">
+                        当前分集暂无镜头，请点击「+ 新增镜头」补充或点击「删除本集」。
+                      </td>
+                    </tr>
+                  )}
                   {ep.shots.map((sh, shIdx) => {
                     const hasDurationDrift =
                       Boolean(sh.source_prompt_text) &&
@@ -646,6 +950,17 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                             onChange={(e) => updateShot(epIdx, shIdx, { requested_assets: parseAssetsText(e.target.value) })}
                           />
                         </td>
+                        <td style={{ width: 76 }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={busy}
+                            aria-label={`删除镜头 ${sh.shot_code}`}
+                            onClick={() => removeShot(epIdx, shIdx)}
+                          >
+                            删除
+                          </button>
+                        </td>
                       </tr>
                     );
                   })}
@@ -655,6 +970,167 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           </div>
         );
       })}
+
+      {materialReviewItems.length > 0 && (
+        <div className="m4-ep-card" role="region" aria-label="素材定义复核与去重">
+          <div className="m4-ep-head">
+            <div>
+              <strong>
+                素材定义复核与去重（共 {materialReviewItems.length} 项：人物{' '}
+                {materialReviewItems.filter((i) => i.family === 'character').length} · 场景{' '}
+                {materialReviewItems.filter((i) => i.family === 'scene').length} · 道具{' '}
+                {materialReviewItems.filter((i) => i.family === 'prop').length}）
+              </strong>
+              <div className="m4-footer-note">
+                冻结前在此核对同类人物/场景/道具定义，合并重复项可避免②素材生成出现大量重复卡片。
+              </div>
+            </div>
+            <div className="m4-toolbar">
+              {duplicateGroups.length > 0 ? (
+                <span className="m4-badge warn">检测到 {duplicateGroups.length} 组疑似重复定义</span>
+              ) : (
+                <span className="m4-badge ok">未检测到明显重复</span>
+              )}
+              {duplicateGroups.some((g) => g.sameBase) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={handleMergeAllSameBase}
+                >
+                  一键合并同名变体
+                </button>
+              )}
+            </div>
+          </div>
+
+          {duplicateGroups.length > 0 && (
+            <div className="m4-blocker-box" role="status" aria-label="疑似重复素材分组">
+              {duplicateGroups.map((group) => {
+                const defaultTarget = group.items[0].name;
+                const chosenName = groupTargetById[group.id] ?? defaultTarget;
+                const uniqueNames = Array.from(new Set(group.items.map((it) => it.name)));
+                return (
+                  <div key={group.id} className="m4-toolbar" style={{ justifyContent: 'space-between' }}>
+                    <span>
+                      • 疑似重复{M4_FAMILY_LABELS[group.family]}：
+                      {group.items
+                        .map((it) => `${it.name}${it.variant ? `（${it.variant}）` : ''} [${it.shotCodes.join(',')}]`)
+                        .join(' / ')}
+                    </span>
+                    <div className="m4-toolbar">
+                      {uniqueNames.length > 1 && (
+                        <select
+                          className="m4-input"
+                          style={{ width: 'auto' }}
+                          aria-label={`选择合并保留名称 ${group.id}`}
+                          value={chosenName}
+                          disabled={busy}
+                          onChange={(e) => setGroupTargetById((prev) => ({ ...prev, [group.id]: e.target.value }))}
+                        >
+                          {uniqueNames.map((nm) => (
+                            <option key={nm} value={nm}>
+                              保留：{nm}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          mergeMaterialKeys(
+                            group.items.map((it) => it.key),
+                            group.family,
+                            chosenName,
+                            '',
+                          )
+                        }
+                      >
+                        合并为「{chosenName}」
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="m4-batch-bar">
+            <span className="m4-footer-note">
+              手动合并：勾选 2 项及以上同类素材后合并为同一实体（已选 {selectedMaterialItems.length} 项）
+            </span>
+            <input
+              className="m4-input"
+              style={{ maxWidth: 220 }}
+              aria-label="合并后的统一素材名称"
+              placeholder={selectedMaterialItems[0]?.name ? `默认保留：${selectedMaterialItems[0].name}` : '输入合并后的统一名称'}
+              value={mergeTargetName}
+              disabled={busy || !canMergeSelected}
+              onChange={(e) => setMergeTargetName(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy || !canMergeSelected}
+              onClick={() => {
+                if (!canMergeSelected) return;
+                const fam = selectedMaterialItems[0].family;
+                const target = mergeTargetName.trim() || selectedMaterialItems[0].name;
+                mergeMaterialKeys(
+                  selectedMaterialItems.map((it) => it.key),
+                  fam,
+                  target,
+                  '',
+                );
+                setMergeTargetName('');
+              }}
+            >
+              合并所选为同一素材
+            </button>
+            {selectedMaterialItems.length >= 2 && selectedFamilies.size > 1 && (
+              <span className="m4-badge warn">仅支持合并同一分类（人物/场景/道具）的素材</span>
+            )}
+          </div>
+
+          <div className="m4-toolbar">
+            {materialReviewItems.map((item) => {
+              const checked = selectedMaterialKeys.includes(item.key);
+              const isInDup = duplicateGroups.some((g) => g.items.some((gi) => gi.key === item.key));
+              return (
+                <span key={item.key} className={`m4-badge ${isInDup ? 'warn' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy}
+                    aria-label={`选择复核素材 ${item.name}${item.variant ? `（${item.variant}）` : ''}`}
+                    onChange={(e) => {
+                      const nextChecked = e.target.checked;
+                      setSelectedMaterialKeys((prev) =>
+                        nextChecked ? [...prev, item.key] : prev.filter((k) => k !== item.key),
+                      );
+                    }}
+                  />
+                  <span>
+                    [{M4_FAMILY_LABELS[item.family]}] {item.name}
+                    {item.variant ? `（${item.variant}）` : ''} · {item.shotCodes.length} 镜
+                  </span>
+                  <button
+                    type="button"
+                    className="m4-chip-x"
+                    disabled={busy}
+                    aria-label={`从全部分镜移除 ${item.name}${item.variant ? `（${item.variant}）` : ''}`}
+                    onClick={() => removeMaterialKeyFromAllShots(item)}
+                  >
+                    ×
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="m4-footer-bar">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

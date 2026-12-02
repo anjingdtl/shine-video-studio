@@ -11,6 +11,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Check, RefreshCw } from 'lucide-react';
 import { API, ApiError, api, promoteMaterialCandidate, type AdoptionReport, type RequirementShotBinding } from '../api';
 import { describeBlocker, type ErrorActionTarget } from '../errorActions';
+import { formatElapsedSeconds } from '../shared/formatElapsed';
 import { RequiredActionNotice } from './RequiredActionNotice';
 
 type CandidateInfo = {
@@ -20,6 +21,7 @@ type CandidateInfo = {
   is_mock: boolean;
   formal_asset_id: string | null;
   attempt_no: number;
+  elapsed_seconds?: number | null;
   adoption?: AdoptionReport | null;
 };
 
@@ -37,6 +39,7 @@ type ProgressItem = {
   family: string | null;
   status: string;
   error_code: string | null;
+  elapsed_seconds?: number | null;
   character_sheet_mode?: boolean;
   character_sheet_progress?: CharacterSheetProgressInfo | null;
   scene_sheet_mode?: boolean;
@@ -242,7 +245,12 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
           </label>
           <img src={`${API}/candidate-assets/${candidate.candidate_id}/thumbnail`}
             alt={`${item.entity_id ?? '素材'} 候选 ${candidate.attempt_no}`} loading="lazy" />
-          <span className="mgp-candidate-entity">{FAMILY_LABEL[item.family ?? ''] ?? item.family} · {item.entity_id ?? '素材'}</span>
+          <span className="mgp-candidate-entity">
+            {FAMILY_LABEL[item.family ?? ''] ?? item.family} · {item.entity_id ?? '素材'}
+            {typeof (candidate.elapsed_seconds ?? item.elapsed_seconds) === 'number'
+              ? ` · 耗时 ${formatElapsedSeconds((candidate.elapsed_seconds ?? item.elapsed_seconds) as number)}`
+              : ''}
+          </span>
           <button type="button" className="btn-text" disabled={!!promoting}
             onClick={() => void promote(candidate)}>
             {promoting === candidate.candidate_id ? '晋升中…' : '选用并晋升'}</button>
@@ -338,6 +346,7 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
             <span>{FAMILY_LABEL[item.family ?? ''] ?? item.family} · {item.entity_id ?? '素材'}</span>
             <em className={item.status === 'FAILED' || item.status === 'NEEDS_REVIEW' ? 'warn' : ''}>
               {ITEM_LABEL[item.status] ?? item.status}
+              {typeof item.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(item.elapsed_seconds)}` : ''}
               {item.error_code ? `（${describeBlocker(item.error_code, item.error_code).reason}）` : ''}</em>
           </li>)}</ul>
         </details>

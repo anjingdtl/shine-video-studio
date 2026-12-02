@@ -20,6 +20,7 @@ from shine.manual4.delivery.assembler import (
     clamp_m4_subtitle_font_size,
 )
 from shine.manual4.delivery.technical_qc import M4TechnicalExpectations, run_m4_technical_qc
+from shine.manual4.production.service import _job_elapsed_seconds
 from shine.manual4.status.readiness import evaluate_m4_readiness
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 from shine.manual4.storage.models import (
@@ -28,6 +29,7 @@ from shine.manual4.storage.models import (
     M4DeliveryAcceptance,
     M4EpisodePlan,
     M4Job,
+    M4JobAttempt,
     M4ManualPromptRevision,
     M4Project,
     M4Shot,
@@ -114,6 +116,11 @@ def _serialize_acceptance(row: M4DeliveryAcceptance | None) -> dict[str, Any] | 
 
 
 def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None = None) -> dict[str, Any]:
+    elapsed_seconds = (
+        max(0, round((row.updated_at - row.created_at).total_seconds()))
+        if row.status in {"COMPLETED", "FAILED"} and row.created_at and row.updated_at
+        else None
+    )
     return {
         "id": row.id,
         "project_id": row.project_id,
@@ -129,6 +136,7 @@ def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None
         "width": row.width,
         "height": row.height,
         "fps": row.fps,
+        "elapsed_seconds": elapsed_seconds,
         "is_mock": bool(row.is_mock),
         "has_subtitles": bool((row.subtitle_srt or "").strip()),
         "error_code": row.error_code,
@@ -178,6 +186,15 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
             .order_by(M4Shot.episode_id, M4Shot.shot_no)
         ).all()
         passed_jobs_by_shot, _frozen = _fresh_passed_jobs_by_shot(m4_db, project.id, shots)
+        all_passed_job_ids = [j.id for jobs in passed_jobs_by_shot.values() for j in jobs]
+        attempts_by_job: dict[str, list[M4JobAttempt]] = {}
+        if all_passed_job_ids:
+            for att in m4_db.scalars(
+                select(M4JobAttempt)
+                .where(M4JobAttempt.job_id.in_(all_passed_job_ids))
+                .order_by(M4JobAttempt.attempt_no.asc())
+            ).all():
+                attempts_by_job.setdefault(att.job_id, []).append(att)
 
         for ep in episodes:
             ep_shots = [s for s in shots if s.episode_id == ep.id]
@@ -196,6 +213,7 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
                             "id": j.id,
                             "output_sha256": j.output_sha256,
                             "measured_duration_s": j.measured_duration_s,
+                            "elapsed_seconds": _job_elapsed_seconds(j, attempts_by_job.get(j.id)),
                             "provider": j.provider,
                             "created_at": j.created_at,
                         }

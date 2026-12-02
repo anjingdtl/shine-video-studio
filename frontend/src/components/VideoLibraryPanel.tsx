@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Film, FolderOpen, RefreshCw, Trash2 } from 'lucide-react';
 import { api, json, type DeliveryAcceptance } from '../api';
+import { formatElapsedSeconds } from '../shared/formatElapsed';
 import { EpisodeAcceptance } from './EpisodeAcceptance';
 import { VideoPreview } from './GenerationSegmentsPanel';
 import { OpenVideoFolderButton } from './OpenVideoFolderButton';
@@ -33,6 +34,7 @@ type LibraryEntry = {
   width: number | null;
   height: number | null;
   fps: number | null;
+  elapsed_seconds?: number | null;
   generated_at: string | null;
   byte_size: number;
   file_name: string;
@@ -303,6 +305,7 @@ export default function VideoLibraryPanel({ projectId, projectTitle, active, ref
               {entry.duration_s != null && <span>{entry.duration_s.toFixed(2)} 秒</span>}
               {entry.width && entry.height && <span>{entry.width}×{entry.height}</span>}
               {entry.fps != null && <span>{Math.round(entry.fps)} fps</span>}
+              {typeof entry.elapsed_seconds === 'number' && <span>拍摄耗时 {formatElapsedSeconds(entry.elapsed_seconds)}</span>}
               <span>{sizeLabel(entry.byte_size)}</span>
               {generated && <span>{generated}</span>}
             </div>

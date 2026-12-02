@@ -227,6 +227,17 @@ def _shot_entry(db, artifact, project, asset_root, *, current_ids, takes) -> dic
         review_state = "running" if job.status != "NEEDS_REVIEW" else "needs_attention"
     else:
         review_state = "needs_attention"
+    shot_elapsed: int | None = None
+    if job and job.status in {"PASSED", "FAILED", "NEEDS_REVIEW", "BLOCKED"}:
+        latest_att = max(job.attempts, key=lambda a: a.attempt_no, default=None)
+        start_ts = (
+            (latest_att.submit_intent_at or getattr(latest_att, "started_at", None) or job.created_at)
+            if latest_att
+            else job.created_at
+        )
+        end_ts = artifact.created_at or job.updated_at
+        if start_ts is not None and end_ts is not None:
+            shot_elapsed = max(0, round((end_ts - start_ts).total_seconds()))
     entry = _entry_base(artifact, project, asset_root)
     entry.update({
         "kind": "shot",
@@ -245,6 +256,7 @@ def _shot_entry(db, artifact, project, asset_root, *, current_ids, takes) -> dic
         "width": technical.get("width"),
         "height": technical.get("height"),
         "fps": technical.get("fps"),
+        "elapsed_seconds": shot_elapsed,
         "adopted": artifact.id in current_ids,
         # The query names the poster contract.  It also busts an older cached
         # first-frame cover that was stored as immutable under the bare URL.

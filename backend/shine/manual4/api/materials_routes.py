@@ -48,6 +48,8 @@ class M4SelectOrGenerateBody(BaseModel):
     height: int = Field(default=1024, ge=256, le=2048)
     seed: int = Field(default=1, ge=0)
     steps: int = Field(default=25, ge=1, le=60)
+    character_sheet_mode: bool = False
+    scene_sheet_mode: bool = False
 
 
 class M4DeclineBody(BaseModel):
@@ -93,6 +95,8 @@ class M4BatchRequirementsBody(BaseModel):
     requirement_ids: list[str] = Field(default_factory=list)
     prompts_by_req: dict[str, str] = Field(default_factory=dict)
     reason: str = ""
+    character_sheet_mode: bool = False
+    scene_sheet_mode: bool = False
 
 
 class M4DirectorStyleBody(BaseModel):
@@ -175,6 +179,8 @@ def m4_select_or_generate(
         height=body.height,
         seed=body.seed,
         steps=body.steps,
+        character_sheet_mode=body.character_sheet_mode,
+        scene_sheet_mode=body.scene_sheet_mode,
         image_provider=provider,
         platform_db=platform_db,
     )
@@ -228,6 +234,8 @@ def m4_batch_requirements(
         requirement_ids=body.requirement_ids,
         prompts_by_req=body.prompts_by_req,
         reason=body.reason,
+        character_sheet_mode=body.character_sheet_mode,
+        scene_sheet_mode=body.scene_sheet_mode,
         image_provider=provider,
         platform_db=platform_db,
     )

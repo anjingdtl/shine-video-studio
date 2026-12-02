@@ -477,19 +477,54 @@ def coalesce_broken_bracket_assets(items: list[dict[str, Any]]) -> list[dict[str
     return coalesced
 
 
-def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
-    """Unify single-variant introductory notes with bare mentions across shots.
+_PLACEHOLDER_ENTITY_RE = re.compile(r"^<\s*(?:Subject|Picture|Video|Audio)\s+\d+\s*>$", re.IGNORECASE)
+_PROSE_SEP_RE = re.compile(r"[,，;；:：.。]")
 
-    Screenplays routinely introduce ``林风（男主，探险装）`` in Shot 1 and write
-    ``林风`` in Shots 2..N. When an entity `(family, canonical_base)` appears as
-    both a bare mention (`variant == ""`) and AT MOST ONE distinct non-empty
-    variant across the whole storyboard, that variant is an introductory
-    costume/appearance note for the same single entity — not a second person.
-    Returns ``{(family, canonical_key): note}`` so downstream material
-    generation retains the outfit note in ``description``.
+
+def _is_prose_variant(family: str, name: str, variant: str) -> bool:
+    v = (variant or "").strip()
+    if not v:
+        return False
+    if _PLACEHOLDER_ENTITY_RE.match((name or "").strip()):
+        return True
+    if len(v) > 24:
+        return True
+    if len(_PROSE_SEP_RE.findall(v)) >= 2:
+        return True
+    if family == "prop":
+        return True
+    if family == "scene" and (len(v) > 12 or bool(_PROSE_SEP_RE.search(v))):
+        return True
+    return False
+
+
+def _choose_representative_description(variants: list[str]) -> str:
+    cleaned = [v.strip() for v in variants if v and v.strip()]
+    if not cleaned:
+        return ""
+    # Prefer the shortest non-trivial descriptive variant (typically the clean core visual description),
+    # falling back to the first variant when all are short state labels.
+    descriptive = [v for v in cleaned if len(v) >= 12]
+    chosen = min(descriptive, key=len) if descriptive else cleaned[0]
+    return chosen[:240]
+
+
+def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+    """Unify introductory notes and repetitive prose variants across shots.
+
+    1. When an entity `(family, canonical_base)` appears as both a bare mention
+       (`variant == ""`) and AT MOST ONE distinct non-empty variant across the
+       whole storyboard, collapse it to bare and keep the note in ``description``.
+    2. When an entity `(family, canonical_base)` appears with multiple distinct
+       variants that are repetitive prose descriptions, H3 placeholder labels
+       (e.g. ``<Subject 1>``), or multi-state props (e.g. ``oil-paper umbrella``
+       folded/open), collapse them into ONE canonical entity and keep a
+       representative visual description. Short distinct character costume variants
+       (e.g. ``苏瑶(冲锋衣)`` vs ``苏瑶(探险装)``) remain distinct for Stage 1 review.
     """
     bare_seen: set[tuple[str, str]] = set()
     variants_by_base: dict[tuple[str, str], list[str]] = {}
+    display_name_by_base: dict[tuple[str, str], str] = {}
 
     for ep in episodes or []:
         for sh in ep.get("shots") or []:
@@ -510,6 +545,7 @@ def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tup
                 seen_in_shot.add(skey)
                 normed_list.append(norm)
                 bkey = (norm["family"], canonical_entity_key(norm["name"], ""))
+                display_name_by_base.setdefault(bkey, norm["name"])
                 if not norm["variant"]:
                     bare_seen.add(bkey)
                 else:
@@ -522,9 +558,17 @@ def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tup
     unified_descriptions: dict[tuple[str, str], str] = {}
     to_unify: set[tuple[str, str]] = set()
     for bkey, vars_list in variants_by_base.items():
+        fam, _base = bkey
+        disp_name = display_name_by_base.get(bkey, "")
         if bkey in bare_seen and len(vars_list) == 1:
             to_unify.add(bkey)
             unified_descriptions[bkey] = vars_list[0]
+        elif (
+            (len(vars_list) >= 2 or (_PLACEHOLDER_ENTITY_RE.match(disp_name) and len(vars_list) >= 1))
+            and all(_is_prose_variant(fam, disp_name, v) for v in vars_list)
+        ):
+            to_unify.add(bkey)
+            unified_descriptions[bkey] = _choose_representative_description(vars_list)
 
     if to_unify:
         for ep in episodes or []:
@@ -534,7 +578,11 @@ def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tup
                 for asset in sh.get("requested_assets") or []:
                     bkey = (asset["family"], canonical_entity_key(asset["name"], ""))
                     eff = (
-                        {"family": asset["family"], "name": asset["name"], "variant": ""}
+                        {
+                            "family": asset["family"],
+                            "name": display_name_by_base.get(bkey, asset["name"]),
+                            "variant": "",
+                        }
                         if bkey in to_unify
                         else dict(asset)
                     )
@@ -546,6 +594,113 @@ def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tup
                 sh["requested_assets"] = rebuilt
 
     return unified_descriptions
+
+
+def _name_bigrams(text: str) -> set[str]:
+    clean = re.sub(r"[\s_\-·()（）\[\]【】<>,，。:：;；/]+", "", (text or "").casefold())
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _names_look_similar(a: str, b: str) -> bool:
+    na = re.sub(r"[\s_\-·()（）\[\]【】<>]+", "", (a or "").casefold())
+    nb = re.sub(r"[\s_\-·()（）\[\]【】<>]+", "", (b or "").casefold())
+    if not na or not nb or na == nb:
+        return False
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(shorter) >= 2 and shorter in longer:
+        return True
+    ba, bb = _name_bigrams(na), _name_bigrams(nb)
+    if not ba or not bb:
+        return False
+    inter = len(ba & bb)
+    union = len(ba | bb)
+    return inter >= 2 and (inter / union) >= 0.45
+
+
+def detect_duplicate_material_candidates(episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Single adjudicator for suspected duplicate material definitions in Stage 1.
+
+    Returns grouped ambiguity items (non-blocking) when the same family has:
+    - multiple distinct variants of the same base entity name, or
+    - distinct entity names with high lexical overlap (substring / bigram similarity).
+    """
+    family_labels = {"character": "人物", "scene": "场景", "prop": "道具"}
+    entries_by_family: dict[str, dict[str, dict[str, Any]]] = {}
+    for ep in episodes or []:
+        for sh in ep.get("shots") or []:
+            shot_code = str(sh.get("shot_code") or "")
+            for raw in sh.get("requested_assets") or []:
+                fam = str(raw.get("family") or "").strip().lower()
+                name = str(raw.get("name") or "").strip()
+                var = str(raw.get("variant") or "").strip()
+                if fam not in family_labels or not name:
+                    continue
+                ckey = canonical_entity_key(name, var)
+                bucket = entries_by_family.setdefault(fam, {})
+                rec = bucket.setdefault(
+                    ckey,
+                    {
+                        "family": fam,
+                        "name": name,
+                        "variant": var,
+                        "base_key": canonical_entity_key(name, ""),
+                        "shot_codes": [],
+                    },
+                )
+                if shot_code and shot_code not in rec["shot_codes"]:
+                    rec["shot_codes"].append(shot_code)
+
+    ambiguities: list[dict[str, Any]] = []
+    for fam, bucket in entries_by_family.items():
+        items = list(bucket.values())
+        if len(items) < 2:
+            continue
+        # Union-find clusters for same base_key OR similar names within the same family
+        parent = list(range(len(items)))
+
+        def _find(x: int, p: list[int] = parent) -> int:
+            while p[x] != x:
+                p[x] = p[p[x]]
+                x = p[x]
+            return x
+
+        def _union(x: int, y: int, p: list[int] = parent) -> None:
+            rx, ry = _find(x, p), _find(y, p)
+            if rx != ry:
+                p[ry] = rx
+
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                if items[i]["base_key"] == items[j]["base_key"] or _names_look_similar(
+                    items[i]["name"], items[j]["name"]
+                ):
+                    _union(i, j)
+
+        clusters: dict[int, list[dict[str, Any]]] = {}
+        for idx, item in enumerate(items):
+            clusters.setdefault(_find(idx), []).append(item)
+
+        for group in clusters.values():
+            if len(group) < 2:
+                continue
+            labels = [
+                f"{g['name']}（{g['variant']}）" if g["variant"] else g["name"]
+                for g in group
+            ]
+            ambiguities.append(
+                {
+                    "code": "M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES",
+                    "severity": "warning",
+                    "family": fam,
+                    "message": (
+                        f"检测到疑似重复的{family_labels[fam]}素材定义：{' / '.join(labels[:5])}"
+                        f"{' 等' if len(labels) > 5 else ''}，请在下方「素材定义复核与去重」中核对并合并后再冻结。"
+                    ),
+                }
+            )
+    return ambiguities
 
 
 def canonical_entity_key(entity_name: str, variant_name: str = "") -> str:

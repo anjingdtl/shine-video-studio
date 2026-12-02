@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from shine.foundation.director_styles import (
     build_director_style_binding,
+    build_neutral_film_type_binding,
     compose_material_image_prompt,
     list_director_styles,
     summarize_director_style,
@@ -134,6 +136,24 @@ def _use_as_for_asset(asset: M4AssetVersion) -> str:
 
 
 def _serialize_asset(asset: M4AssetVersion) -> dict[str, Any]:
+    prov = asset.provenance if isinstance(asset.provenance, dict) else {}
+    raw_elapsed = prov.get("elapsed_seconds")
+    elapsed_seconds = (
+        max(0, round(float(raw_elapsed))) if isinstance(raw_elapsed, int | float) else None
+    )
+    sheet_mode: str | None = None
+    if (
+        prov.get("character_sheet_mode")
+        or prov.get("pipeline") == "t2i_to_character_sheet_v2"
+        or prov.get("character_sheet")
+    ):
+        sheet_mode = "character_sheet"
+    elif (
+        prov.get("scene_sheet_mode")
+        or prov.get("pipeline") == "t2i_to_scene_sheet_v1"
+        or prov.get("scene_sheet")
+    ):
+        sheet_mode = "scene_sheet"
     return {
         "id": asset.id,
         "project_id": asset.project_id,
@@ -149,6 +169,8 @@ def _serialize_asset(asset: M4AssetVersion) -> dict[str, Any]:
         "width": asset.width,
         "height": asset.height,
         "duration_s": asset.duration_s,
+        "elapsed_seconds": elapsed_seconds,
+        "sheet_mode": sheet_mode,
         "status": asset.status,
         "is_mock": bool(asset.is_mock),
         "library_asset_id": asset.library_asset_id,
@@ -369,6 +391,12 @@ def sync_m4_material_tasks(
                     library_task_id=tid,
                     provenance={
                         **(vref.get("provenance") or {}),
+                        **(
+                            {"elapsed_seconds": task_info["elapsed_seconds"]}
+                            if isinstance(task_info.get("elapsed_seconds"), int | float)
+                            and "elapsed_seconds" not in (vref.get("provenance") or {})
+                            else {}
+                        ),
                         "library_version_id": vref["library_version_id"],
                         "library_task_id": tid,
                         "provider": "public-asset-center",
@@ -842,9 +870,27 @@ def set_m4_project_director_style(
     strength: str = "balanced",
     film_type: str | None = None,
 ) -> dict[str, Any]:
-    """Bind or clear the shared platform director style on an M4 project."""
+    """Bind or clear the shared platform director style and film type on an M4 project."""
     clean_id = str(profile_id or "").strip()
+    clean_film_type = str(film_type or "").strip().lower() or None
     if not clean_id:
+        if clean_film_type:
+            binding = build_neutral_film_type_binding(clean_film_type)
+            project.director_style_binding = binding
+            project.updated_at = m4_utcnow()
+            summary = summarize_director_style(binding)
+            m4_db.add(
+                M4AuditEvent(
+                    project_id=project.id,
+                    actor=actor,
+                    stage="materials",
+                    event_type="M4_DIRECTOR_STYLE_UPDATED",
+                    entity_type="m4_project",
+                    entity_id=project.id,
+                    payload={"profile_id": "", "film_type": clean_film_type},
+                )
+            )
+            return {"director_style": summary}
         project.director_style_binding = None
         project.updated_at = m4_utcnow()
         m4_db.add(
@@ -860,7 +906,7 @@ def set_m4_project_director_style(
         )
         return {"director_style": None}
 
-    binding = build_director_style_binding(clean_id, strength=strength, film_type=film_type)
+    binding = build_director_style_binding(clean_id, strength=strength, film_type=clean_film_type)
     project.director_style_binding = binding
     project.updated_at = m4_utcnow()
     summary = summarize_director_style(binding)
@@ -876,6 +922,7 @@ def set_m4_project_director_style(
                 "profile_id": binding["profile_id"],
                 "profile_version": binding["profile_version"],
                 "strength": binding["strength"],
+                "film_type": (binding.get("style_bible_snapshot") or {}).get("film_type"),
                 "resolution_sha256": binding["resolution_sha256"],
             },
         )
@@ -1016,6 +1063,8 @@ def select_or_generate_material(
     height: int = DEFAULT_RESOLUTION,
     seed: int = 1,
     steps: int = DEFAULT_STEPS,
+    character_sheet_mode: bool = False,
+    scene_sheet_mode: bool = False,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1143,6 +1192,8 @@ def select_or_generate_material(
     template_version = composed["template_version"]
     director_style_meta = composed["director_style"]
     is_mock = False
+    use_char_sheet = bool(character_sheet_mode and req.family == "character")
+    use_scene_sheet = bool(scene_sheet_mode and req.family == "scene")
     provenance: dict[str, Any] = {
         "model_family": MODEL_FAMILY,
         "prompt": effective_prompt,
@@ -1152,11 +1203,14 @@ def select_or_generate_material(
         "height": height,
         "seed": seed,
         "steps": steps,
+        **({"character_sheet_mode": True} if use_char_sheet else {}),
+        **({"scene_sheet_mode": True} if use_scene_sheet else {}),
         **({"director_style": director_style_meta} if director_style_meta else {}),
     }
     filename = f"{req.family}_{req.id[:8]}_s{seed}{DEFAULT_IMAGE_EXT}"
 
     if image_provider is not None:
+        started_mono = time.monotonic()
         raw_out = image_provider(
             prompt=effective_prompt,
             width=width,
@@ -1165,19 +1219,23 @@ def select_or_generate_material(
             steps=steps,
             requirement=req,
         )
+        provenance["elapsed_seconds"] = max(0, round(time.monotonic() - started_mono))
         content_bytes = raw_out["bytes"] if isinstance(raw_out, dict) else bytes(raw_out)
         is_mock = bool(raw_out.get("is_mock", True)) if isinstance(raw_out, dict) else True
         if isinstance(raw_out, dict) and raw_out.get("filename"):
             filename = safe_m4_filename(str(raw_out["filename"]))
+        if isinstance(raw_out, dict) and isinstance(raw_out.get("elapsed_seconds"), int | float):
+            provenance["elapsed_seconds"] = max(0, round(float(raw_out["elapsed_seconds"])))
         provenance["provider"] = (
             str(raw_out.get("provider", "test-provider")) if isinstance(raw_out, dict) else "test-provider"
         )
     else:
         style_sig = (director_style_meta or {}).get("resolution_sha256", "")
+        sheet_sig = "cs" if use_char_sheet else ("ss" if use_scene_sheet else "single")
         req_hash = hashlib.sha256(
             (
                 f"{project.id}|{req.id}|{template_version}|{effective_prompt}|"
-                f"{effective_negative_prompt}|{style_sig}|{int(width)}|{int(height)}|{int(seed)}"
+                f"{effective_negative_prompt}|{style_sig}|{sheet_sig}|{int(width)}|{int(height)}|{int(seed)}"
             ).encode()
         ).hexdigest()[:24]
         idem_key = f"m4-mat-{req.id[:12]}-{req_hash}"
@@ -1200,6 +1258,8 @@ def select_or_generate_material(
                 idempotency_key=idem_key,
                 director_style=director_style_meta,
                 pending_task_id=req.pending_task_id,
+                character_sheet_mode=use_char_sheet,
+                scene_sheet_mode=use_scene_sheet,
             )
             req.pending_task_id = t["task_id"]
             req.updated_at = m4_utcnow()
@@ -1448,6 +1508,8 @@ def batch_operate_m4_requirements(
     requirement_ids: list[str],
     prompts_by_req: dict[str, str] | None = None,
     reason: str = "",
+    character_sheet_mode: bool = False,
+    scene_sheet_mode: bool = False,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1526,6 +1588,8 @@ def batch_operate_m4_requirements(
                         actor=actor,
                         mode="generate",
                         prompt=(prompts_by_req or {}).get(req.id, ""),
+                        character_sheet_mode=character_sheet_mode,
+                        scene_sheet_mode=scene_sheet_mode,
                         image_provider=image_provider,
                         platform_db=platform_db,
                     )

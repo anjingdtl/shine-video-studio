@@ -314,6 +314,18 @@ def _job_data(db: Session, job: Job, *, include_prompt: bool = False) -> dict[st
     repairs = db.scalars(
         select(RepairRecord).where(RepairRecord.job_id == job.id).order_by(RepairRecord.created_at)
     ).all()
+    job_start = (
+        (attempts[-1].submit_intent_at or getattr(attempts[-1], "started_at", None) or job.created_at)
+        if attempts
+        else job.created_at
+    )
+    job_elapsed_seconds = (
+        max(0, round((job.updated_at - job_start).total_seconds()))
+        if job.status in {"PASSED", "FAILED", "NEEDS_REVIEW", "BLOCKED"}
+        and job.updated_at is not None
+        and job_start is not None
+        else None
+    )
     data: dict[str, Any] = {
         "id": job.id,
         "project_id": job.project_id,
@@ -394,6 +406,7 @@ def _job_data(db: Session, job: Job, *, include_prompt: bool = False) -> dict[st
             }
             for record in repairs
         ],
+        "elapsed_seconds": job_elapsed_seconds,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }

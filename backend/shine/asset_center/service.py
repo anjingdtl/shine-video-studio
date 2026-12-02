@@ -527,6 +527,9 @@ def version_data(db: Session, row: LibraryVersion | None) -> dict[str, Any] | No
     if row is None:
         return None
     rights = db.get(LibraryRights, row.rights_id)
+    prov = row.provenance or {}
+    raw_elapsed = prov.get("elapsed_seconds") if isinstance(prov, dict) else None
+    elapsed_seconds = max(0, round(float(raw_elapsed))) if isinstance(raw_elapsed, int | float) else None
     return {
         "id": row.id,
         "ordinal": row.ordinal,
@@ -539,13 +542,14 @@ def version_data(db: Session, row: LibraryVersion | None) -> dict[str, Any] | No
         "width": row.width,
         "height": row.height,
         "duration_s": row.duration_s,
+        "elapsed_seconds": elapsed_seconds,
         "source_mode": row.source_mode,
         "prompt": row.prompt,
         "workflow_revision_hash": row.workflow_revision_hash,
         "references_manifest": row.references_manifest or [],
         "rights": rights_snapshot(rights) if rights else None,
         "rights_snapshot_hash": canonical_hash(rights_snapshot(rights)) if rights else None,
-        "provenance": row.provenance or {},
+        "provenance": prov,
         "qc": row.qc,
         "status": row.status,
         "is_mock": row.is_mock,

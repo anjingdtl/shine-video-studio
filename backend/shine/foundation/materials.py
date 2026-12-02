@@ -441,6 +441,8 @@ def enqueue_library_image_generation(
     director_style: dict[str, Any] | None = None,
     prompt_template_version: str = "shine-manual4-user-prompt-v1",
     pending_task_id: str | None = None,
+    character_sheet_mode: bool = False,
+    scene_sheet_mode: bool = False,
 ) -> dict[str, Any]:
     """Queue ONE authoritative LibraryRenderTask executed by asset_center.execution."""
     pending = platform_db.get(LibraryRenderTask, pending_task_id) if pending_task_id else None
@@ -489,6 +491,40 @@ def enqueue_library_image_generation(
             {"code": "M4_GENERATE_ONLY_SUPPORTS_IMAGE", "message": "仅人物/场景/道具支持图像生成。"},
         )
 
+    use_char_sheet = bool(character_sheet_mode and category == "character")
+    use_scene_sheet = bool(scene_sheet_mode and category == "scene")
+    sheet_extra: dict[str, Any] = {}
+    eff_width = int(width)
+    eff_height = int(height)
+    if use_char_sheet:
+        from shine.asset_center.character_sheet import freeze_character_sheet_lora
+        from shine.comfyops.loras import StyleLoraError
+
+        try:
+            cs_frozen = freeze_character_sheet_lora(platform_db, settings)
+        except StyleLoraError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": exc.message}) from exc
+        sheet_extra = {
+            "character_sheet_mode": True,
+            "character_sheet_lora": cs_frozen,
+            "character_sheet_note": title[:200],
+        }
+    elif use_scene_sheet:
+        from shine.asset_center.scene_sheet import SCENE_VIEW_HEIGHT, SCENE_VIEW_WIDTH, freeze_scene_sheet_lora
+        from shine.comfyops.loras import StyleLoraError
+
+        try:
+            ss_frozen = freeze_scene_sheet_lora(platform_db, settings)
+        except StyleLoraError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": exc.message}) from exc
+        eff_width = SCENE_VIEW_WIDTH
+        eff_height = SCENE_VIEW_HEIGHT
+        sheet_extra = {
+            "scene_sheet_mode": True,
+            "scene_sheet_lora": ss_frozen,
+            "scene_sheet_note": title[:200],
+        }
+
     payload: dict[str, Any] = {
         "mode": "T2I",
         "category": category,
@@ -496,7 +532,7 @@ def enqueue_library_image_generation(
         "prompt": prompt,
         "negative_prompt": negative_prompt,
         "prompt_template_version": prompt_template_version,
-        "output": {"width": int(width), "height": int(height)},
+        "output": {"width": eff_width, "height": eff_height},
         "seed": int(seed),
         "candidate_index": 0,
         "requesting_line": "manual4",
@@ -504,6 +540,7 @@ def enqueue_library_image_generation(
         "requested_by": actor,
         "capability": {"can_generate": True},
         **({"director_style": director_style} if director_style else {}),
+        **sheet_extra,
     }
     req_hash = canonical_hash({k: v for k, v in payload.items() if k != "capability"})
     effective_key = idempotency_key
@@ -559,6 +596,18 @@ def enqueue_library_image_generation(
     return get_library_task_status(platform_db, settings, task.id)
 
 
+def _library_task_elapsed_seconds(task: LibraryRenderTask, version_prov: dict[str, Any] | None = None) -> int | None:
+    if isinstance(version_prov, dict) and isinstance(version_prov.get("elapsed_seconds"), int | float):
+        return max(0, round(float(version_prov["elapsed_seconds"])))
+    if task.status not in {"CANDIDATE_READY", "SUCCEEDED", "FAILED", "QC_FAILED", "UNKNOWN"}:
+        return None
+    start = task.submit_intent_at or task.created_at
+    end = task.updated_at
+    if start is None or end is None:
+        return None
+    return max(0, round((end - start).total_seconds()))
+
+
 def get_library_task_status(platform_db: Session, settings: Any, task_id: str) -> dict[str, Any]:
     task = platform_db.get(LibraryRenderTask, task_id)
     if task is None:
@@ -570,6 +619,7 @@ def get_library_task_status(platform_db: Session, settings: Any, task_id: str) -
             asset = platform_db.get(LibraryAsset, version.library_asset_id)
             if asset is not None:
                 ref = _build_ref(platform_db, asset, version)
+    task_payload = task.payload or {}
     return {
         "task_id": task.id,
         "status": task.status,
@@ -578,6 +628,11 @@ def get_library_task_status(platform_db: Session, settings: Any, task_id: str) -
         "error_code": task.error_code,
         "result_version_id": task.result_version_id,
         "version_ref": ref.to_dict() if ref else None,
+        "elapsed_seconds": _library_task_elapsed_seconds(task, ref.provenance if ref else None),
+        "character_sheet_mode": bool(task_payload.get("character_sheet_mode")),
+        "character_sheet_progress": task_payload.get("character_sheet_progress"),
+        "scene_sheet_mode": bool(task_payload.get("scene_sheet_mode")),
+        "scene_sheet_progress": task_payload.get("scene_sheet_progress"),
         "updated_at": task.updated_at.isoformat() + "Z",
     }
 

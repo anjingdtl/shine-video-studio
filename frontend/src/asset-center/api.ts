@@ -8,7 +8,7 @@ export type LibraryRights = {
 export type LibraryVersion = {
   id: string; ordinal: number; parent_version_id: string | null; filename: string; kind: string;
   content_type: string; content_sha256: string; byte_size: number; width: number | null; height: number | null;
-  duration_s: number | null; source_mode: string; prompt: string; workflow_revision_hash: string | null; rights_snapshot_hash?: string;
+  duration_s: number | null; elapsed_seconds?: number | null; source_mode: string; prompt: string; workflow_revision_hash: string | null; rights_snapshot_hash?: string;
   references_manifest: Array<Record<string, unknown>>; rights: LibraryRights | null;
   provenance: Record<string, any>; qc: Record<string, any> | null; status: string; is_mock: boolean;
   media_url: string;
@@ -45,6 +45,7 @@ export type CharacterSheetTaskInfo = {
 export type LibraryTask = {
   id: string; kind: 'image' | 'voice'; mode: string; status: string; state_version: number; error_code: string | null;
   external_outcome: string; external_prompt_id: string | null; result_version_id: string | null;
+  elapsed_seconds?: number | null;
   can_new_attempt?: boolean;
   capability: { state: string; can_generate?: boolean; reason?: string } | null; candidate_index: number | null;
   character_sheet?: CharacterSheetTaskInfo;

@@ -31,6 +31,7 @@ from shine.manual4.storyboard.parser import (
     canonical_entity_key,
     chunk_storyboard_text,
     coalesce_broken_bracket_assets,
+    detect_duplicate_material_candidates,
     extract_storyboard_from_text,
     match_shot_heading,
     normalize_requested_asset,
@@ -143,10 +144,38 @@ def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
             unified_descriptions.setdefault(f"{fam}::{key}", note)
     raw_import_mode = str(payload.get("import_mode") or "storyboard").strip().lower()
     import_mode = raw_import_mode if raw_import_mode in {"storyboard", "prompts"} else "storyboard"
+    shot_by_code: dict[str, dict[str, Any]] = {}
+    shot_code_counts: dict[str, int] = {}
+    for ep in episodes:
+        for sh in ep["shots"]:
+            sc = sh["shot_code"]
+            shot_by_code[sc] = sh
+            shot_code_counts[sc] = shot_code_counts.get(sc, 0) + 1
+    cleaned_ambiguities: list[dict[str, Any]] = []
+    for note in list(payload.get("ambiguities") or []):
+        if not isinstance(note, dict):
+            continue
+        code = str(note.get("code") or "")
+        if code == "M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES":
+            continue
+        sc = note.get("shot_code")
+        if sc:
+            if sc not in shot_by_code:
+                continue
+            if code in {"M4_AMBIGUITY_MISSING_DURATION", "M4_MISSING_EXPLICIT_DURATION"} and shot_by_code[sc][
+                "target_seconds"
+            ] is not None:
+                continue
+            if code == "M4_AMBIGUITY_DUPLICATE_SHOT" and shot_code_counts.get(sc, 0) <= 1:
+                continue
+            if code == "M4_AMBIGUITY_NO_ASSETS_MENTIONED" and shot_by_code[sc]["requested_assets"]:
+                continue
+        cleaned_ambiguities.append(note)
+    cleaned_ambiguities.extend(detect_duplicate_material_candidates(episodes))
     result_payload: dict[str, Any] = {
         "import_mode": import_mode,
         "episodes": episodes,
-        "ambiguities": list(payload.get("ambiguities") or []),
+        "ambiguities": cleaned_ambiguities,
         "extractor": str(payload.get("extractor") or "manual"),
     }
     if unified_descriptions:
@@ -391,7 +420,9 @@ _EXTRACTION_PROMPT = (
     '{"episodes":[{"episode_no":1,"title":"...","shots":[{"shot_no":1,"target_seconds":null,'
     '"summary":"verbatim","requested_assets":[{"family":"character|scene|prop","name":"...","variant":""}],'
     '"dialogue":[{"speaker":"...","text":"..."}]}]}]}. '
-    "Put the entity name in 'name' and its optional costume/state in 'variant'. "
+    "CRITICAL DEDUPLICATION RULES: Use ONE consistent canonical entity name for the same character, scene, or prop "
+    "across all shots. Keep 'variant' EMPTY (\"\") unless a character genuinely changes costume or age across shots; "
+    "NEVER put shot-specific action, pose, expression, lighting, held props, or prose sentences into 'variant'. "
     "Preserve dialogue and descriptions verbatim. Do not invent shots, durations, or plot. "
     "If the source contains no shots, return {\"episodes\":[]}."
 )

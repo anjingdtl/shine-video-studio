@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
+import { CharacterSheetToggle } from '../../shared/CharacterSheetToggle';
+import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
 import {
   adoptM4LibraryVersion,
@@ -66,6 +68,16 @@ function isPlannedAiGeneratePending(req: M4MaterialRequirement): boolean {
   );
 }
 
+const FILM_TYPE_LABELS: Record<string, string> = {
+  live_action: '真人实拍',
+  animation: '动画',
+};
+
+const SHEET_MODE_LABELS: Record<string, string> = {
+  character_sheet: '人物五视图',
+  scene_sheet: '场景四视图',
+};
+
 function describeGenProgress(
   req: M4MaterialRequirement,
   isSubmitting: boolean,
@@ -82,6 +94,26 @@ function describeGenProgress(
     return { working: true, tone: 'busy', label: '正在核对出图结果…' };
   }
   if (st === 'RUNNING') {
+    const cs = req.pending_task?.character_sheet_progress;
+    const ss = req.pending_task?.scene_sheet_progress;
+    if (req.pending_task?.character_sheet_mode && cs?.current_step_label) {
+      const done = cs.completed_steps?.length ?? 0;
+      const total = cs.total_steps ?? 6;
+      return {
+        working: true,
+        tone: 'busy',
+        label: `人物五视图 ${Math.min(done + 1, total)}/${total} · ${cs.current_step_label}`,
+      };
+    }
+    if (req.pending_task?.scene_sheet_mode && ss?.current_step_label) {
+      const done = ss.completed_steps?.length ?? 0;
+      const total = ss.total_steps ?? 4;
+      return {
+        working: true,
+        tone: 'busy',
+        label: `场景四视图 ${Math.min(done + 1, total)}/${total} · ${ss.current_step_label}`,
+      };
+    }
     const label = req.pending_task?.external_prompt_id ? 'Qwen 已接收出图任务…' : '正在准备 Qwen 出图…';
     return { working: true, tone: 'busy', label };
   }
@@ -110,6 +142,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [batchAction, setBatchAction] = useState<M4MaterialBatchAction>('generate');
   const [styleProfileId, setStyleProfileId] = useState('');
   const [styleStrength, setStyleStrength] = useState<'subtle' | 'balanced' | 'strong'>('balanced');
+  const [filmType, setFilmType] = useState<'' | 'live_action' | 'animation'>('');
+  const [characterSheetMode, setCharacterSheetMode] = useState(false);
+  const [sceneSheetMode, setSceneSheetMode] = useState(false);
 
   // Standalone asset upload state (e.g. extra voice or shot-level Ref2VA upload)
   const [extraFamily, setExtraFamily] = useState('character');
@@ -137,6 +172,11 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       setStyleStrength(
         (data.director_style?.strength as 'subtle' | 'balanced' | 'strong' | undefined) ?? 'balanced',
       );
+      setFilmType(
+        data.director_style?.film_type === 'live_action' || data.director_style?.film_type === 'animation'
+          ? data.director_style.film_type
+          : '',
+      );
       setLibItems(lib.items ?? []);
     } catch (err) {
       onMessage?.(`读取四阶素材状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -156,6 +196,11 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       if (nextState.director_style?.strength) {
         setStyleStrength(nextState.director_style.strength as 'subtle' | 'balanced' | 'strong');
       }
+      setFilmType(
+        nextState.director_style?.film_type === 'live_action' || nextState.director_style?.film_type === 'animation'
+          ? nextState.director_style.film_type
+          : '',
+      );
       await onRefresh();
     },
     [onRefresh],
@@ -210,12 +255,22 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       const res = await setM4DirectorStyle(projectId, {
         profile_id: styleProfileId || null,
         strength: styleStrength,
+        film_type: filmType || null,
       });
       await applyNewState(res.state);
-      if (res.director_style) {
-        onMessage?.(`已应用导演风格「${res.director_style.name_zh ?? res.director_style.profile_id}」，后续 Qwen 生图将自动注入该风格视觉约束。`, 'success');
+      const savedFilmLabel = res.director_style?.film_type
+        ? FILM_TYPE_LABELS[res.director_style.film_type] ?? res.director_style.film_type
+        : '';
+      if (res.director_style?.profile_id) {
+        onMessage?.(
+          `已应用导演风格「${res.director_style.name_zh ?? res.director_style.profile_id}」`
+          + `${savedFilmLabel ? `（${savedFilmLabel}）` : ''}，后续 Qwen 生图将自动注入视觉与画风约束。`,
+          'success',
+        );
+      } else if (savedFilmLabel) {
+        onMessage?.(`已应用影片类型「${savedFilmLabel}」（中性基线），后续 Qwen 生图将按该影片类型生成。`, 'success');
       } else {
-        onMessage?.('已清除项目导演风格，后续 Qwen 生图将使用中性基线。', 'success');
+        onMessage?.('已清除项目导演风格与影片类型，后续 Qwen 生图将使用中性基线。', 'success');
       }
     } catch (err) {
       onMessage?.(`保存导演风格失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -242,17 +297,23 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     }
   };
 
-  const handleGenerate = async (reqId: string) => {
+  const handleGenerate = async (req: M4MaterialRequirement) => {
+    const reqId = req.id;
     setBusyKey(`gen:${reqId}`);
     setSubmittingGenIds([reqId]);
     try {
       const res = await selectOrGenerateM4Material(projectId, reqId, {
         mode: 'generate',
         prompt: promptsByReq[reqId] ?? '',
+        character_sheet_mode: req.family === 'character' && characterSheetMode,
+        scene_sheet_mode: req.family === 'scene' && sceneSheetMode,
       });
       await applyNewState(res.state);
       if (res.asset) {
-        onMessage?.('已生成候选参考图，请核对后晋升为主素材。', 'success');
+        const elapsedText = typeof res.asset.elapsed_seconds === 'number'
+          ? `（生成耗时 ${formatElapsedSeconds(res.asset.elapsed_seconds)}）`
+          : '';
+        onMessage?.(`已生成候选参考图${elapsedText}，请核对后晋升为主素材。`, 'success');
       } else if (res.task_id) {
         onMessage?.('已记录 Qwen 生图任务，完成后自动刷新候选图。', 'success');
       }
@@ -506,6 +567,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         action,
         requirement_ids: targetIds,
         prompts_by_req: action === 'generate' ? promptsByReq : undefined,
+        character_sheet_mode: action === 'generate' ? characterSheetMode : undefined,
+        scene_sheet_mode: action === 'generate' ? sceneSheetMode : undefined,
       });
       await applyNewState(res.state);
       const parts: string[] = [];
@@ -606,6 +669,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             )}
             <div className="m4-footer-note">
               已绑定主素材：{req.bound_asset.filename}
+              {req.bound_asset.sheet_mode && SHEET_MODE_LABELS[req.bound_asset.sheet_mode]
+                ? ` · ${SHEET_MODE_LABELS[req.bound_asset.sheet_mode]}`
+                : ''}
+              {typeof req.bound_asset.elapsed_seconds === 'number'
+                ? ` · 生成耗时 ${formatElapsedSeconds(req.bound_asset.elapsed_seconds)}`
+                : ''}
               {req.bound_asset.is_mock ? '（Mock）' : ''}
               {req.bound_asset.rights_status ? ` · 权属:${req.bound_asset.rights_status}` : ''}
             </div>
@@ -687,13 +756,17 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             type="button"
             className="btn-secondary"
             disabled={busyKey !== null || Boolean(req.pending_task_id) || !isImageFamily}
-            onClick={() => void handleGenerate(req.id)}
+            onClick={() => void handleGenerate(req)}
           >
             {busyKey === `gen:${req.id}`
               ? '提交中...'
               : req.pending_task_id
                 ? '排队生成中...'
-                : 'Qwen 生成'}
+                : req.family === 'character' && characterSheetMode
+                  ? 'Qwen 生成（五视图）'
+                  : req.family === 'scene' && sceneSheetMode
+                    ? 'Qwen 生成（四视图）'
+                    : 'Qwen 生成'}
           </button>
           <label className="btn-secondary m4-file-btn">
             本地上传
@@ -756,6 +829,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                 )}
                 <span className="m4-footer-note">
                   {cand.filename} ({cand.status}
+                  {cand.sheet_mode && SHEET_MODE_LABELS[cand.sheet_mode]
+                    ? `, ${SHEET_MODE_LABELS[cand.sheet_mode]}`
+                    : ''}
+                  {typeof cand.elapsed_seconds === 'number'
+                    ? `, 生成耗时 ${formatElapsedSeconds(cand.elapsed_seconds)}`
+                    : ''}
                   {cand.is_mock ? ', Mock' : ''})
                 </span>
                 {cand.status !== 'promoted' && (
@@ -826,14 +905,32 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
 
           <div className="m4-ep-card" role="region" aria-label="导演风格设置">
             <div className="m4-ep-head">
-              <strong>导演风格（双线共用）</strong>
+              <strong>导演风格与影片类型（双线共用）</strong>
               <span className="m4-footer-note">
                 {state?.director_style
-                  ? `当前生效：${state.director_style.name_zh ?? state.director_style.profile_id} · 强度 ${state.director_style.strength}`
-                  : '未选择（与七阶流水线共用同一套导演风格库，人物/道具注入色彩与质感，场景额外注入光影）'}
+                  ? `当前生效：${(state.director_style.name_zh ?? state.director_style.profile_id) || '中性基线'}`
+                    + (state.director_style.profile_id ? ` · 强度 ${state.director_style.strength}` : '')
+                    + (state.director_style.film_type
+                      ? ` · 影片类型 ${FILM_TYPE_LABELS[state.director_style.film_type] ?? state.director_style.film_type}`
+                      : '')
+                  : '未选择（与七阶流水线共用同一套导演风格库与真人/动画影片类型，人物/道具注入色彩与质感，场景额外注入光影）'}
               </span>
             </div>
             <div className="m4-toolbar">
+              <label className="m4-source-field">
+                影片类型
+                <select
+                  className="m4-input"
+                  aria-label="选择影片类型"
+                  value={filmType}
+                  disabled={busyKey !== null}
+                  onChange={(e) => setFilmType(e.target.value as '' | 'live_action' | 'animation')}
+                >
+                  <option value="">跟随默认（未指定）</option>
+                  <option value="live_action">真人实拍（live_action）</option>
+                  <option value="animation">动画（animation）</option>
+                </select>
+              </label>
               <label className="m4-source-field">
                 导演风格
                 <select
@@ -877,6 +974,22 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             {state?.director_style?.summary_zh && (
               <div className="m4-footer-note">{state.director_style.summary_zh}</div>
             )}
+          </div>
+
+          <div className="m4-ep-card" role="region" aria-label="多视图定妆照与场景四视图选项">
+            <div className="m4-ep-head">
+              <strong>多视图素材生成选项（可选）</strong>
+              <span className="m4-footer-note">
+                勾选后，人物生成产出 16:9 五视图定妆照，场景生成产出 16:9 四视图母版；单卡生成与批量生成同步生效。
+              </span>
+            </div>
+            <CharacterSheetToggle
+              checked={characterSheetMode}
+              onChange={setCharacterSheetMode}
+              sceneChecked={sceneSheetMode}
+              onSceneChange={setSceneSheetMode}
+              disabled={busyKey !== null}
+            />
           </div>
 
           <div className="m4-ep-card">

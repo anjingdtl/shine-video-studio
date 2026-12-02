@@ -5,6 +5,7 @@ import {
   RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { ApiError } from '../api';
+import { formatElapsedSeconds } from '../shared/formatElapsed';
 import type { Asset, Project } from '../api';
 import {
   archiveLibraryAsset, assignLibraryVersion, createImageJobs, createLibraryAsset,
@@ -1342,7 +1343,7 @@ function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => voi
   return <div className="asset-task-card-wrap">
     <div className="asset-task-row"><span className={`asset-task-kind ${task.kind}`}>
       {task.kind === 'image' ? <FileImage size={15} /> : <FileAudio2 size={15} />}
-    </span><div><b>{csInfo?.enabled ? '角色定妆照' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
+    </span><div><b>{csInfo?.enabled ? '角色定妆照' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{typeof task.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(task.elapsed_seconds)}` : ''}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
       {reconcileMessage && <small role="status">{reconcileMessage}</small>}</div>
       {task.kind === 'image' && ['UNKNOWN', 'RECONCILE_REQUIRED'].includes(task.status)
         ? <button className="btn-text" disabled={reconciling} title="只读取已有任务结果，不会重新提交" onClick={() => void reconcile()}>{reconciling ? '核对中…' : '对账'}</button>
@@ -1388,5 +1389,6 @@ function AssetPreview({ asset, large = false }: { asset: LibraryAsset; large?: b
 }
 
 function MiniAsset({ asset }: { asset: LibraryAsset }) {
-  return <div className="asset-mini-item"><AssetPreview asset={asset} /><div><b>{asset.title}</b><small>{asset.current_version ? `V${asset.current_version.ordinal} · ${LABELS[asset.current_version.status] ?? asset.current_version.status}` : '待审核'}</small></div></div>;
+  const elapsed = asset.current_version?.elapsed_seconds;
+  return <div className="asset-mini-item"><AssetPreview asset={asset} /><div><b>{asset.title}</b><small>{asset.current_version ? `V${asset.current_version.ordinal} · ${LABELS[asset.current_version.status] ?? asset.current_version.status}${typeof elapsed === 'number' ? ` · 耗时 ${formatElapsedSeconds(elapsed)}` : ''}` : '待审核'}</small></div></div>;
 }

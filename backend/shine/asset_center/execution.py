@@ -331,6 +331,9 @@ def _save_candidate(
     prompt_id: str,
     renderer: dict[str, Any],
     attempt_id: str | None = None,
+    *,
+    elapsed_seconds: int | None = None,
+    extra_provenance: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     filename = f"shine-assets-{task_id[:8]}.png"
     content_type = verify_upload("image", filename, content, settings.max_upload_bytes)
@@ -483,6 +486,8 @@ def _save_candidate(
                     "target_asset_state_version": payload.get("expected_asset_state_version"),
                     "transparent": bool(payload.get("transparent")),
                     "validation_only": bool(payload.get("validation_only")),
+                    **({"elapsed_seconds": max(0, int(elapsed_seconds))} if elapsed_seconds is not None else {}),
+                    **(extra_provenance or {}),
                     **image_style_payload(payload),
                 },
             )
@@ -770,6 +775,7 @@ def _new_image_output_rights(db, payload: dict[str, Any]) -> LibraryRights:
 
 
 def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
+    started_mono = time.monotonic()
     payload, expected_state = _load_task(factory, task_id)
     mode = str(payload.get("mode") or "T2I")
     category = str(payload.get("category") or "")
@@ -779,6 +785,12 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
         return
     if mode == "I2I" and payload.get("i2i_operation") == CHARACTER_SHEET_OPERATION:
         _execute_character_sheet(factory, settings, task_id, worker_id, payload, expected_state)
+        return
+    if mode == "T2I" and family == "character" and bool(payload.get("character_sheet_mode")):
+        _execute_t2i_character_sheet(factory, settings, task_id, worker_id, payload, expected_state)
+        return
+    if mode == "T2I" and family == "scene" and bool(payload.get("scene_sheet_mode")):
+        _execute_t2i_scene_sheet(factory, settings, task_id, worker_id, payload, expected_state)
         return
     if mode == "T2I" and category not in {"character", "costume", "scene", "prop"}:
         _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "IMAGE_FAMILY_NOT_VERIFIED")
@@ -942,6 +954,7 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
                     prompt_id,
                     renderer,
                     attempt_id,
+                    elapsed_seconds=max(0, round(time.monotonic() - started_mono)),
                 )
                 with factory.begin() as db:
                     attempt = db.get(LibraryTaskAttempt, attempt_id)
@@ -1786,6 +1799,720 @@ def _execute_character_sheet(
                     task.error_code = (
                         "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
                     )
+                task.worker_id = None
+                task.lease_owner = None
+                task.state_version += 1
+                task.updated_at = utcnow()
+
+
+def _run_t2i_sheet_step(
+    *,
+    factory,
+    settings,
+    task_id: str,
+    worker_id: str,
+    payload: dict[str, Any],
+    client: ComfyUIClient,
+    lease_id: str,
+    renderer: dict[str, Any],
+    fingerprint: str,
+    graph: dict[str, Any],
+    width: int,
+    height: int,
+    seed: int,
+    step_index: int,
+    step_key: str,
+    step_label: str,
+    progress_field: str,
+    total_steps: int,
+    completed_steps: list[dict[str, Any]],
+    expected_state: int,
+) -> tuple[bool, dict[str, Any]]:
+    graph_sha = graph_hash(graph)
+    prompt_node_key = "474" if "474" in graph else qwen_workflow.TEXT_ENCODE_NODE
+    attempt_id, expected_state = _open_attempt(
+        factory,
+        task_id,
+        worker_id,
+        payload,
+        graph_sha,
+        fingerprint,
+        width,
+        height,
+        seed,
+        renderer,
+        prompt_inputs=graph[prompt_node_key]["inputs"],
+    )
+    with factory.begin() as db:
+        task = db.get(LibraryRenderTask, task_id)
+        if task is None or task.state_version != expected_state or task.worker_id != worker_id:
+            raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
+        task.lease_owner = lease_id
+        task.payload = {
+            **(task.payload or {}),
+            progress_field: {
+                "current_step": step_key,
+                "current_step_label": step_label,
+                "completed_steps": list(completed_steps),
+                "total_steps": total_steps,
+            },
+        }
+        task.state_version += 1
+        task.heartbeat_at = utcnow()
+        task.updated_at = utcnow()
+        expected_state = task.state_version
+    try:
+        response = client.queue_prompt(
+            graph,
+            extra_data={
+                "shine_kind": "asset_center_image",
+                "shine_task": task_id,
+                "shine_attempt": attempt_id,
+                "shine_step": step_key,
+                "shine_step_index": step_index,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        attempt_status, outcome, error_code = image_execution._submit_outcome(exc)
+        task_status = "UNKNOWN" if outcome == "UNKNOWN" else "FAILED"
+        _set_attempt_and_task(
+            factory,
+            task_id,
+            attempt_id,
+            task_status=task_status,
+            attempt_status=attempt_status,
+            outcome=outcome,
+            error_code=error_code,
+            expected_state=expected_state,
+            details={"step_key": step_key},
+        )
+        return False, {}
+    prompt_id = str(response.get("prompt_id") or "")
+    if not prompt_id:
+        _set_attempt_and_task(
+            factory,
+            task_id,
+            attempt_id,
+            task_status="UNKNOWN",
+            attempt_status="UNKNOWN",
+            outcome="UNKNOWN",
+            error_code="IMAGE_SUBMISSION_ACK_MISSING_PROMPT_ID",
+            expected_state=expected_state,
+            details={"step_key": step_key},
+        )
+        return False, {}
+    next_state = _set_attempt_and_task(
+        factory,
+        task_id,
+        attempt_id,
+        task_status="RUNNING",
+        attempt_status="SUBMITTED",
+        outcome="ACKNOWLEDGED",
+        prompt_id=prompt_id,
+        expected_state=expected_state,
+    )
+    if next_state is None:
+        return False, {}
+    try:
+        history_entry = _poll_with_heartbeat(client, factory, task_id, worker_id, next_state, prompt_id)
+        content, source = image_execution._harvest(client, history_entry)
+        content_type = verify_upload("image", f"{step_key}.png", content, settings.max_upload_bytes)
+        media_info = probe_upload("image", content, content_type)
+        step_sha = hashlib.sha256(content).hexdigest()
+        record = {
+            "step_key": step_key,
+            "label": step_label,
+            "prompt_id": prompt_id,
+            "graph_sha256": graph_sha,
+            "sha256": step_sha,
+            "seed": seed,
+            "width": media_info.width,
+            "height": media_info.height,
+        }
+        updated_completed = [*completed_steps, record]
+        with factory.begin() as db:
+            attempt = db.get(LibraryTaskAttempt, attempt_id)
+            task = db.get(LibraryRenderTask, task_id)
+            if attempt is None or task is None or task.state_version != next_state:
+                raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
+            attempt.status = "SUCCEEDED"
+            attempt.external_outcome = "SUCCEEDED"
+            attempt.output_sha256 = step_sha
+            attempt.submit_stage = "STEP_HARVESTED"
+            attempt.payload = {**(attempt.payload or {}), "harvest": source, "step_record": record}
+            task.external_outcome = "SUCCEEDED"
+            task.payload = {
+                **(task.payload or {}),
+                progress_field: {
+                    "current_step": step_key,
+                    "current_step_label": step_label,
+                    "completed_steps": updated_completed,
+                    "total_steps": total_steps,
+                },
+            }
+            task.state_version += 1
+            task.heartbeat_at = utcnow()
+            task.updated_at = utcnow()
+            next_expected = task.state_version
+        return True, {
+            "content": content,
+            "content_type": content_type,
+            "width": media_info.width,
+            "height": media_info.height,
+            "sha256": step_sha,
+            "prompt_id": prompt_id,
+            "graph_sha": graph_sha,
+            "attempt_id": attempt_id,
+            "source": source,
+            "record": record,
+            "expected_state": next_expected,
+        }
+    except image_execution.ImageExecutionError as exc:
+        unknown = exc.code == "IMAGE_OUTCOME_RECONCILIATION_REQUIRED"
+        _set_attempt_and_task(
+            factory,
+            task_id,
+            attempt_id,
+            task_status="UNKNOWN" if unknown else "FAILED",
+            attempt_status="UNKNOWN" if unknown else "FAILED",
+            outcome="UNKNOWN" if unknown else "FAILED",
+            error_code=exc.code,
+            prompt_id=prompt_id,
+            expected_state=next_state,
+            details={"step_key": step_key},
+        )
+        return False, {}
+    except Exception as exc:  # noqa: BLE001
+        gone = image_execution._renderer_gone(factory, settings, renderer)
+        _set_attempt_and_task(
+            factory,
+            task_id,
+            attempt_id,
+            task_status="UNKNOWN",
+            attempt_status="UNKNOWN",
+            outcome="UNKNOWN",
+            error_code=("IMAGE_RENDERER_GONE" if gone else f"IMAGE_POST_SUBMIT_{type(exc).__name__}"),
+            prompt_id=prompt_id,
+            expected_state=next_state,
+            details={"step_key": step_key, "error_type": type(exc).__name__, "renderer_gone": gone},
+        )
+        return False, {}
+
+
+def _execute_t2i_character_sheet(
+    factory, settings, task_id: str, worker_id: str, payload: dict[str, Any], expected_state: int
+) -> None:
+    """Generate a 16:9 5-view character sheet from a T2I prompt inside ONE GPU lease."""
+    from shine.asset_center.character_sheet import freeze_character_sheet_lora
+
+    started_mono = time.monotonic()
+    base_seed = payload.get("seed")
+    if base_seed is None:
+        base_seed = int.from_bytes(hashlib.sha256(task_id.encode()).digest()[:8], "big")
+    base_seed = int(base_seed)
+    width = int((payload.get("output") or {}).get("width", 1024))
+    height = int((payload.get("output") or {}).get("height", 1024))
+    note = str(payload.get("character_sheet_note") or "")
+    clients: dict[str, Any] = {}
+
+    def release_models() -> None:
+        client = clients.get("client")
+        if client is None:
+            return
+        try:
+            client.free_models()
+        except Exception:
+            if image_execution._renderer_answers(client.base_url):
+                raise
+
+    try:
+        with resource_slot(
+            factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
+        ) as lease_id:
+            renderer = image_execution._ensure_renderer(factory, settings, "character")
+            resolved = image_execution.resolve_runtime(factory, settings, "character", kind="production")
+            config = resolved["config"]
+            client = ComfyUIClient(resolved["base_url"], max_retries=0)
+            clients["client"] = client
+            live_object_info = resolved.get("object_info") or client.object_info()
+
+            cs_frozen = payload.get("character_sheet_lora")
+            if not isinstance(cs_frozen, dict) or not cs_frozen.get("style_loras"):
+                with factory.begin() as db:
+                    cs_frozen = freeze_character_sheet_lora(db, settings)
+            cs_loras = resolve_live_image_loras(
+                factory,
+                settings,
+                {
+                    "style_loras": cs_frozen["style_loras"],
+                    "style_sampling": cs_frozen.get("style_sampling") or dict(CHARACTER_SHEET_LORA_SAMPLING),
+                },
+                object_info=live_object_info,
+            )
+            if not cs_loras:
+                raise StyleLoraError("CHARACTER_SHEET_LORA_REQUIRED", "缺少「Qwen 多视角镜头」LoRA 权重。")
+            lora_dicts = [row.canonical_dict() for row in cs_loras]
+
+            total_steps = 1 + len(STEP_SPECS)
+            step_records: list[dict[str, Any]] = []
+
+            # Step 0: T2I seed portrait
+            t2i_prompt = image_execution.image_prompts.ImagePrompt(
+                prompt=str(payload.get("prompt") or ""),
+                negative_prompt=str(payload.get("negative_prompt") or ""),
+                template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
+                sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
+            )
+            t2i_graph = image_execution._build_graph(
+                config, t2i_prompt, seed=base_seed, width=width, height=height
+            )
+            ok, seed_res = _run_t2i_sheet_step(
+                factory=factory,
+                settings=settings,
+                task_id=task_id,
+                worker_id=worker_id,
+                payload=payload,
+                client=client,
+                lease_id=lease_id,
+                renderer=renderer,
+                fingerprint=resolved["fingerprint"],
+                graph=t2i_graph,
+                width=width,
+                height=height,
+                seed=base_seed,
+                step_index=0,
+                step_key="t2i_seed_portrait",
+                step_label="基础角色定妆图",
+                progress_field="character_sheet_progress",
+                total_steps=total_steps,
+                completed_steps=step_records,
+                expected_state=expected_state,
+            )
+            if not ok:
+                return
+            expected_state = seed_res["expected_state"]
+            step_records.append(seed_res["record"])
+            seed_bytes = seed_res["content"]
+            seed_type = seed_res["content_type"]
+            seed_w, seed_h = seed_res["width"], seed_res["height"]
+            seed_sha = seed_res["sha256"]
+
+            step_outputs: dict[str, bytes] = {}
+            front_dims: tuple[int, int] | None = None
+            last_step_res = seed_res
+            for idx, spec in enumerate(STEP_SPECS, start=1):
+                step_seed = (base_seed + idx) & qwen_workflow.MAX_SEED
+                step_loras = cs_loras if spec.uses_lora else ()
+                step_sampling = dict(CHARACTER_SHEET_LORA_SAMPLING if spec.uses_lora else CHARACTER_SHEET_BASE_SAMPLING)
+                if spec.reference_source == "input":
+                    if spec.key.startswith("closeup_"):
+                        step_w, step_h = spec.target_width, spec.target_height
+                    else:
+                        step_w, step_h = step_dimensions(
+                            seed_w, seed_h, target_width=spec.target_width, target_height=spec.target_height
+                        )
+                    ref_bytes, ref_type, ref_sha = seed_bytes, seed_type, seed_sha
+                else:
+                    ref_bytes = step_outputs["fullbody_front"]
+                    ref_type = "image/png"
+                    ref_sha = hashlib.sha256(ref_bytes).hexdigest()
+                    step_w, step_h = front_dims or (spec.target_width, spec.target_height)
+                step_pos, step_neg = build_step_prompts(
+                    spec.key, note=note, style_loras=lora_dicts if spec.uses_lora else ()
+                )
+                step_payload = {
+                    **payload,
+                    "mode": "I2I",
+                    "prompt": step_pos,
+                    "negative_prompt": step_neg,
+                    "style_sampling": step_sampling,
+                    "graph_references": [{"order": 0, "role": "subject", "sha256": ref_sha}],
+                }
+                graph = _edit_graph(
+                    client,
+                    step_payload,
+                    step_w,
+                    step_h,
+                    step_seed,
+                    [(ref_bytes, ref_type)],
+                    object_info=live_object_info,
+                    style_loras=step_loras,
+                )
+                ok, sres = _run_t2i_sheet_step(
+                    factory=factory,
+                    settings=settings,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    payload=payload,
+                    client=client,
+                    lease_id=lease_id,
+                    renderer=renderer,
+                    fingerprint=resolved["fingerprint"],
+                    graph=graph,
+                    width=step_w,
+                    height=step_h,
+                    seed=step_seed,
+                    step_index=idx,
+                    step_key=spec.key,
+                    step_label=spec.label,
+                    progress_field="character_sheet_progress",
+                    total_steps=total_steps,
+                    completed_steps=step_records,
+                    expected_state=expected_state,
+                )
+                if not ok:
+                    return
+                expected_state = sres["expected_state"]
+                step_records.append(sres["record"])
+                step_outputs[spec.key] = sres["content"]
+                if spec.key == "fullbody_front":
+                    front_dims = (sres["width"], sres["height"])
+                last_step_res = sres
+
+            composed = compose_character_sheet(
+                closeup_front_bytes=step_outputs["closeup_front"],
+                closeup_3_4_bytes=step_outputs["closeup_3_4"],
+                front_bytes=step_outputs["fullbody_front"],
+                side_bytes=step_outputs["fullbody_side"],
+                back_bytes=step_outputs["fullbody_back"],
+            )
+            elapsed = max(0, round(time.monotonic() - started_mono))
+            save_payload = {
+                **payload,
+                "output": {
+                    "width": composed["layout"]["composite_width"],
+                    "height": composed["layout"]["composite_height"],
+                },
+            }
+            version_id, digest, task_status = _save_candidate(
+                factory,
+                settings,
+                task_id,
+                save_payload,
+                composed["composite_sheet_bytes"],
+                canonical_hash([r["graph_sha256"] for r in step_records]),
+                resolved["fingerprint"],
+                last_step_res["prompt_id"],
+                renderer,
+                last_step_res["attempt_id"],
+                elapsed_seconds=elapsed,
+                extra_provenance={
+                    "pipeline": "t2i_to_character_sheet_v2",
+                    "character_sheet_mode": True,
+                    "character_sheet": {
+                        "layout_version": CHARACTER_SHEET_LAYOUT_VERSION,
+                        "layout": composed["layout"],
+                        "steps": step_records,
+                        "note": note,
+                    },
+                },
+            )
+            with factory.begin() as db:
+                task = db.get(LibraryRenderTask, task_id)
+                if task:
+                    task.lease_owner = None
+                    task.worker_id = None
+                    task.result_version_id = version_id
+                    task.status = task_status
+                    task.external_outcome = "SUCCEEDED"
+                    task.error_code = None if task_status == "CANDIDATE_READY" else "IMAGE_TECHNICAL_QC_FAILED"
+                    task.state_version += 1
+                    task.updated_at = utcnow()
+                    task.heartbeat_at = utcnow()
+                    add_audit(
+                        db,
+                        "shine-worker",
+                        "LIBRARY_IMAGE_TASK_FINISHED",
+                        "library_render_task",
+                        task_id,
+                        {
+                            "status": task_status,
+                            "pipeline": "t2i_to_character_sheet_v2",
+                            "version_id": version_id,
+                            "sha256": digest,
+                            "elapsed_seconds": elapsed,
+                            "lease_id": lease_id,
+                        },
+                    )
+    except Exception as exc:  # noqa: BLE001
+        with factory.begin() as db:
+            task = db.get(LibraryRenderTask, task_id)
+            if (
+                task
+                and task.status == "RUNNING"
+                and task.external_outcome == "NOT_SENT"
+                and task.submit_intent_at is None
+            ):
+                task.status = "QUEUED" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else "FAILED"
+                if isinstance(exc, image_execution.ImageExecutionError):
+                    task.error_code = exc.details.get("code_detail") or exc.code
+                elif isinstance(exc, StyleLoraError):
+                    task.error_code = exc.code
+                else:
+                    task.error_code = (
+                        "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
+                    )
+                task.worker_id = None
+                task.lease_owner = None
+                task.state_version += 1
+                task.updated_at = utcnow()
+            elif task and task.status == "RUNNING":
+                task.status = "FAILED"
+                task.error_code = f"CHARACTER_SHEET_{type(exc).__name__}"
+                task.worker_id = None
+                task.lease_owner = None
+                task.state_version += 1
+                task.updated_at = utcnow()
+
+
+def _execute_t2i_scene_sheet(
+    factory, settings, task_id: str, worker_id: str, payload: dict[str, Any], expected_state: int
+) -> None:
+    """Generate a 16:9 4-view scene sheet (front + 3 angles + 4-in-1 master) inside ONE GPU lease."""
+    from shine.asset_center.scene_sheet import (
+        ALL_STEP_SPECS,
+        EDIT_STEP_SPECS,
+        FRONT_STEP_SPEC,
+        SCENE_SHEET_LAYOUT_VERSION,
+        SCENE_SHEET_LORA_SAMPLING,
+        SCENE_SHEET_PIPELINE,
+        SCENE_VIEW_HEIGHT,
+        SCENE_VIEW_WIDTH,
+        build_scene_step_prompts,
+        compose_scene_sheet,
+        freeze_scene_sheet_lora,
+    )
+
+    started_mono = time.monotonic()
+    base_seed = payload.get("seed")
+    if base_seed is None:
+        base_seed = int.from_bytes(hashlib.sha256(task_id.encode()).digest()[:8], "big")
+    base_seed = int(base_seed)
+    note = str(payload.get("scene_sheet_note") or "")
+    clients: dict[str, Any] = {}
+
+    def release_models() -> None:
+        client = clients.get("client")
+        if client is None:
+            return
+        try:
+            client.free_models()
+        except Exception:
+            if image_execution._renderer_answers(client.base_url):
+                raise
+
+    try:
+        with resource_slot(
+            factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
+        ) as lease_id:
+            renderer = image_execution._ensure_renderer(factory, settings, "scene")
+            resolved = image_execution.resolve_runtime(factory, settings, "scene", kind="production")
+            config = resolved["config"]
+            client = ComfyUIClient(resolved["base_url"], max_retries=0)
+            clients["client"] = client
+            live_object_info = resolved.get("object_info") or client.object_info()
+
+            ss_frozen = payload.get("scene_sheet_lora")
+            if not isinstance(ss_frozen, dict) or not ss_frozen.get("style_loras"):
+                with factory.begin() as db:
+                    ss_frozen = freeze_scene_sheet_lora(db, settings)
+            ss_loras = resolve_live_image_loras(
+                factory,
+                settings,
+                {
+                    "style_loras": ss_frozen["style_loras"],
+                    "style_sampling": ss_frozen.get("style_sampling") or dict(SCENE_SHEET_LORA_SAMPLING),
+                },
+                object_info=live_object_info,
+            )
+            if not ss_loras:
+                raise StyleLoraError("SCENE_SHEET_LORA_REQUIRED", "缺少「Qwen 多视角镜头」LoRA 权重。")
+            lora_dicts = [row.canonical_dict() for row in ss_loras]
+
+            total_steps = len(ALL_STEP_SPECS)
+            step_records: list[dict[str, Any]] = []
+
+            # Step 0: front_wide T2I (1344x768)
+            t2i_prompt = image_execution.image_prompts.ImagePrompt(
+                prompt=str(payload.get("prompt") or ""),
+                negative_prompt=str(payload.get("negative_prompt") or ""),
+                template_version=str(payload.get("prompt_template_version") or "shine-manual4-user-prompt-v1"),
+                sha256=hashlib.sha256(str(payload.get("prompt") or "").encode()).hexdigest(),
+            )
+            t2i_graph = image_execution._build_graph(
+                config, t2i_prompt, seed=base_seed, width=SCENE_VIEW_WIDTH, height=SCENE_VIEW_HEIGHT
+            )
+            ok, front_res = _run_t2i_sheet_step(
+                factory=factory,
+                settings=settings,
+                task_id=task_id,
+                worker_id=worker_id,
+                payload=payload,
+                client=client,
+                lease_id=lease_id,
+                renderer=renderer,
+                fingerprint=resolved["fingerprint"],
+                graph=t2i_graph,
+                width=SCENE_VIEW_WIDTH,
+                height=SCENE_VIEW_HEIGHT,
+                seed=base_seed,
+                step_index=0,
+                step_key=FRONT_STEP_SPEC.key,
+                step_label=FRONT_STEP_SPEC.label,
+                progress_field="scene_sheet_progress",
+                total_steps=total_steps,
+                completed_steps=step_records,
+                expected_state=expected_state,
+            )
+            if not ok:
+                return
+            expected_state = front_res["expected_state"]
+            step_records.append(front_res["record"])
+            view_bytes: dict[str, bytes] = {FRONT_STEP_SPEC.angle_key: front_res["content"]}
+            last_step_res = front_res
+
+            # Steps 1..3: left_quarter, right_quarter, reverse_wide
+            for idx, spec in enumerate(EDIT_STEP_SPECS, start=1):
+                step_seed = (base_seed + idx) & qwen_workflow.MAX_SEED
+                step_pos, step_neg = build_scene_step_prompts(
+                    spec.key, note=note, style_loras=lora_dicts
+                )
+                step_payload = {
+                    **payload,
+                    "mode": "I2I",
+                    "prompt": step_pos,
+                    "negative_prompt": step_neg,
+                    "style_sampling": dict(SCENE_SHEET_LORA_SAMPLING),
+                    "graph_references": [{"order": 0, "role": "scene", "sha256": front_res["sha256"]}],
+                }
+                graph = _edit_graph(
+                    client,
+                    step_payload,
+                    spec.target_width,
+                    spec.target_height,
+                    step_seed,
+                    [(front_res["content"], front_res["content_type"])],
+                    object_info=live_object_info,
+                    style_loras=ss_loras,
+                )
+                ok, sres = _run_t2i_sheet_step(
+                    factory=factory,
+                    settings=settings,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    payload=payload,
+                    client=client,
+                    lease_id=lease_id,
+                    renderer=renderer,
+                    fingerprint=resolved["fingerprint"],
+                    graph=graph,
+                    width=spec.target_width,
+                    height=spec.target_height,
+                    seed=step_seed,
+                    step_index=idx,
+                    step_key=spec.key,
+                    step_label=spec.label,
+                    progress_field="scene_sheet_progress",
+                    total_steps=total_steps,
+                    completed_steps=step_records,
+                    expected_state=expected_state,
+                )
+                if not ok:
+                    return
+                expected_state = sres["expected_state"]
+                step_records.append(sres["record"])
+                view_bytes[spec.angle_key] = sres["content"]
+                last_step_res = sres
+
+            composed = compose_scene_sheet(
+                front_bytes=view_bytes["front"],
+                left_bytes=view_bytes["left"],
+                right_bytes=view_bytes["right"],
+                reverse_bytes=view_bytes["reverse"],
+            )
+            elapsed = max(0, round(time.monotonic() - started_mono))
+            save_payload = {
+                **payload,
+                "output": {
+                    "width": composed["layout"]["composite_width"],
+                    "height": composed["layout"]["composite_height"],
+                },
+            }
+            version_id, digest, task_status = _save_candidate(
+                factory,
+                settings,
+                task_id,
+                save_payload,
+                composed["composite_sheet_bytes"],
+                canonical_hash([r["graph_sha256"] for r in step_records]),
+                resolved["fingerprint"],
+                last_step_res["prompt_id"],
+                renderer,
+                last_step_res["attempt_id"],
+                elapsed_seconds=elapsed,
+                extra_provenance={
+                    "pipeline": SCENE_SHEET_PIPELINE,
+                    "scene_sheet_mode": True,
+                    "scene_sheet": {
+                        "layout_version": SCENE_SHEET_LAYOUT_VERSION,
+                        "layout": composed["layout"],
+                        "steps": step_records,
+                        "note": note,
+                    },
+                },
+            )
+            with factory.begin() as db:
+                task = db.get(LibraryRenderTask, task_id)
+                if task:
+                    task.lease_owner = None
+                    task.worker_id = None
+                    task.result_version_id = version_id
+                    task.status = task_status
+                    task.external_outcome = "SUCCEEDED"
+                    task.error_code = None if task_status == "CANDIDATE_READY" else "IMAGE_TECHNICAL_QC_FAILED"
+                    task.state_version += 1
+                    task.updated_at = utcnow()
+                    task.heartbeat_at = utcnow()
+                    add_audit(
+                        db,
+                        "shine-worker",
+                        "LIBRARY_IMAGE_TASK_FINISHED",
+                        "library_render_task",
+                        task_id,
+                        {
+                            "status": task_status,
+                            "pipeline": SCENE_SHEET_PIPELINE,
+                            "version_id": version_id,
+                            "sha256": digest,
+                            "elapsed_seconds": elapsed,
+                            "lease_id": lease_id,
+                        },
+                    )
+    except Exception as exc:  # noqa: BLE001
+        with factory.begin() as db:
+            task = db.get(LibraryRenderTask, task_id)
+            if (
+                task
+                and task.status == "RUNNING"
+                and task.external_outcome == "NOT_SENT"
+                and task.submit_intent_at is None
+            ):
+                task.status = "QUEUED" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else "FAILED"
+                if isinstance(exc, image_execution.ImageExecutionError):
+                    task.error_code = exc.details.get("code_detail") or exc.code
+                elif isinstance(exc, StyleLoraError):
+                    task.error_code = exc.code
+                else:
+                    task.error_code = (
+                        "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
+                    )
+                task.worker_id = None
+                task.lease_owner = None
+                task.state_version += 1
+                task.updated_at = utcnow()
+            elif task and task.status == "RUNNING":
+                task.status = "FAILED"
+                task.error_code = f"SCENE_SHEET_{type(exc).__name__}"
                 task.worker_id = None
                 task.lease_owner = None
                 task.state_version += 1

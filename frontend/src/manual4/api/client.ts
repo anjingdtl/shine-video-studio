@@ -258,6 +258,8 @@ export type M4AssetVersion = {
   width: number | null;
   height: number | null;
   duration_s: number | null;
+  elapsed_seconds?: number | null;
+  sheet_mode?: 'character_sheet' | 'scene_sheet' | null;
   status: string;
   is_mock: boolean;
   library_asset_id?: string | null;
@@ -274,12 +276,24 @@ export type M4AssetVersion = {
 
 export type M4MaterialSourceChoice = '' | 'generate' | 'import_center' | 'upload' | 'reuse' | 'decline';
 
+export type M4SheetStepProgress = {
+  current_step?: string | null;
+  current_step_label?: string | null;
+  completed_steps?: Array<Record<string, unknown>>;
+  total_steps?: number;
+};
+
 export type M4MaterialTask = {
   task_id: string;
   status: string;
   external_outcome?: string | null;
   external_prompt_id?: string | null;
   error_code?: string | null;
+  elapsed_seconds?: number | null;
+  character_sheet_mode?: boolean;
+  character_sheet_progress?: M4SheetStepProgress | null;
+  scene_sheet_mode?: boolean;
+  scene_sheet_progress?: M4SheetStepProgress | null;
   updated_at?: string | null;
 };
 
@@ -451,6 +465,8 @@ export function selectOrGenerateM4Material(
     height?: number;
     seed?: number;
     steps?: number;
+    character_sheet_mode?: boolean;
+    scene_sheet_mode?: boolean;
   },
 ): Promise<{
   mode: string;
@@ -488,6 +504,8 @@ export function batchM4Requirements(
     requirement_ids: string[];
     prompts_by_req?: Record<string, string>;
     reason?: string;
+    character_sheet_mode?: boolean;
+    scene_sheet_mode?: boolean;
   },
 ): Promise<{
   action: M4MaterialBatchAction;
@@ -657,6 +675,7 @@ export type M4ProductionShot = {
 
 export type M4ProductionState = {
   confirmed_revision: { id: string; revision: number } | null;
+  promoted_assets?: M4AssetVersion[];
   episodes: Array<{
     id: string;
     episode_no: number;
@@ -965,6 +984,7 @@ export type M4Delivery = {
   width: number | null;
   height: number | null;
   fps: number | null;
+  elapsed_seconds?: number | null;
   is_mock: boolean;
   has_subtitles: boolean;
   media_url: string | null;
@@ -983,7 +1003,14 @@ export type M4DeliveryEpisode = {
     shot_id: string;
     shot_code: string;
     target_seconds: number;
-    passed_jobs: Array<{ id: string; output_sha256: string; measured_duration_s: number | null; provider: string; created_at: string }>;
+    passed_jobs: Array<{
+      id: string;
+      output_sha256: string;
+      measured_duration_s: number | null;
+      elapsed_seconds?: number | null;
+      provider: string;
+      created_at: string;
+    }>;
   }>;
   deliveries: M4Delivery[];
 };

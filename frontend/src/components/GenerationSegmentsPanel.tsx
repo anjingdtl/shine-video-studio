@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { API, api, json } from '../api';
+import { formatElapsedSeconds } from '../shared/formatElapsed';
 import { OpenVideoFolderButton } from './OpenVideoFolderButton';
 import OperatorReview from './OperatorReview';
 
@@ -7,10 +8,11 @@ type Segment = {
   shot_id: string; position: number; story_beat: string; duration_s: number;
   shot_revision: number; job_id: string | null; attempt_no: number | null;
   series_id?: string | null; episode_position?: number | null; episode_title?: string | null;
-  status: string; artifact_id: string | null; blocker: string | null; can_regenerate: boolean;
+  status: string; artifact_id: string | null; elapsed_seconds?: number | null; blocker: string | null; can_regenerate: boolean;
   editorial_cuts: { beat_id?: string; start_s?: number }[];
   dependent_job_ids: string[]; replacement_job_id: string | null;
   replacement_status: string | null; replacement_progress: number | null;
+  replacement_elapsed_seconds?: number | null;
   can_select_replacement: boolean;
   upscale?: { status: string; output_artifact_id: string | null; error_code: string | null } | null;
 };
@@ -181,9 +183,14 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
             video={`${API}/jobs/${segment.job_id}/media`}
             label={`生成段 ${segment.position} 当前版本`} />
           <div className="segment-card-foot">
-            <small>{segment.upscale?.status === 'PASSED' && segment.upscale.output_artifact_id
-              ? '成片已用 X2 高清版本'
-              : segment.editorial_cuts?.length ? `段内 ${segment.editorial_cuts.length} 个剪辑点` : '整段一次生成'}</small>
+            <small>
+              {segment.upscale?.status === 'PASSED' && segment.upscale.output_artifact_id
+                ? '成片已用 X2 高清版本'
+                : segment.editorial_cuts?.length ? `段内 ${segment.editorial_cuts.length} 个剪辑点` : '整段一次生成'}
+              {typeof segment.elapsed_seconds === 'number'
+                ? ` · 拍摄耗时 ${formatElapsedSeconds(segment.elapsed_seconds)}`
+                : ''}
+            </small>
             <OpenVideoFolderButton artifactId={segment.upscale?.status === 'PASSED' && segment.upscale.output_artifact_id
               ? segment.upscale.output_artifact_id : segment.artifact_id} />
           </div>
@@ -213,6 +220,9 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
         </div>
         {(segment.replacement_job_id || segment.replacement_status) && <small className="segment-note">
           新版本 · {SEGMENT_STATUS[segment.replacement_status ?? ''] ?? segment.replacement_status}
+          {typeof segment.replacement_elapsed_seconds === 'number'
+            ? ` · 拍摄耗时 ${formatElapsedSeconds(segment.replacement_elapsed_seconds)}`
+            : ''}
           {!segment.replacement_job_id && '（等待前序完成并创建重拍任务）'}
           {segment.replacement_status === 'PASSED' && segment.can_select_replacement && ' · 点「选为当前装配版本」生效'}
         </small>}

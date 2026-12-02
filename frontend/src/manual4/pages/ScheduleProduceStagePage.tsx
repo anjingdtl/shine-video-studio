@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 import {
+  adoptM4LibraryVersion,
   applyM4BulkPrompts,
   batchFreezeM4Prompts,
   controlM4Run,
@@ -12,13 +13,19 @@ import {
   parseM4BulkPrompts,
   previewM4PromptDraft,
   previewM4Snapshot,
+  promoteM4Asset,
+  putM4ShotBindings,
   reconcileM4Job,
   retakeM4Shot,
   saveM4PromptDraft,
+  searchM4Library,
   updateM4ShotOptions,
+  uploadM4Asset,
+  type M4AssetVersion,
   type M4BulkPromptParseResult,
   type M4BulkPromptSegment,
   type M4Job,
+  type M4LibraryItem,
   type M4LlmOption,
   type M4Overview,
   type M4PromptPreview,
@@ -27,6 +34,9 @@ import {
   type M4RunConfigInput,
   type M4StageSummary,
 } from '../api/client';
+import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
+import { formatElapsedSeconds } from '../../shared/formatElapsed';
+import { ImagePreview } from '../../shared/ImagePreview';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
 
 type Props = {
@@ -122,12 +132,20 @@ function writeScheduleSnapshot(projectId: string, snap: M4ScheduleConfigSnapshot
   }
 }
 
-function formatElapsedSeconds(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s}秒`;
-  const mins = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${mins}分${rem}秒（${s}秒）`;
+const SHOT_ASSET_FAMILY_LABELS: Record<string, string> = {
+  character: '人物',
+  scene: '场景',
+  prop: '道具',
+  voice: '音色',
+  reference_video: '视频参考',
+};
+
+function inferUploadFamily(file: File): string {
+  const ct = (file.type || '').toLowerCase();
+  const name = (file.name || '').toLowerCase();
+  if (ct.startsWith('audio/') || /\.(wav|mp3|flac|m4a|ogg)$/.test(name)) return 'voice';
+  if (ct.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/.test(name)) return 'reference_video';
+  return 'character';
 }
 
 export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextStage, onGoToStoryboard, onMessage }: Props) {
@@ -144,7 +162,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     shotId: string; source: string; result: M4PromptPreview;
   } | null>(null);
   const [retakeConfirmShotId, setRetakeConfirmShotId] = useState<string | null>(null);
+  const [centerPickerShot, setCenterPickerShot] = useState<M4ProductionShot | null>(null);
   const promptTextareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const bulkPanelRef = useRef<HTMLDivElement | null>(null);
   const [batchNotice, setBatchNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   // Bulk prompt import modal state
@@ -407,7 +427,11 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     .flatMap((ep) => ep.shots);
   const bulkShotById = new Map(bulkScopeShots.map((s) => [s.id, s]));
 
-  const openBulkImportModal = () => {
+  const toggleBulkImportPanel = () => {
+    if (bulkOpen) {
+      setBulkOpen(false);
+      return;
+    }
     setBulkStep(1);
     setBulkError('');
     setBulkParseResult(null);
@@ -422,6 +446,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         }
       })
       .catch(() => setBulkLlmOptions([]));
+    window.setTimeout(() => {
+      bulkPanelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }, 0);
   };
 
   const handleBulkParse = async () => {
@@ -722,6 +749,142 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     }
   };
 
+  const refreshAfterShotBinding = async () => {
+    await load({ silent: true });
+    await onRefresh();
+  };
+
+  const handleBindPromotedAssetToShot = async (shot: M4ProductionShot, assetId: string) => {
+    if (!assetId) return;
+    setBusyKey(`bind:${shot.id}`);
+    try {
+      const next = [
+        ...shot.reference_manifest.map((m) => ({
+          asset_version_id: m.asset_version_id,
+          use_as: m.use_as,
+          role_label: m.role_label,
+        })),
+        { asset_version_id: assetId },
+      ];
+      await putM4ShotBindings(projectId, shot.id, next);
+      await refreshAfterShotBinding();
+      onMessage?.(`已为镜头 ${shot.shot_code} 绑定参考素材。`, 'success');
+    } catch (err) {
+      onMessage?.(`绑定参考素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRemoveRefFromShot = async (shot: M4ProductionShot, assetVersionId: string) => {
+    setBusyKey(`unbind:${shot.id}:${assetVersionId}`);
+    try {
+      const next = shot.reference_manifest
+        .filter((m) => m.asset_version_id !== assetVersionId)
+        .map((m) => ({
+          asset_version_id: m.asset_version_id,
+          use_as: m.use_as,
+          role_label: m.role_label,
+        }));
+      await putM4ShotBindings(projectId, shot.id, next);
+      await refreshAfterShotBinding();
+      onMessage?.(`已从镜头 ${shot.shot_code} 移除参考素材。`, 'success');
+    } catch (err) {
+      onMessage?.(`移除参考素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleReplaceRefOnShot = async (
+    shot: M4ProductionShot,
+    oldAssetVersionId: string,
+    newAssetVersionId: string,
+  ) => {
+    if (!newAssetVersionId || newAssetVersionId === oldAssetVersionId) return;
+    setBusyKey(`replace:${shot.id}:${oldAssetVersionId}`);
+    try {
+      const next = shot.reference_manifest.map((m) =>
+        m.asset_version_id === oldAssetVersionId
+          ? { asset_version_id: newAssetVersionId }
+          : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
+      );
+      await putM4ShotBindings(projectId, shot.id, next);
+      await refreshAfterShotBinding();
+      onMessage?.(`已替换镜头 ${shot.shot_code} 的参考素材。`, 'success');
+    } catch (err) {
+      onMessage?.(`替换参考素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleUploadAndBindForShot = async (
+    shot: M4ProductionShot,
+    file: File | null,
+    replaceAssetVersionId?: string,
+  ) => {
+    if (!file) return;
+    setBusyKey(`upload-shot:${shot.id}`);
+    try {
+      const family = inferUploadFamily(file);
+      const baseName = file.name.replace(/\.[^.]+$/, '').trim() || `${shot.shot_code}-参考`;
+      const uploaded = await uploadM4Asset(projectId, {
+        family,
+        entity_name: baseName,
+        file,
+      });
+      const promoted = await promoteM4Asset(projectId, uploaded.asset.id);
+      const next = replaceAssetVersionId
+        ? shot.reference_manifest.map((m) =>
+            m.asset_version_id === replaceAssetVersionId
+              ? { asset_version_id: promoted.asset.id }
+              : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
+          )
+        : [
+            ...shot.reference_manifest.map((m) => ({
+              asset_version_id: m.asset_version_id,
+              use_as: m.use_as,
+              role_label: m.role_label,
+            })),
+            { asset_version_id: promoted.asset.id },
+          ];
+      await putM4ShotBindings(projectId, shot.id, next);
+      await refreshAfterShotBinding();
+      onMessage?.(
+        replaceAssetVersionId
+          ? `已上传并替换镜头 ${shot.shot_code} 的参考素材「${file.name}」。`
+          : `已上传并绑定参考素材「${file.name}」至镜头 ${shot.shot_code}。`,
+        'success',
+      );
+    } catch (err) {
+      onMessage?.(`上传参考素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePickCenterAssetForShot = async (item: M4LibraryItem) => {
+    const shot = centerPickerShot;
+    setCenterPickerShot(null);
+    if (!shot) return;
+    setBusyKey(`adopt-shot:${shot.id}`);
+    try {
+      await adoptM4LibraryVersion(projectId, {
+        version_id: item.library_version_id,
+        shot_ids: [shot.id],
+      });
+      await refreshAfterShotBinding();
+      onMessage?.(`已从素材中心导入「${item.title}」并绑定至镜头 ${shot.shot_code}。`, 'success');
+    } catch (err) {
+      onMessage?.(`导入素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const promotedAssets: M4AssetVersion[] = state?.promoted_assets ?? [];
+
   const facts = stage?.facts ?? {};
   const selectedEp = scopeKind === 'episode'
     ? (state?.episodes ?? []).find((ep) => ep.id === selectedEpId) ?? null
@@ -925,11 +1088,12 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         <div className="m4-toolbar">
           <button
             type="button"
-            className="btn-secondary"
+            className={`btn-secondary ${bulkOpen ? 'm4-btn-active' : ''}`}
+            aria-expanded={bulkOpen}
             disabled={busyKey !== null || (state?.episodes ?? []).length === 0}
-            onClick={openBulkImportModal}
+            onClick={toggleBulkImportPanel}
           >
-            整份提示词导入
+            {bulkOpen ? '收起整份提示词导入' : '整份提示词导入'}
           </button>
           <button
             type="button"
@@ -977,6 +1141,396 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           </div>
         )}
       </div>
+
+      {bulkOpen && (
+        <div
+          ref={bulkPanelRef}
+          className="m4-ep-card m4-bulk-inline-panel"
+          role="dialog"
+          aria-label="整份提示词批量导入"
+        >
+          <div className="m4-panel-head">
+            <div>
+              <h3>整份提示词批量导入 · {bulkStep === 1 ? '步骤 1：粘贴或上传提示词' : '步骤 2：逐镜核对与导入草稿'}</h3>
+              <p className="m4-panel-desc">
+                以 ① 人工分镜冻结时长为唯一准绳；提示词标注时长偏差超过 ±2s 将阻断导入，需回 ① 阶段改时长或手动改词。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={bulkBusy}
+              onClick={() => setBulkOpen(false)}
+            >
+              收起
+            </button>
+          </div>
+
+          {bulkError && (
+            <div className="m4-error-box" role="alert">
+              {bulkError}
+            </div>
+          )}
+
+          {bulkStep === 1 ? (
+            <>
+              <div className="m4-toolbar">
+                <label>
+                  目标范围：
+                  <select
+                    className="m4-input"
+                    aria-label="批量导入目标范围"
+                    value={bulkEpisodeId}
+                    disabled={bulkBusy}
+                    onChange={(e) => setBulkEpisodeId(e.target.value)}
+                  >
+                    <option value="">整部全部镜头</option>
+                    {(state?.episodes ?? []).map((ep) => (
+                      <option key={ep.id} value={ep.id}>
+                        {ep.episode_code} · {ep.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="btn-secondary m4-file-btn">
+                  上传提示词文件 (.txt/.md/.docx/.pdf/.json)
+                  <input
+                    type="file"
+                    accept=".txt,.md,.markdown,.json,.docx,.pdf"
+                    disabled={bulkBusy}
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] ?? null;
+                      setBulkFile(f);
+                    }}
+                  />
+                </label>
+                {bulkFile && (
+                  <span className="m4-badge busy">
+                    已选文件：{bulkFile.name}
+                    <button
+                      type="button"
+                      className="m4-chip-x"
+                      aria-label="清除已选文件"
+                      onClick={() => setBulkFile(null)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
+              </div>
+
+              <textarea
+                className="m4-textarea"
+                style={{ minHeight: 190 }}
+                aria-label="粘贴整份提示词文本"
+                placeholder={'示例：\nep01-s01 (6s)\nsubject_definitions:\n<Subject 1>: 林晚\ndetailed_description:\n...\n\nep01-s02 (8s)\n...'}
+                value={bulkText}
+                disabled={bulkBusy || bulkFile !== null}
+                onChange={(e) => setBulkText(e.target.value)}
+              />
+
+              <div className="m4-ep-card">
+                <label className="m4-toolbar" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={bulkUseLlm}
+                    disabled={bulkBusy}
+                    onChange={(e) => setBulkUseLlm(e.target.checked)}
+                  />
+                  启用 LLM 辅助切段（用于无明确镜号头的自然段，原文严禁改写）
+                </label>
+                {bulkUseLlm && (
+                  <div className="m4-toolbar">
+                    <label>
+                      辅助模型配置：
+                      <select
+                        className="m4-input"
+                        aria-label="批量导入辅助模型配置"
+                        value={bulkLlmProfileId}
+                        disabled={bulkBusy || bulkLlmOptions.length === 0}
+                        onChange={(e) => {
+                          setBulkLlmProfileId(e.target.value);
+                          setBulkRemoteConsent(false);
+                        }}
+                      >
+                        {bulkLlmOptions.length === 0 ? (
+                          <option value="">暂无可用 LLM 配置</option>
+                        ) : (
+                          bulkLlmOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.name} ({opt.model})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </label>
+                    <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={bulkForceLlm}
+                        disabled={bulkBusy}
+                        onChange={(e) => setBulkForceLlm(e.target.checked)}
+                      />
+                      强制使用 LLM 切段
+                    </label>
+                  </div>
+                )}
+                {bulkNeedsRemoteConsent && (
+                  <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={bulkRemoteConsent}
+                      disabled={bulkBusy}
+                      onChange={(e) => setBulkRemoteConsent(e.target.checked)}
+                    />
+                    我同意将提示词文本发送至该远端模型进行切段识别
+                  </label>
+                )}
+              </div>
+
+              <div className="m4-footer-bar">
+                <span className="m4-footer-note">仅做无状态切段预览，不会修改 ① 阶段预订时长或主台账。</span>
+                <div className="m4-toolbar">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={bulkBusy}
+                    onClick={() => setBulkOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={bulkBusy || (!bulkText.trim() && !bulkFile) || bulkMissingRemoteConsent}
+                    onClick={() => void handleBulkParse()}
+                  >
+                    {bulkBusy ? '解析中...' : '开始解析并预览'}
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {(() => {
+                const matchedCount = bulkRows.filter((r) => r.matched_shot_id).length;
+                const mismatchCount = bulkRows.filter((r) => r.duration_check?.blocking).length;
+                const unmatchedCount = bulkRows.length - matchedCount;
+                const matchedIds = new Set(bulkRows.map((r) => r.matched_shot_id).filter(Boolean));
+                const missingCodes = bulkScopeShots
+                  .filter((s) => !matchedIds.has(s.id))
+                  .map((s) => s.shot_code);
+                return (
+                  <div className="m4-batch-bar">
+                    <span className="m4-badge busy">
+                      {bulkParseResult?.summary.extractor === 'llm_assisted'
+                        ? 'LLM 辅助切段'
+                        : bulkParseResult?.summary.extractor === 'structured_json' ? 'JSON 导入' : '规则切段'}
+                    </span>
+                    <span>
+                      共 {bulkRows.length} 段 · 已匹配 {matchedCount} 镜 · 未匹配 {unmatchedCount} 段
+                    </span>
+                    {mismatchCount > 0 && (
+                      <span className="m4-badge error">超 ±2s 冲突 {mismatchCount} 镜</span>
+                    )}
+                    {missingCodes.length > 0 && (
+                      <span className="m4-footer-note">未覆盖镜号：{missingCodes.join('、')}</span>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {bulkRows.length === 0 ? (
+                <div className="m4-empty-box">
+                  未能切出有效镜头段落。请返回检查镜号格式（如 ep01-s01 / 第1镜 / Shot 1），或勾选「启用 LLM 辅助切段」。
+                </div>
+              ) : (
+                <div className="m4-bulk-list">
+                  {bulkRows.map((row) => {
+                    const dc = row.duration_check;
+                    const isBlocking = Boolean(dc?.blocking);
+                    const isDuplicate = duplicateBulkRowIndexes.has(row.segment_index);
+                    const rowStatus = isBlocking ? 'is-mismatch' : isDuplicate ? 'is-duplicate' : '';
+                    const durBadgeClass =
+                      dc?.status === 'mismatch'
+                        ? 'error'
+                        : dc?.status === 'within_tolerance'
+                          ? 'warn'
+                          : dc?.status === 'exact'
+                            ? 'ok'
+                            : '';
+                    return (
+                      <div
+                        key={row.segment_index}
+                        className={`m4-bulk-row ${rowStatus}`}
+                      >
+                        <div className="m4-ep-head">
+                          <div className="m4-toolbar">
+                            <label className="m4-req-check">
+                              <input
+                                type="checkbox"
+                                aria-label={`选择导入第 ${row.segment_index + 1} 段`}
+                                checked={row.selected}
+                                disabled={bulkBusy || !row.matched_shot_id || isBlocking}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setBulkRows((prev) =>
+                                    prev.map((item) =>
+                                      item.segment_index === row.segment_index
+                                        ? { ...item, selected: checked }
+                                        : item,
+                                    ),
+                                  );
+                                }}
+                              />
+                              <strong>第 {row.segment_index + 1} 段</strong>
+                            </label>
+                            <select
+                              className="m4-input"
+                              style={{ width: 'auto' }}
+                              aria-label={`第 ${row.segment_index + 1} 段目标镜头`}
+                              value={row.matched_shot_id ?? ''}
+                              disabled={bulkBusy}
+                              onChange={(e) => handleBulkRowTargetChange(row.segment_index, e.target.value)}
+                            >
+                              <option value="">未匹配（不导入）</option>
+                              {bulkScopeShots.map((sh) => (
+                                <option key={sh.id} value={sh.id}>
+                                  {sh.shot_code}（预订 {sh.target_seconds}s）
+                                </option>
+                              ))}
+                            </select>
+                            {isDuplicate && (
+                              <span className="m4-badge warn">目标镜头重复，提交时仅保留首条</span>
+                            )}
+                            {row.match_mode === 'positional' && (
+                              <span className="m4-badge warn">按顺序位置匹配，请核对</span>
+                            )}
+                            {row.will_overwrite_existing && <span className="m4-badge warn">将覆盖现有草稿</span>}
+                            {row.existing_prompt_status === 'FROZEN' && (
+                              <span className="m4-badge warn">已有冻结版，本次填入草稿</span>
+                            )}
+                            {!row.verbatim_verified && (
+                              <span className="m4-badge warn">原文保真待核对</span>
+                            )}
+                          </div>
+
+                          <div className="m4-toolbar">
+                            {dc ? (
+                              <span className={`m4-badge ${durBadgeClass}`}>
+                                {dc.status === 'unlabeled'
+                                  ? `沿用预订 ${row.planned_seconds}s`
+                                  : dc.status === 'exact'
+                                    ? `预订 ${row.planned_seconds}s · 提示词 ${row.parsed_seconds}s`
+                                    : dc.status === 'within_tolerance'
+                                      ? `提示词 ${row.parsed_seconds}s / 预订 ${row.planned_seconds}s（±2s内）`
+                                      : `设置与提示词不符（${(dc.delta_seconds ?? 0) >= 0 ? '+' : ''}${dc.delta_seconds}s）`}
+                              </span>
+                            ) : (
+                              <span className="m4-badge warn">
+                                {row.planned_seconds !== null
+                                  ? row.parsed_seconds !== null
+                                    ? `提示词 ${row.parsed_seconds}s / 预订 ${row.planned_seconds}s（提交时核对）`
+                                    : `沿用预订 ${row.planned_seconds}s`
+                                  : '未绑定镜头'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {isBlocking && dc && (
+                          <div className="m4-error-box" role="alert">
+                            <div>{dc.message}</div>
+                            <div className="m4-toolbar">
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={bulkBusy || !row.textEdited}
+                                onClick={() => handleBulkMarkManualEdited(row.segment_index)}
+                              >
+                                标记已手动修改提示词
+                              </button>
+                              {onGoToStoryboard && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={bulkBusy}
+                                  onClick={() => {
+                                    setBulkOpen(false);
+                                    onGoToStoryboard();
+                                  }}
+                                >
+                                  回 ① 人工分镜调整时长
+                                </button>
+                              )}
+                            </div>
+                            {!row.textEdited && <div>请先修改下方提示词后再解除冲突</div>}
+                          </div>
+                        )}
+
+                        <textarea
+                          className="m4-textarea"
+                          aria-label={`第 ${row.segment_index + 1} 段提示词内容`}
+                          value={row.prompt_text}
+                          disabled={bulkBusy}
+                          onChange={(e) => handleBulkRowTextChange(row.segment_index, e.target.value)}
+                        />
+
+                        {!row.textEdited && row.h3_warnings.length > 0 && (
+                          <div className="m4-footer-note">
+                            格式预检建议：{row.h3_warnings.map((w) => w.message).join('；')}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {duplicateBulkRowIndexes.size > 0 && (
+                <div className="m4-batch-bar" role="status">
+                  <span className="m4-badge warn">
+                    已选项中有 {duplicateBulkRowIndexes.size} 段重复绑定，提交时每个镜头仅保留首条。
+                  </span>
+                </div>
+              )}
+
+              <div className="m4-footer-bar">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setBulkError('');
+                    setBulkStep(1);
+                  }}
+                >
+                  返回修改输入
+                </button>
+                <div className="m4-toolbar">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={bulkBusy}
+                    onClick={() => setBulkOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={bulkBusy || selectedBulkRows.length === 0}
+                    onClick={() => void handleBulkApply()}
+                  >
+                    {bulkBusy ? '写入草稿中...' : `确认填入已选镜头草稿（${firstBulkPromptByShot.size} 镜）`}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {loading && !state ? (
         <div className="m4-empty-box">正在加载四阶排片与分镜工作台...</div>
@@ -1040,6 +1594,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       {lj && (
                         <span className={`m4-badge ${lj.status === 'PASSED' ? 'ok' : lj.status === 'FAILED' ? 'warn' : 'busy'}`}>
                           最近任务：{lj.status}
+                          {typeof lj.elapsed_seconds === 'number'
+                            ? ` · 耗时 ${formatElapsedSeconds(lj.elapsed_seconds)}`
+                            : ''}
                         </span>
                       )}
                     </div>
@@ -1078,20 +1635,128 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     </label>
                   </div>
 
-                  {sh.reference_manifest.length > 0 && (
+                  <div className="m4-shot-ref-panel" aria-label={`${sh.shot_code} 参考素材管理`}>
                     <div className="m4-bound-preview" aria-label={`${sh.shot_code} 参考素材核对`}>
-                      {sh.reference_manifest.map((m) => (
-                        <span key={`${sh.id}-${m.asset_version_id}`} className="m4-badge">
-                          {m.use_as === 'image' && m.media_url && (
-                            <img src={m.media_url} alt={m.role_label} className="m4-thumb-sm" />
-                          )}
-                          <span>
-                            {m.h3_label} = {m.role_label}
-                          </span>
-                        </span>
-                      ))}
+                      {sh.reference_manifest.length === 0 ? (
+                        <span className="m4-badge warn">缺少参考素材（Ref2VA 必填，请在此绑定或上传）</span>
+                      ) : (
+                        sh.reference_manifest.map((m) => {
+                          const replaceCandidates = promotedAssets.filter(
+                            (a) =>
+                              a.id !== m.asset_version_id
+                              && !sh.reference_manifest.some((other) => other.asset_version_id === a.id),
+                          );
+                          return (
+                            <span key={`${sh.id}-${m.asset_version_id}`} className="m4-badge ok m4-ref-chip">
+                              {m.use_as === 'image' && m.media_url && (
+                                <ImagePreview
+                                  thumbnail={m.media_url}
+                                  original={m.media_url}
+                                  label={`${sh.shot_code} ${m.h3_label} ${m.role_label}`}
+                                  buttonClassName="m4-thumb-btn"
+                                  imgClassName="m4-thumb-sm"
+                                />
+                              )}
+                              <span>
+                                {m.h3_label} = {m.role_label}
+                              </span>
+                              {replaceCandidates.length > 0 && (
+                                <select
+                                  className="m4-input m4-ref-replace-select"
+                                  aria-label={`替换 ${sh.shot_code} 参考 ${m.role_label}`}
+                                  value=""
+                                  disabled={busyKey !== null}
+                                  onChange={(e) => {
+                                    if (e.target.value) {
+                                      void handleReplaceRefOnShot(sh, m.asset_version_id, e.target.value);
+                                    }
+                                  }}
+                                >
+                                  <option value="">替换…</option>
+                                  {replaceCandidates.map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      [{SHOT_ASSET_FAMILY_LABELS[a.family] ?? a.family}] {a.entity_name} ({a.filename})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <label
+                                className="m4-link-btn m4-file-btn"
+                                title="上传本地文件替换该参考素材"
+                              >
+                                换图
+                                <input
+                                  type="file"
+                                  accept="image/*,audio/*,video/*"
+                                  aria-label={`上传替换 ${sh.shot_code} 参考 ${m.role_label}`}
+                                  hidden
+                                  disabled={busyKey !== null}
+                                  onChange={(e) => {
+                                    void handleUploadAndBindForShot(sh, e.target.files?.[0] ?? null, m.asset_version_id);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                className="m4-chip-x"
+                                disabled={busyKey !== null}
+                                aria-label={`移除 ${sh.shot_code} 参考 ${m.role_label}`}
+                                onClick={() => void handleRemoveRefFromShot(sh, m.asset_version_id)}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })
+                      )}
                     </div>
-                  )}
+                    <div className="m4-toolbar">
+                      <select
+                        className="m4-input"
+                        style={{ maxWidth: 240 }}
+                        aria-label={`为 ${sh.shot_code} 绑定已有主素材`}
+                        value=""
+                        disabled={busyKey !== null || promotedAssets.length === 0}
+                        onChange={(e) => {
+                          if (e.target.value) void handleBindPromotedAssetToShot(sh, e.target.value);
+                        }}
+                      >
+                        <option value="">
+                          {promotedAssets.length === 0 ? '暂无已晋升主素材可绑定' : '＋ 绑定已有主素材…'}
+                        </option>
+                        {promotedAssets
+                          .filter((a) => !sh.reference_manifest.some((m) => m.asset_version_id === a.id))
+                          .map((a) => (
+                            <option key={a.id} value={a.id}>
+                              [{SHOT_ASSET_FAMILY_LABELS[a.family] ?? a.family}] {a.entity_name} ({a.filename})
+                            </option>
+                          ))}
+                      </select>
+                      <label className="btn-secondary m4-file-btn">
+                        上传参考素材
+                        <input
+                          type="file"
+                          accept="image/*,audio/*,video/*"
+                          aria-label={`为 ${sh.shot_code} 上传参考素材`}
+                          hidden
+                          disabled={busyKey !== null}
+                          onChange={(e) => {
+                            void handleUploadAndBindForShot(sh, e.target.files?.[0] ?? null);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busyKey !== null}
+                        onClick={() => setCenterPickerShot(sh)}
+                      >
+                        从素材中心导入
+                      </button>
+                    </div>
+                  </div>
 
                   <textarea
                     ref={(el) => {
@@ -1356,391 +2021,21 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         </button>
       </div>
 
-      {bulkOpen && (
-        <div className="m4-modal-backdrop" role="dialog" aria-modal="true" aria-label="整份提示词批量导入">
-          <div className="m4-modal-dialog">
-            <div className="m4-panel-head">
-              <div>
-                <h3>整份提示词批量导入 · {bulkStep === 1 ? '步骤 1：粘贴或上传提示词' : '步骤 2：逐镜核对与导入草稿'}</h3>
-                <p className="m4-panel-desc">
-                  以 ① 人工分镜冻结时长为唯一准绳；提示词标注时长偏差超过 ±2s 将阻断导入，需回 ① 阶段改时长或手动改词。
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={bulkBusy}
-                onClick={() => setBulkOpen(false)}
-              >
-                关闭
-              </button>
-            </div>
-
-            {bulkError && (
-              <div className="m4-error-box" role="alert">
-                {bulkError}
-              </div>
-            )}
-
-            {bulkStep === 1 ? (
-              <>
-                <div className="m4-toolbar">
-                  <label>
-                    目标范围：
-                    <select
-                      className="m4-input"
-                      aria-label="批量导入目标范围"
-                      value={bulkEpisodeId}
-                      disabled={bulkBusy}
-                      onChange={(e) => setBulkEpisodeId(e.target.value)}
-                    >
-                      <option value="">整部全部镜头</option>
-                      {(state?.episodes ?? []).map((ep) => (
-                        <option key={ep.id} value={ep.id}>
-                          {ep.episode_code} · {ep.title}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="btn-secondary m4-file-btn">
-                    上传提示词文件 (.txt/.md/.docx/.pdf/.json)
-                    <input
-                      type="file"
-                      accept=".txt,.md,.markdown,.json,.docx,.pdf"
-                      disabled={bulkBusy}
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0] ?? null;
-                        setBulkFile(f);
-                      }}
-                    />
-                  </label>
-                  {bulkFile && (
-                    <span className="m4-badge busy">
-                      已选文件：{bulkFile.name}
-                      <button
-                        type="button"
-                        className="m4-chip-x"
-                        aria-label="清除已选文件"
-                        onClick={() => setBulkFile(null)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  )}
-                </div>
-
-                <textarea
-                  className="m4-textarea"
-                  style={{ minHeight: 190 }}
-                  aria-label="粘贴整份提示词文本"
-                  placeholder={'示例：\nep01-s01 (6s)\nsubject_definitions:\n<Subject 1>: 林晚\ndetailed_description:\n...\n\nep01-s02 (8s)\n...'}
-                  value={bulkText}
-                  disabled={bulkBusy || bulkFile !== null}
-                  onChange={(e) => setBulkText(e.target.value)}
-                />
-
-                <div className="m4-ep-card">
-                  <label className="m4-toolbar" style={{ cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={bulkUseLlm}
-                      disabled={bulkBusy}
-                      onChange={(e) => setBulkUseLlm(e.target.checked)}
-                    />
-                    启用 LLM 辅助切段（用于无明确镜号头的自然段，原文严禁改写）
-                  </label>
-                  {bulkUseLlm && (
-                    <div className="m4-toolbar">
-                      <label>
-                        辅助模型配置：
-                        <select
-                          className="m4-input"
-                          aria-label="批量导入辅助模型配置"
-                          value={bulkLlmProfileId}
-                          disabled={bulkBusy || bulkLlmOptions.length === 0}
-                          onChange={(e) => {
-                            setBulkLlmProfileId(e.target.value);
-                            setBulkRemoteConsent(false);
-                          }}
-                        >
-                          {bulkLlmOptions.length === 0 ? (
-                            <option value="">暂无可用 LLM 配置</option>
-                          ) : (
-                            bulkLlmOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.name} ({opt.model})
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </label>
-                      <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={bulkForceLlm}
-                          disabled={bulkBusy}
-                          onChange={(e) => setBulkForceLlm(e.target.checked)}
-                        />
-                        强制使用 LLM 切段
-                      </label>
-                    </div>
-                  )}
-                  {bulkNeedsRemoteConsent && (
-                    <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <input
-                        type="checkbox"
-                        checked={bulkRemoteConsent}
-                        disabled={bulkBusy}
-                        onChange={(e) => setBulkRemoteConsent(e.target.checked)}
-                      />
-                      我同意将提示词文本发送至该远端模型进行切段识别
-                    </label>
-                  )}
-                </div>
-
-                <div className="m4-footer-bar">
-                  <span className="m4-footer-note">仅做无状态切段预览，不会修改 ① 阶段预订时长或主台账。</span>
-                  <div className="m4-toolbar">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={bulkBusy}
-                      onClick={() => setBulkOpen(false)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={bulkBusy || (!bulkText.trim() && !bulkFile) || bulkMissingRemoteConsent}
-                      onClick={() => void handleBulkParse()}
-                    >
-                      {bulkBusy ? '解析中...' : '开始解析并预览'}
-                    </button>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <>
-                {(() => {
-                  const matchedCount = bulkRows.filter((r) => r.matched_shot_id).length;
-                  const mismatchCount = bulkRows.filter((r) => r.duration_check?.blocking).length;
-                  const unmatchedCount = bulkRows.length - matchedCount;
-                  const matchedIds = new Set(bulkRows.map((r) => r.matched_shot_id).filter(Boolean));
-                  const missingCodes = bulkScopeShots
-                    .filter((s) => !matchedIds.has(s.id))
-                    .map((s) => s.shot_code);
-                  return (
-                    <div className="m4-batch-bar">
-                      <span className="m4-badge busy">
-                        {bulkParseResult?.summary.extractor === 'llm_assisted'
-                          ? 'LLM 辅助切段'
-                          : bulkParseResult?.summary.extractor === 'structured_json' ? 'JSON 导入' : '规则切段'}
-                      </span>
-                      <span>
-                        共 {bulkRows.length} 段 · 已匹配 {matchedCount} 镜 · 未匹配 {unmatchedCount} 段
-                      </span>
-                      {mismatchCount > 0 && (
-                        <span className="m4-badge error">超 ±2s 冲突 {mismatchCount} 镜</span>
-                      )}
-                      {missingCodes.length > 0 && (
-                        <span className="m4-footer-note">未覆盖镜号：{missingCodes.join('、')}</span>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {bulkRows.length === 0 ? (
-                  <div className="m4-empty-box">
-                    未能切出有效镜头段落。请返回检查镜号格式（如 ep01-s01 / 第1镜 / Shot 1），或勾选「启用 LLM 辅助切段」。
-                  </div>
-                ) : (
-                  <div className="m4-bulk-list">
-                    {bulkRows.map((row) => {
-                      const dc = row.duration_check;
-                      const isBlocking = Boolean(dc?.blocking);
-                      const isDuplicate = duplicateBulkRowIndexes.has(row.segment_index);
-                      const rowStatus = isBlocking ? 'is-mismatch' : isDuplicate ? 'is-duplicate' : '';
-                      const durBadgeClass =
-                        dc?.status === 'mismatch'
-                          ? 'error'
-                          : dc?.status === 'within_tolerance'
-                            ? 'warn'
-                            : dc?.status === 'exact'
-                              ? 'ok'
-                              : '';
-                      return (
-                        <div
-                          key={row.segment_index}
-                          className={`m4-bulk-row ${rowStatus}`}
-                        >
-                          <div className="m4-ep-head">
-                            <div className="m4-toolbar">
-                              <label className="m4-req-check">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`选择导入第 ${row.segment_index + 1} 段`}
-                                  checked={row.selected}
-                                  disabled={bulkBusy || !row.matched_shot_id || isBlocking}
-                                  onChange={(e) => {
-                                    const checked = e.target.checked;
-                                    setBulkRows((prev) =>
-                                      prev.map((item) =>
-                                        item.segment_index === row.segment_index
-                                          ? { ...item, selected: checked }
-                                          : item,
-                                      ),
-                                    );
-                                  }}
-                                />
-                                <strong>第 {row.segment_index + 1} 段</strong>
-                              </label>
-                              <select
-                                className="m4-input"
-                                style={{ width: 'auto' }}
-                                aria-label={`第 ${row.segment_index + 1} 段目标镜头`}
-                                value={row.matched_shot_id ?? ''}
-                                disabled={bulkBusy}
-                                onChange={(e) => handleBulkRowTargetChange(row.segment_index, e.target.value)}
-                              >
-                                <option value="">未匹配（不导入）</option>
-                                {bulkScopeShots.map((sh) => (
-                                  <option key={sh.id} value={sh.id}>
-                                    {sh.shot_code}（预订 {sh.target_seconds}s）
-                                  </option>
-                                ))}
-                              </select>
-                              {isDuplicate && (
-                                <span className="m4-badge warn">目标镜头重复，提交时仅保留首条</span>
-                              )}
-                              {row.match_mode === 'positional' && (
-                                <span className="m4-badge warn">按顺序位置匹配，请核对</span>
-                              )}
-                              {row.will_overwrite_existing && <span className="m4-badge warn">将覆盖现有草稿</span>}
-                              {row.existing_prompt_status === 'FROZEN' && (
-                                <span className="m4-badge warn">已有冻结版，本次填入草稿</span>
-                              )}
-                              {!row.verbatim_verified && (
-                                <span className="m4-badge warn">原文保真待核对</span>
-                              )}
-                            </div>
-
-                            <div className="m4-toolbar">
-                              {dc ? (
-                                <span className={`m4-badge ${durBadgeClass}`}>
-                                  {dc.status === 'unlabeled'
-                                    ? `沿用预订 ${row.planned_seconds}s`
-                                    : dc.status === 'exact'
-                                      ? `预订 ${row.planned_seconds}s · 提示词 ${row.parsed_seconds}s`
-                                      : dc.status === 'within_tolerance'
-                                        ? `提示词 ${row.parsed_seconds}s / 预订 ${row.planned_seconds}s（±2s内）`
-                                        : `设置与提示词不符（${(dc.delta_seconds ?? 0) >= 0 ? '+' : ''}${dc.delta_seconds}s）`}
-                                </span>
-                              ) : (
-                                <span className="m4-badge warn">
-                                  {row.planned_seconds !== null
-                                    ? row.parsed_seconds !== null
-                                      ? `提示词 ${row.parsed_seconds}s / 预订 ${row.planned_seconds}s（提交时核对）`
-                                      : `沿用预订 ${row.planned_seconds}s`
-                                    : '未绑定镜头'}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          {isBlocking && dc && (
-                            <div className="m4-error-box" role="alert">
-                              <div>{dc.message}</div>
-                              <div className="m4-toolbar">
-                                <button
-                                  type="button"
-                                  className="btn-secondary"
-                                  disabled={bulkBusy || !row.textEdited}
-                                  onClick={() => handleBulkMarkManualEdited(row.segment_index)}
-                                >
-                                  标记已手动修改提示词
-                                </button>
-                                {onGoToStoryboard && (
-                                  <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    disabled={bulkBusy}
-                                    onClick={() => {
-                                      setBulkOpen(false);
-                                      onGoToStoryboard();
-                                    }}
-                                  >
-                                    回 ① 人工分镜调整时长
-                                  </button>
-                                )}
-                              </div>
-                              {!row.textEdited && <div>请先修改下方提示词后再解除冲突</div>}
-                            </div>
-                          )}
-
-                          <textarea
-                            className="m4-textarea"
-                            aria-label={`第 ${row.segment_index + 1} 段提示词内容`}
-                            value={row.prompt_text}
-                            disabled={bulkBusy}
-                            onChange={(e) => handleBulkRowTextChange(row.segment_index, e.target.value)}
-                          />
-
-                          {!row.textEdited && row.h3_warnings.length > 0 && (
-                            <div className="m4-footer-note">
-                              格式预检建议：{row.h3_warnings.map((w) => w.message).join('；')}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {duplicateBulkRowIndexes.size > 0 && (
-                  <div className="m4-batch-bar" role="status">
-                    <span className="m4-badge warn">
-                      已选项中有 {duplicateBulkRowIndexes.size} 段重复绑定，提交时每个镜头仅保留首条。
-                    </span>
-                  </div>
-                )}
-
-                <div className="m4-footer-bar">
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={bulkBusy}
-                    onClick={() => {
-                      setBulkError('');
-                      setBulkStep(1);
-                    }}
-                  >
-                    返回修改输入
-                  </button>
-                  <div className="m4-toolbar">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={bulkBusy}
-                      onClick={() => setBulkOpen(false)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={bulkBusy || selectedBulkRows.length === 0}
-                      onClick={() => void handleBulkApply()}
-                    >
-                      {bulkBusy ? '写入草稿中...' : `确认填入已选镜头草稿（${firstBulkPromptByShot.size} 镜）`}
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+      {centerPickerShot && (
+        <AssetCenterPicker
+          title={`从素材中心导入至 ${centerPickerShot.shot_code}`}
+          kicker="逐镜参考素材"
+          emptyHint="素材中心还没有可分配的已晋升素材。先在素材中心或②素材生成中晋升主素材，再回来导入。"
+          fetchItems={async (q) => (await searchM4Library(projectId, { query: q })).items}
+          display={(item) => ({
+            key: item.library_version_id,
+            title: item.title,
+            subtitle: `${item.content_sha256.slice(0, 8)} · ${item.category}`,
+            mediaUrl: item.media_url,
+          })}
+          onPick={(item) => void handlePickCenterAssetForShot(item)}
+          onClose={() => setCenterPickerShot(null)}
+        />
       )}
     </section>
   );

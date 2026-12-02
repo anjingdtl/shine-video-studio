@@ -1,0 +1,392 @@
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { M4MaterialsState, M4Overview, M4ProductionState, M4StoryboardState } from '../manual4/api/client';
+import { MaterialsStagePage } from '../manual4/pages/MaterialsStagePage';
+import { ScheduleProduceStagePage } from '../manual4/pages/ScheduleProduceStagePage';
+import { StoryboardStagePage } from '../manual4/pages/StoryboardStagePage';
+import { StudioStub, jsonResponse } from './studioStub';
+
+let activeStub: StudioStub | null = null;
+
+afterEach(() => {
+  activeStub?.restore();
+  activeStub = null;
+  cleanup();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
+
+const BASE_OVERVIEW = {
+  project: { id: 'p-ux', title: '江南雨夜', description: '', language: 'Chinese', max_shot_seconds: 15, workflow_kind: 'manual4', created_at: '' },
+  worker_online: true,
+  gpu: { busy: false, active_leases: [], reconcile_required: [] },
+  readiness: {} as M4Overview['readiness'],
+  recent_events: [],
+} as M4Overview;
+
+describe('四阶流水线 7 项修复前端回归', () => {
+  it('问题1+3：阶段①支持删除多余镜头，并在素材定义复核与去重面板中一键合并重复素材', async () => {
+    const user = userEvent.setup();
+    const draftState: M4StoryboardState = {
+      project_id: 'p-ux',
+      max_shot_seconds: 15,
+      draft: {
+        revision_id: 'rev-1',
+        revision: 1,
+        status: 'DRAFT',
+        source_sha256: 'a'.repeat(64),
+        summary_sha256: 'b'.repeat(64),
+        max_shot_seconds: 15,
+        confirmed_at: null,
+        payload: {
+          import_mode: 'storyboard',
+          extractor: 'llm_assisted',
+          ambiguities: [],
+          episodes: [
+            {
+              episode_no: 1,
+              episode_code: 'ep01',
+              title: '江南雨夜',
+              target_total_seconds: null,
+              shots: [
+                {
+                  episode_code: 'ep01',
+                  shot_no: 1,
+                  shot_code: 'ep01-s01',
+                  target_seconds: 5,
+                  summary: '石桥漫步',
+                  dialogue: [],
+                  requested_assets: [
+                    { family: 'character', name: '林晚', variant: '素裙' },
+                    { family: 'prop', name: '油纸伞', variant: '' },
+                  ],
+                },
+                {
+                  episode_code: 'ep01',
+                  shot_no: 2,
+                  shot_code: 'ep01-s02',
+                  target_seconds: 5,
+                  summary: '多余错镜',
+                  dialogue: [],
+                  requested_assets: [],
+                },
+                {
+                  episode_code: 'ep01',
+                  shot_no: 3,
+                  shot_code: 'ep01-s03',
+                  target_seconds: 5,
+                  summary: '伞下回头',
+                  dialogue: [],
+                  requested_assets: [
+                    { family: 'character', name: '林晚', variant: '持伞' },
+                    { family: 'prop', name: '圆形油纸伞', variant: '' },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      confirmed: null,
+      source_documents: [],
+      confirmed_episodes: [],
+      confirmed_shots: [],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/storyboard\/draft$/, respond: () => jsonResponse(draftState) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/llm-options$/, respond: () => jsonResponse([]) },
+    ]);
+
+    render(
+      <StoryboardStagePage
+        overview={BASE_OVERVIEW}
+        onRefresh={async () => {}}
+        onNextStage={() => {}}
+      />,
+    );
+
+    // Issue 1: delete the excess shot ep01-s02
+    const delBtn = await screen.findByRole('button', { name: '删除镜头 ep01-s02' });
+    await user.click(delBtn);
+    expect(screen.queryByLabelText('镜号 ep01-s02')).toBeNull();
+    expect(screen.getByLabelText('镜号 ep01-s01')).toBeInTheDocument();
+
+    // Issue 3: duplicate material review panel shows suspected duplicates and merges them
+    const reviewRegion = screen.getByRole('region', { name: '素材定义复核与去重' });
+    expect(within(reviewRegion).getByText(/检测到 2 组疑似重复定义/)).toBeInTheDocument();
+    await user.click(within(reviewRegion).getByRole('button', { name: '一键合并同名变体' }));
+    // After merging 林晚(素裙) + 林晚(持伞) -> 林晚, only 1 duplicate group remains (油纸伞 vs 圆形油纸伞)
+    expect(within(reviewRegion).getByText(/检测到 1 组疑似重复定义/)).toBeInTheDocument();
+    await user.click(within(reviewRegion).getByRole('button', { name: /合并为「油纸伞」/ }));
+    expect(within(reviewRegion).getByText('未检测到明显重复')).toBeInTheDocument();
+  });
+
+  it('问题2+4+7：阶段②支持影片类型（真人/动画）、人物五视图与场景四视图勾选，并展示素材生成耗时', async () => {
+    const user = userEvent.setup();
+    const materialsState: M4MaterialsState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      director_style: null,
+      available_director_styles: [
+        { id: 'wong-kar-wai', name_zh: '王家卫参考风格', version: '1.0.0', summary_zh: '测试', categories: [], sha256: 'a'.repeat(64), source: 'builtin', technique_count: 3 },
+      ],
+      requirements: [
+        {
+          id: 'req-char',
+          project_id: 'p-ux',
+          storyboard_revision_id: 'sb-1',
+          family: 'character',
+          entity_name: '林晚',
+          variant_name: '',
+          canonical_key: '林晚',
+          description: '',
+          shot_ids: ['shot-1'],
+          status: 'candidate',
+          bound_asset_version_id: null,
+          user_declined: false,
+          bound_asset: null,
+          candidates: [
+            {
+              id: 'cand-1',
+              project_id: 'p-ux',
+              requirement_id: 'req-char',
+              family: 'character',
+              entity_name: '林晚',
+              variant_name: '',
+              source_kind: 'qwen_t2i',
+              filename: 'linwan.png',
+              content_type: 'image/png',
+              sha256: '1'.repeat(64),
+              byte_size: 1024,
+              width: 1024,
+              height: 1024,
+              duration_s: null,
+              elapsed_seconds: 68,
+              sheet_mode: 'character_sheet',
+              status: 'candidate',
+              is_mock: false,
+              provenance: {},
+              promoted_by: null,
+              promoted_at: null,
+              created_at: '',
+              media_url: '/api/v1/manual4/projects/p-ux/assets/cand-1/media',
+            },
+          ],
+          reusable_assets: [],
+        },
+        {
+          id: 'req-scene',
+          project_id: 'p-ux',
+          storyboard_revision_id: 'sb-1',
+          family: 'scene',
+          entity_name: '石拱桥',
+          variant_name: '',
+          canonical_key: '石拱桥',
+          description: '',
+          shot_ids: ['shot-1'],
+          status: 'missing',
+          bound_asset_version_id: null,
+          user_declined: false,
+          bound_asset: null,
+          candidates: [],
+          reusable_assets: [],
+        },
+      ],
+      assets: [],
+      shots: [],
+      readiness: {} as M4Overview['readiness'],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/materials\/requirements$/, respond: () => jsonResponse(materialsState) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/materials\/library/, respond: () => jsonResponse({ items: [], total: 0 }) },
+      {
+        method: 'GET',
+        pattern: /\/api\/v1\/loras\?base_model=qwen_image_21$/,
+        respond: () =>
+          jsonResponse({
+            character_sheet: {
+              lora_id: 'qwen-image-2.1-lora-multiple-angles',
+              lora_sha256: 'a'.repeat(64),
+              lora_status: 'READY',
+              lora_ready: true,
+            },
+          }),
+      },
+      {
+        method: 'PUT',
+        pattern: /manual4\/projects\/p-ux\/director-style$/,
+        respond: (_u, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResponse({
+            director_style: { profile_id: body.profile_id ?? '', strength: body.strength ?? 'balanced', film_type: body.film_type ?? null, name_zh: '中性基线' },
+            state: { ...materialsState, director_style: { profile_id: body.profile_id ?? '', profile_version: '', strength: 'balanced', resolution_sha256: 'x', name_zh: '中性基线', film_type: body.film_type ?? null } },
+          });
+        },
+      },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/materials\/req-char\/select-or-generate$/,
+        respond: () => jsonResponse({ mode: 'generate', task_id: 't-1', asset: null, state: materialsState }),
+      },
+    ]);
+
+    render(
+      <MaterialsStagePage
+        overview={BASE_OVERVIEW}
+        onRefresh={async () => {}}
+        onNextStage={() => {}}
+      />,
+    );
+
+    // Issue 7: candidate displays elapsed time and sheet mode
+    expect(await screen.findByText(/人物五视图.*生成耗时 1分8秒（68秒）/)).toBeInTheDocument();
+
+    // Issue 2: select animation film_type and apply
+    await user.selectOptions(screen.getByLabelText('选择影片类型'), 'animation');
+    await user.click(screen.getByRole('button', { name: '应用导演风格' }));
+    await waitFor(() => expect(activeStub?.callsOf('PUT', /director-style$/)).toHaveLength(1));
+    expect(activeStub.callsOf('PUT', /director-style$/)[0].body).toMatchObject({ film_type: 'animation' });
+
+    // Issue 4: toggle 人物五视图 & 场景四视图 and trigger generate
+    const charToggle = await screen.findByLabelText(/人物生成 16:9 五视图定妆照/);
+    const sceneToggle = await screen.findByLabelText(/场景生成 16:9 四视图母版/);
+    await waitFor(() => expect(charToggle).toBeEnabled());
+    await user.click(charToggle);
+    await user.click(sceneToggle);
+    await user.click(screen.getByRole('button', { name: 'Qwen 生成（五视图）' }));
+    await waitFor(() => expect(activeStub?.callsOf('POST', /req-char\/select-or-generate$/)).toHaveLength(1));
+    expect(activeStub.callsOf('POST', /req-char\/select-or-generate$/)[0].body).toMatchObject({
+      mode: 'generate',
+      character_sheet_mode: true,
+      scene_sheet_mode: false,
+    });
+  });
+
+  it('问题5+6：阶段③整份提示词导入默认折叠、点击后前置到提示词上方，且逐镜支持绑定/上传/替换/移除参考素材', async () => {
+    const user = userEvent.setup();
+    const asset1 = {
+      id: 'asset-1',
+      project_id: 'p-ux',
+      requirement_id: null,
+      family: 'character',
+      entity_name: '林晚',
+      variant_name: '',
+      source_kind: 'upload',
+      filename: 'linwan.png',
+      content_type: 'image/png',
+      sha256: '1'.repeat(64),
+      byte_size: 100,
+      width: 64,
+      height: 64,
+      duration_s: null,
+      status: 'promoted',
+      is_mock: false,
+      provenance: {},
+      promoted_by: 'local-user',
+      promoted_at: '',
+      created_at: '',
+      media_url: '/api/v1/manual4/projects/p-ux/assets/asset-1/media',
+    };
+    const asset2 = { ...asset1, id: 'asset-2', entity_name: '石桥', family: 'scene', filename: 'bridge.png' };
+
+    let currentState: M4ProductionState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      promoted_assets: [asset1, asset2],
+      episodes: [
+        {
+          id: 'ep-1',
+          episode_no: 1,
+          episode_code: 'ep01',
+          title: '江南雨夜',
+          planned_total_seconds: 5,
+          shots: [
+            {
+              id: 'shot-5',
+              episode_id: 'ep-1',
+              shot_no: 5,
+              shot_code: 'ep01-s05',
+              revision: 1,
+              target_seconds: 5,
+              summary: '缺参考图镜头',
+              dialogue: [],
+              aspect_ratio: '16:9',
+              continuity_mode: 'cut',
+              reference_manifest: [],
+              frozen_prompt: null,
+              draft_prompt: null,
+              active_prompt: null,
+              prompt_valid_for_run: false,
+              prompt_invalid_reason: 'M4_PROMPT_NOT_FROZEN',
+              latest_job: null,
+            },
+          ],
+        },
+      ],
+      runs: [],
+      options: { variants: [], accelerators: [], frames: [] },
+      readiness: {} as M4Overview['readiness'],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/production\/state$/, respond: () => jsonResponse(currentState) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/llm-options$/, respond: () => jsonResponse([]) },
+      {
+        method: 'PUT',
+        pattern: /manual4\/projects\/p-ux\/shots\/shot-5\/bindings$/,
+        respond: (_u, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { bindings: Array<{ asset_version_id: string }> };
+          const manifest = body.bindings.map((b, i) => {
+            const ast = b.asset_version_id === 'asset-2' ? asset2 : asset1;
+            return {
+              asset_version_id: ast.id,
+              h3_label: `<Subject ${i + 1}>`,
+              role_label: ast.entity_name,
+              use_as: 'image',
+              sha256: ast.sha256,
+              media_url: ast.media_url,
+            };
+          });
+          currentState = {
+            ...currentState,
+            episodes: [{ ...currentState.episodes[0], shots: [{ ...currentState.episodes[0].shots[0], reference_manifest: manifest }] }],
+          };
+          return jsonResponse({ shot_id: 'shot-5', state: {} });
+        },
+      },
+    ]);
+
+    render(
+      <ScheduleProduceStagePage
+        overview={BASE_OVERVIEW}
+        onRefresh={async () => {}}
+        onNextStage={() => {}}
+      />,
+    );
+
+    // Issue 5: bulk import panel is collapsed initially
+    const firstPromptBox = await screen.findByPlaceholderText(/填写这一镜提交给 MiniMax-H3/);
+    expect(screen.queryByRole('dialog', { name: '整份提示词批量导入' })).toBeNull();
+
+    // Clicking button expands bulk import panel ABOVE the shot prompt textarea in DOM order
+    await user.click(screen.getByRole('button', { name: '整份提示词导入' }));
+    const bulkPanel = await screen.findByRole('dialog', { name: '整份提示词批量导入' });
+    const pos = bulkPanel.compareDocumentPosition(firstPromptBox);
+    expect(pos & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Clicking again collapses it
+    await user.click(screen.getByRole('button', { name: '收起整份提示词导入' }));
+    expect(screen.queryByRole('dialog', { name: '整份提示词批量导入' })).toBeNull();
+
+    // Issue 6: shot ep01-s05 binds existing asset, replaces it, then removes it
+    await user.selectOptions(screen.getByLabelText('为 ep01-s05 绑定已有主素材'), 'asset-1');
+    await waitFor(() => expect(screen.getByText(/<Subject 1> = 林晚/)).toBeInTheDocument());
+
+    await user.selectOptions(screen.getByLabelText('替换 ep01-s05 参考 林晚'), 'asset-2');
+    await waitFor(() => expect(screen.getByText(/<Subject 1> = 石桥/)).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: '移除 ep01-s05 参考 石桥' }));
+    await waitFor(() => expect(screen.getByText(/缺少参考素材（Ref2VA 必填/)).toBeInTheDocument());
+  });
+});

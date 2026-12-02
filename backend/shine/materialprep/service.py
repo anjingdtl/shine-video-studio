@@ -1164,19 +1164,39 @@ def public_item(db, item: MaterialItem) -> dict[str, Any]:
         .order_by(MaterialImageAttempt.attempt_no)
     ).all()
     candidates = []
+    first_submit = next((a.submit_intent_at for a in attempts if a.submit_intent_at is not None), None)
+    item_elapsed_seconds: int | None = None
+    if item.status in {ITEM_CANDIDATE_READY, ITEM_FAILED, ITEM_NEEDS_REVIEW, "CANCELLED"}:
+        start_ts = first_submit or (attempts[0].created_at if attempts else None) or item.created_at
+        end_ts = item.updated_at
+        if start_ts is not None and end_ts is not None:
+            item_elapsed_seconds = max(0, round((end_ts - start_ts).total_seconds()))
     for attempt in attempts:
         if not attempt.candidate_id:
             continue
         candidate = db.get(CandidateAsset, attempt.candidate_id)
         if candidate is None:
             continue
+        cand_prov = (candidate.payload or {}).get("provenance") or {}
+        raw_cand_elapsed = cand_prov.get("elapsed_seconds")
+        if isinstance(raw_cand_elapsed, int | float):
+            cand_elapsed = max(0, round(float(raw_cand_elapsed)))
+        else:
+            c_start = first_submit or attempt.submit_intent_at or attempt.created_at or item.created_at
+            c_end = candidate.created_at or item.updated_at
+            cand_elapsed = (
+                max(0, round((c_end - c_start).total_seconds()))
+                if (c_start and c_end)
+                else item_elapsed_seconds
+            )
         candidates.append({
             "candidate_id": candidate.id,
             "status": candidate.status,
             "content_sha256": candidate.payload.get("content_sha256"),
-            "is_mock": bool((candidate.payload.get("provenance") or {}).get("is_mock")),
+            "is_mock": bool(cand_prov.get("is_mock")),
             "formal_asset_id": candidate.formal_asset_id,
             "attempt_no": attempt.attempt_no,
+            "elapsed_seconds": cand_elapsed,
             "qc": (candidate.payload or {}).get("qc"),
             **(
                 {"adoption": candidate.payload["adoption"]}
@@ -1193,6 +1213,7 @@ def public_item(db, item: MaterialItem) -> dict[str, Any]:
         "status": item.status,
         "state_version": item.state_version,
         "error_code": item.error_code,
+        "elapsed_seconds": item_elapsed_seconds,
         "current_attempt_id": item.current_attempt_id,
         "heartbeat_at": item.heartbeat_at.isoformat() if item.heartbeat_at else None,
         "created_at": item.created_at.isoformat() if item.created_at else None,

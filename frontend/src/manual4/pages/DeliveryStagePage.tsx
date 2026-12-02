@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import {
   acceptM4Delivery,
   assembleM4EpisodeDelivery,
@@ -266,8 +267,11 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onMessage }: Pro
                               {sh.passed_jobs.map((j, idx) => (
                                 <option key={j.id} value={j.id}>
                                   {idx === 0 ? '[最新通过] ' : '[历史保留] '}
-                                  {j.measured_duration_s ?? sh.target_seconds}s · SHA {j.output_sha256.slice(0, 10)} (
-                                  {j.provider})
+                                  {j.measured_duration_s ?? sh.target_seconds}s
+                                  {typeof j.elapsed_seconds === 'number'
+                                    ? ` · 拍摄耗时 ${formatElapsedSeconds(j.elapsed_seconds)}`
+                                    : ''}
+                                  {' · '}SHA {j.output_sha256.slice(0, 10)} ({j.provider})
                                 </option>
                               ))}
                             </select>
@@ -291,6 +295,9 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onMessage }: Pro
                   <strong>
                     成片版本 v{deliv.version} · {deliv.duration_s ?? '?'}s · {deliv.width ?? '?'}×{deliv.height ?? '?'} ·
                     SHA {deliv.sha256.slice(0, 12)}
+                    {typeof deliv.elapsed_seconds === 'number'
+                      ? ` · 合成耗时 ${formatElapsedSeconds(deliv.elapsed_seconds)}`
+                      : ''}
                     {deliv.is_mock ? '（Mock 演示件，不可验收）' : ''}
                   </strong>
                   <span

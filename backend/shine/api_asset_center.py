@@ -1494,6 +1494,25 @@ def task_data(db, row: LibraryRenderTask):
             },
             "outputs": outputs_map,
         }
+    elapsed_seconds: int | None = None
+    if row.result_version_id:
+        res_ver = db.get(LibraryVersion, row.result_version_id)
+        prov = res_ver.provenance if res_ver and isinstance(res_ver.provenance, dict) else {}
+        raw_ev = prov.get("elapsed_seconds")
+        if isinstance(raw_ev, int | float):
+            elapsed_seconds = max(0, round(float(raw_ev)))
+    terminal_statuses = {
+        "CANDIDATE_READY",
+        "SUCCEEDED",
+        "FAILED",
+        "QC_FAILED",
+        "UNKNOWN",
+        "RECONCILE_REQUIRED",
+    }
+    if elapsed_seconds is None and row.status in terminal_statuses:
+        start_ts = row.submit_intent_at or row.created_at
+        if start_ts is not None and row.updated_at is not None:
+            elapsed_seconds = max(0, round((row.updated_at - start_ts).total_seconds()))
     return {
         "id": row.id,
         "kind": row.kind,
@@ -1504,6 +1523,7 @@ def task_data(db, row: LibraryRenderTask):
         "external_outcome": row.external_outcome,
         "external_prompt_id": row.external_prompt_id,
         "result_version_id": row.result_version_id,
+        "elapsed_seconds": elapsed_seconds,
         "capability": payload.get("capability"),
         "candidate_index": payload.get("candidate_index"),
         **({"style_preset": payload.get("style_preset"), "style_loras": payload["style_loras"]}
