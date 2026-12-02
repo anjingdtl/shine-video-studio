@@ -39,13 +39,13 @@ function routes() {
 beforeEach(() => { localStorage.clear(); stub = new StudioStub(routes()); });
 afterEach(() => { stub.restore(); localStorage.clear(); });
 
-it('四阶来源下拉「从素材中心导入」弹窗选素材并走既有采纳执行者', async () => {
+it('四阶单卡「素材库选用」弹窗选素材并走既有采纳执行者', async () => {
   const user = userEvent.setup();
   render(<MaterialsStagePage
     overview={{ project: { id: 'p1' } } as unknown as M4Overview}
     onRefresh={async () => {}} onNextStage={() => {}} />);
-  const source = await screen.findByLabelText('素材来源');
-  await user.selectOptions(source, 'import_center');
+  const pickBtn = await screen.findByRole('button', { name: /素材库选用/ });
+  await user.click(pickBtn);
   const dialog = await screen.findByRole('dialog', { name: /从素材中心导入 · 林知远/ });
   expect(dialog).toBeInTheDocument();
   await user.click(await screen.findByRole('option', { name: /林知远 · 长风衣/ }));
@@ -55,7 +55,7 @@ it('四阶来源下拉「从素材中心导入」弹窗选素材并走既有采�
   });
 });
 
-it('四阶归并素材需求支持全选/单选与批量操作菜单', async () => {
+it('四阶归并素材需求支持全选/单选与上下文批量跳过操作', async () => {
   const req2 = {
     ...REQUIREMENT,
     id: 'req-2',
@@ -87,8 +87,7 @@ it('四阶归并素材需求支持全选/单选与批量操作菜单', async () 
   await user.click(selectAll);
   expect(screen.getByText('已选 2 项')).toBeInTheDocument();
 
-  await user.selectOptions(screen.getByLabelText('批量操作'), 'decline');
-  await user.click(screen.getByRole('button', { name: '应用到所选' }));
+  await user.click(screen.getByRole('button', { name: '跳过所选' }));
 
   await waitFor(() => expect(stub.callsOf('POST', /materials\/batch$/)).toHaveLength(1));
   expect(stub.callsOf('POST', /materials\/batch$/)[0].body).toMatchObject({
@@ -97,7 +96,7 @@ it('四阶归并素材需求支持全选/单选与批量操作菜单', async () 
   });
 });
 
-it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源持久化不回退、一键启动 AI 生成与动态进度条及 9+3+3 表头', async () => {
+it('四阶素材页支持一步到位一键 AI 生成待准备、已跳过折叠恢复、动态进度条、新增素材与 9+3+3 表头', async () => {
   const reqActive1 = {
     ...REQUIREMENT,
     id: 'req-a1',
@@ -111,7 +110,7 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
     family: 'scene',
     entity_name: '江南雨巷',
     canonical_key: '江南雨巷',
-    source_choice: 'generate' as const,
+    source_choice: '' as const,
     user_declined: false,
   };
   const reqDeclined = {
@@ -129,7 +128,19 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
     slot_limits: { image: 9, audio: 3, video: 3, total: 12 },
     requirements: [reqActive1, reqActive2, reqDeclined],
     assets: [],
-    shots: [],
+    shots: [
+      {
+        id: 'shot-1',
+        episode_id: 'ep-1',
+        shot_no: 1,
+        shot_code: 'ep01-s01',
+        revision: 1,
+        target_seconds: 5,
+        summary: '开场',
+        bindings: [],
+        ref2va_ready: false,
+      },
+    ],
     readiness: {} as M4MaterialsState['readiness'],
   };
 
@@ -139,19 +150,22 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
     { method: 'GET', pattern: /manual4\/projects\/p1\/materials\/library/, respond: () => jsonResponse({ items: [], total: 0 }) },
     {
       method: 'POST',
-      pattern: /manual4\/projects\/p1\/materials\/req-a1\/select-or-generate$/,
+      pattern: /manual4\/projects\/p1\/materials\/requirements$/,
       respond: (_url, init) => {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { mode?: string; source_choice?: string };
-        if (body.mode === 'set_source' && body.source_choice === 'generate') {
-          currentState = {
-            ...currentState,
-            requirements: currentState.requirements.map((r) =>
-              r.id === 'req-a1' ? { ...r, source_choice: 'generate' } : r,
-            ),
-          };
-          return jsonResponse({ mode: 'set_source', source_choice: 'generate', asset: null, state: currentState });
-        }
-        return jsonResponse({ mode: 'generate', status: 'QUEUED', task_id: 'task-1', asset: null, state: currentState });
+        const body = JSON.parse(String(init?.body ?? '{}')) as { family: string; entity_name: string; description?: string; shot_ids?: string[] };
+        const added = {
+          ...REQUIREMENT,
+          id: 'req-new',
+          family: body.family,
+          entity_name: body.entity_name,
+          canonical_key: body.entity_name,
+          description: body.description ?? '',
+          shot_ids: body.shot_ids ?? [],
+          status: 'missing',
+          user_declined: false,
+        };
+        currentState = { ...currentState, requirements: [...currentState.requirements, added] };
+        return jsonResponse({ requirement_id: 'req-new', restored: false, state: currentState }, 201);
       },
     },
     {
@@ -183,7 +197,6 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
   ]);
 
   const user = userEvent.setup();
-  const { within } = await import('@testing-library/react');
   render(
     <MaterialsStagePage
       overview={{ project: { id: 'p1' } } as unknown as M4Overview}
@@ -192,34 +205,21 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
     />,
   );
 
-  // 4. 逐镜 Ref2VA 表头展示 9 图 + 3 音频 + 3 视频
+  // 逐镜 Ref2VA 表头展示 9 图 + 3 音频 + 3 视频，并明确列出本镜缺失的人物/场景/道具与画面摘要
   expect(await screen.findByText(/最多 9 图 \+ 3 音频 \+ 3 视频/)).toBeInTheDocument();
+  expect(screen.getByText('开场')).toBeInTheDocument();
+  expect(screen.getByText(/\[人物\] 林知远 · 待步骤2准备/)).toBeInTheDocument();
+  expect(screen.getByText(/\[场景\] 江南雨巷 · 待步骤2准备/)).toBeInTheDocument();
+  expect(screen.getByText(/缺参考图（待补：\[人物\]林知远、\[场景\]江南雨巷）/)).toBeInTheDocument();
 
-  // 2. 已放弃素材下沉到底部独立「已放弃」框体
-  const declinedRegion = screen.getByRole('region', { name: '已放弃' });
+  // 已跳过素材默认折叠在底部「已跳过」区，展开后可见
+  const declinedRegion = screen.getByRole('region', { name: '已跳过' });
+  expect(within(declinedRegion).queryByText(/旧油纸伞/)).toBeNull();
+  await user.click(within(declinedRegion).getByRole('button', { name: /已跳过的素材（1 项）/ }));
   expect(within(declinedRegion).getByText(/旧油纸伞/)).toBeInTheDocument();
 
-  // 1. 批量选择非放弃素材：只勾选 2 项活跃素材，不含已放弃项
-  await user.click(screen.getByRole('button', { name: '批量选择非放弃素材' }));
-  expect(screen.getByText('已选 2 项')).toBeInTheDocument();
-  expect(screen.getByLabelText('选择需求 林知远')).toBeChecked();
-  expect(screen.getByLabelText('选择需求 江南雨巷')).toBeChecked();
-  expect(screen.getByLabelText('选择需求 旧油纸伞')).not.toBeChecked();
-
-  // 6. 点选「素材来源」为 Qwen 生成后持久化，不再回退为「选择来源…」
-  const selects = screen.getAllByLabelText('素材来源');
-  expect(selects[0]).toHaveValue('');
-  expect(selects[1]).toHaveValue('generate');
-  await user.selectOptions(selects[0], 'generate');
-  await waitFor(() => expect(stub.callsOf('POST', /req-a1\/select-or-generate$/)).toHaveLength(1));
-  expect(stub.callsOf('POST', /req-a1\/select-or-generate$/)[0].body).toMatchObject({
-    mode: 'set_source',
-    source_choice: 'generate',
-  });
-  await waitFor(() => expect(screen.getAllByLabelText('素材来源')[0]).toHaveValue('generate'));
-
-  // 5. 顶部一键启动 AI 生成覆盖全部已确定要 AI 生成的 2 项
-  const startAiBtn = screen.getByRole('button', { name: /一键启动 AI 生成（2 项）/ });
+  // 不再需要逐卡改来源下拉：顶部「一键 AI 生成待准备」直接覆盖全部 2 项活跃待准备图片素材
+  const startAiBtn = screen.getByRole('button', { name: /一键 AI 生成待准备（2 项）/ });
   expect(startAiBtn).toBeEnabled();
   await user.click(startAiBtn);
 
@@ -229,12 +229,27 @@ it('四阶素材页支持批量选择非放弃、已放弃下沉底部、来源�
     requirement_ids: ['req-a1', 'req-a2'],
   });
 
-  // 3. 动态进度条显示（总进度条 + 单卡进度条）
+  // 动态进度条显示（总进度条 + 单卡进度条）
   const totalProgress = await screen.findByRole('progressbar', { name: '素材生成总进度' });
   expect(totalProgress).not.toHaveAttribute('aria-valuenow');
   expect(screen.getByRole('progressbar', { name: '林知远 素材生成进度' })).not.toHaveAttribute('aria-valuenow');
   expect(screen.getByRole('progressbar', { name: '江南雨巷 素材生成进度' })).not.toHaveAttribute('aria-valuenow');
   expect(screen.getByText('执行中 2 项')).toBeInTheDocument();
+
+  // 阶段②直接「+ 新增素材」创建道具需求
+  await user.click(screen.getByRole('button', { name: /新增素材/ }));
+  const addDialog = await screen.findByRole('dialog', { name: '新增素材需求' });
+  await user.selectOptions(within(addDialog).getByLabelText('新增素材分类'), 'prop');
+  await user.type(within(addDialog).getByLabelText('新增素材名称'), '青铜灯笼');
+  await user.type(within(addDialog).getByLabelText('新增素材视觉描述'), '暖黄微光雕花铜灯笼');
+  await user.click(within(addDialog).getByRole('button', { name: '添加到素材清单' }));
+  await waitFor(() => expect(stub.callsOf('POST', /materials\/requirements$/)).toHaveLength(1));
+  expect(stub.callsOf('POST', /materials\/requirements$/)[0].body).toMatchObject({
+    family: 'prop',
+    entity_name: '青铜灯笼',
+    description: '暖黄微光雕花铜灯笼',
+    shot_ids: ['shot-1'],
+  });
 });
 
 it('四阶素材页复用平台导演风格目录并持久化绑定', async () => {
@@ -299,7 +314,7 @@ it('四阶素材页复用平台导演风格目录并持久化绑定', async () =
     profile_id: 'wong-kar-wai',
     strength: 'strong',
   });
-  expect(await screen.findByText(/当前生效：王家卫风格 · 强度 strong/)).toBeInTheDocument();
+  expect(await screen.findByText(/当前生效：王家卫风格（强烈）/)).toBeInTheDocument();
 });
 
 it('四阶排片生产支持一键批量冻结已输入提示词的镜头', async () => {

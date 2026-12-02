@@ -64,6 +64,43 @@ def current_passed_jobs_by_shot(
     return passed
 
 
+_FAMILY_ZH = {
+    "character": "人物",
+    "scene": "场景",
+    "prop": "道具",
+    "voice": "音色",
+    "reference_video": "视频参考",
+}
+
+
+def _describe_shot_missing_materials(shot: M4Shot) -> str:
+    """Format concrete missing character/scene/prop hints for a shot lacking Ref2VA references."""
+    labels: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in shot.requested_assets or []:
+        if not isinstance(item, dict):
+            continue
+        fam = str(item.get("family") or "").strip().lower()
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        key = (fam, name.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        fam_zh = _FAMILY_ZH.get(fam, fam or "素材")
+        labels.append(f"[{fam_zh}]{name}")
+    if labels:
+        preview = "、".join(labels[:4])
+        more = f" 等 {len(labels)} 项" if len(labels) > 4 else ""
+        return f"需补：{preview}{more}"
+    summary = " ".join(str(shot.summary or "").split()).strip()
+    if summary:
+        excerpt = summary[:28] + ("…" if len(summary) > 28 else "")
+        return f"分镜未标明人物/场景/道具（画面：{excerpt}），请按画面绑定或新增至少 1 张参考图"
+    return "分镜未标明人物/场景/道具，请按画面绑定或新增至少 1 张参考图"
+
+
 def evaluate_shot_ref2va_bindings(
     links: list[M4ShotAssetBinding],
     assets_by_id: dict[str, M4AssetVersion],
@@ -256,13 +293,21 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
             if ok_ref:
                 shots_ready_count += 1
             else:
+                detail_hint = (
+                    _describe_shot_missing_materials(shot)
+                    if ref_code in {"M4_SHOT_REQUIRES_REF2VA_REFERENCE", "PROJECT_REQUIRES_REF2VA"}
+                    else ""
+                )
+                msg = f"镜头 {shot.shot_code}：{ref_msg}"
+                if detail_hint:
+                    msg = f"镜头 {shot.shot_code}：{detail_hint}"
                 mat_blockers.append(
                     {
                         "code": ref_code or "M4_SHOT_REQUIRES_REF2VA_REFERENCE",
                         "stage": "materials",
                         "shot_id": shot.id,
                         "shot_code": shot.shot_code,
-                        "message": f"镜头 {shot.shot_code}：{ref_msg}",
+                        "message": msg,
                         "action": "bind_shot_material",
                     }
                 )

@@ -148,3 +148,38 @@ def m4_delivery_subtitles(
     if deliv is None or deliv.project_id != project.id:
         raise HTTPException(404, {"code": "M4_DELIVERY_NOT_FOUND", "message": "成片记录不存在。"})
     return PlainTextResponse(deliv.subtitle_srt or "", media_type="text/plain; charset=utf-8")
+
+
+@delivery_router.post("/projects/{project_id}/deliveries/{delivery_id}/open-folder")
+def m4_open_delivery_folder(
+    project_id: str,
+    delivery_id: str,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, str]:
+    """Open the stored episode delivery MP4's directory on the local Windows desktop."""
+    _ = actor
+    project = _project(project_id, platform_db, m4_db)
+    deliv = m4_db.get(M4Delivery, delivery_id)
+    if deliv is None or deliv.project_id != project.id or not deliv.storage_path:
+        raise HTTPException(404, {"code": "M4_DELIVERY_NOT_FOUND", "message": "成片文件不存在。"})
+    path = safe_m4_path(request.app.state.m4_root, deliv.storage_path)
+    if not path.is_file():
+        raise HTTPException(404, {"code": "M4_DELIVERY_FILE_MISSING", "message": "磁盘成片文件缺失。"})
+    from shine.foundation.folder_reveal import DesktopRevealUnsupported, reveal_file_in_explorer
+
+    try:
+        resolved = reveal_file_in_explorer(path)
+    except DesktopRevealUnsupported as exc:
+        raise HTTPException(
+            501,
+            {"code": "M4_OPEN_FOLDER_UNSUPPORTED", "message": str(exc)},
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            409,
+            {"code": "M4_OPEN_FOLDER_FAILED", "message": "Windows 无法打开成片所在文件夹。"},
+        ) from exc
+    return {"folder": str(resolved.parent), "file": str(resolved)}

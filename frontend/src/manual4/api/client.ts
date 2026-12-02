@@ -113,6 +113,9 @@ export async function m4Request<T>(path: string, init?: RequestInit): Promise<T>
     } catch { /* ignore body parse error */ }
     throw new Error(detail);
   }
+  if (response.status === 204) {
+    return undefined as T;
+  }
   return response.json() as Promise<T>;
 }
 
@@ -344,6 +347,7 @@ export type M4MaterialShot = {
   revision: number;
   target_seconds: number;
   summary: string;
+  requested_assets?: M4RequestedAsset[];
   bindings: M4ShotBinding[];
   ref2va_ready: boolean;
   ref2va_blocker?: { code: string; message: string } | null;
@@ -448,6 +452,23 @@ export function adoptM4LibraryVersion(
 
 export function fetchM4Materials(projectId: string): Promise<M4MaterialsState> {
   return m4Request<M4MaterialsState>(`/manual4/projects/${projectId}/materials/requirements`, { cache: 'no-store' });
+}
+
+export function createM4MaterialRequirement(
+  projectId: string,
+  body: {
+    family: 'character' | 'scene' | 'prop' | 'voice' | 'reference_video';
+    entity_name: string;
+    variant_name?: string;
+    description?: string;
+    shot_ids?: string[];
+  },
+): Promise<{ requirement_id: string; restored: boolean; state: M4MaterialsState }> {
+  return m4Request(`/manual4/projects/${projectId}/materials/requirements`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 export function setM4DirectorStyle(
@@ -703,6 +724,8 @@ export type M4ProductionShot = {
   dialogue: Array<{ speaker: string; text: string }>;
   aspect_ratio: string;
   continuity_mode: string;
+  stage1_source_prompt?: string | null;
+  stage1_prompt_origin?: 'source_prompt' | 'storyboard_summary' | null;
   reference_manifest: M4PromptRevision['reference_manifest'];
   prompt_reference_alignment?: M4PromptReferenceAlignment;
   frozen_prompt: M4PromptRevision | null;
@@ -1094,5 +1117,14 @@ export function acceptM4Delivery(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  });
+}
+
+export function openM4DeliveryFolder(
+  projectId: string,
+  deliveryId: string,
+): Promise<{ folder: string; file: string }> {
+  return m4Request(`/manual4/projects/${projectId}/deliveries/${deliveryId}/open-folder`, {
+    method: 'POST',
   });
 }

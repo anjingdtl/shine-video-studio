@@ -912,6 +912,109 @@ def update_shot_render_options(
     }
 
 
+def stage1_shot_payload_map(confirmed: M4StoryboardRevision | None) -> dict[str, dict[str, Any]]:
+    """Index Stage 1 confirmed payload shot dicts by shot_code."""
+    if confirmed is None or not isinstance(confirmed.payload, dict):
+        return {}
+    by_code: dict[str, dict[str, Any]] = {}
+    for ep in confirmed.payload.get("episodes") or []:
+        if not isinstance(ep, dict):
+            continue
+        for sh in ep.get("shots") or []:
+            if not isinstance(sh, dict):
+                continue
+            code = str(sh.get("shot_code") or "").strip()
+            if code:
+                by_code[code] = sh
+    return by_code
+
+
+def resolve_stage1_seed_prompt(
+    shot_payload: dict[str, Any] | None,
+    shot_row: M4Shot,
+) -> tuple[str, str]:
+    """Single adjudicator for Stage 1 -> Stage 3 initial prompt pass-through.
+
+    Returns ``(prompt_text, origin_or_skip_reason)``:
+    - ``source_prompt``: verbatim Stage 1 H3 prompt text (highest priority)
+    - ``verbatim_unverified``: Stage 1 prompt failed verbatim check -> never silently prefill
+    - ``storyboard_summary``: Stage 1 shot description/prompt text when no H3 source prompt exists
+    - ``empty``: nothing to prefill
+    """
+    payload = shot_payload or {}
+    raw_src = str(payload.get("source_prompt_text") or "").strip()
+    if raw_src:
+        if payload.get("source_prompt_verbatim_verified", True) is False:
+            return "", "verbatim_unverified"
+        return raw_src, "source_prompt"
+    summary = str(shot_row.summary or "").strip()
+    if summary:
+        return summary, "storyboard_summary"
+    return "", "empty"
+
+
+def ensure_stage1_prompt_drafts(
+    m4_db: Session,
+    project: M4Project,
+    confirmed: M4StoryboardRevision,
+    shots: list[M4Shot],
+    *,
+    actor: str,
+    shot_payload_by_code: dict[str, dict[str, Any]] | None = None,
+    allow_summary_fallback: bool = True,
+    preserve_invalidated: bool = True,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Single executor that passes Stage 1 prompt text into Stage 3 DRAFT revisions.
+
+    Never overwrites existing DRAFT/FROZEN (or INVALIDATED when ``preserve_invalidated``)
+    revisions and never auto-freezes prompts. Reused by both Stage 1 confirm and Stage 3
+    state hydration so existing confirmed projects inherit the exact same behavior.
+    """
+    if not shots:
+        return [], []
+    payload_map = (
+        shot_payload_by_code
+        if shot_payload_by_code is not None
+        else stage1_shot_payload_map(confirmed)
+    )
+    existing_statuses = ["DRAFT", "FROZEN", "INVALIDATED"] if preserve_invalidated else ["DRAFT", "FROZEN"]
+    shot_ids = [sh.id for sh in shots]
+    existing_prompt_shots = set(
+        m4_db.scalars(
+            select(M4ManualPromptRevision.shot_id).where(
+                M4ManualPromptRevision.shot_id.in_(shot_ids),
+                M4ManualPromptRevision.status.in_(existing_statuses),
+            )
+        ).all()
+    )
+
+    prefilled: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for sh_row in shots:
+        sh_payload = payload_map.get(sh_row.shot_code)
+        seed_text, origin = resolve_stage1_seed_prompt(sh_payload, sh_row)
+        if origin == "storyboard_summary" and not allow_summary_fallback:
+            continue
+        if sh_row.id in existing_prompt_shots:
+            if origin == "source_prompt" or (origin == "storyboard_summary" and allow_summary_fallback):
+                skipped.append({"shot_code": sh_row.shot_code, "reason": "existing_prompt_preserved"})
+            continue
+        if origin == "verbatim_unverified":
+            skipped.append({"shot_code": sh_row.shot_code, "reason": "verbatim_unverified"})
+            continue
+        if not seed_text:
+            continue
+        save_prompt_draft(
+            m4_db,
+            project,
+            sh_row.id,
+            actor=actor,
+            prompt_text=seed_text,
+        )
+        prefilled.append(sh_row.shot_code)
+    return prefilled, skipped
+
+
 def _serialize_prompt(row: M4ManualPromptRevision) -> dict[str, Any]:
     return {
         "id": row.id,

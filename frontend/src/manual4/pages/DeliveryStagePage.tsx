@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
+import { FolderOpen } from 'lucide-react';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import {
   acceptM4Delivery,
   assembleM4EpisodeDelivery,
   fetchM4DeliveryState,
+  openM4DeliveryFolder,
   type M4DeliveryState,
   type M4Overview,
   type M4StageSummary,
@@ -145,7 +147,23 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onMessage }: Pro
     }
   };
 
+  const handleOpenFolder = async (deliveryId: string) => {
+    setBusyKey(`folder:${deliveryId}`);
+    try {
+      const res = await openM4DeliveryFolder(projectId, deliveryId);
+      onMessage?.(`已打开成片所在文件夹：${res.folder}`, 'success');
+    } catch (err) {
+      onMessage?.(`打开成片文件夹失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const facts = stage?.facts ?? {};
+  const latestDelivery =
+    (state?.deliveries ?? []).find((d) => Boolean(d.media_url))
+    ?? (state?.episodes ?? []).flatMap((ep) => ep.deliveries).find((d) => Boolean(d.media_url))
+    ?? null;
 
   return (
     <section className="m4-panel" aria-label="产出成片">
@@ -156,9 +174,22 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onMessage }: Pro
             按①冻结顺序从本次四阶已通过的真实视频产物生成 EDL、FFmpeg 装配、校验哈希并逐集观看验收。
           </p>
         </div>
-        <span className={`m4-badge ${stage?.done ? 'ok' : 'warn'}`}>
-          已验收 {String(facts.accepted_deliveries ?? 0)} / {String(facts.episodes ?? 0)} 集
-        </span>
+        <div className="m4-toolbar">
+          {latestDelivery && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busyKey !== null}
+              onClick={() => void handleOpenFolder(latestDelivery.id)}
+            >
+              <FolderOpen size={14} aria-hidden="true" />{' '}
+              {busyKey === `folder:${latestDelivery.id}` ? '正在打开...' : '打开成片文件夹'}
+            </button>
+          )}
+          <span className={`m4-badge ${stage?.done ? 'ok' : 'warn'}`}>
+            已验收 {String(facts.accepted_deliveries ?? 0)} / {String(facts.episodes ?? 0)} 集
+          </span>
+        </div>
       </div>
 
       {stage && stage.blockers.length > 0 && (
@@ -320,6 +351,17 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onMessage }: Pro
                     <a className="btn-secondary" href={deliv.media_url} download={`${ep.episode_code}_v${deliv.version}.mp4`}>
                       下载成片 MP4
                     </a>
+                  )}
+                  {deliv.media_url && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleOpenFolder(deliv.id)}
+                    >
+                      <FolderOpen size={14} aria-hidden="true" />{' '}
+                      {busyKey === `folder:${deliv.id}` ? '正在打开...' : '打开所在文件夹'}
+                    </button>
                   )}
                   {deliv.subtitle_url && (
                     <a className="btn-secondary" href={deliv.subtitle_url} download={`${ep.episode_code}_v${deliv.version}.srt`}>

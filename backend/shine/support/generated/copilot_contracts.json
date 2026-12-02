@@ -9179,7 +9179,7 @@
   ],
   "digests": {
     "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
-    "api_schema": "199c7c6a6565bce997e9cde36e45d24ee290cee1a4e9db6956c05234bd34347d",
+    "api_schema": "09304399a420fdb3e8d0573f11ae6ae7cb32fc9f0cc466eef546f21b5a2c2ead",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [
@@ -10704,6 +10704,12 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/deliveries/{}/open-folder",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/episodes/{}/deliveries/assemble",
       "status": "DISCOVERED"
     },
@@ -10735,6 +10741,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/materials/library/adopt",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/materials/requirements",
       "status": "DISCOVERED"
     },
     {

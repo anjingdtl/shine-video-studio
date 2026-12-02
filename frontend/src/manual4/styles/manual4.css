@@ -754,3 +754,327 @@
   background: var(--ui-accent-soft);
   color: var(--ui-text-strong);
 }
+
+.m4-command-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--glass-border);
+  background: var(--ui-bg-raised);
+  font-size: 13px;
+}
+
+.m4-command-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  color: var(--ui-text-secondary);
+}
+
+.m4-command-metrics strong {
+  color: var(--ui-text-strong);
+}
+
+.m4-step-card {
+  gap: 12px;
+}
+
+.m4-step-num {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: var(--ui-accent-soft);
+  border: 1px solid var(--ui-accent-line);
+  color: var(--ui-accent);
+}
+
+.m4-step1-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ui-border-soft);
+}
+
+.m4-step1-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m4-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.m4-phase-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.m4-pill-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border-soft);
+  background: var(--ui-bg-raised);
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.m4-pill-btn.active {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-soft);
+  color: var(--ui-text-strong);
+}
+
+.m4-family-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--ui-bg-raised);
+  border: 1px solid var(--ui-border-soft);
+  color: var(--ui-text-secondary);
+}
+
+.m4-shot-pill-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.m4-shot-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--ui-bg-raised);
+  border: 1px solid var(--ui-border-soft);
+  color: var(--ui-text-secondary);
+}
+
+.m4-req-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ui-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.m4-bound-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--status-ok-border);
+  background: var(--status-ok-bg);
+}
+
+.m4-bound-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.m4-bound-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--status-ok-text);
+}
+
+.m4-thumb-lg {
+  width: 88px;
+  height: 88px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border-soft);
+  background: var(--ui-bg-raised);
+}
+
+.m4-cand-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--ui-border-soft);
+}
+
+.m4-cand-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.m4-cand-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--ui-border-soft);
+  background: var(--ui-bg-raised);
+}
+
+.m4-cand-tile-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.m4-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.m4-btn-sm {
+  padding: 5px 10px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.m4-link-muted {
+  color: var(--ui-text-muted);
+  text-decoration: none;
+}
+
+.m4-link-muted:hover {
+  color: var(--ui-text-strong);
+  text-decoration: underline;
+}
+
+.m4-reuse-row {
+  padding-top: 6px;
+  border-top: 1px dashed var(--ui-border-soft);
+}
+
+.m4-declined-drawer {
+  border-top: 1px dashed var(--ui-border-soft);
+  padding-top: 10px;
+}
+
+.m4-drawer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  padding: 4px 0;
+  color: var(--ui-text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.m4-ready-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--status-ok-border);
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
+  font-size: 13px;
+}
+
+.m4-modal-compact {
+  width: min(560px, 100%);
+}
+
+.m4-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.m4-shot-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--ui-border-soft);
+  background: var(--ui-bg-raised);
+}
+
+.m4-shot-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border-soft);
+  background: var(--glass-panel);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.m4-shot-check.active {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent-soft);
+}
+
+.m4-shot-cell-code {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.m4-shot-cell-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ui-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.m4-shot-gap-list,
+.m4-shot-gap-empty,
+.m4-shot-bind-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m4-shot-gap-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}

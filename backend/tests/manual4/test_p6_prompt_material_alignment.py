@@ -150,9 +150,11 @@ def test_literary_pipeline_storyboard_and_prompts_modes_unify_subject_and_prefil
             assert all(s["source_prompt_text"].endswith("non_diegetic_music:\nNone.") for s in shots)
             assert all("参考图配置" not in s["source_prompt_text"] for s in shots)
             assert all(
-                s["requested_assets"] == [{"family": "character", "name": "<Subject 1>", "variant": ""}]
+                any(a["family"] == "character" and a["name"] == "<Subject 1>" for a in s["requested_assets"])
                 for s in shots
             )
+            assert all(any(a["family"] == "scene" for a in s["requested_assets"]) for s in shots)
+            assert all(any(a["family"] == "prop" for a in s["requested_assets"]) for s in shots)
 
             conf = client.post(
                 f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
@@ -160,14 +162,17 @@ def test_literary_pipeline_storyboard_and_prompts_modes_unify_subject_and_prefil
                 json={"expected_revision": draft["revision"]},
             )
             assert conf.status_code == 200, conf.text
-            assert conf.json()["requirements_count"] == 1
+            assert conf.json()["requirements_count"] >= 3
             assert conf.json()["prefilled_prompts"] == [f"ep01-s0{i}" for i in range(1, 6)]
 
             mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
-            assert len(mats["requirements"]) == 1
-            req = mats["requirements"][0]
-            assert req["family"] == "character"
-            assert req["entity_name"] == "<Subject 1>"
+            req_families = {r["family"] for r in mats["requirements"]}
+            assert {"character", "scene", "prop"}.issubset(req_families)
+            req = next(
+                r
+                for r in mats["requirements"]
+                if r["family"] == "character" and r["entity_name"] == "<Subject 1>"
+            )
             assert len(req["shot_ids"]) == 5
             assert "plain linen dress" in req["description"]
 
@@ -440,3 +445,365 @@ def test_evaluate_prompt_reference_alignment_handles_slot_mismatch():
     assert res["status"] == "mismatch"
     assert len(res["slot_mismatches"]) == 1
     assert res["slot_mismatches"][0]["expected_picture_label"] == "<Picture 1>"
+
+
+def test_preamble_picture_anchors_and_llm_descriptions_extract_all_three_families(tmp_path: Path):
+    import json
+
+    app = _setup_m4_app(tmp_path)
+    doc = (
+        "# 雨夜测试脚本\n\n"
+        "### 场景设定\n"
+        "- 青石长街：夜雨反光的江南老街，两侧挂暖黄灯笼。\n\n"
+        "### 道具清单\n"
+        "- 油纸伞：桐油半透明竹骨伞。\n\n"
+        "## 一、 镜 1 · 青石长街（5s）\n"
+        "* **参考图配置**：`<Picture 2>` = 青石长街\n\n"
+        "```text\n"
+        "subject_definitions:\n"
+        "<Subject 1>: 林晚\n"
+        "<Picture 2>: 青石长街\n"
+        "detailed_description:\n"
+        "<Subject 1> 撑着油纸伞走过青石长街。\n"
+        "overall_soundscape:\n"
+        "细雨滴答。\n"
+        "non_diegetic_music:\n"
+        "None.\n"
+        "```\n"
+    )
+    with TestClient(app) as client:
+        # 1. Deterministic prompts mode extracts character + scene + prop + preamble description
+        pid_det = _create_m4_project(client, "序言与Picture确定性抽取")
+        imp = client.post(
+            f"/api/v1/manual4/projects/{pid_det}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": doc, "filename": "preamble.md", "import_mode": "prompts"},
+        )
+        assert imp.status_code == 201, imp.text
+        draft = imp.json()["draft"]
+        assets = draft["payload"]["episodes"][0]["shots"][0]["requested_assets"]
+        assert {(a["family"], a["name"]) for a in assets} >= {
+            ("character", "林晚"),
+            ("scene", "青石长街"),
+            ("prop", "油纸伞"),
+        }
+        conf = client.post(
+            f"/api/v1/manual4/projects/{pid_det}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": draft["revision"]},
+        )
+        assert conf.status_code == 200
+        mats = client.get(f"/api/v1/manual4/projects/{pid_det}/materials/requirements").json()["requirements"]
+        scene_req = next(r for r in mats if r["family"] == "scene" and r["entity_name"] == "青石长街")
+        assert "暖黄灯笼" in scene_req["description"]
+
+        # 2. LLM mode receives document_preamble + shot_heading + outside_notes and persists description
+        captured_inputs: list[dict] = []
+
+        def fake_llm(batch_json: str):
+            data = json.loads(batch_json)
+            captured_inputs.append(data)
+            return {
+                "shots": [
+                    {
+                        "segment_index": 0,
+                        "summary": "林晚撑油纸伞走过青石长街",
+                        "requested_assets": [
+                            {
+                                "family": "character",
+                                "name": "林晚",
+                                "variant": "",
+                                "description": "黑发低盘发素布长裙女子",
+                            },
+                            {
+                                "family": "scene",
+                                "name": "青石长街",
+                                "variant": "",
+                                "description": "湿润青石板与暖黄灯笼",
+                            },
+                            {
+                                "family": "prop",
+                                "name": "油纸伞",
+                                "variant": "",
+                                "description": "半透明竹骨油纸伞",
+                            },
+                        ],
+                        "dialogue": [],
+                    }
+                ]
+            }
+
+        app.state.m4_llm_responder = fake_llm
+        pid_llm = _create_m4_project(client, "LLM上下文三类抽取")
+        imp2 = client.post(
+            f"/api/v1/manual4/projects/{pid_llm}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": doc, "filename": "preamble.md", "import_mode": "prompts", "use_llm": "true"},
+        )
+        assert imp2.status_code == 201, imp2.text
+        assert captured_inputs and "青石长街" in captured_inputs[0].get("document_preamble", "")
+        assert captured_inputs[0]["segments"][0].get("shot_heading")
+        draft2 = imp2.json()["draft"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid_llm}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": draft2["revision"]},
+        ).status_code == 200
+        mats2 = client.get(f"/api/v1/manual4/projects/{pid_llm}/materials/requirements").json()["requirements"]
+        prop_req = next(r for r in mats2 if r["family"] == "prop" and r["entity_name"] == "油纸伞")
+        assert "竹骨油纸伞" in prop_req["description"]
+
+
+def test_stage2_create_material_requirement_and_stage4_open_delivery_folder(tmp_path: Path, monkeypatch):
+    from shine.manual4.storage.files import store_m4_bytes
+    from shine.manual4.storage.models import M4Delivery, M4EpisodePlan
+
+    app = _setup_m4_app(tmp_path)
+    revealed: list[Path] = []
+    monkeypatch.setattr(
+        "shine.foundation.folder_reveal.reveal_file_in_explorer",
+        lambda p: (revealed.append(p) or p.resolve()),
+    )
+
+    with TestClient(app) as client:
+        pid = _create_m4_project(client, "阶段二新增素材与阶段四打开文件夹")
+        payload = {
+            "episodes": [
+                {
+                    "episode_no": 1,
+                    "episode_code": "ep01",
+                    "title": "第 1 集",
+                    "target_total_seconds": 5,
+                    "shots": [
+                        {
+                            "episode_code": "ep01",
+                            "shot_no": 1,
+                            "shot_code": "ep01-s01",
+                            "target_seconds": 5,
+                            "summary": "雨夜街头",
+                            "dialogue": [],
+                            "requested_assets": [{"family": "character", "name": "林晚", "variant": ""}],
+                        }
+                    ],
+                }
+            ],
+            "ambiguities": [],
+            "extractor": "manual",
+        }
+        saved = client.put(
+            f"/api/v1/manual4/projects/{pid}/storyboard/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"payload": payload},
+        ).json()["draft"]
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": saved["revision"]},
+        ).status_code == 200
+
+        mats0 = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        shot_id = mats0["shots"][0]["id"]
+        mat_stage_blockers = next(
+            s["blockers"] for s in mats0["readiness"]["stages"] if s["key"] == "materials"
+        )
+        assert any("[人物]林晚" in b["message"] for b in mat_stage_blockers)
+
+        # Create a new prop requirement directly in Stage 2
+        created = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/requirements",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "family": "prop",
+                "entity_name": "古铜灯笼",
+                "description": "雕花铜框暖黄纸灯笼",
+                "shot_ids": [shot_id],
+            },
+        )
+        assert created.status_code == 201, created.text
+        req_id = created.json()["requirement_id"]
+        assert created.json()["restored"] is False
+
+        # Duplicate active creation returns 409
+        dup = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/requirements",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"family": "prop", "entity_name": "古铜灯笼", "shot_ids": [shot_id]},
+        )
+        assert dup.status_code == 409
+        assert dup.json()["detail"]["code"] == "M4_REQUIREMENT_ALREADY_EXISTS"
+
+        # Decline then recreate restores existing requirement cleanly
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{req_id}/decline",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"reason": "暂跳过"},
+        ).status_code == 200
+        restored = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/requirements",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"family": "prop", "entity_name": "古铜灯笼", "shot_ids": [shot_id]},
+        )
+        assert restored.status_code == 201
+        assert restored.json()["restored"] is True
+        assert restored.json()["requirement_id"] == req_id
+
+        # Upload & promote -> automatically binds to the chosen shot
+        up = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"family": "prop", "entity_name": "古铜灯笼", "requirement_id": req_id},
+            files={"file": ("lantern.png", _minimal_png(), "image/png")},
+        )
+        assert up.status_code == 200
+        prom = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{up.json()['asset']['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": req_id},
+        )
+        assert prom.status_code == 200
+        assert prom.json()["bound_shots"] == [shot_id]
+
+        # Stage 4 open delivery folder
+        rel_path, digest, abs_path = store_m4_bytes(
+            app.state.m4_root, pid, "deliveries", "ep01_v1.mp4", b"\x00\x00\x00\x18ftypmp42"
+        )
+        with app.state.m4_session_factory() as mdb:
+            ep = mdb.query(M4EpisodePlan).filter_by(project_id=pid).one()
+            deliv = M4Delivery(
+                project_id=pid,
+                run_id="run-open-folder-test",
+                episode_id=ep.id,
+                version=1,
+                idempotency_key="open-folder-test-v1",
+                status="DELIVERED",
+                shots_digest="a" * 64,
+                storage_path=rel_path,
+                sha256=digest,
+            )
+            mdb.add(deliv)
+            mdb.commit()
+            deliv_id = deliv.id
+
+        opened = client.post(
+            f"/api/v1/manual4/projects/{pid}/deliveries/{deliv_id}/open-folder",
+            headers=LOCAL_ACTION_HEADERS,
+        )
+        assert opened.status_code == 200, opened.text
+        assert Path(opened.json()["file"]) == abs_path.resolve()
+        assert Path(opened.json()["folder"]) == abs_path.resolve().parent
+        assert len(revealed) == 1
+
+        missing = client.post(
+            f"/api/v1/manual4/projects/{pid}/deliveries/non-existent/open-folder",
+            headers=LOCAL_ACTION_HEADERS,
+        )
+        assert missing.status_code == 404
+
+
+def test_stage1_prompt_passthrough_and_non_contiguous_multi_shot_schedule(tmp_path: Path):
+    app = _setup_m4_app(tmp_path)
+    unfenced_doc = (
+        "第1集：雨夜\n"
+        "第1镜（5s）\n"
+        "subject_definitions:\n"
+        "<Subject 1>: 林晚\n"
+        "detailed_description:\n"
+        "<Subject 1> walks down the wet stone street.\n"
+        "overall_soundscape:\n"
+        "Rain.\n"
+        "non_diegetic_music:\n"
+        "None.\n\n"
+        "第2镜（5s）：普通分镜正文描述林晚穿过木质回廊。\n"
+        "人物：林晚\n\n"
+        "第3镜（5s）：林晚登上石桥远望河面。\n"
+        "人物：林晚\n"
+    )
+    with TestClient(app) as client:
+        pid = _create_m4_project(client, "阶段一透传与多镜勾选排片测试")
+        imp = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": unfenced_doc, "filename": "mixed.txt", "import_mode": "storyboard"},
+        )
+        assert imp.status_code == 201, imp.text
+        draft = imp.json()["draft"]
+        conf = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"expected_revision": draft["revision"]},
+        )
+        assert conf.status_code == 200, conf.text
+
+        # Promote one character asset -> binds all 3 shots
+        mats = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        char_req = next(r for r in mats["requirements"] if r["family"] == "character")
+        up = client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/upload",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"family": "character", "entity_name": "林晚", "requirement_id": char_req["id"]},
+            files={"file": ("linwan.png", _minimal_png(), "image/png")},
+        )
+        assert up.status_code == 200
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/assets/{up.json()['asset']['id']}/promote",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"requirement_id": char_req["id"]},
+        ).status_code == 200
+
+        # Stage 3 state: Shot 1 (unfenced H3) auto-persisted as DRAFT; Shot 2 & 3 pass through stage1 summary cleanly
+        prod = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        shots = prod["episodes"][0]["shots"]
+        assert len(shots) == 3
+        assert shots[0]["stage1_prompt_origin"] == "source_prompt"
+        assert "subject_definitions:" in shots[0]["draft_prompt"]["prompt_text"]
+        assert shots[1]["stage1_prompt_origin"] == "storyboard_summary"
+        assert "普通分镜正文描述林晚穿过木质回廊" in shots[1]["stage1_source_prompt"]
+        assert shots[2]["stage1_prompt_origin"] == "storyboard_summary"
+        assert "林晚登上石桥远望河面" in shots[2]["stage1_source_prompt"]
+
+        # Freeze ONLY shot 1 (already DRAFT from Stage 1) and shot 3 (using stage1_source_prompt), leave shot 2 unfrozen
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shots[0]['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={},
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shots[2]['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": shots[2]["stage1_source_prompt"]},
+        ).status_code == 200
+
+        snap = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/snapshot/preview",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "scope_kind": "shot",
+                "scope_target_ids": [shots[0]["id"], shots[2]["id"]],
+                "provider": "mock",
+            },
+        )
+        assert snap.status_code == 200, snap.text
+        assert [it["shot_code"] for it in snap.json()["items"]] == ["ep01-s01", "ep01-s03"]
+
+        # If shot 3 is last_frame while shot 2 is skipped & has no PASSED job, must refuse (never chain to shot 1)
+        assert client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{shots[2]['id']}/render-options",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"continuity_mode": "last_frame"},
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shots[2]['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": shots[2]["stage1_source_prompt"]},
+        ).status_code == 200
+        blocked_snap = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/snapshot/preview",
+            headers=LOCAL_ACTION_HEADERS,
+            json={
+                "scope_kind": "shot",
+                "scope_target_ids": [shots[0]["id"], shots[2]["id"]],
+                "provider": "mock",
+            },
+        )
+        assert blocked_snap.status_code == 409
+        assert blocked_snap.json()["detail"]["code"] == "M4_CONTINUITY_SOURCE_MISSING"

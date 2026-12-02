@@ -42,7 +42,7 @@ const EXEC_PHASES: Array<{ key: string; label: string; phases: string[] }> = [
 const SCOPE_LABELS: Record<string, string> = {
   project: '全片排片',
   episode: '按集排片',
-  shot: '单镜重拍',
+  shot: '按勾选镜次',
 };
 
 /** Independent four-stage H3 autonomous production line shell.

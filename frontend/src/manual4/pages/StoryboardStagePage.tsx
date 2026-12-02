@@ -221,6 +221,9 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [selectedMaterialKeys, setSelectedMaterialKeys] = useState<string[]>([]);
   const [mergeTargetName, setMergeTargetName] = useState('');
   const [groupTargetById, setGroupTargetById] = useState<Record<string, string>>({});
+  const [addMatFamily, setAddMatFamily] = useState<'character' | 'scene' | 'prop'>('scene');
+  const [addMatName, setAddMatName] = useState('');
+  const [addMatShotCodes, setAddMatShotCodes] = useState<string[]>([]);
   const [operation, setOperation] = useState<'paste' | 'file' | 'save' | 'confirm' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
@@ -235,6 +238,10 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const hasSourcePrompts = payload.episodes.some((ep) =>
     ep.shots.some((sh) => Boolean(sh.source_prompt_text && sh.source_prompt_text.trim())),
   );
+  const looksLikeH3PromptText =
+    importMode === 'storyboard' &&
+    /(?:subject_definitions\s*:|detailed_description\s*:|<Subject\s+\d+>)/i.test(pasteText);
+  const allDraftShotCodes = payload.episodes.flatMap((ep) => ep.shots.map((sh) => sh.shot_code));
 
   const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
   const needsRemoteConsent = Boolean(useLlm && selectedLlm && selectedLlm.is_local !== true);
@@ -537,6 +544,40 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     onMessage?.(`已一键合并 ${sameBaseGroups.length} 组同名变体素材定义（保存或冻结后生效）。`, 'success');
   };
 
+  const handleAddMaterialToShots = () => {
+    const cleanName = addMatName.trim();
+    if (!cleanName || allDraftShotCodes.length === 0) return;
+    const targets = new Set(
+      addMatShotCodes.length > 0
+        ? addMatShotCodes.filter((c) => allDraftShotCodes.includes(c))
+        : allDraftShotCodes,
+    );
+    if (targets.size === 0) return;
+    const newEntry: M4RequestedAsset = { family: addMatFamily, name: cleanName, variant: '' };
+    const newKey = `${newEntry.family}::${canonicalAssetKey(newEntry.name, '')}`;
+    setPayload((prev) => ({
+      ...prev,
+      episodes: prev.episodes.map((ep) => ({
+        ...ep,
+        shots: ep.shots.map((sh) => {
+          if (!targets.has(sh.shot_code)) return sh;
+          const existing = sh.requested_assets ?? [];
+          if (existing.some((a) => `${a.family}::${canonicalAssetKey(a.name, a.variant ?? '')}` === newKey)) {
+            return sh;
+          }
+          return { ...sh, requested_assets: [...existing, newEntry] };
+        }),
+      })),
+      ambiguities: (prev.ambiguities ?? []).filter((amb) => amb.code !== 'M4_HINT_MISSING_SCENE_OR_PROP'),
+    }));
+    setAddMatName('');
+    setAddMatShotCodes([]);
+    onMessage?.(
+      `已补充${M4_FAMILY_LABELS[addMatFamily]}「${cleanName}」到 ${targets.size} 个镜头（保存或冻结后生效）。`,
+      'success',
+    );
+  };
+
   const handleSaveDraft = async () => {
     setOperation('save');
     setErrorText('');
@@ -655,7 +696,26 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
 
       {importMode === 'prompts' && (
         <div className="m4-footer-note">
-          系统切分提示词并提取分镜与素材需求。确认分镜后，可将通过原文核对的分段预填至 ③ 阶段草稿。
+          系统切分提示词并完整提取人物 / 场景 / 道具需求。确认分镜后，可将通过原文核对的分段预填至 ③ 阶段草稿。
+        </div>
+      )}
+
+      {looksLikeH3PromptText && (
+        <div className="m4-blocker-box" role="status">
+          <div className="m4-toolbar" style={{ justifyContent: 'space-between' }}>
+            <span>
+              检测到粘贴内容包含 H3 提示词结构（如 <code>subject_definitions</code> / <code>&lt;Subject 1&gt;</code>），
+              建议切换为「提示词直导（逆向建分镜）」以完整提取人物、场景与道具。
+            </span>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() => handleSwitchImportMode('prompts')}
+            >
+              一键切换至提示词直导
+            </button>
+          </div>
         </div>
       )}
 
@@ -915,18 +975,18 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         );
       })}
 
-      {materialReviewItems.length > 0 && (
+      {(materialReviewItems.length > 0 || allDraftShotCodes.length > 0) && (
         <div className="m4-ep-card" role="region" aria-label="素材定义复核与去重">
           <div className="m4-ep-head">
             <div>
               <strong>
-                素材定义复核与去重（共 {materialReviewItems.length} 项：人物{' '}
+                素材定义复核、去重与增补（共 {materialReviewItems.length} 项：人物{' '}
                 {materialReviewItems.filter((i) => i.family === 'character').length} · 场景{' '}
                 {materialReviewItems.filter((i) => i.family === 'scene').length} · 道具{' '}
                 {materialReviewItems.filter((i) => i.family === 'prop').length}）
               </strong>
               <div className="m4-footer-note">
-                冻结前在此核对同类人物/场景/道具定义，合并重复项可避免②素材生成出现大量重复卡片。
+                冻结前在此核对人物/场景/道具三类清单；缺失的场景或道具可直接一键增补，重复项可合并。
               </div>
             </div>
             <div className="m4-toolbar">
@@ -998,6 +1058,43 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {allDraftShotCodes.length > 0 && (
+            <div className="m4-batch-bar" aria-label="快速补充素材定义">
+              <select
+                className="m4-input"
+                style={{ width: 'auto' }}
+                aria-label="补充素材分类"
+                value={addMatFamily}
+                disabled={busy}
+                onChange={(e) => setAddMatFamily(e.target.value as 'character' | 'scene' | 'prop')}
+              >
+                <option value="scene">场景</option>
+                <option value="prop">道具</option>
+                <option value="character">人物</option>
+              </select>
+              <input
+                className="m4-input"
+                style={{ maxWidth: 220 }}
+                aria-label="补充素材名称"
+                placeholder={`输入要补充的${M4_FAMILY_LABELS[addMatFamily]}名称（如：江南石桥 / 油纸伞）`}
+                value={addMatName}
+                disabled={busy}
+                onChange={(e) => setAddMatName(e.target.value)}
+              />
+              <span className="m4-footer-note">
+                {addMatShotCodes.length === 0 ? `默认应用至全部 ${allDraftShotCodes.length} 镜` : `已选 ${addMatShotCodes.length} 镜`}
+              </span>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy || !addMatName.trim()}
+                onClick={handleAddMaterialToShots}
+              >
+                + 补充素材到分镜
+              </button>
             </div>
           )}
 

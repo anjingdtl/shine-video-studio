@@ -27,8 +27,11 @@ from shine.manual4.materials.service import _serialize_asset, reconcile_m4_confi
 from shine.manual4.prompts.service import (
     _serialize_prompt,
     build_shot_reference_manifest,
+    ensure_stage1_prompt_drafts,
     manifest_digest,
+    resolve_stage1_seed_prompt,
     shot_continuity_guide_slot,
+    stage1_shot_payload_map,
     validate_frozen_prompt_for_shot,
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness
@@ -177,6 +180,17 @@ def get_production_state(
             .where(M4Shot.storyboard_revision_id == confirmed.id)
             .order_by(M4Shot.episode_id, M4Shot.shot_no)
         ).all()
+        stage1_payload_map = stage1_shot_payload_map(confirmed)
+        ensure_stage1_prompt_drafts(
+            m4_db,
+            project,
+            confirmed,
+            shots,
+            actor="stage1-sync",
+            shot_payload_by_code=stage1_payload_map,
+            allow_summary_fallback=False,
+            preserve_invalidated=True,
+        )
         shot_ids = [s.id for s in shots]
         prompts_by_shot: dict[str, list[M4ManualPromptRevision]] = {}
         latest_job_by_shot: dict[str, M4Job] = {}
@@ -243,6 +257,7 @@ def get_production_state(
 
             valid_frozen, invalid_reason = validate_frozen_prompt_for_shot(m4_db, sh, frozen or invalidated)
             lj = latest_job_by_shot.get(sh.id)
+            seed_text, seed_origin = resolve_stage1_seed_prompt(stage1_payload_map.get(sh.shot_code), sh)
             shots_by_ep.setdefault(sh.episode_id, []).append(
                 {
                     "id": sh.id,
@@ -255,6 +270,10 @@ def get_production_state(
                     "dialogue": sh.dialogue,
                     "aspect_ratio": sh.aspect_ratio,
                     "continuity_mode": sh.continuity_mode,
+                    "stage1_source_prompt": seed_text or None,
+                    "stage1_prompt_origin": (
+                        seed_origin if seed_origin in {"source_prompt", "storyboard_summary"} else None
+                    ),
                     "reference_manifest": manifest,
                     "prompt_reference_alignment": live_alignment,
                     "frozen_prompt": _with_live_warnings(frozen),
@@ -538,6 +557,19 @@ def _build_snapshot_payload(
             )
 
     selected_shots = _resolve_scope_shots(m4_db, project, confirmed, scope_kind, scope_target_ids)
+    # Build authoritative immediate-predecessor map within each episode so non-contiguous
+    # multi-shot selections (e.g. shots 1 & 3) resolve last_frame from the true prior shot.
+    all_confirmed_shots = m4_db.scalars(
+        select(M4Shot)
+        .where(M4Shot.storyboard_revision_id == confirmed.id)
+        .order_by(M4Shot.episode_id, M4Shot.shot_no)
+    ).all()
+    prev_shot_id_in_ep: dict[str, str | None] = {}
+    last_by_ep: dict[str, str] = {}
+    for csh in all_confirmed_shots:
+        prev_shot_id_in_ep[csh.id] = last_by_ep.get(csh.episode_id)
+        last_by_ep[csh.episode_id] = csh.id
+
     sp_spec: M4SecondPassSpec | None = None
     if second_pass and second_pass.get("enabled"):
         sp_spec = M4SecondPassSpec(
@@ -603,17 +635,22 @@ def _build_snapshot_payload(
         img_count = sum(1 for m in manifest if m["use_as"] == "image")
         aud_count = sum(1 for m in manifest if m["use_as"] == "audio")
         vid_count = sum(1 for m in manifest if m["use_as"] == "video")
-        same_episode_prev = idx > 0 and selected_shots[idx - 1].episode_id == sh.episode_id
-        resolved_first_prev_id: str | None = None
-        if idx == 0 and sh.continuity_mode == "last_frame":
-            resolved_first_job = resolve_m4_continuity_source_job(
+        true_prev_shot_id = prev_shot_id_in_ep.get(sh.id)
+        in_batch_prev = (
+            idx > 0
+            and true_prev_shot_id is not None
+            and selected_shots[idx - 1].id == true_prev_shot_id
+        )
+        resolved_prev_job_id: str | None = None
+        if sh.continuity_mode == "last_frame" and not in_batch_prev:
+            resolved_prev_job = resolve_m4_continuity_source_job(
                 m4_db,
                 sh,
-                explicit_previous_job_id=previous_passed_job_id,
+                explicit_previous_job_id=previous_passed_job_id if idx == 0 else None,
             )
-            resolved_first_prev_id = resolved_first_job.id if resolved_first_job else None
+            resolved_prev_job_id = resolved_prev_job.id if resolved_prev_job else None
         has_continuity_source = sh.continuity_mode == "last_frame" and (
-            same_episode_prev or (idx == 0 and resolved_first_prev_id is not None)
+            in_batch_prev or resolved_prev_job_id is not None
         )
         extra_last_frame = 1 if has_continuity_source else 0
         guide_slot = (img_count + 1) if has_continuity_source else None
@@ -686,7 +723,8 @@ def _build_snapshot_payload(
                 "prompt_reference_alignment": snap_alignment,
                 "recipe_sha256": compiled.recipe_sha256,
                 "seed": int(seed) + idx,
-                "_resolved_prev_job_id": resolved_first_prev_id if idx == 0 else None,
+                "_in_batch_prev": in_batch_prev,
+                "_resolved_prev_job_id": resolved_prev_job_id,
             }
         )
 
@@ -884,18 +922,17 @@ def create_production_run(
     m4_db.add(run)
     m4_db.flush()
 
-    prev_episode_id: str | None = None
     prev_job_id: str | None = None
     created_jobs: list[M4Job] = []
     for item_idx, item in enumerate(items):
         job_idem = f"{run.id}:s{item['shot_id']}:o{item['ordinal']}"
         if item["continuity_mode"] == "last_frame":
-            if item_idx == 0:
-                eff_prev_job_id = previous_passed_job_id or item.get("_resolved_prev_job_id")
-            elif prev_episode_id == item["episode_id"]:
+            if item.get("_in_batch_prev"):
                 eff_prev_job_id = prev_job_id
+            elif item_idx == 0:
+                eff_prev_job_id = previous_passed_job_id or item.get("_resolved_prev_job_id")
             else:
-                eff_prev_job_id = None
+                eff_prev_job_id = item.get("_resolved_prev_job_id")
         else:
             eff_prev_job_id = None
         job = M4Job(
@@ -920,7 +957,6 @@ def create_production_run(
         m4_db.add(job)
         m4_db.flush()
         created_jobs.append(job)
-        prev_episode_id = item["episode_id"]
         prev_job_id = job.id
 
     m4_db.add(

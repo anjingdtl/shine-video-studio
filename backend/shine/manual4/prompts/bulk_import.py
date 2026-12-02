@@ -161,6 +161,8 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
         return []
 
     segments: list[dict[str, Any]] = []
+    preamble_lines: list[str] = []
+    seen_any_shot = False
     current_ep_no: int | None = None
     current: dict[str, Any] | None = None
 
@@ -171,15 +173,19 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
         raw_lines = trim_trailing_md_rules(current.pop("_lines", []))
         heading_tail = str(current.pop("_heading_tail", "") or "").strip()
         is_md_heading = bool(current.pop("_is_md_heading", False))
-        fenced_body, _outside = unwrap_fenced_h3_prompt(raw_lines)
+        fenced_body, outside_lines = unwrap_fenced_h3_prompt(raw_lines)
         if fenced_body is not None:
             body = fenced_body
         elif raw_lines:
             lines_joined = "\n".join(raw_lines).strip()
             body = f"{heading_tail}\n{lines_joined}".strip() if (heading_tail and not is_md_heading) else lines_joined
+            outside_lines = []
         else:
             body = heading_tail
+            outside_lines = []
         current["prompt_text"] = body
+        current["heading_tail"] = heading_tail
+        current["outside_lines"] = outside_lines
         if body:
             segments.append(current)
         current = None
@@ -207,6 +213,7 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
                 current["_lines"].append(raw_line)
                 continue
             _flush()
+            seen_any_shot = True
             current_ep_no = heading_episode
             current = {
                 "shot_code_hint": f"ep{current_ep_no:02d}-s{shot_no:02d}"
@@ -227,6 +234,8 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
             continue
 
         if current is None:
+            if not seen_any_shot:
+                preamble_lines.append(raw_line)
             continue
 
         if not current["_lines"] and stripped:
@@ -245,6 +254,10 @@ def split_prompts_deterministic(text: str) -> list[dict[str, Any]]:
         current["_lines"].append(raw_line)
 
     _flush()
+    preamble_text = "\n".join(trim_trailing_md_rules(preamble_lines)).strip()
+    if preamble_text:
+        for seg in segments:
+            seg["preamble_text"] = preamble_text
     return segments
 
 
@@ -425,6 +438,9 @@ def split_prompt_document(
                 "prompt_text": prompt_text,
                 "verbatim_verified": verbatim_ok,
                 "source_start_offset": source_offset if verbatim_ok else None,
+                "heading_tail": str(seg.get("heading_tail") or "").strip(),
+                "outside_lines": list(seg.get("outside_lines") or []),
+                "preamble_text": str(seg.get("preamble_text") or "").strip(),
             }
         )
     return segments, extractor

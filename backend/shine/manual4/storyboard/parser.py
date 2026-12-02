@@ -803,10 +803,257 @@ _H3_SECTION_HEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _H3_SUBJECT_DEF_ASSIGN_RE = re.compile(
-    r"^\s*(<Subject \d+>)\s*(?:(?P<sep>[:：=])\s*(?P<rhs>.+)|\bis\s+(?P<desc>.+))$",
+    r"^\s*(<(?:Subject|Picture)\s+\d+>)\s*(?:(?P<sep>[:：=])\s*(?P<rhs>.+)|\bis\s+(?P<desc>.+))$",
     re.IGNORECASE,
 )
 _H3_SHOWN_IN_TAIL_RE = re.compile(r",?\s*shown\s+in\s+<Picture \d+>\.?\s*$", re.IGNORECASE)
+_H3_REF_CONFIG_LABEL_RE = re.compile(
+    r"`?(<(?:Subject|Picture)\s+\d+>)`?\s*[:：=]\s*([^，,；;。\n]+)",
+    re.IGNORECASE,
+)
+_CHAR_HINT_RE = re.compile(
+    r"(?:人物|角色|主角|女主|男主|女子|男子|女孩|男孩|少女|少年|老人|孩童|青年|中年|定妆|"
+    r"\b(?:woman|man|girl|boy|person|character|lady|gentleman|elder|child|protagonist|hero|heroine|figure)\b)",
+    re.IGNORECASE,
+)
+_SCENE_HINT_RE = re.compile(
+    r"(?:场景|地点|环境|背景|外景|内景|街道|长街|老街|窄巷|小巷|巷口|回廊|长廊|木廊|廊道|石桥|拱桥|桥面|桥头|河岸|河畔|岸边|码头|庭院|院落|大殿|宫殿|阁楼|亭台|房间|室内|客厅|卧室|书房|大厅|酒馆|茶馆|客栈|咖啡馆|教室|校园|办公室|医院|森林|树林|山谷|荒野|营地|广场|水乡|古镇|村庄|"
+    r"\b(?:scene|setting|location|environment|background|street|alley|lane|corridor|gallery|bridge|riverbank|waterfront|courtyard|palace|hall|room|chamber|forest|woods|valley|plaza|town|village|water-town|tavern|inn|cafe|camp)\b)",
+    re.IGNORECASE,
+)
+_PROP_HINT_RE = re.compile(
+    r"(?:道具|物品|物件|油纸伞|雨伞|木簪|发簪|发钗|灯笼|提灯|长剑|佩剑|宝剑|匕首|折扇|团扇|古书|书卷|信件|卷轴|钥匙|戒指|茶杯|酒杯|酒壶|古琴|长笛|玉佩|令牌|铜镜|木梳|手提箱|皮箱|背包|拐杖|面具|蜡烛|烛台|"
+    r"\b(?:prop|object|item|artifact|umbrella|hairpin|lantern|sword|blade|dagger|fan|book|letter|scroll|key|ring|cup|teacup|bowl|flute|guqin|lute|bag|suitcase|lamp|torch|candle|mask|pendant|jade|token|mirror|comb|cane|staff)\b)",
+    re.IGNORECASE,
+)
+_HEADING_LOCATION_SUFFIX_RE = re.compile(
+    r"(?:临河街道|青石街道|青石板街|雨夜窄巷|木质回廊|古镇街道|石拱桥|石桥|回廊|长廊|街道|老街|长街|窄巷|小巷|河岸|河畔|桥中|桥面|桥头|庭院|院落|大殿|宫殿|阁楼|酒馆|茶馆|客栈|码头|森林|山谷|广场|营地|教室|办公室|房间|水乡|古镇)"
+)
+_HEADING_ACTION_TAIL_RE = re.compile(
+    r"(?:入口收伞|出口张望|收伞|撑伞|漫步|驻足|登桥|过桥|拾级登桥|回头|张望|行走|奔跑|离开|进入|重逢|对话|收尾|特写|全景|远景|近景|中景)$"
+)
+_EN_SCENE_PHRASE_RE = re.compile(
+    r"\b(?:a|an|the)\s+((?:[a-z]+(?:-[a-z]+)?\s+){0,3}"
+    r"(?:stone street|street|alley|lane|wooden corridor|corridor|stone bridge|bridge|"
+    r"riverbank|waterfront|courtyard|hall|room|forest|valley|plaza|water-town|tavern|inn|cafe|camp))\b",
+    re.IGNORECASE,
+)
+_EN_PROP_PHRASE_RE = re.compile(
+    r"\b(?:holding|carrying|wearing|secured by|wielding|opening|folding|clutching|raising|using|pattering on)\s+"
+    r"(?:(?:an?|the|his|her|their)\s+)?(?:(?:open|folded|closed)\s+)?"
+    r"((?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:oil-paper umbrella|umbrella|wooden hairpin|hairpin|lantern|sword|blade|dagger|fan|book|letter|scroll|"
+    r"key|ring|teacup|cup|flute|guqin|bag|suitcase|lamp|torch|candle|mask|pendant|token|mirror|comb|cane|staff))\b",
+    re.IGNORECASE,
+)
+_CN_PROP_PHRASE_RE = re.compile(
+    r"(?:手持|撑着|撑起|收起|握着|拿着|拎着|提着|戴着|插着|背着|举着|递出|展开|合上)"
+    r"(?:一把|一根|一只|一块|一盏|一柄|一张|一封|一本|这把|那把)?"
+    r"([\u4e00-\u9fff]{1,6}(?:油纸伞|雨伞|伞|木簪|发簪|发钗|灯笼|长剑|佩剑|宝剑|匕首|折扇|团扇|古书|书卷|信件|卷轴|钥匙|戒指|茶杯|酒杯|酒壶|古琴|长笛|玉佩|令牌|铜镜|木梳|手提箱|皮箱|背包|拐杖|面具|蜡烛))"
+)
+_GENERIC_REF_LABELS = {"人物定妆参考图", "人物参考图", "角色参考图", "场景参考图", "道具参考图", "参考图"}
+_PREAMBLE_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*\*)?(?:[一二三四五六七八九十\d]+[、.)]\s*)?"
+    r"(?P<head>人物设定|角色设定|出场人物|角色清单|人物表|场景设定|场景清单|场景表|地点清单|道具设定|道具清单|道具表|核心道具)"
+    r"(?:\*\*)?\s*[:：]?\s*$"
+)
+_PREAMBLE_ITEM_RE = re.compile(
+    r"^\s*(?:[-*+•]\s*|\d+[.)、]\s*)?(?:\*\*|__)?(?P<name>[^:：()（）\n]{1,28})(?:\*\*|__)?\s*[:：]\s*(?P<desc>.+)$"
+)
+
+
+def _classify_h3_anchor_family(label_kind: str, raw_text: str) -> str:
+    kind = (label_kind or "").strip().lower()
+    text = (raw_text or "").strip()
+    has_char = bool(_CHAR_HINT_RE.search(text))
+    has_scene = bool(_SCENE_HINT_RE.search(text))
+    has_prop = bool(_PROP_HINT_RE.search(text))
+    if kind == "picture":
+        if has_prop and not has_scene:
+            return "prop"
+        if has_scene:
+            return "scene"
+        if has_char:
+            return "character"
+        return "scene"
+    # <Subject N> defaults to character unless clearly describing a pure scene or prop
+    if not has_char:
+        if has_scene and not has_prop:
+            return "scene"
+        if has_prop and not has_scene:
+            return "prop"
+    return "character"
+
+
+def _extract_preamble_catalog(preamble_text: str) -> tuple[list[dict[str, str]], dict[tuple[str, str], str]]:
+    """Extract declared character/scene/prop catalog entries and visual descriptions from document preamble."""
+    text = (preamble_text or "").strip()
+    if not text:
+        return [], {}
+    entries: list[dict[str, str]] = []
+    descriptions: dict[tuple[str, str], str] = {}
+    seen: set[tuple[str, str]] = set()
+    active_family: str | None = None
+
+    def _push(family: str, name: str, desc: str = "") -> None:
+        norm = normalize_requested_asset(family, name, "")
+        if norm is None:
+            return
+        ckey = canonical_entity_key(norm["name"], norm["variant"])
+        key = (norm["family"], ckey)
+        if key not in seen:
+            seen.add(key)
+            entries.append(norm)
+        if desc.strip():
+            descriptions.setdefault((norm["family"], canonical_entity_key(norm["name"], "")), desc.strip()[:240])
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or _HR_LINE_RE.match(line):
+            continue
+        sec_m = _PREAMBLE_SECTION_RE.match(line)
+        if sec_m:
+            head = sec_m.group("head")
+            if "场景" in head or "地点" in head:
+                active_family = "scene"
+            elif "道具" in head:
+                active_family = "prop"
+            else:
+                active_family = "character"
+            continue
+        if _MD_HEADING_RE.match(line):
+            active_family = None
+            continue
+        fkey, fval = _field(line)
+        if fkey in {"character", "scene", "prop"} and fval:
+            for ent in _split_entity_tokens(fval, family=fkey):
+                _push(fkey, ent["name"], ent.get("variant", ""))
+            continue
+        if active_family:
+            im = _PREAMBLE_ITEM_RE.match(line)
+            if im:
+                _push(active_family, im.group("name").strip(), im.group("desc").strip())
+            else:
+                cleaned = re.sub(r"^(?:[-*+•]\s*|\d+[.)、]\s*)", "", line).strip(" *_")
+                if cleaned and len(cleaned) <= 32:
+                    _push(active_family, cleaned, "")
+    return entries, descriptions
+
+
+def _extract_scene_hints_from_heading(heading_tail: str) -> list[dict[str, str]]:
+    text = (heading_tail or "").strip()
+    if not text:
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    segments = re.split(r"[→\-—–/｜|、，,]+", text)
+    for seg in segments:
+        token = seg.strip(" ·:：()（）[]【】*")
+        token = re.sub(r"[（(\[【][^）)\]】]*[）)\]】]", "", token).strip()
+        if not token or len(token) < 2:
+            continue
+        if not _HEADING_LOCATION_SUFFIX_RE.search(token):
+            continue
+        # Strip leading verbs like "过" and trailing actions like "漫步" / "入口收伞"
+        cand = re.sub(r"^(?:过|入|出|在|到|上|下|沿)", "", token).strip()
+        cand = _HEADING_ACTION_TAIL_RE.sub("", cand).strip()
+        if len(cand) < 2:
+            m_loc = _HEADING_LOCATION_SUFFIX_RE.search(token)
+            cand = m_loc.group(0) if m_loc else ""
+        if cand in {"桥中", "桥面", "桥头"}:
+            cand = "石桥"
+        if not cand or len(cand) > 16:
+            continue
+        ckey = canonical_entity_key(cand, "")
+        if ckey in seen:
+            continue
+        seen.add(ckey)
+        norm = normalize_requested_asset("scene", cand, "")
+        if norm is not None:
+            out.append(norm)
+    return out
+
+
+def _extract_body_scene_and_prop_hints(prompt_text: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    text = (prompt_text or "").strip()
+    if not text:
+        return [], []
+    scenes: list[dict[str, str]] = []
+    props: list[dict[str, str]] = []
+    seen_s: set[str] = set()
+    seen_p: set[str] = set()
+
+    for m in _EN_PROP_PHRASE_RE.finditer(text):
+        phrase = " ".join(m.group(1).strip().split())
+        if not phrase:
+            continue
+        ckey = canonical_entity_key(phrase, "")
+        if ckey in seen_p:
+            continue
+        seen_p.add(ckey)
+        norm = normalize_requested_asset("prop", phrase, "")
+        if norm is not None:
+            props.append(norm)
+
+    for m in _CN_PROP_PHRASE_RE.finditer(text):
+        phrase = m.group(1).strip()
+        if not phrase:
+            continue
+        ckey = canonical_entity_key(phrase, "")
+        if ckey in seen_p:
+            continue
+        seen_p.add(ckey)
+        norm = normalize_requested_asset("prop", phrase, "")
+        if norm is not None:
+            props.append(norm)
+
+    for m in _EN_SCENE_PHRASE_RE.finditer(text):
+        phrase = " ".join(m.group(1).strip().split())
+        if not phrase:
+            continue
+        ckey = canonical_entity_key(phrase, "")
+        if ckey in seen_s:
+            continue
+        seen_s.add(ckey)
+        norm = normalize_requested_asset("scene", phrase, "")
+        if norm is not None:
+            scenes.append(norm)
+
+    return scenes, props
+
+
+def _extract_outside_line_assets(outside_lines: list[str] | tuple[str, ...]) -> list[dict[str, str]]:
+    assets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_line in outside_lines or ():
+        line = str(raw_line or "").strip()
+        if not line:
+            continue
+        fkey, fval = _field(line)
+        if fkey in {"character", "scene", "prop"} and fval:
+            for ent in _split_entity_tokens(fval, family=fkey):
+                item = {"family": fkey, "name": ent["name"], "variant": ent.get("variant", "")}
+                dkey = (item["family"], canonical_entity_key(item["name"], item["variant"]))
+                if dkey not in seen:
+                    seen.add(dkey)
+                    assets.append(item)
+            continue
+        if "参考图" in line:
+            for rm in _H3_REF_CONFIG_LABEL_RE.finditer(line):
+                raw_lbl = rm.group(1)
+                rhs = rm.group(2).strip(" *_`。")
+                if not rhs or rhs in _GENERIC_REF_LABELS:
+                    continue
+                lbl_kind = raw_lbl.lstrip("<").split()[0]
+                fam = _classify_h3_anchor_family(lbl_kind, rhs)
+                norm = normalize_requested_asset(fam, rhs, "")
+                if norm is None:
+                    continue
+                dkey = (norm["family"], canonical_entity_key(norm["name"], norm["variant"]))
+                if dkey not in seen:
+                    seen.add(dkey)
+                    assets.append(norm)
+    return assets
 
 
 def trim_trailing_md_rules(lines: list[str]) -> list[str]:
@@ -850,60 +1097,151 @@ def unwrap_fenced_h3_prompt(lines: list[str]) -> tuple[str | None, list[str]]:
     return body, outside_lines
 
 
-def extract_h3_reference_anchors(prompt_text: str) -> list[dict[str, str]]:
-    """Deterministically extract character anchors declared in H3 ``subject_definitions``."""
+def extract_h3_reference_anchors(
+    prompt_text: str,
+    *,
+    heading_tail: str = "",
+    outside_lines: list[str] | tuple[str, ...] = (),
+    preamble_text: str = "",
+    include_context_hints: bool = True,
+) -> list[dict[str, str]]:
+    """Deterministically extract character/scene/prop anchors from H3 prompts & context.
+
+    Single deterministic extractor shared by Stage 1 storyboard and prompt imports:
+    1. Parses both ``<Subject N>`` and ``<Picture N>`` in ``subject_definitions``
+       and classifies family (character / scene / prop) instead of hardcoding character.
+    2. Parses explicit outside-block metadata lines (``人物/场景/道具/参考图配置``).
+    3. Matches document preamble catalog entries referenced in the shot.
+    4. When scene or prop is still absent, conservatively extracts grounded scene cues
+       from the shot heading / prompt body and held/referenced props from the prompt body.
+    """
     from shine.manual4.h3.spec_review import split_h3_sections
 
     sections = split_h3_sections(prompt_text or "", mode="Ref2VA")
     subj_section = str(sections.get("subject_definitions") or "").strip()
-    if not subj_section:
-        return []
 
     anchors: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for raw_line in subj_section.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m = _H3_SUBJECT_DEF_ASSIGN_RE.match(line)
-        if not m:
-            continue
-        label = f"<Subject {m.group(1).split()[1].rstrip('>')}>"
-        raw_val = (m.group("rhs") or m.group("desc") or "").strip()
-        if not raw_val:
-            continue
-        short_val = _H3_SHOWN_IN_TAIL_RE.sub("", raw_val).strip().rstrip(".")
-        if m.group("sep"):
-            looks_like_name = (
-                bool(short_val)
-                and len(short_val) <= 24
-                and not _PROSE_SEP_RE.search(re.sub(r"[（(\[【][^）)\]】]*[）)\]】]", "", short_val))
-                and not short_val.casefold().startswith(("the ", "a ", "an ", "shown in"))
-            )
-            item = (
-                normalize_requested_asset("character", short_val, "")
-                if looks_like_name
-                else normalize_requested_asset("character", label, raw_val.rstrip("."))
-            )
-        else:
-            if not short_val:
-                item = normalize_requested_asset("character", label, "")
-            elif (
-                len(short_val) <= 20
-                and not _PROSE_SEP_RE.search(short_val)
-                and not short_val.casefold().startswith(("the ", "a ", "an ", "young ", "old ", "man", "woman"))
-            ):
-                item = normalize_requested_asset("character", short_val, "")
-            else:
-                item = normalize_requested_asset("character", label, raw_val.rstrip("."))
+
+    def _add(item: dict[str, str] | None) -> None:
         if item is None:
-            continue
+            return
         dedup_key = (item["family"], canonical_entity_key(item["name"], item["variant"]))
         if dedup_key in seen:
-            continue
+            return
         seen.add(dedup_key)
         anchors.append(item)
+
+    if subj_section:
+        for raw_line in subj_section.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = _H3_SUBJECT_DEF_ASSIGN_RE.match(line)
+            if not m:
+                continue
+            lbl_parts = m.group(1).strip("<>").split()
+            lbl_kind = lbl_parts[0].capitalize()
+            lbl_num = lbl_parts[1]
+            label = f"<{lbl_kind} {lbl_num}>"
+            raw_val = (m.group("rhs") or m.group("desc") or "").strip()
+            if not raw_val:
+                continue
+            family = _classify_h3_anchor_family(lbl_kind, raw_val)
+            short_val = _H3_SHOWN_IN_TAIL_RE.sub("", raw_val).strip().rstrip(".")
+            if m.group("sep"):
+                looks_like_name = (
+                    bool(short_val)
+                    and len(short_val) <= 24
+                    and not _PROSE_SEP_RE.search(re.sub(r"[（(\[【][^）)\]】]*[）)\]】]", "", short_val))
+                    and not short_val.casefold().startswith(("the ", "a ", "an ", "shown in"))
+                )
+                item = (
+                    normalize_requested_asset(family, short_val, "")
+                    if looks_like_name
+                    else normalize_requested_asset(family, label, raw_val.rstrip("."))
+                )
+            else:
+                if not short_val:
+                    item = normalize_requested_asset(family, label, "")
+                elif (
+                    len(short_val) <= 20
+                    and not _PROSE_SEP_RE.search(short_val)
+                    and not short_val.casefold().startswith(
+                        ("the ", "a ", "an ", "young ", "old ", "man", "woman")
+                    )
+                ):
+                    item = normalize_requested_asset(family, short_val, "")
+                else:
+                    item = normalize_requested_asset(family, label, raw_val.rstrip("."))
+            _add(item)
+
+    for ext in _extract_outside_line_assets(outside_lines):
+        _add(ext)
+
+    if include_context_hints:
+        combined_text = "\n".join(
+            part for part in (heading_tail, "\n".join(str(x) for x in (outside_lines or ())), prompt_text) if part
+        )
+        combined_cf = combined_text.casefold()
+        if preamble_text:
+            pre_entries, _pre_descs = _extract_preamble_catalog(preamble_text)
+            for entry in pre_entries:
+                if entry["name"].casefold() in combined_cf:
+                    _add(entry)
+
+        has_scene = any(a["family"] == "scene" for a in anchors)
+        has_prop = any(a["family"] == "prop" for a in anchors)
+        if not has_scene:
+            for sc in _extract_scene_hints_from_heading(heading_tail):
+                _add(sc)
+            has_scene = any(a["family"] == "scene" for a in anchors)
+        if not has_scene or not has_prop:
+            body_scenes, body_props = _extract_body_scene_and_prop_hints(prompt_text)
+            if not has_scene:
+                for sc in body_scenes[:2]:
+                    _add(sc)
+            if not has_prop:
+                for pr in body_props[:3]:
+                    _add(pr)
+
     return anchors
+
+
+def missing_family_hint_ambiguity(
+    episodes: list[dict[str, Any]],
+    *,
+    prompt_driven: bool = False,
+) -> dict[str, Any] | None:
+    """Emit a non-blocking hint when prompt-imported shots only extracted characters (0 scenes, 0 props)."""
+    families: set[str] = set()
+    shot_count = 0
+    has_prompt_source = bool(prompt_driven)
+    for ep in episodes or []:
+        for sh in ep.get("shots") or []:
+            shot_count += 1
+            if sh.get("source_prompt_text"):
+                has_prompt_source = True
+            for asset in sh.get("requested_assets") or []:
+                fam = str(asset.get("family") or "").strip().lower()
+                if fam in {"character", "scene", "prop"}:
+                    families.add(fam)
+    if (
+        has_prompt_source
+        and shot_count > 0
+        and "character" in families
+        and "scene" not in families
+        and "prop" not in families
+    ):
+        return {
+            "code": "M4_HINT_MISSING_SCENE_OR_PROP",
+            "severity": "warning",
+            "message": (
+                "当前仅识别到人物素材，未识别到场景与道具；"
+                "可勾选「启用辅助模型」重新深度抽取，或在下方「素材定义复核、去重与增补」中一键补充。"
+            ),
+        }
+    return None
 
 
 def chunk_storyboard_text(text: str, *, max_chunk_chars: int = MAX_CHUNK_CHARS) -> list[M4TextChunk]:
@@ -1012,6 +1350,8 @@ def extract_storyboard_from_text(
 
     current_ep_no = 1
     current_shot: dict[str, Any] | None = None
+    preamble_lines: list[str] = []
+    seen_any_shot = False
 
     def _ensure_episode(ep_no: int, title: str = "", target_total_s: float | None = None) -> dict[str, Any]:
         if ep_no not in episodes_map:
@@ -1033,6 +1373,8 @@ def extract_storyboard_from_text(
     def _finalize_shot(shot: dict[str, Any] | None) -> None:
         if shot is None:
             return
+        preamble_text = "\n".join(trim_trailing_md_rules(preamble_lines)).strip()
+        heading_title = str(shot.pop("_heading_title", "") or "").strip()
         raw_lines = trim_trailing_md_rules(shot.pop("_summary_lines", []))
         fenced_body, outside_lines = unwrap_fenced_h3_prompt(raw_lines)
         if fenced_body is not None:
@@ -1044,8 +1386,14 @@ def extract_storyboard_from_text(
                 and len({k for k, v in h3_secs.items() if v.strip()}) >= 2
             )
             if has_structured_h3:
-                if not shot["requested_assets"]:
-                    shot["requested_assets"].extend(extract_h3_reference_anchors(fenced_body))
+                shot["requested_assets"].extend(
+                    extract_h3_reference_anchors(
+                        fenced_body,
+                        heading_tail=heading_title,
+                        outside_lines=outside_lines,
+                        preamble_text=preamble_text,
+                    )
+                )
                 shot["source_prompt_text"] = fenced_body
                 shot["source_prompt_parsed_seconds"] = shot["target_seconds"]
                 shot["source_prompt_duration_source"] = "header" if shot["target_seconds"] is not None else "none"
@@ -1057,8 +1405,35 @@ def extract_storyboard_from_text(
                 shot["summary"] = "\n".join(raw_lines).strip()
         else:
             shot["summary"] = "\n".join(raw_lines).strip()
-            if not shot["requested_assets"] and shot["summary"]:
-                shot["requested_assets"].extend(extract_h3_reference_anchors(shot["summary"]))
+            if shot["summary"]:
+                from shine.manual4.h3.spec_review import split_h3_sections
+
+                body_text = shot["summary"]
+                h3_secs = split_h3_sections(body_text, mode="Ref2VA")
+                has_structured_h3 = (
+                    "detailed_description" in h3_secs
+                    and len({k for k, v in h3_secs.items() if v.strip()}) >= 2
+                )
+                if has_structured_h3:
+                    shot["source_prompt_text"] = body_text
+                    shot["source_prompt_parsed_seconds"] = shot["target_seconds"]
+                    shot["source_prompt_duration_source"] = (
+                        "header" if shot["target_seconds"] is not None else "none"
+                    )
+                    shot["source_prompt_verbatim_verified"] = body_text in normalized
+                shot["requested_assets"].extend(
+                    extract_h3_reference_anchors(
+                        body_text,
+                        heading_tail=heading_title,
+                        outside_lines=raw_lines,
+                        preamble_text=preamble_text,
+                        include_context_hints=bool(
+                            has_structured_h3
+                            or "subject_definitions" in body_text.casefold()
+                            or "detailed_description" in body_text.casefold()
+                        ),
+                    )
+                )
         if shot["requested_assets"]:
             deduped: list[dict[str, str]] = []
             seen_assets: set[tuple[str, str]] = set()
@@ -1091,6 +1466,8 @@ def extract_storyboard_from_text(
     def _start_shot(
         number: int, duration: float | None, title: str, line: str, start: int, end: int,
     ) -> dict[str, Any]:
+        nonlocal seen_any_shot
+        seen_any_shot = True
         _finalize_shot(current_shot)
         episode = _ensure_episode(current_ep_no)
         shot_no = number or (len(episode["shots"]) + 1)
@@ -1112,6 +1489,7 @@ def extract_storyboard_from_text(
             "shot_code": shot_code,
             "target_seconds": duration,
             "summary": "",
+            "_heading_title": title or "",
             "_summary_lines": [title] if title else [],
             "dialogue": _extract_quote_dialogue(title),
             "requested_assets": [],
@@ -1198,6 +1576,8 @@ def extract_storyboard_from_text(
 
         key, value = _field(line)
         if current_shot is None:
+            if not seen_any_shot:
+                preamble_lines.append(raw_line)
             if key == "episode_duration" and current_ep_no in episodes_map:
                 duration, _ = _duration(value)
                 _ensure_episode(current_ep_no, target_total_s=duration)
@@ -1215,6 +1595,11 @@ def extract_storyboard_from_text(
     _finalize_shot(current_shot)
     episodes = [episodes_map[no] for no in sorted(episode_order)]
     unified_descriptions = unify_storyboard_entity_variants(episodes)
+    preamble_text_all = "\n".join(trim_trailing_md_rules(preamble_lines)).strip()
+    if preamble_text_all:
+        _pre_entries, pre_descs = _extract_preamble_catalog(preamble_text_all)
+        for pkey, pdesc in pre_descs.items():
+            unified_descriptions.setdefault(pkey, pdesc)
     if not episodes or all(not ep["shots"] for ep in episodes):
         ambiguities.append(
             {
@@ -1233,6 +1618,8 @@ def extract_storyboard_from_text(
                     "episode_code": episode["episode_code"],
                     "message": f"第 {episode['episode_no']} 集未识别到镜头，请核对该集原文并补充。",
                 })
+        if family_hint := missing_family_hint_ambiguity(episodes):
+            ambiguities.append(family_hint)
     return {
         "episodes": episodes,
         "ambiguities": ambiguities,

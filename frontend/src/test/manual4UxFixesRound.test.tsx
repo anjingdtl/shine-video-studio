@@ -273,12 +273,257 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await waitFor(() => expect(charToggle).toBeEnabled());
     await user.click(charToggle);
     await user.click(sceneToggle);
-    await user.click(screen.getByRole('button', { name: 'Qwen 生成（五视图）' }));
+    await user.click(screen.getByRole('button', { name: /重新生成（五视图）/ }));
     await waitFor(() => expect(activeStub?.callsOf('POST', /req-char\/select-or-generate$/)).toHaveLength(1));
     expect(activeStub.callsOf('POST', /req-char\/select-or-generate$/)[0].body).toMatchObject({
       mode: 'generate',
       character_sheet_mode: true,
       scene_sheet_mode: false,
+    });
+  });
+
+  it('阶段④成片页支持「打开所在文件夹」与顶部「打开成片文件夹」直达按钮', async () => {
+    const { DeliveryStagePage } = await import('../manual4/pages/DeliveryStagePage');
+    const user = userEvent.setup();
+    const deliveryState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      deliveries: [
+        {
+          id: 'deliv-1',
+          project_id: 'p-ux',
+          run_id: 'run-1',
+          episode_id: 'ep-1',
+          version: 1,
+          status: 'DELIVERED',
+          shots_digest: 'a'.repeat(64),
+          edl_json: [],
+          sha256: 'b'.repeat(64),
+          byte_size: 4096,
+          duration_s: 10,
+          width: 1280,
+          height: 720,
+          fps: 24,
+          elapsed_seconds: 12,
+          is_mock: false,
+          has_subtitles: true,
+          media_url: '/api/v1/manual4/projects/p-ux/deliveries/deliv-1/media',
+          subtitle_url: '/api/v1/manual4/projects/p-ux/deliveries/deliv-1/subtitles.srt',
+          acceptance: null,
+          created_at: '',
+        },
+      ],
+      episodes: [
+        {
+          id: 'ep-1',
+          episode_no: 1,
+          episode_code: 'ep01',
+          title: '第 1 集',
+          ready_to_assemble: true,
+          shots: [],
+          deliveries: [
+            {
+              id: 'deliv-1',
+              project_id: 'p-ux',
+              run_id: 'run-1',
+              episode_id: 'ep-1',
+              version: 1,
+              status: 'DELIVERED',
+              shots_digest: 'a'.repeat(64),
+              edl_json: [],
+              sha256: 'b'.repeat(64),
+              byte_size: 4096,
+              duration_s: 10,
+              width: 1280,
+              height: 720,
+              fps: 24,
+              elapsed_seconds: 12,
+              is_mock: false,
+              has_subtitles: true,
+              media_url: '/api/v1/manual4/projects/p-ux/deliveries/deliv-1/media',
+              subtitle_url: '/api/v1/manual4/projects/p-ux/deliveries/deliv-1/subtitles.srt',
+              acceptance: null,
+              created_at: '',
+            },
+          ],
+        },
+      ],
+      readiness: {} as M4Overview['readiness'],
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/delivery\/state$/, respond: () => jsonResponse(deliveryState) },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/deliveries\/deliv-1\/open-folder$/,
+        respond: () => jsonResponse({ folder: 'D:\\Shine\\deliveries', file: 'D:\\Shine\\deliveries\\ep01_v1.mp4' }),
+      },
+    ]);
+
+    render(<DeliveryStagePage overview={BASE_OVERVIEW} onRefresh={async () => {}} />);
+
+    const cardOpenBtn = await screen.findByRole('button', { name: /打开所在文件夹/ });
+    await user.click(cardOpenBtn);
+    await waitFor(() => expect(activeStub?.callsOf('POST', /deliveries\/deliv-1\/open-folder$/)).toHaveLength(1));
+
+    const topOpenBtn = screen.getByRole('button', { name: /打开成片文件夹/ });
+    await user.click(topOpenBtn);
+    await waitFor(() => expect(activeStub?.callsOf('POST', /deliveries\/deliv-1\/open-folder$/)).toHaveLength(2));
+  });
+
+  it('阶段③支持勾选指定拍摄镜次提交 scope_kind=shot，并透传①阶段提示词支持补充修改与还原原文', async () => {
+    const user = userEvent.setup();
+    const makeShot = (id: string, no: number, frozen: boolean, stage1Prompt: string) => ({
+      id,
+      episode_id: 'ep-1',
+      shot_no: no,
+      shot_code: `ep01-s0${no}`,
+      revision: 1,
+      target_seconds: 5,
+      summary: `第${no}镜画面`,
+      dialogue: [],
+      aspect_ratio: '16:9',
+      continuity_mode: 'cut',
+      stage1_source_prompt: stage1Prompt,
+      stage1_prompt_origin: 'source_prompt' as const,
+      reference_manifest: [],
+      prompt_reference_alignment: {
+        status: 'aligned' as const,
+        referenced_labels: [],
+        matched: [],
+        unresolved_labels: [],
+        slot_mismatches: [],
+        unreferenced_bindings: [],
+      },
+      frozen_prompt: frozen
+        ? {
+            id: `pr-${no}`,
+            shot_id: id,
+            revision: 1,
+            status: 'FROZEN',
+            prompt_text: stage1Prompt,
+            prompt_sha256: 'a'.repeat(64),
+            shot_revision: 1,
+            target_seconds: 5,
+            generation_mode: 'Ref2VA',
+            reference_manifest: [],
+            reference_manifest_sha256: 'b'.repeat(64),
+            warnings: [],
+            frozen_by: 'local-user',
+            frozen_at: '',
+            invalidated_reason: null,
+            updated_at: '',
+          }
+        : null,
+      draft_prompt: frozen
+        ? null
+        : {
+            id: `pr-d-${no}`,
+            shot_id: id,
+            revision: 1,
+            status: 'DRAFT',
+            prompt_text: stage1Prompt,
+            prompt_sha256: 'c'.repeat(64),
+            shot_revision: 1,
+            target_seconds: 5,
+            generation_mode: 'Ref2VA',
+            reference_manifest: [],
+            reference_manifest_sha256: 'b'.repeat(64),
+            warnings: [],
+            frozen_by: null,
+            frozen_at: null,
+            invalidated_reason: null,
+            updated_at: '',
+          },
+      active_prompt: null,
+      prompt_valid_for_run: frozen,
+      prompt_invalid_reason: frozen ? null : 'M4_PROMPT_NOT_FROZEN',
+      latest_job: null,
+    });
+
+    const prodState: M4ProductionState = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      promoted_assets: [],
+      episodes: [
+        {
+          id: 'ep-1',
+          episode_no: 1,
+          episode_code: 'ep01',
+          title: '第 1 集',
+          planned_total_seconds: 15,
+          shots: [
+            makeShot('shot-1', 1, true, 'Stage1 Shot 1 original prompt'),
+            makeShot('shot-2', 2, false, 'Stage1 Shot 2 original prompt'),
+            makeShot('shot-3', 3, true, 'Stage1 Shot 3 original prompt'),
+          ],
+        },
+      ],
+      runs: [],
+      options: {
+        variants: [{ variant_id: 'h3-ref2va-int8-convrot', label: 'H3 基线', verified: true, accelerators: ['native20'], lora_supported: true }],
+        accelerators: [{ id: 'native20', label: '原生 20 步', steps: 20, requires_pdd: false, verified: true }],
+        frames: [{ orientation: 'landscape', aspect_ratio: '16:9', scale: 0.5, width: 672, height: 384 }],
+      },
+      readiness: {
+        project_id: 'p-ux',
+        workflow_kind: 'manual4',
+        next_stage: 'production',
+        all_done: false,
+        stages: [],
+        can_confirm_storyboard: true,
+        can_start_production: false,
+        can_assemble_delivery: false,
+        summary: {},
+      },
+    };
+
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/production\/state$/, respond: () => jsonResponse(prodState) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ux\/llm-options$/, respond: () => jsonResponse([]) },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/production\/runs$/,
+        respond: () => jsonResponse({ run: { id: 'run-sel-1', jobs: [] }, state: prodState }, 201),
+      },
+    ]);
+
+    render(
+      <ScheduleProduceStagePage
+        overview={BASE_OVERVIEW}
+        stage={{
+          key: 'production',
+          title: '③ 排片生产',
+          done: false,
+          status: 'active',
+          blocker_count: 1,
+          blockers: [
+            { code: 'M4_SHOT_PROMPT_NOT_FROZEN', stage: 'production', shot_id: 'shot-2', shot_code: 'ep01-s02', message: '镜头 ep01-s02 尚未冻结' },
+          ],
+          facts: { prompts_frozen: 2, shots_total: 3 },
+        }}
+        onRefresh={async () => {}}
+        onNextStage={() => {}}
+      />,
+    );
+
+    // Stage 1 prompt is pre-filled directly in textarea; edit & restore works
+    const box1 = await screen.findByDisplayValue('Stage1 Shot 1 original prompt');
+    await user.type(box1, ' + 补充镜头运动');
+    expect(box1).toHaveValue('Stage1 Shot 1 original prompt + 补充镜头运动');
+    await user.click(screen.getByRole('button', { name: '还原①阶段原文' }));
+    expect(box1).toHaveValue('Stage1 Shot 1 original prompt');
+
+    // Check shot 1 and shot 3 -> auto switches to shot scope, hides shot-2 blocker, submits scope_kind='shot'
+    await user.click(screen.getByLabelText('勾选拍摄镜头 ep01-s01'));
+    await user.click(screen.getByLabelText('勾选拍摄镜头 ep01-s03'));
+    expect(screen.queryByText(/ep01-s02 尚未冻结/)).toBeNull();
+
+    const startBtn = screen.getByRole('button', { name: '确认排片并开拍（已选 2 镜）' });
+    expect(startBtn).toBeEnabled();
+    await user.click(startBtn);
+    await waitFor(() => expect(activeStub?.callsOf('POST', /production\/runs$/)).toHaveLength(1));
+    expect(activeStub.callsOf('POST', /production\/runs$/)[0].body).toMatchObject({
+      scope_kind: 'shot',
+      scope_target_ids: ['shot-1', 'shot-3'],
     });
   });
 

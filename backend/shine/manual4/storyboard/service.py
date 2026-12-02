@@ -34,6 +34,7 @@ from shine.manual4.storyboard.parser import (
     detect_duplicate_material_candidates,
     extract_storyboard_from_text,
     match_shot_heading,
+    missing_family_hint_ambiguity,
     normalize_requested_asset,
     parse_m4_document,
     unify_storyboard_entity_variants,
@@ -157,7 +158,7 @@ def _normalize_draft_payload(payload: dict[str, Any], *, from_import: bool = Fal
         if not isinstance(note, dict):
             continue
         code = str(note.get("code") or "")
-        if code == "M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES":
+        if code in {"M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES", "M4_HINT_MISSING_SCENE_OR_PROP"}:
             continue
         sc = note.get("shot_code")
         if sc:
@@ -173,6 +174,8 @@ def _normalize_draft_payload(payload: dict[str, Any], *, from_import: bool = Fal
                 continue
         cleaned_ambiguities.append(note)
     cleaned_ambiguities.extend(detect_duplicate_material_candidates(episodes))
+    if family_hint := missing_family_hint_ambiguity(episodes, prompt_driven=import_mode == "prompts"):
+        cleaned_ambiguities.append(family_hint)
     result_payload: dict[str, Any] = {
         "import_mode": import_mode,
         "episodes": episodes,
@@ -984,39 +987,19 @@ def confirm_storyboard_plan(
     prefill_skipped: list[dict[str, str]] = []
     if prefill_prompt_drafts:
         db.flush()
-        from shine.manual4.prompts.service import save_prompt_draft
+        from shine.manual4.prompts.service import ensure_stage1_prompt_drafts
 
-        for sh_row, sh in created_shots:
-            src_prompt = str(sh.get("source_prompt_text") or "").strip()
-            if not src_prompt:
-                continue
-            existing_prompt = db.scalar(
-                select(M4ManualPromptRevision)
-                .where(
-                    M4ManualPromptRevision.shot_id == sh_row.id,
-                    M4ManualPromptRevision.status.in_(["DRAFT", "FROZEN"]),
-                )
-                .limit(1)
-            )
-            if existing_prompt is not None:
-                prefill_skipped.append(
-                    {
-                        "shot_code": sh_row.shot_code,
-                        "reason": "existing_prompt_preserved",
-                    }
-                )
-                continue
-            if not sh["source_prompt_verbatim_verified"]:
-                prefill_skipped.append({"shot_code": sh_row.shot_code, "reason": "verbatim_unverified"})
-                continue
-            save_prompt_draft(
-                db,
-                project,
-                sh_row.id,
-                actor=actor,
-                prompt_text=src_prompt,
-            )
-            prefilled_prompts.append(sh_row.shot_code)
+        payload_by_code = {sh_row.shot_code: sh for sh_row, sh in created_shots}
+        prefilled_prompts, prefill_skipped = ensure_stage1_prompt_drafts(
+            db,
+            project,
+            draft,
+            [sh_row for sh_row, _sh in created_shots],
+            actor=actor,
+            shot_payload_by_code=payload_by_code,
+            allow_summary_fallback=False,
+            preserve_invalidated=False,
+        )
 
     if prefilled_prompts:
         db.add(

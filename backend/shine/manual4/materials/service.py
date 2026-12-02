@@ -584,7 +584,12 @@ def reconcile_m4_confirmed_entities(m4_db: Session, project: M4Project) -> bool:
     surviving_bound_asset_ids = {
         s.bound_asset_version_id for s in surviving_by_key.values() if s.bound_asset_version_id
     }
-    orphan_reqs = [r for r in reqs if r.id not in surviving_ids]
+    orphan_reqs = [
+        r
+        for r in reqs
+        if r.id not in surviving_ids
+        and (_has_broken_bracket(r.entity_name) or (r.family, r.canonical_key) in surviving_by_key)
+    ]
     broken_asset_ids: set[str] = set()
     all_assets = m4_db.scalars(
         select(M4AssetVersion).where(M4AssetVersion.project_id == project.id)
@@ -848,6 +853,139 @@ def get_materials_state(
         "shots": shots_data,
         "readiness": verdict.model_dump(),
     }
+
+
+def create_m4_material_requirement(
+    m4_db: Session,
+    project: M4Project,
+    *,
+    actor: str,
+    family: str,
+    entity_name: str,
+    variant_name: str = "",
+    description: str = "",
+    shot_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create (or restore if previously declined) a material requirement on the confirmed storyboard."""
+    fam = (family or "").strip().lower()
+    if fam not in VALID_FAMILIES:
+        raise HTTPException(422, {"code": "M4_ASSET_FAMILY_INVALID", "message": f"不支持的素材分类：{fam}"})
+    clean_name = " ".join((entity_name or "").strip().split())
+    clean_variant = " ".join((variant_name or "").strip().split())
+    clean_desc = (description or "").strip()[:1000]
+    if not clean_name:
+        raise HTTPException(422, {"code": "M4_ASSET_ENTITY_NAME_REQUIRED", "message": "素材名称不能为空。"})
+
+    confirmed = m4_db.scalar(
+        select(M4StoryboardRevision)
+        .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
+        .order_by(M4StoryboardRevision.revision.desc())
+        .limit(1)
+    )
+    if confirmed is None:
+        raise HTTPException(
+            409,
+            {"code": "M4_STORYBOARD_NOT_CONFIRMED", "message": "请先在①人工分镜书确认并冻结分镜计划后再新增素材。"},
+        )
+
+    valid_shot_rows = m4_db.scalars(
+        select(M4Shot.id).where(
+            M4Shot.project_id == project.id,
+            M4Shot.storyboard_revision_id == confirmed.id,
+        )
+    ).all()
+    valid_shot_set = set(valid_shot_rows)
+    clean_shot_ids: list[str] = []
+    for sid in shot_ids or []:
+        s = str(sid or "").strip()
+        if s and s in valid_shot_set and s not in clean_shot_ids:
+            clean_shot_ids.append(s)
+
+    ckey = _canonical_key(clean_name, clean_variant)
+    existing = m4_db.scalar(
+        select(M4MaterialRequirement)
+        .where(
+            M4MaterialRequirement.storyboard_revision_id == confirmed.id,
+            M4MaterialRequirement.family == fam,
+            M4MaterialRequirement.canonical_key == ckey,
+        )
+        .limit(1)
+    )
+    if existing is not None:
+        if not existing.user_declined and existing.status != "declined":
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_REQUIREMENT_ALREADY_EXISTS",
+                    "message": f"素材「{clean_name}」已在当前清单中，无需重复添加。",
+                },
+            )
+        existing.user_declined = False
+        existing.source_choice = ""
+        if clean_desc:
+            existing.description = clean_desc
+        if clean_shot_ids:
+            merged_shots = list(existing.shot_ids or [])
+            for sid in clean_shot_ids:
+                if sid not in merged_shots:
+                    merged_shots.append(sid)
+            existing.shot_ids = merged_shots
+        if existing.bound_asset_version_id:
+            existing.status = "bound"
+        else:
+            has_cand = m4_db.scalar(
+                select(M4AssetVersion.id)
+                .where(
+                    M4AssetVersion.project_id == project.id,
+                    M4AssetVersion.requirement_id == existing.id,
+                )
+                .limit(1)
+            )
+            existing.status = "candidate" if has_cand else "missing"
+        existing.updated_at = m4_utcnow()
+        m4_db.add(
+            M4AuditEvent(
+                project_id=project.id,
+                actor=actor,
+                stage="materials",
+                event_type="M4_MATERIAL_REQUIREMENT_RESTORED",
+                entity_type="m4_material_requirement",
+                entity_id=existing.id,
+                payload={"family": fam, "entity_name": clean_name, "shot_ids": existing.shot_ids},
+            )
+        )
+        return {"requirement_id": existing.id, "restored": True}
+
+    req = M4MaterialRequirement(
+        project_id=project.id,
+        storyboard_revision_id=confirmed.id,
+        family=fam,
+        entity_name=clean_name,
+        variant_name=clean_variant,
+        canonical_key=ckey,
+        description=clean_desc,
+        shot_ids=clean_shot_ids,
+        status="missing",
+    )
+    m4_db.add(req)
+    m4_db.flush()
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="materials",
+            event_type="M4_MATERIAL_REQUIREMENT_CREATED",
+            entity_type="m4_material_requirement",
+            entity_id=req.id,
+            payload={
+                "family": fam,
+                "entity_name": clean_name,
+                "variant_name": clean_variant,
+                "shot_ids": clean_shot_ids,
+            },
+        )
+    )
+    return {"requirement_id": req.id, "restored": False}
 
 
 def set_m4_project_director_style(

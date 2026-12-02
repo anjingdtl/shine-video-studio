@@ -22,6 +22,7 @@ from shine.manual4.materials.service import (
     adopt_library_version_for_m4,
     backfill_m4_project_assets,
     batch_operate_m4_requirements,
+    create_m4_material_requirement,
     decline_m4_requirement,
     get_materials_state,
     promote_m4_asset,
@@ -107,6 +108,16 @@ class M4DirectorStyleBody(BaseModel):
     film_type: str | None = None
 
 
+class M4CreateRequirementBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    family: str
+    entity_name: str = Field(min_length=1, max_length=120)
+    variant_name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=1000)
+    shot_ids: list[str] = Field(default_factory=list)
+
+
 @materials_router.get("/director-styles")
 def m4_list_director_styles() -> list[dict[str, Any]]:
     return list_director_styles()
@@ -148,6 +159,33 @@ def m4_materials_requirements(
     state = get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings)
     m4_db.commit()
     return state
+
+
+@materials_router.post("/projects/{project_id}/materials/requirements", status_code=201)
+def m4_create_material_requirement(
+    project_id: str,
+    body: M4CreateRequirementBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = create_m4_material_requirement(
+        m4_db,
+        project,
+        actor=actor,
+        family=body.family,
+        entity_name=body.entity_name,
+        variant_name=body.variant_name,
+        description=body.description,
+        shot_ids=body.shot_ids,
+    )
+    m4_db.commit()
+    return {
+        **result,
+        "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings),
+    }
 
 
 @materials_router.post("/projects/{project_id}/materials/{req_id}/select-or-generate")

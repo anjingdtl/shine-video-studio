@@ -59,8 +59,9 @@ function normalizePromptWhitespace(text: string): string {
 }
 
 type M4ScheduleConfigSnapshot = {
-  scopeKind: 'project' | 'episode';
+  scopeKind: 'project' | 'episode' | 'shot';
   selectedEpId: string;
+  selectedShotIds: string[];
   variantId: string;
   acceleratorId: string;
   resolutionScale: number;
@@ -110,8 +111,11 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
     const parsed = JSON.parse(raw) as Partial<M4ScheduleConfigSnapshot>;
     if (!parsed || typeof parsed !== 'object') return null;
     return {
-      scopeKind: parsed.scopeKind === 'episode' ? 'episode' : 'project',
+      scopeKind: parsed.scopeKind === 'episode' || parsed.scopeKind === 'shot' ? parsed.scopeKind : 'project',
       selectedEpId: typeof parsed.selectedEpId === 'string' ? parsed.selectedEpId : '',
+      selectedShotIds: Array.isArray(parsed.selectedShotIds)
+        ? parsed.selectedShotIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : [],
       variantId: typeof parsed.variantId === 'string' && parsed.variantId ? parsed.variantId : 'h3-ref2va-int8-convrot',
       acceleratorId: typeof parsed.acceleratorId === 'string' && parsed.acceleratorId ? parsed.acceleratorId : 'native20',
       resolutionScale: typeof parsed.resolutionScale === 'number' && parsed.resolutionScale > 0 ? parsed.resolutionScale : 0.5,
@@ -204,8 +208,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const [bulkRows, setBulkRows] = useState<BulkPreviewRow[]>([]);
 
   // Batch schedule configuration (hydrated from project snapshot or latest execution snapshot)
-  const [scopeKind, setScopeKind] = useState<'project' | 'episode'>(initialSnapshotRef.current?.scopeKind ?? 'project');
+  const [scopeKind, setScopeKind] = useState<'project' | 'episode' | 'shot'>(initialSnapshotRef.current?.scopeKind ?? 'project');
   const [selectedEpId, setSelectedEpId] = useState(initialSnapshotRef.current?.selectedEpId ?? '');
+  const [selectedShotIds, setSelectedShotIds] = useState<string[]>(initialSnapshotRef.current?.selectedShotIds ?? []);
   const [variantId, setVariantId] = useState(initialSnapshotRef.current?.variantId ?? 'h3-ref2va-int8-convrot');
   const [acceleratorId, setAcceleratorId] = useState(initialSnapshotRef.current?.acceleratorId ?? 'native20');
   const [resolutionScale, setResolutionScale] = useState(initialSnapshotRef.current?.resolutionScale ?? 0.5);
@@ -229,6 +234,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     writeScheduleSnapshot(projectId, {
       scopeKind,
       selectedEpId,
+      selectedShotIds,
       variantId,
       acceleratorId,
       resolutionScale,
@@ -237,7 +243,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       secondPassScale,
       styleLoras,
     });
-  }, [projectId, scopeKind, selectedEpId, variantId, acceleratorId, resolutionScale, seed, secondPassEnabled, secondPassScale, styleLoras]);
+  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassEnabled, secondPassScale, styleLoras]);
 
   const markEdited = () => {
     hasPersistedOrEditedRef.current = true;
@@ -252,12 +258,15 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       // Seed once from latest backend execution snapshot if no local draft snapshot exists yet
       if (!hasPersistedOrEditedRef.current && !seededFromRunRef.current && data.runs.length > 0) {
         seededFromRunRef.current = true;
-        const latestRun = data.runs.find((r) => r.scope_kind === 'project' || r.scope_kind === 'episode') ?? data.runs[0];
+        const latestRun = data.runs.find((r) => r.scope_kind === 'project' || r.scope_kind === 'episode' || r.scope_kind === 'shot') ?? data.runs[0];
         const cfg = latestRun.config;
-        if (latestRun.scope_kind === 'episode' || latestRun.scope_kind === 'project') {
+        if (latestRun.scope_kind === 'episode' || latestRun.scope_kind === 'project' || latestRun.scope_kind === 'shot') {
           setScopeKind(latestRun.scope_kind);
           if (latestRun.scope_kind === 'episode' && latestRun.scope_target_ids?.[0]) {
             setSelectedEpId(latestRun.scope_target_ids[0]);
+          }
+          if (latestRun.scope_kind === 'shot' && Array.isArray(latestRun.scope_target_ids)) {
+            setSelectedShotIds(latestRun.scope_target_ids);
           }
         }
         if (cfg) {
@@ -320,10 +329,40 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     return () => window.clearInterval(timer);
   }, [hasActiveRun, load, onRefresh]);
 
+  const allStateShots = (state?.episodes ?? []).flatMap((ep) => ep.shots);
+  const allShotIdSet = new Set(allStateShots.map((sh) => sh.id));
+  const validSelectedShotIds = allStateShots
+    .filter((sh) => selectedShotIds.includes(sh.id))
+    .map((sh) => sh.id);
+  const validSelectedShotIdSet = new Set(validSelectedShotIds);
+
+  const toggleShotSelection = (shotId: string, checked: boolean) => {
+    markEdited();
+    setScopeKind('shot');
+    setSelectedShotIds((prev) => {
+      const next = new Set(prev.filter((id) => allShotIdSet.has(id)));
+      if (checked) next.add(shotId);
+      else next.delete(shotId);
+      return Array.from(next);
+    });
+  };
+
+  const selectShotIdsForSchedule = (ids: string[]) => {
+    markEdited();
+    setScopeKind('shot');
+    setSelectedShotIds(Array.from(new Set(ids.filter((id) => allShotIdSet.has(id)))));
+  };
+
   const buildConfig = useCallback(
     (overrideScopeKind?: string, overrideTargets?: string[]): M4RunConfigInput => ({
       scope_kind: overrideScopeKind ?? scopeKind,
-      scope_target_ids: overrideTargets ?? (scopeKind === 'episode' && selectedEpId ? [selectedEpId] : []),
+      scope_target_ids:
+        overrideTargets ??
+        (scopeKind === 'episode' && selectedEpId
+          ? [selectedEpId]
+          : scopeKind === 'shot'
+            ? validSelectedShotIds
+            : []),
       variant_id: variantId,
       accelerator_id: acceleratorId,
       resolution_scale: resolutionScale,
@@ -334,7 +373,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       provider: 'comfyui',
       style_loras: styleLoras,
     }),
-    [scopeKind, selectedEpId, variantId, acceleratorId, resolutionScale, secondPassEnabled, secondPassScale, seed, styleLoras],
+    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassEnabled, secondPassScale, seed, styleLoras],
   );
 
   const applyState = async (next: M4ProductionState) => {
@@ -343,7 +382,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   };
 
   const promptTextForShot = (shot: M4ProductionShot) =>
-    draftTexts[shot.id] ?? (shot.draft_prompt ?? shot.active_prompt)?.prompt_text ?? '';
+    draftTexts[shot.id]
+    ?? (shot.draft_prompt ?? shot.active_prompt)?.prompt_text
+    ?? shot.stage1_source_prompt
+    ?? '';
 
   const clearDraftEdits = (shotIds: string[]) => {
     setPromptPreview((prev) => prev && shotIds.includes(prev.shotId) ? null : prev);
@@ -927,19 +969,46 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const selectedEpFrozenCount = (selectedEp?.shots ?? []).filter((s) => s.prompt_valid_for_run).length;
   const selectedEpTotalCount = selectedEp?.shots.length ?? 0;
   const selectedEpReady = selectedEpTotalCount > 0 && selectedEpFrozenCount === selectedEpTotalCount;
-  const scopeShotsForSummary = selectedEp
-    ? selectedEp.shots
-    : (state?.episodes ?? []).flatMap((ep) => ep.shots);
+
+  const selectedShotsList = scopeKind === 'shot'
+    ? allStateShots.filter((sh) => validSelectedShotIdSet.has(sh.id))
+    : [];
+  const selectedShotsFrozenCount = selectedShotsList.filter((s) => s.prompt_valid_for_run).length;
+  const selectedShotsReady = selectedShotsList.length > 0 && selectedShotsFrozenCount === selectedShotsList.length;
+
+  const scopeShotsForSummary =
+    scopeKind === 'episode' && selectedEp
+      ? selectedEp.shots
+      : scopeKind === 'shot'
+        ? selectedShotsList
+        : allStateShots;
+  const scopeFrozenCount = scopeShotsForSummary.filter((s) => s.prompt_valid_for_run).length;
+  const scopeReadyToRun = scopeKind === 'episode'
+    ? selectedEpReady
+    : scopeKind === 'shot'
+      ? selectedShotsReady
+      : allStateShots.length > 0 && scopeFrozenCount === allStateShots.length;
+  const missingShotSelection = scopeKind === 'shot' && validSelectedShotIds.length === 0;
+
   const misalignedShotsCount = scopeShotsForSummary.filter(
     (sh) => sh.prompt_reference_alignment?.status === 'mismatch',
   ).length;
   const visibleBlockers = (stage?.blockers ?? []).filter((b) => {
-    if (scopeKind !== 'episode' || !selectedEp) return true;
-    if (b.code === 'M4_SHOT_PROMPT_NOT_FROZEN') {
-      if (b.episode_id) return b.episode_id === selectedEp.id;
-      if (b.shot_id) return selectedEpShotIds.has(b.shot_id);
+    if (scopeKind === 'episode' && selectedEp) {
+      if (b.code === 'M4_SHOT_PROMPT_NOT_FROZEN') {
+        if (b.episode_id) return b.episode_id === selectedEp.id;
+        if (b.shot_id) return selectedEpShotIds.has(b.shot_id);
+      }
+      if (b.code === 'M4_NO_PRODUCTION_RUN' && !selectedEpReady) return false;
+      return true;
     }
-    if (b.code === 'M4_NO_PRODUCTION_RUN' && !selectedEpReady) return false;
+    if (scopeKind === 'shot') {
+      if (b.code === 'M4_SHOT_PROMPT_NOT_FROZEN') {
+        return Boolean(b.shot_id && validSelectedShotIdSet.has(b.shot_id));
+      }
+      if (b.code === 'M4_NO_PRODUCTION_RUN' && !selectedShotsReady) return false;
+      return true;
+    }
     return true;
   });
   const canAssembleDelivery = state?.readiness.can_assemble_delivery ?? Boolean(stage?.done);
@@ -954,17 +1023,19 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
         <div>
           <h2>③ 排片生产</h2>
           <p className="m4-panel-desc">
-            逐镜填入并冻结 H3 原文提示词（严禁静默回退编译器文本），配置画幅与镜间 CUT / 延续后由四阶独立 Worker 批量拍摄。
+            已自动透传①阶段提示词/分镜正文为草稿，下方手写框仅作补充或修改；可勾选拍摄指定镜次，冻结后由四阶独立 Worker 连续出片。
           </p>
         </div>
-        <span className={`m4-badge ${stage?.done || selectedEpReady ? 'ok' : overview.gpu.busy ? 'busy' : 'warn'}`}>
+        <span className={`m4-badge ${stage?.done || scopeReadyToRun ? 'ok' : overview.gpu.busy ? 'busy' : 'warn'}`}>
           {stage?.done
             ? '全部镜头已通过'
             : overview.gpu.busy
               ? 'GPU 执行/占用中'
-              : selectedEpReady
+              : scopeKind === 'episode' && selectedEpReady
                 ? `${selectedEp?.episode_code} 已就绪可开拍`
-                : '待冻结与开拍'}
+                : scopeKind === 'shot' && selectedShotsReady
+                  ? `已选 ${selectedShotsList.length} 镜已就绪可开拍`
+                  : '待冻结与开拍'}
         </span>
       </div>
 
@@ -982,7 +1053,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           <span className="m4-footer-note">
             {selectedEp
               ? `当前所选 ${selectedEp.episode_code} 已冻结：${selectedEpFrozenCount} / ${selectedEpTotalCount}（全片 ${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}）`
-              : `已冻结：${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}`}
+              : scopeKind === 'shot'
+                ? `已勾选 ${selectedShotsList.length} 镜 · 已冻结：${selectedShotsFrozenCount} / ${selectedShotsList.length}（全片 ${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}）`
+                : `已冻结：${String(facts.prompts_frozen ?? 0)} / ${String(facts.shots_total ?? 0)}`}
             {misalignedShotsCount > 0 ? ` · 标签未对齐：${misalignedShotsCount} 镜` : ''}
             {' · '}四阶 Worker：{overview.worker_online ? '在线' : '离线（请启动 worker-m4）'} · GPU：
             {overview.gpu.busy ? '占用中' : '空闲'}
@@ -995,10 +1068,14 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
             <select
               className="m4-input"
               value={scopeKind}
-              onChange={(e) => { markEdited(); setScopeKind(e.target.value as 'project' | 'episode'); }}
+              onChange={(e) => {
+                markEdited();
+                setScopeKind(e.target.value as 'project' | 'episode' | 'shot');
+              }}
             >
               <option value="project">全片全部镜头</option>
               <option value="episode">按集排片</option>
+              <option value="shot">按勾选镜次排片</option>
             </select>
           </label>
           {scopeKind === 'episode' && (
@@ -1113,6 +1190,76 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           )}
         </div>
 
+        {scopeKind === 'shot' && (
+          <div className="m4-shot-picker" role="region" aria-label="勾选拍摄镜次">
+            <div className="m4-ep-head">
+              <span className="m4-footer-note">
+                <strong>已勾选拍摄镜次：</strong>
+                {validSelectedShotIds.length} / {allStateShots.length} 镜
+                {validSelectedShotIds.length === 0 ? '（请在下方勾选要拍的镜头，或直接点快捷选择）' : ''}
+              </span>
+              <div className="m4-toolbar">
+                <button
+                  type="button"
+                  className="btn-secondary m4-btn-sm"
+                  disabled={busyKey !== null || allStateShots.length === 0}
+                  onClick={() => selectShotIdsForSchedule(allStateShots.map((s) => s.id))}
+                >
+                  全选全部镜头
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary m4-btn-sm"
+                  disabled={busyKey !== null || allStateShots.every((s) => !s.prompt_valid_for_run)}
+                  onClick={() => selectShotIdsForSchedule(allStateShots.filter((s) => s.prompt_valid_for_run).map((s) => s.id))}
+                >
+                  仅选已冻结（{allStateShots.filter((s) => s.prompt_valid_for_run).length}）
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary m4-btn-sm"
+                  disabled={busyKey !== null || allStateShots.every((s) => s.latest_job?.status === 'PASSED')}
+                  onClick={() =>
+                    selectShotIdsForSchedule(
+                      allStateShots.filter((s) => s.latest_job?.status !== 'PASSED').map((s) => s.id),
+                    )
+                  }
+                >
+                  仅选未通过（{allStateShots.filter((s) => s.latest_job?.status !== 'PASSED').length}）
+                </button>
+                <button
+                  type="button"
+                  className="m4-link-btn m4-link-muted"
+                  disabled={busyKey !== null || validSelectedShotIds.length === 0}
+                  onClick={() => selectShotIdsForSchedule([])}
+                >
+                  清空选择
+                </button>
+              </div>
+            </div>
+            {allStateShots.length > 0 && (
+              <div className="m4-toolbar">
+                {allStateShots.map((sh) => {
+                  const checked = validSelectedShotIdSet.has(sh.id);
+                  return (
+                    <label key={sh.id} className={`m4-shot-check ${checked ? 'active' : ''}`}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busyKey !== null}
+                        aria-label={`选择排片镜次 ${sh.shot_code}`}
+                        onChange={(e) => toggleShotSelection(sh.id, e.target.checked)}
+                      />
+                      {sh.shot_code}
+                      {sh.latest_job?.status === 'PASSED' ? ' ✓' : ''}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <StyleLoraAssemblyPanel
           value={styleLoras}
           onChange={(next) => {
@@ -1147,18 +1294,22 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           <button
             type="button"
             className="btn-secondary"
-            disabled={busyKey !== null}
+            disabled={busyKey !== null || missingShotSelection}
+            title={missingShotSelection ? '请先勾选至少 1 个要拍摄的镜次' : undefined}
             onClick={() => void handlePreviewSnapshot()}
           >
-            预览提交快照
+            {scopeKind === 'shot' ? `预览提交快照（${validSelectedShotIds.length} 镜）` : '预览提交快照'}
           </button>
           <button
             type="button"
             className="btn-primary"
-            disabled={busyKey !== null}
+            disabled={busyKey !== null || missingShotSelection}
+            title={missingShotSelection ? '请先勾选至少 1 个要拍摄的镜次' : undefined}
             onClick={() => void handleConfirmAndStart()}
           >
-            确认排片并开拍
+            {scopeKind === 'shot'
+              ? `确认排片并开拍（已选 ${validSelectedShotIds.length} 镜）`
+              : '确认排片并开拍'}
           </button>
         </div>
 
@@ -1618,6 +1769,17 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                 <button
                   type="button"
                   className="btn-secondary"
+                  disabled={busyKey !== null || ep.shots.length === 0}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    selectShotIdsForSchedule(ep.shots.map((s) => s.id));
+                  }}
+                >
+                  勾选本集镜次
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
                   disabled={busyKey !== null || ep.shots.every((s) => s.continuity_mode === 'last_frame')}
                   onClick={(e) => {
                     e.preventDefault();
@@ -1662,14 +1824,26 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
               const frozenText = sh.frozen_prompt?.prompt_text ?? '';
               const hasUnfrozenEdits = currentText !== frozenText;
               const isRetake = lj !== null;
+              const isShotSelected = scopeKind === 'shot' && validSelectedShotIdSet.has(sh.id);
+              const stage1Prompt = sh.stage1_source_prompt ?? '';
+              const canRestoreStage1 = Boolean(stage1Prompt && currentText.trim() !== stage1Prompt.trim());
               return (
-                <div key={sh.id} className="m4-mat-card">
+                <div key={sh.id} className={`m4-mat-card ${isShotSelected ? 'selected' : ''}`}>
                   <div className="m4-ep-head">
-                    <div>
-                      <strong>
-                        {sh.shot_code} · 时长 {sh.target_seconds}s（只读锁定） · 版本 v{sh.revision}
-                      </strong>
-                      <div className="m4-footer-note">{sh.summary}</div>
+                    <div className="m4-req-title-row">
+                      <input
+                        type="checkbox"
+                        checked={isShotSelected}
+                        disabled={busyKey !== null}
+                        aria-label={`勾选拍摄镜头 ${sh.shot_code}`}
+                        onChange={(e) => toggleShotSelection(sh.id, e.target.checked)}
+                      />
+                      <div>
+                        <strong>
+                          {sh.shot_code} · 时长 {sh.target_seconds}s（只读锁定） · 版本 v{sh.revision}
+                        </strong>
+                        <div className="m4-footer-note">{sh.summary}</div>
+                      </div>
                     </div>
                     <div className="m4-toolbar">
                       <span className={`m4-badge ${sh.prompt_valid_for_run ? 'ok' : 'warn'}`}>
@@ -1916,12 +2090,39 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     </div>
                   )}
 
+                  <div className="m4-ep-head">
+                    <span className="m4-footer-note">
+                      {stage1Prompt
+                        ? sh.stage1_prompt_origin === 'source_prompt'
+                          ? 'H3 提示词（已透传①阶段原文，可直接在此补充或修改）'
+                          : 'H3 提示词（已透传①阶段分镜正文，可在此补充为完整 H3 提示词或修改）'
+                        : 'H3 提示词（手工填写提交给 MiniMax-H3 的原文提示词）'}
+                    </span>
+                    {canRestoreStage1 && (
+                      <button
+                        type="button"
+                        className="m4-link-btn"
+                        disabled={busyKey !== null || bulkBusy}
+                        onClick={() => {
+                          if (promptPreview?.shotId === sh.id) setPromptPreview(null);
+                          setDraftTexts((prev) => ({ ...prev, [sh.id]: stage1Prompt }));
+                        }}
+                      >
+                        还原①阶段原文
+                      </button>
+                    )}
+                  </div>
+
                   <textarea
                     ref={(el) => {
                       promptTextareaRefs.current[sh.id] = el;
                     }}
                     className="m4-textarea"
-                    placeholder="填写这一镜提交给 MiniMax-H3 的人工原文提示词（如 subject_definitions / detailed_description 等）"
+                    placeholder={
+                      stage1Prompt
+                        ? '已自动透传①阶段内容，可在此补充或修改；空白时请填写这一镜提交给 MiniMax-H3 的原文提示词'
+                        : '填写这一镜提交给 MiniMax-H3 的原文提示词'
+                    }
                     value={currentText}
                     disabled={busyKey !== null || bulkBusy}
                     onChange={(e) => {
