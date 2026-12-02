@@ -804,9 +804,15 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     if (!newAssetVersionId || newAssetVersionId === oldAssetVersionId) return;
     setBusyKey(`replace:${shot.id}:${oldAssetVersionId}`);
     try {
+      const replacement = state?.promoted_assets?.find((asset) => asset.id === newAssetVersionId);
       const next = shot.reference_manifest.map((m) =>
         m.asset_version_id === oldAssetVersionId
-          ? { asset_version_id: newAssetVersionId }
+          ? {
+              asset_version_id: newAssetVersionId,
+              ...(m.family && replacement?.family === m.family
+                ? { use_as: m.use_as, role_label: m.role_label }
+                : {}),
+            }
           : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
       );
       await putM4ShotBindings(projectId, shot.id, next);
@@ -827,18 +833,26 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     if (!file) return;
     setBusyKey(`upload-shot:${shot.id}`);
     try {
-      const family = inferUploadFamily(file);
+      const replacedRef = shot.reference_manifest.find((ref) => ref.asset_version_id === replaceAssetVersionId);
+      const replacedAsset = state?.promoted_assets?.find((asset) => asset.id === replaceAssetVersionId);
+      const inferredFamily = inferUploadFamily(file);
+      const mediaKind = inferredFamily === 'voice' ? 'audio' : inferredFamily === 'reference_video' ? 'video' : 'image';
+      const sameSlot = replacedRef?.use_as === mediaKind ? replacedRef : undefined;
       const baseName = file.name.replace(/\.[^.]+$/, '').trim() || `${shot.shot_code}-参考`;
       const uploaded = await uploadM4Asset(projectId, {
-        family,
-        entity_name: baseName,
+        family: sameSlot?.family ?? inferredFamily,
+        entity_name: sameSlot ? replacedAsset?.entity_name ?? sameSlot.role_label : baseName,
+        variant_name: sameSlot ? replacedAsset?.variant_name : undefined,
         file,
       });
       const promoted = await promoteM4Asset(projectId, uploaded.asset.id);
       const next = replaceAssetVersionId
         ? shot.reference_manifest.map((m) =>
             m.asset_version_id === replaceAssetVersionId
-              ? { asset_version_id: promoted.asset.id }
+              ? {
+                  asset_version_id: promoted.asset.id,
+                  ...(sameSlot ? { use_as: sameSlot.use_as, role_label: sameSlot.role_label } : {}),
+                }
               : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
           )
         : [
@@ -902,9 +916,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     if (b.code === 'M4_NO_PRODUCTION_RUN' && !selectedEpReady) return false;
     return true;
   });
-  const hasPassedEpisode = (state?.episodes ?? []).some(
-    (ep) => ep.shots.length > 0 && ep.shots.every((s) => s.latest_job?.status === 'PASSED'),
-  );
+  const canAssembleDelivery = state?.readiness.can_assemble_delivery ?? Boolean(stage?.done);
   const shotCodeById = new Map<string, string>();
   for (const ep of state?.episodes ?? []) {
     for (const sh of ep.shots) shotCodeById.set(sh.id, sh.shot_code);
@@ -2016,7 +2028,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
 
       <div className="m4-footer-bar">
         <span className="m4-footer-note">系统级 GPU 互斥租约保护本机显卡，不会中断七阶或跨线覆盖。</span>
-        <button type="button" className="btn-primary" disabled={!stage?.done && !hasPassedEpisode} onClick={onNextStage}>
+        <button type="button" className="btn-primary" disabled={!canAssembleDelivery} onClick={onNextStage}>
           下一步：产出成片
         </button>
       </div>

@@ -256,7 +256,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
                   查看③排片详情
                 </button>
               )}
-              {progress.passed_jobs === progress.total_jobs && activeStage !== 'delivery' && (
+              {overview?.readiness.can_assemble_delivery && activeStage !== 'delivery' && (
                 <button type="button" className="btn-primary" onClick={() => selectStage('delivery')}>
                   去④合成成片
                 </button>

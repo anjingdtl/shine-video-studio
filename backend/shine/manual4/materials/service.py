@@ -436,7 +436,7 @@ def sync_m4_material_tasks(
 
 
 def reconcile_m4_confirmed_entities(m4_db: Session, project: M4Project) -> bool:
-    """Idempotently coalesce bracket-split and single-variant entities on an existing confirmed revision."""
+    """Reconcile historical imports with entity names that were split at brackets."""
     confirmed = m4_db.scalar(
         select(M4StoryboardRevision)
         .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
@@ -475,21 +475,10 @@ def reconcile_m4_confirmed_entities(m4_db: Session, project: M4Project) -> bool:
         shot_payloads[sh.id] = entry
         pseudo_ep["shots"].append(entry)
 
-    unified_desc = unify_storyboard_entity_variants([pseudo_ep])
-
-    if not needs_work:
-        for sh in shots:
-            if shot_payloads[sh.id]["requested_assets"] != list(sh.requested_assets or []):
-                needs_work = True
-                break
-    if not needs_work and reqs:
-        for r in reqs:
-            if _has_broken_bracket(r.entity_name) or _has_broken_bracket(r.variant_name):
-                needs_work = True
-                break
-
-    if not needs_work:
+    if not needs_work and not any(_has_broken_bracket(r.entity_name) for r in reqs):
         return False
+
+    unified_desc = unify_storyboard_entity_variants([pseudo_ep], merge_prose=False)
 
     # Build authoritative entity -> (entity_name, variant_name, shot_ids) map from unified shots
     needed_entities: dict[tuple[str, str], dict[str, Any]] = {}

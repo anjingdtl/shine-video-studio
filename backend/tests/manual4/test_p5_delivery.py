@@ -10,13 +10,12 @@ import zlib
 
 import pytest
 from fastapi.testclient import TestClient
-
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
 from shine.main import create_app
 from shine.manual4.materials.probe import make_mp4_fixture, probe_file
 from shine.manual4.storage.files import sha256_bytes, store_m4_bytes
-from shine.manual4.storage.models import M4Job, M4ProductionRun
+from shine.manual4.storage.models import M4EpisodePlan, M4Job, M4ProductionRun, M4Shot
 from shine.manual4.worker import execute_next_m4_run
 
 pytestmark = pytest.mark.integration
@@ -200,6 +199,21 @@ def test_p5_real_ffmpeg_assembly_retake_replace_and_sha_bound_acceptance(tmp_pat
                 r = mdb.get(M4ProductionRun, run["id"])
                 r.status = "COMPLETED"
 
+        # A failed retake of the same frozen shot leaves its prior pass selectable for delivery.
+        retake = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{shots[0]['id']}/retake",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"provider": "comfyui", "resolution_scale": 0.5, "seed": 78},
+        )
+        assert retake.status_code == 201, retake.text
+        with app.state.m4_session_factory.begin() as mdb:
+            retake_run = retake.json()["run"]
+            mdb.get(M4Job, retake_run["jobs"][0]["id"]).status = "FAILED"
+            mdb.get(M4ProductionRun, retake_run["id"]).status = "FAILED"
+        prod_state = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        assert prod_state["readiness"]["can_assemble_delivery"] is True
+        assert prod_state["episodes"][0]["shots"][0]["latest_job"]["status"] == "FAILED"
+
         # Real FFmpeg assemble v1
         res1 = client.post(
             f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
@@ -210,6 +224,7 @@ def test_p5_real_ffmpeg_assembly_retake_replace_and_sha_bound_acceptance(tmp_pat
         d1 = res1.json()["delivery"]
         assert d1["is_mock"] is False
         assert d1["version"] == 1
+        assert d1["elapsed_seconds"] >= 0
         assert d1["duration_s"] is not None and 9.5 <= d1["duration_s"] <= 10.5
         media_resp = client.get(d1["media_url"])
         assert media_resp.status_code == 200
@@ -259,6 +274,24 @@ def test_p5_real_ffmpeg_assembly_retake_replace_and_sha_bound_acceptance(tmp_pat
         deliv_path = app.state.m4_root / "projects" / pid / "deliveries" / d1["sha256"][:2] / f"{d1['sha256']}.mp4"
         info = probe_file(deliv_path)
         assert info.has_video is True
+
+        # Another episode's missing references must not take away this episode's delivery.
+        with app.state.m4_session_factory.begin() as mdb:
+            first_episode = mdb.get(M4EpisodePlan, ep_id)
+            further_episode = M4EpisodePlan(
+                project_id=pid, storyboard_revision_id=first_episode.storyboard_revision_id,
+                episode_no=2, episode_code="ep02", title="下一集", planned_total_seconds=5,
+            )
+            mdb.add(further_episode)
+            mdb.flush()
+            mdb.add(M4Shot(
+                project_id=pid, storyboard_revision_id=first_episode.storyboard_revision_id,
+                episode_id=further_episode.id, shot_no=1, shot_code="ep02-s01", target_seconds=5,
+            ))
+        delivery_state = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        assert delivery_state["readiness"]["stages"][1]["done"] is False
+        assert delivery_state["readiness"]["can_assemble_delivery"] is True
+        assert [ep["ready_to_assemble"] for ep in delivery_state["episodes"]] == [True, False]
 
     with sqlite3.connect(data_dir / "shine.db") as conn:
         assert conn.execute("SELECT COUNT(*) FROM media_artifacts").fetchone()[0] == 0

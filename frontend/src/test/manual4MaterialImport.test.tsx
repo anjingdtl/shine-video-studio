@@ -456,7 +456,7 @@ it('四阶按集排片选择第一集时隐藏第二集未冻结阻滞，且首�
     ],
     runs: [],
     options: { variants: [], accelerators: [], frames: [] },
-    readiness: {} as M4Overview['readiness'],
+    readiness: { can_assemble_delivery: true } as M4Overview['readiness'],
   };
   stub.restore();
   stub = new StudioStub([

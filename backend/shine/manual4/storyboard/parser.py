@@ -509,7 +509,9 @@ def _choose_representative_description(variants: list[str]) -> str:
     return chosen[:240]
 
 
-def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+def unify_storyboard_entity_variants(
+    episodes: list[dict[str, Any]], *, merge_prose: bool = True,
+) -> dict[tuple[str, str], str]:
     """Unify introductory notes and repetitive prose variants across shots.
 
     1. When an entity `(family, canonical_base)` appears as both a bare mention
@@ -564,7 +566,8 @@ def unify_storyboard_entity_variants(episodes: list[dict[str, Any]]) -> dict[tup
             to_unify.add(bkey)
             unified_descriptions[bkey] = vars_list[0]
         elif (
-            (len(vars_list) >= 2 or (_PLACEHOLDER_ENTITY_RE.match(disp_name) and len(vars_list) >= 1))
+            merge_prose
+            and (len(vars_list) >= 2 or _PLACEHOLDER_ENTITY_RE.match(disp_name))
             and all(_is_prose_variant(fam, disp_name, v) for v in vars_list)
         ):
             to_unify.add(bkey)
@@ -694,9 +697,13 @@ def detect_duplicate_material_candidates(episodes: list[dict[str, Any]]) -> list
                     "code": "M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES",
                     "severity": "warning",
                     "family": fam,
+                    "materials": [
+                        {"family": g["family"], "name": g["name"], "variant": g["variant"]} for g in group
+                    ],
+                    "same_base": len({g["base_key"] for g in group}) == 1,
                     "message": (
                         f"检测到疑似重复的{family_labels[fam]}素材定义：{' / '.join(labels[:5])}"
-                        f"{' 等' if len(labels) > 5 else ''}，请在下方「素材定义复核与去重」中核对并合并后再冻结。"
+                        f"{' 等' if len(labels) > 5 else ''}，请在下方「素材定义复核与去重」中核对。"
                     ),
                 }
             )

@@ -130,7 +130,6 @@ type MaterialReviewItem = {
   family: 'character' | 'scene' | 'prop';
   name: string;
   variant: string;
-  baseKey: string;
   shotCodes: string[];
 };
 
@@ -153,39 +152,12 @@ function canonicalAssetKey(name: string, variant = ''): string {
   return v ? `${base}::${v}` : base;
 }
 
-function normalizeNameForSimilarity(name: string): string {
-  return name.replace(/[\s_\-·()（）\[\]【】<>,，。:：;；/]+/g, '').toLowerCase();
-}
-
-function nameBigrams(name: string): Set<string> {
-  const clean = normalizeNameForSimilarity(name);
-  if (clean.length < 2) return clean ? new Set([clean]) : new Set();
-  const out = new Set<string>();
-  for (let i = 0; i < clean.length - 1; i += 1) out.add(clean.slice(i, i + 2));
-  return out;
-}
-
-function namesLookSimilar(a: string, b: string): boolean {
-  const na = normalizeNameForSimilarity(a);
-  const nb = normalizeNameForSimilarity(b);
-  if (!na || !nb || na === nb) return false;
-  const [shorter, longer] = na.length <= nb.length ? [na, nb] : [nb, na];
-  if (shorter.length >= 2 && longer.includes(shorter)) return true;
-  const ba = nameBigrams(na);
-  const bb = nameBigrams(nb);
-  if (ba.size === 0 || bb.size === 0) return false;
-  let inter = 0;
-  for (const tok of ba) if (bb.has(tok)) inter += 1;
-  const union = ba.size + bb.size - inter;
-  return inter >= 2 && inter / union >= 0.45;
-}
-
-function buildMaterialReview(episodes: M4DraftEpisode[]): {
+function buildMaterialReview(payload: M4StoryboardPayload): {
   items: MaterialReviewItem[];
   duplicateGroups: DuplicateMaterialGroup[];
 } {
   const map = new Map<string, MaterialReviewItem>();
-  for (const ep of episodes) {
+  for (const ep of payload.episodes) {
     for (const sh of ep.shots) {
       for (const raw of sh.requested_assets ?? []) {
         const fam = raw.family;
@@ -201,7 +173,6 @@ function buildMaterialReview(episodes: M4DraftEpisode[]): {
             family: fam,
             name,
             variant,
-            baseKey: `${fam}::${canonicalAssetKey(name, '')}`,
             shotCodes: [],
           };
           map.set(key, item);
@@ -220,49 +191,19 @@ function buildMaterialReview(episodes: M4DraftEpisode[]): {
       || a.variant.localeCompare(b.variant, 'zh-CN'),
   );
 
-  const duplicateGroups: DuplicateMaterialGroup[] = [];
-  for (const fam of ['character', 'scene', 'prop'] as const) {
-    const famItems = items.filter((it) => it.family === fam);
-    if (famItems.length < 2) continue;
-    const parent = famItems.map((_, idx) => idx);
-    const find = (x: number): number => {
-      let cur = x;
-      while (parent[cur] !== cur) {
-        parent[cur] = parent[parent[cur]];
-        cur = parent[cur];
-      }
-      return cur;
-    };
-    const union = (x: number, y: number) => {
-      const rx = find(x);
-      const ry = find(y);
-      if (rx !== ry) parent[ry] = rx;
-    };
-    for (let i = 0; i < famItems.length; i += 1) {
-      for (let j = i + 1; j < famItems.length; j += 1) {
-        if (famItems[i].baseKey === famItems[j].baseKey || namesLookSimilar(famItems[i].name, famItems[j].name)) {
-          union(i, j);
-        }
-      }
-    }
-    const clusters = new Map<number, MaterialReviewItem[]>();
-    famItems.forEach((it, idx) => {
-      const root = find(idx);
-      const arr = clusters.get(root) ?? [];
-      arr.push(it);
-      clusters.set(root, arr);
+  const duplicateGroups = (payload.ambiguities ?? []).flatMap((ambiguity) => {
+    const members = (ambiguity.materials ?? []).flatMap((asset) => {
+      const item = map.get(`${asset.family}::${canonicalAssetKey(asset.name, asset.variant)}`);
+      return item ? [item] : [];
     });
-    for (const [root, group] of clusters.entries()) {
-      if (group.length < 2) continue;
-      const baseKeys = new Set(group.map((g) => g.baseKey));
-      duplicateGroups.push({
-        id: `${fam}-${root}`,
-        family: fam,
-        items: group,
-        sameBase: baseKeys.size === 1,
-      });
-    }
-  }
+    if (members.length < 2) return [];
+    return [{
+      id: members.map((item) => item.key).join('|'),
+      family: members[0].family,
+      items: members,
+      sameBase: Boolean(ambiguity.same_base),
+    }];
+  });
   return { items, duplicateGroups };
 }
 
@@ -500,7 +441,10 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     }
   };
 
-  const { items: materialReviewItems, duplicateGroups } = buildMaterialReview(payload.episodes);
+  const { items: materialReviewItems, duplicateGroups } = buildMaterialReview(payload);
+  const visibleAmbiguities = (payload.ambiguities ?? []).filter(
+    (ambiguity) => ambiguity.code !== 'M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES',
+  );
   const selectedMaterialItems = materialReviewItems.filter((it) => selectedMaterialKeys.includes(it.key));
   const selectedFamilies = new Set(selectedMaterialItems.map((it) => it.family));
   const canMergeSelected = selectedMaterialItems.length >= 2 && selectedFamilies.size === 1;
@@ -673,10 +617,10 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         </div>
       )}
 
-      {(errorText || (payload.ambiguities && payload.ambiguities.length > 0)) && (
+      {(errorText || visibleAmbiguities.length > 0) && (
         <div className="m4-blocker-box" role="status">
           {errorText && <div>• {errorText}</div>}
-          {payload.ambiguities?.map((amb, idx) => (
+          {visibleAmbiguities.map((amb, idx) => (
             <div key={`${amb.code}-${idx}`}>• [{amb.shot_code ?? amb.code}] {amb.message}</div>
           ))}
         </div>

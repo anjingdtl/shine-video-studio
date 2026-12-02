@@ -154,7 +154,15 @@ export type M4DraftEpisode = {
 export type M4StoryboardPayload = {
   import_mode?: 'storyboard' | 'prompts';
   episodes: M4DraftEpisode[];
-  ambiguities: Array<{ code: string; severity?: string; message: string; episode_code?: string; shot_code?: string }>;
+  ambiguities: Array<{
+    code: string;
+    severity?: string;
+    message: string;
+    episode_code?: string;
+    shot_code?: string;
+    materials?: M4RequestedAsset[];
+    same_base?: boolean;
+  }>;
   extractor: string;
 };
 

@@ -9,6 +9,7 @@ Rules:
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import timedelta
 from typing import Any
 
@@ -36,6 +37,31 @@ from shine.manual4.storage.models import (
     M4WorkerInstance,
     m4_utcnow,
 )
+
+
+def current_passed_jobs_by_shot(
+    shots: list[M4Shot],
+    frozen_by_shot: dict[str, M4ManualPromptRevision],
+    jobs: list[M4Job],
+) -> dict[str, list[M4Job]]:
+    """A newer retake cannot hide an otherwise eligible pass for the same frozen inputs."""
+    shots_by_id = {shot.id: shot for shot in shots}
+    passed: dict[str, list[M4Job]] = {}
+    for job in jobs:
+        shot = shots_by_id.get(job.shot_id)
+        frozen = frozen_by_shot.get(job.shot_id)
+        if (
+            job.status == "PASSED"
+            and job.output_storage_path
+            and shot is not None
+            and frozen is not None
+            and job.shot_revision == frozen.shot_revision == shot.revision
+            and abs(frozen.target_seconds - shot.target_seconds) <= 1e-6
+            and job.prompt_sha256 == frozen.prompt_sha256
+            and job.reference_manifest_sha256 == frozen.reference_manifest_sha256
+        ):
+            passed.setdefault(job.shot_id, []).append(job)
+    return passed
 
 
 def evaluate_shot_ref2va_bindings(
@@ -250,10 +276,20 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
         .order_by(M4ProductionRun.created_at.desc())
         .limit(1)
     )
-    passed_jobs_count = 0
-    active_jobs_count = 0
+    all_jobs = list(db.scalars(
+        select(M4Job).where(M4Job.project_id == project.id, M4Job.shot_id.in_([s.id for s in shots]))
+    )) if shots else []
+    passed_by_shot = current_passed_jobs_by_shot(shots, frozen_prompts_by_shot, all_jobs)
+    passed_jobs_count = len(passed_by_shot)
+    active_jobs_count = sum(
+        1 for job in all_jobs if job.status in {"QUEUED", "SUBMITTING", "RUNNING", "QC_PENDING"}
+    )
+    ep_shot_totals = Counter(shot.episode_id for shot in shots)
+    ep_shot_passed = Counter(shot.episode_id for shot in shots if shot.id in passed_by_shot)
+    passed_episode_ids = [
+        ep.id for ep in episodes if ep_shot_totals[ep.id] > 0 and ep_shot_passed[ep.id] == ep_shot_totals[ep.id]
+    ]
     ready_episode_ids: list[str] = []
-    passed_episode_ids: list[str] = []
     if not stage2_done:
         prod_blockers.append(
             {
@@ -265,24 +301,8 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
         )
     else:
         ep_by_id = {ep.id: ep for ep in episodes}
-        latest_job_by_shot: dict[str, M4Job] = {}
-        all_jobs = db.scalars(
-            select(M4Job)
-            .where(M4Job.project_id == project.id, M4Job.shot_id.in_([s.id for s in shots]))
-            .order_by(M4Job.created_at.desc(), M4Job.ordinal.desc())
-        ).all()
-        for job in all_jobs:
-            latest_job_by_shot.setdefault(job.shot_id, job)
-
-        passed_jobs_count = 0
-        active_jobs_count = sum(
-            1 for job in all_jobs if job.status in {"QUEUED", "SUBMITTING", "RUNNING", "QC_PENDING"}
-        )
-        ep_shot_totals: dict[str, int] = {}
-        ep_shot_frozen: dict[str, int] = {}
-        ep_shot_passed: dict[str, int] = {}
+        ep_shot_frozen: Counter[str] = Counter()
         for shot in shots:
-            ep_shot_totals[shot.episode_id] = ep_shot_totals.get(shot.episode_id, 0) + 1
             frozen = frozen_prompts_by_shot.get(shot.id)
             if (
                 frozen is None
@@ -303,29 +323,12 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
                     }
                 )
                 continue
-            ep_shot_frozen[shot.episode_id] = ep_shot_frozen.get(shot.episode_id, 0) + 1
-            lj = latest_job_by_shot.get(shot.id)
-            if (
-                lj is not None
-                and lj.status == "PASSED"
-                and lj.shot_revision == shot.revision
-                and lj.prompt_sha256 == frozen.prompt_sha256
-                and lj.reference_manifest_sha256 == frozen.reference_manifest_sha256
-            ):
-                passed_jobs_count += 1
-                ep_shot_passed[shot.episode_id] = ep_shot_passed.get(shot.episode_id, 0) + 1
+            ep_shot_frozen[shot.episode_id] += 1
 
         ready_episode_ids = [
             ep.id
             for ep in episodes
-            if ep_shot_totals.get(ep.id, 0) > 0
-            and ep_shot_frozen.get(ep.id, 0) == ep_shot_totals.get(ep.id, 0)
-        ]
-        passed_episode_ids = [
-            ep.id
-            for ep in episodes
-            if ep_shot_totals.get(ep.id, 0) > 0
-            and ep_shot_passed.get(ep.id, 0) == ep_shot_totals.get(ep.id, 0)
+            if ep_shot_totals[ep.id] > 0 and ep_shot_frozen[ep.id] == ep_shot_totals[ep.id]
         ]
 
         if latest_run is None:

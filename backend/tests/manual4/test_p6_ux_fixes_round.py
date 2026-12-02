@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-
-from shine.asset_center.models import LibraryAsset, LibraryMedia, LibraryRenderTask, LibraryRights, LibraryVersion
+from shine.asset_center import execution
+from shine.asset_center.models import (
+    LibraryAsset,
+    LibraryMedia,
+    LibraryRenderTask,
+    LibraryRights,
+    LibraryTaskAttempt,
+    LibraryVersion,
+)
 from shine.comfyops.models import AssetRequirement, CandidateAsset, PreProductionPlan
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
@@ -32,6 +41,7 @@ from shine.models import (
     StyleVersion,
     utcnow,
 )
+from sqlalchemy import select
 
 pytestmark = pytest.mark.integration
 
@@ -66,6 +76,153 @@ def _create_m4_project(client: TestClient, title: str = "四阶修复回归") ->
     )
     assert res.status_code == 201, res.text
     return res.json()["id"]
+
+
+@pytest.mark.parametrize(
+    ("family", "expected_steps", "interrupted"),
+    [("character", 6, False), ("scene", 4, False), ("scene", 4, True)],
+)
+def test_manual4_multiview_worker_submits_each_step_and_imports_the_composite(
+    tmp_path, monkeypatch, family, expected_steps, interrupted,
+):
+    from tests.conftest import make_studio
+    from tests.test_character_sheet import _fake_object_info, _install_multiple_angles_lora
+
+    app, factory, settings = make_studio(tmp_path)
+    client = TestClient(app)
+    lora = _install_multiple_angles_lora(factory, settings, tmp_path)
+    monkeypatch.setattr("shine.asset_center.character_sheet.MULTIPLE_ANGLES_LORA_SHA256", lora.sha256)
+    monkeypatch.setattr("shine.asset_center.scene_sheet.MULTIPLE_ANGLES_LORA_SHA256", lora.sha256)
+    monkeypatch.setenv("SHINE_ENABLE_LOCAL_EXECUTION", "1")
+    monkeypatch.setattr("shine.foundation.materials.check_capability", lambda *a, **kw: {"status": "ready"})
+    monkeypatch.setattr(execution, "_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(execution.image_execution, "_renderer_gone", lambda *a: False)
+    monkeypatch.setattr(
+        execution.image_execution, "_ensure_renderer",
+        lambda *a: {"renderer_owned": True, "renderer_instance_id": "sheet-renderer"},
+    )
+    object_info = _fake_object_info(lora.filename)
+    monkeypatch.setattr(
+        execution.image_execution, "resolve_runtime",
+        lambda *a, **kw: {
+            "base_url": settings.comfyui_base_url, "fingerprint": "sheet-runtime",
+            "config": {}, "object_info": object_info,
+        },
+    )
+    monkeypatch.setattr(
+        execution.image_execution, "_build_graph",
+        lambda _config, prompt, *, seed, width, height: {
+            "474": {"class_type": "TextEncodeQwenImage21", "inputs": {
+                "prompt": prompt.prompt, "negative_prompt": prompt.negative_prompt,
+                "fixture_width": width, "fixture_height": height,
+            }},
+        },
+    )
+    lease_events = []
+    submitted = []
+
+    @contextmanager
+    def resource_slot(*_a, **_kw):
+        lease_events.append("acquired")
+        yield "sheet-lease"
+        lease_events.append("released")
+
+    class FakeComfyClient:
+        def __init__(self, base_url, **_kwargs):
+            self.base_url = base_url
+
+        def upload_image(self, filename, _content, **_kwargs):
+            return {"name": filename}
+
+        def queue_prompt(self, graph, *, extra_data):
+            with factory() as db:
+                attempt = db.get(LibraryTaskAttempt, extra_data["shine_attempt"])
+                assert attempt.status == "SUBMIT_INTENT"
+                assert attempt.payload["graph_sha256"] == execution.graph_hash(graph)
+                assert db.get(LibraryRenderTask, attempt.task_id).external_prompt_id is None
+                size = (attempt.payload["width"], attempt.payload["height"])
+                submitted.append(size)
+            return {"prompt_id": f"step-{len(submitted)}"}
+
+        def history(self, prompt_id):
+            return {prompt_id: {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {"461": {"images": [{"filename": f"{prompt_id}.png", "type": "output"}]}},
+            }}
+
+        def view(self, filename, **_kwargs):
+            idx = int(filename.removeprefix("step-").removesuffix(".png"))
+            if interrupted and idx == 2:
+                raise RuntimeError("renderer result unavailable after ACK")
+            buf = io.BytesIO()
+            Image.new("RGB", submitted[idx - 1], (idx, 100, 150)).save(buf, format="PNG")
+            return buf.getvalue()
+
+    monkeypatch.setattr(execution, "ComfyUIClient", FakeComfyClient)
+    monkeypatch.setattr(execution, "resource_slot", resource_slot)
+    monkeypatch.setattr(
+        "shine.quality.technical._full_decode_check",
+        lambda *_a: SimpleNamespace(status="pass", model_dump=lambda: {"status": "pass"}),
+    )
+
+    pid = _create_m4_project(client)
+    prefix = f"/api/v1/manual4/projects/{pid}"
+    label = "人物" if family == "character" else "场景"
+    imported = client.post(
+        f"{prefix}/storyboard/import", headers=HEADERS,
+        data={"text": f"第1集：雨夜\n第1镜（5s）：微光照亮石桥。\n{label}：石桥", "filename": "plan.txt"},
+    )
+    assert imported.status_code == 201, imported.text
+    confirmed = client.post(f"{prefix}/storyboard/confirm", headers=HEADERS, json={})
+    assert confirmed.status_code == 200, confirmed.text
+    req = client.get(f"{prefix}/materials/requirements").json()["requirements"][0]
+    queued = client.post(
+        f"{prefix}/materials/{req['id']}/select-or-generate", headers=HEADERS,
+        json={"mode": "generate", f"{family}_sheet_mode": True, "width": 512, "height": 512},
+    )
+    assert queued.status_code == 200, queued.text
+    task_id = queued.json()["task_id"]
+    in_use = client.delete(f"/api/v1/loras/{lora.id}", headers=HEADERS)
+    assert in_use.status_code == 409, in_use.text
+    assert in_use.json()["detail"]["code"] == "LORA_IN_USE"
+
+    execution.run_one_pending_job(factory, settings, "m4-shared-worker")
+
+    assert lease_events == ["acquired", "released"]
+    if interrupted:
+        with factory() as db:
+            task = db.get(LibraryRenderTask, task_id)
+            assert task.status == "UNKNOWN"
+            assert task.external_prompt_id == "step-2"
+        renderer = FakeComfyClient(settings.comfyui_base_url)
+        result = execution.reconcile_completed_history(
+            factory, settings, task_id, "step-2", renderer.history("step-2")["step-2"], renderer, "step 2",
+        )
+        assert result["reconciliation"] == "SCENE_SHEET_STEP_RECONCILED_INCOMPLETE"
+        assert execution.run_one_pending_job(factory, settings, "m4-shared-worker") == 0
+        with factory() as db:
+            assert db.get(LibraryRenderTask, task_id).result_version_id is None
+        assert len(submitted) == 2
+        return
+
+    with factory() as db:
+        task = db.get(LibraryRenderTask, task_id)
+        assert task.status == "CANDIDATE_READY", task.error_code
+        attempts = db.scalars(
+            select(LibraryTaskAttempt).where(LibraryTaskAttempt.task_id == task_id)
+            .order_by(LibraryTaskAttempt.attempt_no)
+        ).all()
+        assert len(attempts) == len(submitted) == expected_steps
+        assert all(attempt.submit_stage == "STEP_HARVESTED" for attempt in attempts)
+        assert [attempt.payload["template_commit"] for attempt in attempts] == [
+            execution.qwen_workflow.TEMPLATE_COMMIT, *([execution.QWEN_EDIT_COMMIT] * (expected_steps - 1)),
+        ]
+    state = client.get(f"{prefix}/materials/requirements").json()
+    candidate = next(asset for asset in state["assets"] if asset["requirement_id"] == req["id"])
+    assert candidate["sheet_mode"] == f"{family}_sheet"
+    assert candidate["status"] == "candidate"
+    assert candidate["elapsed_seconds"] >= 0
+    assert len(candidate["provenance"][f"{family}_sheet"]["steps"]) == expected_steps
 
 
 def test_issue1_and_issue3_shot_deletion_prunes_ambiguities_and_dedups_prose_variants(tmp_path):
@@ -199,6 +356,40 @@ def test_issue1_and_issue3_shot_deletion_prunes_ambiguities_and_dedups_prose_var
         json={"expected_revision": save2.json()["draft"]["revision"]},
     )
     assert conf.status_code == 200, conf.text
+
+
+def test_reviewed_material_variants_survive_freeze_and_stage_reads(tmp_path):
+    client, _ = _make_client(tmp_path)
+    prefix = f"/api/v1/manual4/projects/{_create_m4_project(client)}"
+    assets = [
+        {"family": "prop", "name": "油纸伞", "variant": variant}
+        for variant in ("展开", "折叠")
+    ]
+    shots = [
+        {"shot_no": idx, "target_seconds": 5, "requested_assets": [asset]}
+        for idx, asset in enumerate(assets, 1)
+    ]
+    saved = client.put(
+        f"{prefix}/storyboard/draft", headers=HEADERS,
+        json={"payload": {"episodes": [{"episode_no": 1, "shots": shots}]}},
+    )
+    assert saved.status_code == 200, saved.text
+    draft = saved.json()["draft"]
+    candidate_group, = draft["payload"]["ambiguities"]
+    assert candidate_group["materials"] == assets
+    assert candidate_group["same_base"] is True
+
+    confirmed = client.post(
+        f"{prefix}/storyboard/confirm", headers=HEADERS,
+        json={"expected_revision": draft["revision"]},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    for path in ("production/state", "materials/requirements"):
+        assert client.get(f"{prefix}/{path}").status_code == 200
+    materials = client.get(f"{prefix}/materials/requirements").json()["requirements"]
+    assert {row["variant_name"] for row in materials} == {"展开", "折叠"}
+    confirmed_shots = client.get(f"{prefix}/storyboard/draft").json()["confirmed_shots"]
+    assert [shot["requested_assets"] for shot in confirmed_shots] == [[asset] for asset in assets]
 
 
 def test_issue2_film_type_with_and_without_director_style(tmp_path):

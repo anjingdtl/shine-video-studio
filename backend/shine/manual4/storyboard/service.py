@@ -67,7 +67,7 @@ def _canonical_entity_key(name: str, variant: str) -> str:
     return canonical_entity_key(name, variant)
 
 
-def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def _normalize_draft_payload(payload: dict[str, Any], *, from_import: bool = False) -> dict[str, Any]:
     raw_episodes = payload.get("episodes") or []
     episodes: list[dict[str, Any]] = []
     for ep_idx, ep in enumerate(raw_episodes, start=1):
@@ -139,9 +139,10 @@ def _normalize_draft_payload(payload: dict[str, Any]) -> dict[str, Any]:
     unified_descriptions = {
         k: v for k, v in (payload.get("unified_entity_descriptions") or {}).items() if v
     }
-    for (fam, key), note in unify_storyboard_entity_variants(episodes).items():
-        if note:
-            unified_descriptions.setdefault(f"{fam}::{key}", note)
+    if from_import:
+        for (fam, key), note in unify_storyboard_entity_variants(episodes).items():
+            if note:
+                unified_descriptions.setdefault(f"{fam}::{key}", note)
     raw_import_mode = str(payload.get("import_mode") or "storyboard").strip().lower()
     import_mode = raw_import_mode if raw_import_mode in {"storyboard", "prompts"} else "storyboard"
     shot_by_code: dict[str, dict[str, Any]] = {}
@@ -197,6 +198,17 @@ def _revision_public(row: M4StoryboardRevision | None, project: M4Project) -> di
             "confirmed_at": None,
             "confirmed_by": None,
         }
+    payload = row.payload
+    ambiguities = payload.get("ambiguities") or []
+    duplicate_code = "M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES"
+    if any(note.get("code") == duplicate_code and not note.get("materials") for note in ambiguities):
+        payload = {
+            **payload,
+            "ambiguities": [
+                *(note for note in ambiguities if note.get("code") != duplicate_code),
+                *detect_duplicate_material_candidates(payload.get("episodes") or []),
+            ],
+        }
     return {
         "revision_id": row.id,
         "revision": row.revision,
@@ -205,7 +217,7 @@ def _revision_public(row: M4StoryboardRevision | None, project: M4Project) -> di
         "source_sha256": row.source_sha256,
         "summary_sha256": row.summary_sha256,
         "max_shot_seconds": project.max_shot_seconds,
-        "payload": row.payload,
+        "payload": payload,
         "confirmed_at": row.confirmed_at.isoformat() + "Z" if row.confirmed_at else None,
         "confirmed_by": row.confirmed_by,
     }
@@ -306,7 +318,7 @@ def save_storyboard_draft(
     source_document_id: str | None = None,
     source_sha256: str = "",
 ) -> dict[str, Any]:
-    normalized = _normalize_draft_payload(payload)
+    normalized = _normalize_draft_payload(payload, from_import=source_document_id is not None)
     draft = db.scalar(
         select(M4StoryboardRevision)
         .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "DRAFT")

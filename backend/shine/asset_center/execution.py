@@ -45,6 +45,7 @@ from shine.asset_center.models import (
     LibraryTaskAttempt,
     LibraryVersion,
 )
+from shine.asset_center.scene_sheet import SCENE_SHEET_OPERATION
 from shine.comfy.client import ComfyUIClient
 from shine.comfy.workflow import graph_hash
 from shine.comfyops.loras import StyleLoraError, image_style_payload, resolve_live_image_loras
@@ -1045,16 +1046,19 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
                 task.updated_at = utcnow()
 
 
-def _open_character_sheet_step_attempt(
+def _open_sheet_step_attempt(
     factory,
     task_id: str,
     worker_id: str,
     payload: dict[str, Any],
     *,
+    operation: str,
     step_index: int,
     step_key: str,
     step_label: str,
     completed_steps: list[dict[str, Any]],
+    progress_field: str,
+    total_steps: int,
     graph_sha: str,
     fingerprint: str,
     width: int,
@@ -1063,28 +1067,10 @@ def _open_character_sheet_step_attempt(
     renderer: dict[str, Any],
     lease_id: str,
     prompt_inputs: dict[str, Any],
-    step_loras: tuple,
     expected_state: int,
 ) -> tuple[str, int]:
-    with factory() as db:
-        task_row = db.get(LibraryRenderTask, task_id)
-        request_hash = task_row.request_hash if task_row else ""
     attempt_no = step_index + 1
-    snapshot = canonical_hash(
-        {
-            "task_id": task_id,
-            "request_hash": request_hash,
-            "operation": CHARACTER_SHEET_OPERATION,
-            "step_key": step_key,
-            "attempt_no": attempt_no,
-            "graph_sha256": graph_sha,
-            "runtime_fingerprint": fingerprint,
-            "output_node_id": qwen_workflow.OUTPUT_NODE,
-            "seed": seed,
-            "width": width,
-            "height": height,
-        }
-    )
+    mode = str(payload.get("mode") or "I2I")
     with factory.begin() as db:
         task = db.get(LibraryRenderTask, task_id)
         if (
@@ -1094,16 +1080,38 @@ def _open_character_sheet_step_attempt(
             or task.state_version != expected_state
         ):
             raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
-        existing = db.scalar(
-            select(LibraryTaskAttempt).where(
-                LibraryTaskAttempt.task_id == task_id,
-                LibraryTaskAttempt.attempt_no == attempt_no,
-            )
+        previous = db.scalar(
+            select(LibraryTaskAttempt)
+            .where(LibraryTaskAttempt.task_id == task_id)
+            .order_by(LibraryTaskAttempt.attempt_no.desc())
+            .limit(1)
         )
-        if existing is not None:
-            raise RuntimeError("CHARACTER_SHEET_STEP_ALREADY_SUBMITTED")
-        if step_index == 0 and (task.external_outcome != "NOT_SENT" or task.submit_intent_at is not None):
-            raise RuntimeError("LIBRARY_TASK_ALREADY_SUBMITTED")
+        if step_index == 0:
+            if previous is not None or task.external_outcome != "NOT_SENT" or task.submit_intent_at is not None:
+                raise RuntimeError("LIBRARY_TASK_ALREADY_SUBMITTED")
+        elif (
+            previous is None
+            or previous.attempt_no != step_index
+            or previous.submit_stage != "STEP_HARVESTED"
+            or previous.external_outcome != "SUCCEEDED"
+            or task.external_outcome != "SUCCEEDED"
+        ):
+            raise RuntimeError("LIBRARY_SHEET_PREVIOUS_STEP_NOT_SETTLED")
+        snapshot = canonical_hash(
+            {
+                "task_id": task_id,
+                "request_hash": task.request_hash,
+                "operation": operation,
+                "step_key": step_key,
+                "attempt_no": attempt_no,
+                "graph_sha256": graph_sha,
+                "runtime_fingerprint": fingerprint,
+                "output_node_id": qwen_workflow.OUTPUT_NODE,
+                "seed": seed,
+                "width": width,
+                "height": height,
+            }
+        )
         attempt = LibraryTaskAttempt(
             task_id=task_id,
             attempt_no=attempt_no,
@@ -1112,7 +1120,7 @@ def _open_character_sheet_step_attempt(
             status="SUBMIT_INTENT",
             external_outcome="NOT_SENT",
             payload={
-                "operation": CHARACTER_SHEET_OPERATION,
+                "operation": operation,
                 "step_key": step_key,
                 "step_label": step_label,
                 "step_index": step_index,
@@ -1121,14 +1129,14 @@ def _open_character_sheet_step_attempt(
                 "output_node_id": qwen_workflow.OUTPUT_NODE,
                 "output_class_type": qwen_workflow.OUTPUT_CLASS_TYPE,
                 "model_revision": qwen_workflow.MODEL_REVISION,
-                "template_commit": QWEN_EDIT_COMMIT,
-                "adapter_hash": qwen_edit_adapter_hash("I2I"),
+                "template_commit": qwen_workflow.TEMPLATE_COMMIT if mode == "T2I" else QWEN_EDIT_COMMIT,
+                "adapter_hash": None if mode == "T2I" else qwen_edit_adapter_hash(mode),
                 "seed": seed,
                 "width": width,
                 "height": height,
                 "renderer_owned": bool(renderer.get("renderer_owned")),
                 "renderer_instance_id": str(renderer.get("renderer_instance_id") or ""),
-                **({"style_loras": [spec.canonical_dict() for spec in step_loras]} if step_loras else {}),
+                **image_style_payload(payload),
                 "prompt": prompt_inputs["prompt"],
                 "negative_prompt": prompt_inputs["negative_prompt"],
             },
@@ -1136,16 +1144,18 @@ def _open_character_sheet_step_attempt(
         db.add(attempt)
         task.submit_intent_at = task.submit_intent_at or utcnow()
         task.external_outcome = "NOT_SENT"
+        # The previous ACK remains on its attempt. This intent has no ACK yet.
+        task.external_prompt_id = None
         task.lease_owner = lease_id
         task.workflow_revision_hash = graph_sha
         task.runtime_fingerprint = fingerprint
         task.payload = {
             **(task.payload or {}),
-            "character_sheet_progress": {
+            progress_field: {
                 "current_step": step_key,
                 "current_step_label": step_label,
                 "completed_steps": completed_steps,
-                "total_steps": len(STEP_SPECS),
+                "total_steps": total_steps,
             },
         }
         task.state_version += 1
@@ -1578,240 +1588,89 @@ def _execute_character_sheet(
                 _read_reference(factory, settings, reference_rows[0])
                 _verify_parent_snapshot(factory, settings, payload)
 
-                graph_sha = graph_hash(graph)
-                attempt_id, expected_state = _open_character_sheet_step_attempt(
-                    factory,
-                    task_id,
-                    worker_id,
-                    payload,
-                    step_index=step_index,
-                    step_key=spec.key,
-                    step_label=spec.label,
-                    completed_steps=list(step_records),
-                    graph_sha=graph_sha,
+                ok, step = _run_sheet_step(
+                    factory=factory,
+                    settings=settings,
+                    task_id=task_id,
+                    worker_id=worker_id,
+                    payload={
+                        **step_payload,
+                        "style_loras": [row.canonical_dict() for row in step_loras],
+                    },
+                    operation=CHARACTER_SHEET_OPERATION,
+                    client=client,
+                    lease_id=lease_id,
+                    renderer=renderer,
                     fingerprint=resolved["fingerprint"],
+                    graph=graph,
                     width=step_w,
                     height=step_h,
                     seed=step_seed,
-                    renderer=renderer,
-                    lease_id=lease_id,
-                    prompt_inputs=graph["474"]["inputs"],
-                    step_loras=step_loras,
+                    step_index=step_index,
+                    step_key=spec.key,
+                    step_label=spec.label,
+                    progress_field="character_sheet_progress",
+                    total_steps=len(STEP_SPECS),
+                    completed_steps=step_records,
                     expected_state=expected_state,
                 )
-                try:
-                    response = client.queue_prompt(
-                        graph,
-                        extra_data={
-                            "shine_kind": "asset_center_image",
-                            "shine_task": task_id,
-                            "shine_attempt": attempt_id,
-                            "shine_step": spec.key,
-                        },
-                    )
-                except Exception as exc:  # noqa: BLE001 - submission outcomes are not all knowable
-                    attempt_status, outcome, error_code = image_execution._submit_outcome(exc)
-                    task_status = "UNKNOWN" if outcome == "UNKNOWN" else "FAILED"
-                    _set_attempt_and_task(
-                        factory,
-                        task_id,
-                        attempt_id,
-                        task_status=task_status,
-                        attempt_status=attempt_status,
-                        outcome=outcome,
-                        error_code=error_code,
-                        expected_state=expected_state,
-                        details={"step_key": spec.key},
-                    )
+                if not ok:
                     return
+                expected_state = step["expected_state"]
+                step_records.append(step["record"])
+                step_outputs[spec.key] = step["content"]
+                step_prompts[spec.key] = step_pos
+                step_graph_hashes[spec.key] = step["graph_sha"]
+                if spec.key == "fullbody_front":
+                    front_dims = (step["width"], step["height"])
 
-                prompt_id = str(response.get("prompt_id") or "")
-                if not prompt_id:
-                    _set_attempt_and_task(
-                        factory,
-                        task_id,
-                        attempt_id,
-                        task_status="UNKNOWN",
-                        attempt_status="UNKNOWN",
-                        outcome="UNKNOWN",
-                        error_code="IMAGE_SUBMISSION_ACK_MISSING_PROMPT_ID",
-                        expected_state=expected_state,
-                        details={"step_key": spec.key},
-                    )
-                    return
-
-                next_state = _set_attempt_and_task(
-                    factory,
-                    task_id,
-                    attempt_id,
-                    task_status="RUNNING",
-                    attempt_status="SUBMITTED",
-                    outcome="ACKNOWLEDGED",
-                    prompt_id=prompt_id,
-                    expected_state=expected_state,
-                )
-                if next_state is None:
-                    return
-
-                try:
-                    history_entry = _poll_with_heartbeat(client, factory, task_id, worker_id, next_state, prompt_id)
-                    content, source = image_execution._harvest(client, history_entry)
-                    harvested_type = verify_upload("image", f"{spec.key}.png", content, settings.max_upload_bytes)
-                    harvested_info = probe_upload("image", content, harvested_type)
-                    if harvested_info.width != step_w or harvested_info.height != step_h:
-                        raise image_execution.ImageExecutionError("IMAGE_STEP_DIMENSIONS_MISMATCH", prompt_id=prompt_id)
-                    step_sha = hashlib.sha256(content).hexdigest()
-                    record = {
-                        "step_key": spec.key,
-                        "label": spec.label,
-                        "prompt_id": prompt_id,
-                        "graph_sha256": graph_sha,
-                        "sha256": step_sha,
-                        "seed": step_seed,
-                        "width": harvested_info.width,
-                        "height": harvested_info.height,
-                        "uses_lora": spec.uses_lora,
-                        "sampling": step_sampling,
-                    }
-                    step_records.append(record)
-                    step_outputs[spec.key] = content
-                    step_prompts[spec.key] = step_pos
-                    step_graph_hashes[spec.key] = graph_sha
-                    if spec.key == "fullbody_front":
-                        front_dims = (harvested_info.width, harvested_info.height)
-                    with factory.begin() as db:
-                        attempt = db.get(LibraryTaskAttempt, attempt_id)
-                        task = db.get(LibraryRenderTask, task_id)
-                        if attempt is None or task is None or task.state_version != next_state:
-                            raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
-                        attempt.status = "SUCCEEDED"
-                        attempt.external_outcome = "SUCCEEDED"
-                        attempt.output_sha256 = step_sha
-                        attempt.submit_stage = "STEP_HARVESTED"
-                        attempt.payload = {**(attempt.payload or {}), "harvest": source, "step_record": record}
-                        task.external_outcome = "SUCCEEDED"
-                        task.payload = {
-                            **(task.payload or {}),
-                            "character_sheet_progress": {
-                                "current_step": spec.key,
-                                "current_step_label": spec.label,
-                                "completed_steps": list(step_records),
-                                "total_steps": len(STEP_SPECS),
-                            },
-                        }
-                        task.state_version += 1
-                        task.heartbeat_at = utcnow()
-                        task.updated_at = utcnow()
-                        expected_state = task.state_version
-                except image_execution.ImageExecutionError as exc:
-                    unknown = exc.code == "IMAGE_OUTCOME_RECONCILIATION_REQUIRED"
-                    _set_attempt_and_task(
-                        factory,
-                        task_id,
-                        attempt_id,
-                        task_status="UNKNOWN" if unknown else "FAILED",
-                        attempt_status="UNKNOWN" if unknown else "FAILED",
-                        outcome="UNKNOWN" if unknown else "FAILED",
-                        error_code=exc.code,
-                        prompt_id=prompt_id,
-                        expected_state=next_state,
-                        details={"step_key": spec.key},
-                    )
-                    return
-                except Exception as exc:  # noqa: BLE001 - post-submit unknown fault must not auto-retry
-                    gone = image_execution._renderer_gone(factory, settings, renderer)
-                    _set_attempt_and_task(
-                        factory,
-                        task_id,
-                        attempt_id,
-                        task_status="UNKNOWN",
-                        attempt_status="UNKNOWN",
-                        outcome="UNKNOWN",
-                        error_code=("IMAGE_RENDERER_GONE" if gone else f"IMAGE_POST_SUBMIT_{type(exc).__name__}"),
-                        prompt_id=prompt_id,
-                        expected_state=next_state,
-                        details={"step_key": spec.key, "error_type": type(exc).__name__, "renderer_gone": gone},
-                    )
-                    return
-
-            try:
-                composed = compose_character_sheet(
-                    closeup_front_bytes=step_outputs["closeup_front"],
-                    closeup_3_4_bytes=step_outputs["closeup_3_4"],
-                    front_bytes=step_outputs["fullbody_front"],
-                    side_bytes=step_outputs["fullbody_side"],
-                    back_bytes=step_outputs["fullbody_back"],
-                )
-                _save_character_sheet_candidates(
-                    factory,
-                    settings,
-                    task_id,
-                    payload,
-                    closeup_front_bytes=step_outputs["closeup_front"],
-                    closeup_front_prompt=step_prompts["closeup_front"],
-                    closeup_front_graph_sha=step_graph_hashes["closeup_front"],
-                    closeup_3_4_bytes=step_outputs["closeup_3_4"],
-                    closeup_3_4_prompt=step_prompts["closeup_3_4"],
-                    closeup_3_4_graph_sha=step_graph_hashes["closeup_3_4"],
-                    triview_bytes=composed["fullbody_triview_bytes"],
-                    triview_prompt=step_prompts["fullbody_front"],
-                    triview_graph_sha=canonical_hash(
-                        [
-                            step_graph_hashes["fullbody_front"],
-                            step_graph_hashes["fullbody_side"],
-                            step_graph_hashes["fullbody_back"],
-                        ]
-                    ),
-                    composite_bytes=composed["composite_sheet_bytes"],
-                    composite_layout=composed["layout"],
-                    step_records=step_records,
-                    fingerprint=resolved["fingerprint"],
-                    renderer=renderer,
-                    lease_id=lease_id,
-                    expected_state=expected_state,
-                )
-            except Exception as exc:  # noqa: BLE001 - composition/save failure after 4 steps must release lease & avoid stuck RUNNING
-                with factory.begin() as db:
-                    task = db.get(LibraryRenderTask, task_id)
-                    if task and task.status == "RUNNING":
-                        task.status = "FAILED"
-                        task.error_code = f"CHARACTER_SHEET_{type(exc).__name__}"
-                        task.worker_id = None
-                        task.lease_owner = None
-                        task.state_version += 1
-                        task.updated_at = utcnow()
-                        task.heartbeat_at = utcnow()
-    except Exception as exc:  # noqa: BLE001 - pre-submit failure only when step 1 has not opened intent
-        with factory.begin() as db:
-            task = db.get(LibraryRenderTask, task_id)
-            if (
-                task
-                and task.status == "RUNNING"
-                and task.external_outcome == "NOT_SENT"
-                and task.submit_intent_at is None
-            ):
-                task.status = "QUEUED" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else "FAILED"
-                if isinstance(exc, image_execution.ImageExecutionError):
-                    task.error_code = exc.details.get("code_detail") or exc.code
-                elif isinstance(exc, StyleLoraError):
-                    task.error_code = exc.code
-                else:
-                    task.error_code = (
-                        "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
-                    )
-                task.worker_id = None
-                task.lease_owner = None
-                task.state_version += 1
-                task.updated_at = utcnow()
+            composed = compose_character_sheet(
+                closeup_front_bytes=step_outputs["closeup_front"],
+                closeup_3_4_bytes=step_outputs["closeup_3_4"],
+                front_bytes=step_outputs["fullbody_front"],
+                side_bytes=step_outputs["fullbody_side"],
+                back_bytes=step_outputs["fullbody_back"],
+            )
+            _save_character_sheet_candidates(
+                factory,
+                settings,
+                task_id,
+                payload,
+                closeup_front_bytes=step_outputs["closeup_front"],
+                closeup_front_prompt=step_prompts["closeup_front"],
+                closeup_front_graph_sha=step_graph_hashes["closeup_front"],
+                closeup_3_4_bytes=step_outputs["closeup_3_4"],
+                closeup_3_4_prompt=step_prompts["closeup_3_4"],
+                closeup_3_4_graph_sha=step_graph_hashes["closeup_3_4"],
+                triview_bytes=composed["fullbody_triview_bytes"],
+                triview_prompt=step_prompts["fullbody_front"],
+                triview_graph_sha=canonical_hash(
+                    [
+                        step_graph_hashes["fullbody_front"],
+                        step_graph_hashes["fullbody_side"],
+                        step_graph_hashes["fullbody_back"],
+                    ]
+                ),
+                composite_bytes=composed["composite_sheet_bytes"],
+                composite_layout=composed["layout"],
+                step_records=step_records,
+                fingerprint=resolved["fingerprint"],
+                renderer=renderer,
+                lease_id=lease_id,
+                expected_state=expected_state,
+            )
+    except Exception as exc:  # noqa: BLE001 - the persisted attempt decides whether the outcome is known
+        _finish_interrupted_sheet(factory, task_id, worker_id, "CHARACTER_SHEET", exc)
 
 
-def _run_t2i_sheet_step(
+def _run_sheet_step(
     *,
     factory,
     settings,
     task_id: str,
     worker_id: str,
     payload: dict[str, Any],
+    operation: str,
     client: ComfyUIClient,
     lease_id: str,
     renderer: dict[str, Any],
@@ -1830,37 +1689,28 @@ def _run_t2i_sheet_step(
 ) -> tuple[bool, dict[str, Any]]:
     graph_sha = graph_hash(graph)
     prompt_node_key = "474" if "474" in graph else qwen_workflow.TEXT_ENCODE_NODE
-    attempt_id, expected_state = _open_attempt(
+    attempt_id, expected_state = _open_sheet_step_attempt(
         factory,
         task_id,
         worker_id,
         payload,
-        graph_sha,
-        fingerprint,
-        width,
-        height,
-        seed,
-        renderer,
+        operation=operation,
+        step_index=step_index,
+        step_key=step_key,
+        step_label=step_label,
+        progress_field=progress_field,
+        total_steps=total_steps,
+        completed_steps=list(completed_steps),
+        graph_sha=graph_sha,
+        fingerprint=fingerprint,
+        width=width,
+        height=height,
+        seed=seed,
+        renderer=renderer,
+        lease_id=lease_id,
         prompt_inputs=graph[prompt_node_key]["inputs"],
+        expected_state=expected_state,
     )
-    with factory.begin() as db:
-        task = db.get(LibraryRenderTask, task_id)
-        if task is None or task.state_version != expected_state or task.worker_id != worker_id:
-            raise RuntimeError("LIBRARY_TASK_CLAIM_LOST")
-        task.lease_owner = lease_id
-        task.payload = {
-            **(task.payload or {}),
-            progress_field: {
-                "current_step": step_key,
-                "current_step_label": step_label,
-                "completed_steps": list(completed_steps),
-                "total_steps": total_steps,
-            },
-        }
-        task.state_version += 1
-        task.heartbeat_at = utcnow()
-        task.updated_at = utcnow()
-        expected_state = task.state_version
     try:
         response = client.queue_prompt(
             graph,
@@ -1918,6 +1768,8 @@ def _run_t2i_sheet_step(
         content, source = image_execution._harvest(client, history_entry)
         content_type = verify_upload("image", f"{step_key}.png", content, settings.max_upload_bytes)
         media_info = probe_upload("image", content, content_type)
+        if (media_info.width, media_info.height) != (width, height):
+            raise image_execution.ImageExecutionError("IMAGE_STEP_DIMENSIONS_MISMATCH", prompt_id=prompt_id)
         step_sha = hashlib.sha256(content).hexdigest()
         record = {
             "step_key": step_key,
@@ -1928,6 +1780,8 @@ def _run_t2i_sheet_step(
             "seed": seed,
             "width": media_info.width,
             "height": media_info.height,
+            "uses_lora": bool(payload.get("style_loras")),
+            "sampling": payload.get("style_sampling") or {},
         }
         updated_completed = [*completed_steps, record]
         with factory.begin() as db:
@@ -1962,8 +1816,6 @@ def _run_t2i_sheet_step(
             "sha256": step_sha,
             "prompt_id": prompt_id,
             "graph_sha": graph_sha,
-            "attempt_id": attempt_id,
-            "source": source,
             "record": record,
             "expected_state": next_expected,
         }
@@ -1997,6 +1849,41 @@ def _run_t2i_sheet_step(
             details={"step_key": step_key, "error_type": type(exc).__name__, "renderer_gone": gone},
         )
         return False, {}
+
+
+def _finish_interrupted_sheet(factory, task_id: str, worker_id: str, kind: str, exc: Exception) -> None:
+    with factory.begin() as db:
+        task = db.get(LibraryRenderTask, task_id)
+        if task is None or task.status != "RUNNING" or task.worker_id != worker_id:
+            return
+        pending = db.scalar(
+            select(LibraryTaskAttempt)
+            .where(LibraryTaskAttempt.task_id == task_id)
+            .order_by(LibraryTaskAttempt.attempt_no.desc())
+            .limit(1)
+        )
+        code = f"{kind}_{type(exc).__name__}"
+        if pending is not None and pending.status in {"SUBMIT_INTENT", "SUBMITTED"}:
+            task.status = "UNKNOWN"
+            task.external_outcome = "UNKNOWN"
+            pending.status = pending.external_outcome = pending.submit_stage = "UNKNOWN"
+            pending.error_code = code
+        elif task.submit_intent_at is None:
+            busy = "GPU_BUSY_RETRY_OR_QUEUE" in str(exc)
+            task.status = "QUEUED" if busy else "FAILED"
+            if isinstance(exc, image_execution.ImageExecutionError):
+                code = exc.details.get("code_detail") or exc.code
+            elif isinstance(exc, StyleLoraError):
+                code = exc.code
+            else:
+                code = "GPU_BUSY_RETRY_OR_QUEUE" if busy else type(exc).__name__
+        else:
+            task.status = "FAILED"
+        task.error_code = code
+        task.worker_id = None
+        task.lease_owner = None
+        task.state_version += 1
+        task.updated_at = task.heartbeat_at = utcnow()
 
 
 def _execute_t2i_character_sheet(
@@ -2066,12 +1953,13 @@ def _execute_t2i_character_sheet(
             t2i_graph = image_execution._build_graph(
                 config, t2i_prompt, seed=base_seed, width=width, height=height
             )
-            ok, seed_res = _run_t2i_sheet_step(
+            ok, seed_res = _run_sheet_step(
                 factory=factory,
                 settings=settings,
                 task_id=task_id,
                 worker_id=worker_id,
                 payload=payload,
+                operation=CHARACTER_SHEET_OPERATION,
                 client=client,
                 lease_id=lease_id,
                 renderer=renderer,
@@ -2123,6 +2011,7 @@ def _execute_t2i_character_sheet(
                 step_payload = {
                     **payload,
                     "mode": "I2I",
+                    "style_loras": lora_dicts if spec.uses_lora else [],
                     "prompt": step_pos,
                     "negative_prompt": step_neg,
                     "style_sampling": step_sampling,
@@ -2138,12 +2027,13 @@ def _execute_t2i_character_sheet(
                     object_info=live_object_info,
                     style_loras=step_loras,
                 )
-                ok, sres = _run_t2i_sheet_step(
+                ok, sres = _run_sheet_step(
                     factory=factory,
                     settings=settings,
                     task_id=task_id,
                     worker_id=worker_id,
-                    payload=payload,
+                    payload=step_payload,
+                    operation=CHARACTER_SHEET_OPERATION,
                     client=client,
                     lease_id=lease_id,
                     renderer=renderer,
@@ -2194,7 +2084,6 @@ def _execute_t2i_character_sheet(
                 resolved["fingerprint"],
                 last_step_res["prompt_id"],
                 renderer,
-                last_step_res["attempt_id"],
                 elapsed_seconds=elapsed,
                 extra_provenance={
                     "pipeline": "t2i_to_character_sheet_v2",
@@ -2208,61 +2097,23 @@ def _execute_t2i_character_sheet(
                 },
             )
             with factory.begin() as db:
-                task = db.get(LibraryRenderTask, task_id)
-                if task:
-                    task.lease_owner = None
-                    task.worker_id = None
-                    task.result_version_id = version_id
-                    task.status = task_status
-                    task.external_outcome = "SUCCEEDED"
-                    task.error_code = None if task_status == "CANDIDATE_READY" else "IMAGE_TECHNICAL_QC_FAILED"
-                    task.state_version += 1
-                    task.updated_at = utcnow()
-                    task.heartbeat_at = utcnow()
-                    add_audit(
-                        db,
-                        "shine-worker",
-                        "LIBRARY_IMAGE_TASK_FINISHED",
-                        "library_render_task",
-                        task_id,
-                        {
-                            "status": task_status,
-                            "pipeline": "t2i_to_character_sheet_v2",
-                            "version_id": version_id,
-                            "sha256": digest,
-                            "elapsed_seconds": elapsed,
-                            "lease_id": lease_id,
-                        },
-                    )
-    except Exception as exc:  # noqa: BLE001
-        with factory.begin() as db:
-            task = db.get(LibraryRenderTask, task_id)
-            if (
-                task
-                and task.status == "RUNNING"
-                and task.external_outcome == "NOT_SENT"
-                and task.submit_intent_at is None
-            ):
-                task.status = "QUEUED" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else "FAILED"
-                if isinstance(exc, image_execution.ImageExecutionError):
-                    task.error_code = exc.details.get("code_detail") or exc.code
-                elif isinstance(exc, StyleLoraError):
-                    task.error_code = exc.code
-                else:
-                    task.error_code = (
-                        "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
-                    )
-                task.worker_id = None
-                task.lease_owner = None
-                task.state_version += 1
-                task.updated_at = utcnow()
-            elif task and task.status == "RUNNING":
-                task.status = "FAILED"
-                task.error_code = f"CHARACTER_SHEET_{type(exc).__name__}"
-                task.worker_id = None
-                task.lease_owner = None
-                task.state_version += 1
-                task.updated_at = utcnow()
+                add_audit(
+                    db,
+                    "shine-worker",
+                    "LIBRARY_IMAGE_TASK_FINISHED",
+                    "library_render_task",
+                    task_id,
+                    {
+                        "status": task_status,
+                        "pipeline": "t2i_to_character_sheet_v2",
+                        "version_id": version_id,
+                        "sha256": digest,
+                        "elapsed_seconds": elapsed,
+                        "lease_id": lease_id,
+                    },
+                )
+    except Exception as exc:  # noqa: BLE001 - the persisted attempt decides whether the outcome is known
+        _finish_interrupted_sheet(factory, task_id, worker_id, "CHARACTER_SHEET", exc)
 
 
 def _execute_t2i_scene_sheet(
@@ -2342,12 +2193,13 @@ def _execute_t2i_scene_sheet(
             t2i_graph = image_execution._build_graph(
                 config, t2i_prompt, seed=base_seed, width=SCENE_VIEW_WIDTH, height=SCENE_VIEW_HEIGHT
             )
-            ok, front_res = _run_t2i_sheet_step(
+            ok, front_res = _run_sheet_step(
                 factory=factory,
                 settings=settings,
                 task_id=task_id,
                 worker_id=worker_id,
                 payload=payload,
+                operation=SCENE_SHEET_OPERATION,
                 client=client,
                 lease_id=lease_id,
                 renderer=renderer,
@@ -2380,6 +2232,7 @@ def _execute_t2i_scene_sheet(
                 step_payload = {
                     **payload,
                     "mode": "I2I",
+                    "style_loras": lora_dicts,
                     "prompt": step_pos,
                     "negative_prompt": step_neg,
                     "style_sampling": dict(SCENE_SHEET_LORA_SAMPLING),
@@ -2395,12 +2248,13 @@ def _execute_t2i_scene_sheet(
                     object_info=live_object_info,
                     style_loras=ss_loras,
                 )
-                ok, sres = _run_t2i_sheet_step(
+                ok, sres = _run_sheet_step(
                     factory=factory,
                     settings=settings,
                     task_id=task_id,
                     worker_id=worker_id,
-                    payload=payload,
+                    payload=step_payload,
+                    operation=SCENE_SHEET_OPERATION,
                     client=client,
                     lease_id=lease_id,
                     renderer=renderer,
@@ -2448,7 +2302,6 @@ def _execute_t2i_scene_sheet(
                 resolved["fingerprint"],
                 last_step_res["prompt_id"],
                 renderer,
-                last_step_res["attempt_id"],
                 elapsed_seconds=elapsed,
                 extra_provenance={
                     "pipeline": SCENE_SHEET_PIPELINE,
@@ -2462,61 +2315,23 @@ def _execute_t2i_scene_sheet(
                 },
             )
             with factory.begin() as db:
-                task = db.get(LibraryRenderTask, task_id)
-                if task:
-                    task.lease_owner = None
-                    task.worker_id = None
-                    task.result_version_id = version_id
-                    task.status = task_status
-                    task.external_outcome = "SUCCEEDED"
-                    task.error_code = None if task_status == "CANDIDATE_READY" else "IMAGE_TECHNICAL_QC_FAILED"
-                    task.state_version += 1
-                    task.updated_at = utcnow()
-                    task.heartbeat_at = utcnow()
-                    add_audit(
-                        db,
-                        "shine-worker",
-                        "LIBRARY_IMAGE_TASK_FINISHED",
-                        "library_render_task",
-                        task_id,
-                        {
-                            "status": task_status,
-                            "pipeline": SCENE_SHEET_PIPELINE,
-                            "version_id": version_id,
-                            "sha256": digest,
-                            "elapsed_seconds": elapsed,
-                            "lease_id": lease_id,
-                        },
-                    )
-    except Exception as exc:  # noqa: BLE001
-        with factory.begin() as db:
-            task = db.get(LibraryRenderTask, task_id)
-            if (
-                task
-                and task.status == "RUNNING"
-                and task.external_outcome == "NOT_SENT"
-                and task.submit_intent_at is None
-            ):
-                task.status = "QUEUED" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else "FAILED"
-                if isinstance(exc, image_execution.ImageExecutionError):
-                    task.error_code = exc.details.get("code_detail") or exc.code
-                elif isinstance(exc, StyleLoraError):
-                    task.error_code = exc.code
-                else:
-                    task.error_code = (
-                        "GPU_BUSY_RETRY_OR_QUEUE" if "GPU_BUSY_RETRY_OR_QUEUE" in str(exc) else type(exc).__name__
-                    )
-                task.worker_id = None
-                task.lease_owner = None
-                task.state_version += 1
-                task.updated_at = utcnow()
-            elif task and task.status == "RUNNING":
-                task.status = "FAILED"
-                task.error_code = f"SCENE_SHEET_{type(exc).__name__}"
-                task.worker_id = None
-                task.lease_owner = None
-                task.state_version += 1
-                task.updated_at = utcnow()
+                add_audit(
+                    db,
+                    "shine-worker",
+                    "LIBRARY_IMAGE_TASK_FINISHED",
+                    "library_render_task",
+                    task_id,
+                    {
+                        "status": task_status,
+                        "pipeline": SCENE_SHEET_PIPELINE,
+                        "version_id": version_id,
+                        "sha256": digest,
+                        "elapsed_seconds": elapsed,
+                        "lease_id": lease_id,
+                    },
+                )
+    except Exception as exc:  # noqa: BLE001 - the persisted attempt decides whether the outcome is known
+        _finish_interrupted_sheet(factory, task_id, worker_id, "SCENE_SHEET", exc)
 
 
 def _execute_mask_cutout(
@@ -2734,13 +2549,20 @@ def reconcile_completed_history(
                 )
         return {"status": prior_status, "reconciliation": "HISTORY_PENDING"}
 
-    if payload.get("i2i_operation") == CHARACTER_SHEET_OPERATION:
+    is_scene_sheet = bool(payload.get("scene_sheet_mode"))
+    sheet_kind = (
+        "SCENE_SHEET" if is_scene_sheet
+        else "CHARACTER_SHEET" if payload.get("character_sheet_mode")
+        or payload.get("i2i_operation") == CHARACTER_SHEET_OPERATION
+        else ""
+    )
+    if sheet_kind:
         with factory.begin() as db:
             task = db.get(LibraryRenderTask, task_id)
             if task is None or task.state_version != expected_state or task.external_prompt_id != prompt_id:
                 raise RuntimeError("LIBRARY_RECONCILIATION_RACE")
             task.status = "UNKNOWN"
-            task.error_code = "CHARACTER_SHEET_PARTIAL_RECONCILED"
+            task.error_code = f"{sheet_kind}_PARTIAL_RECONCILED"
             task.worker_id = None
             task.lease_owner = None
             task.state_version = expected_state + 1
@@ -2759,7 +2581,10 @@ def reconcile_completed_history(
             add_audit(
                 db,
                 "local-user",
-                "LIBRARY_CHARACTER_SHEET_STEP_RECONCILED",
+                (
+                    "LIBRARY_SCENE_SHEET_STEP_RECONCILED" if is_scene_sheet
+                    else "LIBRARY_CHARACTER_SHEET_STEP_RECONCILED"
+                ),
                 "library_render_task",
                 task_id,
                 {
@@ -2771,7 +2596,7 @@ def reconcile_completed_history(
             )
         return {
             "status": "UNKNOWN",
-            "reconciliation": "CHARACTER_SHEET_STEP_RECONCILED_INCOMPLETE",
+            "reconciliation": f"{sheet_kind}_STEP_RECONCILED_INCOMPLETE",
             "step_key": attempt_payload.get("step_key"),
             "prompt_id": prompt_id,
         }

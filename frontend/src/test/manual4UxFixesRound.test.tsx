@@ -42,7 +42,25 @@ describe('四阶流水线 7 项修复前端回归', () => {
         payload: {
           import_mode: 'storyboard',
           extractor: 'llm_assisted',
-          ambiguities: [],
+          ambiguities: [
+            {
+              code: 'M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES',
+              message: '同名人物变体',
+              same_base: true,
+              materials: [
+                { family: 'character', name: '林晚', variant: '素裙' },
+                { family: 'character', name: '林晚', variant: '持伞' },
+              ],
+            },
+            {
+              code: 'M4_AMBIGUITY_DUPLICATE_MATERIAL_CANDIDATES',
+              message: '疑似道具重复',
+              materials: [
+                { family: 'prop', name: '油纸伞', variant: '' },
+                { family: 'prop', name: '圆形油纸伞', variant: '' },
+              ],
+            },
+          ],
           episodes: [
             {
               episode_no: 1,
@@ -290,6 +308,9 @@ describe('四阶流水线 7 项修复前端回归', () => {
       media_url: '/api/v1/manual4/projects/p-ux/assets/asset-1/media',
     };
     const asset2 = { ...asset1, id: 'asset-2', entity_name: '石桥', family: 'scene', filename: 'bridge.png' };
+    const asset3 = { ...asset2, id: 'asset-3', filename: 'bridge-new.png', sha256: '3'.repeat(64) };
+    let uploadedFamily: FormDataEntryValue | null = null;
+    let replacementBinding: { asset_version_id: string; role_label?: string; use_as?: string } | undefined;
 
     let currentState: M4ProductionState = {
       confirmed_revision: { id: 'sb-1', revision: 1 },
@@ -333,17 +354,34 @@ describe('四阶流水线 7 项修复前端回归', () => {
       { method: 'GET', pattern: /manual4\/projects\/p-ux\/production\/state$/, respond: () => jsonResponse(currentState) },
       { method: 'GET', pattern: /manual4\/projects\/p-ux\/llm-options$/, respond: () => jsonResponse([]) },
       {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/assets\/upload$/,
+        respond: (_u, init) => {
+          uploadedFamily = (init?.body as FormData).get('family');
+          return jsonResponse({ asset: asset3 });
+        },
+      },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ux\/assets\/asset-3\/promote$/,
+        respond: () => jsonResponse({ asset: asset3 }),
+      },
+      {
         method: 'PUT',
         pattern: /manual4\/projects\/p-ux\/shots\/shot-5\/bindings$/,
         respond: (_u, init) => {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { bindings: Array<{ asset_version_id: string }> };
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            bindings: Array<{ asset_version_id: string; role_label?: string; use_as?: string }>;
+          };
+          replacementBinding = body.bindings.find((b) => b.asset_version_id === asset3.id);
           const manifest = body.bindings.map((b, i) => {
-            const ast = b.asset_version_id === 'asset-2' ? asset2 : asset1;
+            const ast = [asset1, asset2, asset3].find((candidate) => candidate.id === b.asset_version_id)!;
             return {
               asset_version_id: ast.id,
-              h3_label: `<Subject ${i + 1}>`,
-              role_label: ast.entity_name,
+              h3_label: ast.family === 'character' ? `<Subject ${i + 1}>` : `<Picture ${i + 1}>`,
+              role_label: b.role_label ?? ast.entity_name,
               use_as: 'image',
+              family: ast.family,
               sha256: ast.sha256,
               media_url: ast.media_url,
             };
@@ -384,7 +422,17 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await waitFor(() => expect(screen.getByText(/<Subject 1> = 林晚/)).toBeInTheDocument());
 
     await user.selectOptions(screen.getByLabelText('替换 ep01-s05 参考 林晚'), 'asset-2');
-    await waitFor(() => expect(screen.getByText(/<Subject 1> = 石桥/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/<Picture 1> = 石桥/)).toBeInTheDocument());
+
+    await user.upload(
+      screen.getByLabelText('上传替换 ep01-s05 参考 石桥'),
+      new File(['new-picture'], 'bridge-new.png', { type: 'image/png' }),
+    );
+    await waitFor(() => expect(replacementBinding).toEqual({
+      asset_version_id: 'asset-3', use_as: 'image', role_label: '石桥',
+    }));
+    expect(uploadedFamily).toBe('scene');
+    expect(screen.getByText(/<Picture 1> = 石桥/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '移除 ep01-s05 参考 石桥' }));
     await waitFor(() => expect(screen.getByText(/缺少参考素材（Ref2VA 必填/)).toBeInTheDocument());

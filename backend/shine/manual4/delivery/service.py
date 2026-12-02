@@ -21,7 +21,7 @@ from shine.manual4.delivery.assembler import (
 )
 from shine.manual4.delivery.technical_qc import M4TechnicalExpectations, run_m4_technical_qc
 from shine.manual4.production.service import _job_elapsed_seconds
-from shine.manual4.status.readiness import evaluate_m4_readiness
+from shine.manual4.status.readiness import current_passed_jobs_by_shot, evaluate_m4_readiness
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 from shine.manual4.storage.models import (
     M4AuditEvent,
@@ -34,6 +34,7 @@ from shine.manual4.storage.models import (
     M4Project,
     M4Shot,
     M4StoryboardRevision,
+    m4_utcnow,
 )
 
 
@@ -46,7 +47,6 @@ def _fresh_passed_jobs_by_shot(
     shot_ids = [s.id for s in shots]
     if not shot_ids:
         return {}, {}
-    shot_by_id = {s.id: s for s in shots}
     frozen_by_shot: dict[str, M4ManualPromptRevision] = {}
     for pr in m4_db.scalars(
         select(M4ManualPromptRevision)
@@ -58,8 +58,7 @@ def _fresh_passed_jobs_by_shot(
     ).all():
         frozen_by_shot.setdefault(pr.shot_id, pr)
 
-    grouped: dict[str, list[M4Job]] = {}
-    for job in m4_db.scalars(
+    jobs = m4_db.scalars(
         select(M4Job)
         .where(
             M4Job.project_id == project_id,
@@ -67,21 +66,8 @@ def _fresh_passed_jobs_by_shot(
             M4Job.status == "PASSED",
         )
         .order_by(M4Job.created_at.desc())
-    ).all():
-        if not job.output_storage_path:
-            continue
-        sh = shot_by_id.get(job.shot_id)
-        if sh is None or job.shot_revision != sh.revision:
-            continue
-        frozen = frozen_by_shot.get(job.shot_id)
-        if frozen is None:
-            continue
-        if (
-            job.prompt_sha256 != frozen.prompt_sha256
-            or job.reference_manifest_sha256 != frozen.reference_manifest_sha256
-        ):
-            continue
-        grouped.setdefault(job.shot_id, []).append(job)
+    ).all()
+    grouped = current_passed_jobs_by_shot(shots, frozen_by_shot, jobs)
 
     for sid, jobs in grouped.items():
         grouped[sid] = sorted(
@@ -118,7 +104,7 @@ def _serialize_acceptance(row: M4DeliveryAcceptance | None) -> dict[str, Any] | 
 def _serialize_delivery(row: M4Delivery, acceptance: M4DeliveryAcceptance | None = None) -> dict[str, Any]:
     elapsed_seconds = (
         max(0, round((row.updated_at - row.created_at).total_seconds()))
-        if row.status in {"COMPLETED", "FAILED"} and row.created_at and row.updated_at
+        if row.status == "DELIVERED" and row.created_at and row.updated_at
         else None
     )
     return {
@@ -380,6 +366,7 @@ def assemble_episode_delivery(
     next_ver = int(latest_ver or 0) + 1
     out_filename = f"{ep.episode_code}_v{next_ver}.mp4"
 
+    assembly_started_at = m4_utcnow()
     if assembler_stub is not None:
         stub_kwargs: dict[str, Any] = {
             "episode_code": ep.episode_code,
@@ -456,6 +443,8 @@ def assemble_episode_delivery(
         fps=out_meta["fps"],
         is_mock=is_mock,
         subtitle_srt=srt_text,
+        created_at=assembly_started_at,
+        updated_at=m4_utcnow(),
     )
     m4_db.add(delivery)
     m4_db.flush()
