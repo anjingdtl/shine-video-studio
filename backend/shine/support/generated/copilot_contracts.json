@@ -9179,7 +9179,7 @@
   ],
   "digests": {
     "api_contract": "a5b05bff813872567b028161195fe572660d15e4ce889efef954bddf7cf66132",
-    "api_schema": "0e9a8f56f7e37126f3bb84a93af3e1b6333c9af64cf191d233b1271fac865b1f",
+    "api_schema": "82948cb0b7d6e88c74c7d57a6f9d14487f6424c998c9b4453bf9f0f06dc661cd",
     "contracts": "c074a23e6ab8f3d8c55397d58aac52e5e31284f7a1fe9874691c2c9a05ad986d"
   },
   "discovered": [
@@ -10843,6 +10843,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/platform/projects/deletion-preview",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/projects/release-locks",
       "status": "DISCOVERED"
     },
     {

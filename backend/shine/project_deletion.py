@@ -1,42 +1,29 @@
-"""Deleting a work: one verdict, one executor, one release path.
+"""Deleting a work and releasing its locks: one verdict, one lock-release executor, one delete executor.
 
 A *work* is one ``projects`` row together with everything that hangs off it in
 ``shine.db``, its mirror in ``manual4.sqlite`` and the files its ledger rows name.
 
-* :func:`deletion_blockers` is the single verdict for "may this work be deleted
-  right now".  The preview route and the delete route both read it; nothing in
-  the browser decides it.  Every layer reuses the status vocabulary and the
-  judgement its own module already owns, so this file defines no new state.
-* :func:`delete_project` is the single executor.  Deleting several works calls
-  it once per work - there is no second bulk implementation - so each work is
-  deleted or refused on its own.
+* :func:`project_locks` is the single verdict for "which tasks, delegations,
+  runs or leases of this work are currently holding a lock".  Both the batch
+  lock-release action and deletion preview read it; nothing in the browser
+  invents a second lock check.
+* :func:`release_project_locks` is the single executor for releasing a work's
+  process/task locks (settling stuck/pending/running tasks so LLM routing and
+  provider reconfiguration are immediately unblocked, cancelling active series
+  and runs, revoking active Copilot delegations, closing verified owned stacks
+  and retiring project GPU leases).
+* :func:`deletion_blockers` checks only system-level physical barriers that
+  cannot be abandoned with the work (an active output-directory migration).
+  Project-level pending/uncertain/deadlocked tasks no longer block deletion;
+  :func:`delete_project` releases them through the same lock-release executor
+  before removing the work's rows and files.
 * A preview (:func:`preview_project_deletion`) runs the very same deletion and
   rolls it back.  What it reports is therefore what the real run does, never an
   estimate written beside it.
 * A managed stack is closed through ``release_managed_processes_guarded``, the
-  evidence-checked path the monitor's close button uses.  A stack that is
-  rendering, or whose ownership cannot be proven, is refused there and named
-  here.  It is never interrupted.
-
-What counts as *in flight* (refused, never interrupted):
-
-* work a Worker or a renderer is executing right now;
-* an external submission whose outcome is still unknown, or that waits for a
-  person's decision;
-* a live GPU lease.  The lease ledger is machine-wide and does not cascade with
-  the work, so deleting the rows would leave a lease that blocks every later
-  job on this machine.
-
-Work that is merely queued and has not started is not in flight: deleting the
-work is the person giving it up, and a queue claim that matches no row does
-nothing.
-
-Files: the ledger is the only truth about which file belongs to which work.  A
-seven-stage work's folder is named after its *title*, and the default output
-root is the data directory itself, so a work whose title collides with a
-machine-level folder (``comfyops``, ``secrets``, ``run``...) writes inside that
-folder.  A folder tree is therefore never removed as a whole.  Only files that
-no ledger row names any more are deleted, and only folders that became empty.
+  evidence-checked path the monitor's close button uses.  A stack whose
+  ownership cannot be proven (``UNVERIFIED``) or whose state cannot be read is
+  still refused and never blind-killed.
 """
 
 from __future__ import annotations
@@ -75,10 +62,12 @@ from shine.models import (
     AgentArtifact,
     AgentTaskRecord,
     AppSetting,
+    ExternalJobReconciliation,
     Job,
     JobAttempt,
     MaterialTextConsent,
     ProductionSeries,
+    ProductionSeriesItem,
     Project,
     ProjectRuleLock,
     RelayUpscaleItem,
@@ -137,7 +126,13 @@ _DETACHED_WITH_PROJECT_ID = frozenset({"installation_plans"})
 _RUN_IDLE_STATUSES = frozenset({"QUEUED", "PAUSED"})
 
 #: Text tasks a Worker holds, or that wait for a lower-level executor.
-_TASK_EXECUTING_STATUSES = frozenset({"RUNNING", "WAITING_EXECUTOR"})
+_TASK_EXECUTING_STATUSES = frozenset({"RUNNING", "WAITING_EXECUTOR", "RECONCILING"})
+
+#: JobAttempt statuses considered already terminal.
+_JOB_ATTEMPT_TERMINAL = frozenset({"COMPLETED", "SUCCEEDED", "FAILED", "CANCELLED", "ABANDONED"})
+
+#: M4JobAttempt statuses considered already terminal.
+_M4_ATTEMPT_TERMINAL = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 
 #: Reconciliation conclusions after which the person has been told what happened
 #: to the request.  ``UNCONFIRMABLE`` is not one of them: it asks to be looked at.
@@ -258,24 +253,22 @@ def _m4_blockers(m4: Session, project_id: str) -> list[dict[str, Any]]:
     return []
 
 
-def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None) -> list[dict[str, Any]]:
-    """Everything that stops this work from being deleted right now.
+def project_locks(db: Session, project_id: str, *, m4: Session | None = None) -> list[dict[str, Any]]:
+    """Every active, pending, uncertain or deadlocked task/lease lock owned by this work.
 
-    Read-only.  An empty list means the work may be deleted.  A state that is
-    unknown or not classified as settled blocks: a work is deletable only when
-    every piece of it is provably finished, parked or merely queued.
+    Read-only.  Both ``release_project_locks`` and ``preview_project_deletion``
+    read this single inventory.  Includes all ``LIVE_ROUTE_CHANGE_STATUSES``
+    from ``shine.api_llm`` so releasing these locks always unblocks LLM
+    reconfiguration as well.
     """
+    from shine.api_llm import LIVE_ROUTE_CHANGE_STATUSES
     from shine.comfyops.relay_stage import RELAY_ITEM_LIVE_STATUSES
     from shine.comfyops.renderer_release import IN_FLIGHT_JOB_STATUSES, UNRESOLVED_ATTEMPT_STATES
     from shine.director.pipeline import _send_outcome_unknown
-    from shine.media.output_layout import storage_migration_active
     from shine.production.models import ACTIVE_RUN_STATUSES
     from shine.production.runner import _series_has_inflight_work
 
-    if storage_migration_active(db):
-        return [_blocker("STORAGE_MIGRATION_IN_PROGRESS", "输出目录正在迁移，等迁移结束后再删除。", "设置 · 输出目录")]
-
-    blockers: list[dict[str, Any]] = []
+    locks: list[dict[str, Any]] = []
     now = utcnow()
 
     def count(stmt) -> int:
@@ -284,18 +277,18 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
     running = count(select(Job.id).where(
         Job.project_id == project_id, Job.status.in_(IN_FLIGHT_JOB_STATUSES)))
     if running:
-        blockers.append(_blocker(
-            "JOB_IN_FLIGHT", f"有 {running} 个镜头任务正在生成，不能中断。", "视频生产"))
+        locks.append(_blocker(
+            "JOB_IN_FLIGHT", f"有 {running} 个镜头任务正在生成。", "视频生产"))
 
     review = count(select(Job.id).where(Job.project_id == project_id, Job.status == "NEEDS_REVIEW"))
     if review:
-        blockers.append(_blocker(
-            "JOB_NEEDS_REVIEW", f"有 {review} 个镜头任务在等你核对结果。", "视频生产 · 待核对任务"))
+        locks.append(_blocker(
+            "JOB_NEEDS_REVIEW", f"有 {review} 个镜头任务在等待核对结果。", "视频生产 · 待核对任务"))
 
     outcome_open = _job_outcome_open_count(db, project_id)
     if outcome_open:
-        blockers.append(_blocker(
-            "JOB_OUTCOME_UNKNOWN", f"有 {outcome_open} 次渲染的提交结果尚未核实，删除会丢失对账依据。",
+        locks.append(_blocker(
+            "JOB_OUTCOME_UNKNOWN", f"有 {outcome_open} 次渲染的提交结果尚未核实。",
             "视频生产 · 待核对任务"))
 
     series = sum(
@@ -305,7 +298,7 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         )) if _series_has_inflight_work(db, row)
     )
     if series:
-        blockers.append(_blocker("SERIES_IN_FLIGHT", f"有 {series} 个拍摄序列正在出片或等待收尾。", "视频生产"))
+        locks.append(_blocker("SERIES_IN_FLIGHT", f"有 {series} 个拍摄序列正在出片或等待收尾。", "视频生产"))
 
     runs = count(select(ProductionRun.id).where(
         ProductionRun.project_id == project_id,
@@ -315,7 +308,7 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         ),
     ))
     if runs:
-        blockers.append(_blocker("RUN_IN_FLIGHT", f"有 {runs} 个整片生产正在推进。", "视频生产"))
+        locks.append(_blocker("RUN_IN_FLIGHT", f"有 {runs} 个整片生产正在推进。", "视频生产"))
 
     items = count(select(MaterialItem.id).where(
         MaterialItem.project_id == project_id,
@@ -326,7 +319,7 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         ),
     ))
     if items:
-        blockers.append(_blocker("MATERIAL_IN_FLIGHT", f"有 {items} 项素材正在生成或等待显卡。", "拍摄素材准备"))
+        locks.append(_blocker("MATERIAL_IN_FLIGHT", f"有 {items} 项素材正在生成或等待显卡。", "拍摄素材准备"))
 
     attempts = count(select(MaterialImageAttempt.id).where(
         MaterialImageAttempt.project_id == project_id,
@@ -338,33 +331,43 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         ),
     ))
     if attempts:
-        blockers.append(_blocker(
+        locks.append(_blocker(
             "MATERIAL_OUTCOME_UNKNOWN", f"有 {attempts} 次素材生成的提交结果尚未核实。", "拍摄素材准备"))
 
-    tasks_executing = tasks_open = 0
+    tasks_executing = tasks_open = tasks_queued = 0
     for status, trace in db.execute(select(AgentTaskRecord.status, AgentTaskRecord.trace).where(
         AgentTaskRecord.project_id == project_id
     )).all():
         if status in _TASK_EXECUTING_STATUSES:
             tasks_executing += 1
-        elif _task_outcome_open(trace, _send_outcome_unknown):
+        elif status == "NEEDS_REVIEW" or _task_outcome_open(trace, _send_outcome_unknown):
             tasks_open += 1
+        elif status in LIVE_ROUTE_CHANGE_STATUSES:
+            tasks_queued += 1
     if tasks_executing:
-        blockers.append(_blocker(
+        locks.append(_blocker(
             "TEXT_TASK_IN_FLIGHT", f"有 {tasks_executing} 项剧本或分镜任务正在执行。", "AI 导演"))
     if tasks_open:
-        blockers.append(_blocker(
-            "TEXT_TASK_OUTCOME_UNKNOWN", f"有 {tasks_open} 项剧本或分镜任务的请求结果尚未核实。", "AI 导演"))
+        locks.append(_blocker(
+            "TEXT_TASK_OUTCOME_UNKNOWN", f"有 {tasks_open} 项剧本或分镜任务的请求结果尚未核实或待核对。", "AI 导演"))
+    if tasks_queued:
+        locks.append(_blocker(
+            "TEXT_TASK_QUEUED", f"有 {tasks_queued} 项剧本或分镜任务正在排队（会锁定 LLM 配置）。", "AI 导演"))
 
     calls = count(select(LLMCallAttempt.id).where(
-        LLMCallAttempt.project_id == project_id, LLMCallAttempt.status == "SENDING"))
+        LLMCallAttempt.project_id == project_id,
+        or_(
+            LLMCallAttempt.status == "SENDING",
+            (LLMCallAttempt.status == "FINISHED") & (LLMCallAttempt.external_outcome == "UNKNOWN"),
+        ),
+    ))
     if calls:
-        blockers.append(_blocker("LLM_CALL_IN_FLIGHT", f"有 {calls} 次模型请求正在等待答复。", "AI 导演"))
+        locks.append(_blocker("LLM_CALL_IN_FLIGHT", f"有 {calls} 次模型请求正在等待答复或尚未核实。", "AI 导演"))
 
     assembling = count(select(DeliveryOrder.id).where(
         DeliveryOrder.project_id == project_id, DeliveryOrder.status == "ASSEMBLING"))
     if assembling:
-        blockers.append(_blocker("DELIVERY_IN_FLIGHT", f"有 {assembling} 个成片正在装配。", "后期成片"))
+        locks.append(_blocker("DELIVERY_IN_FLIGHT", f"有 {assembling} 个成片正在装配。", "后期成片"))
 
     relay = count(select(RelayUpscaleItem.id).where(
         RelayUpscaleItem.project_id == project_id,
@@ -374,7 +377,7 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         ),
     ))
     if relay:
-        blockers.append(_blocker("RELAY_IN_FLIGHT", f"有 {relay} 个镜头正在放大或等待核对。", "后期成片"))
+        locks.append(_blocker("RELAY_IN_FLIGHT", f"有 {relay} 个镜头正在放大或等待核对。", "后期成片"))
 
     delegations = count(select(SupportDelegation.id).join(
         SupportSession, SupportSession.id == SupportDelegation.session_id
@@ -383,25 +386,40 @@ def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None
         SupportDelegation.status.in_(("RUNNING", "PAUSED")),
     ))
     if delegations:
-        blockers.append(_blocker(
-            "COPILOT_DELEGATION_ACTIVE", f"AI 管家有 {delegations} 项任务正在这部作品上执行。", "AI 管家"))
+        locks.append(_blocker(
+            "COPILOT_DELEGATION_ACTIVE", f"AI 管家有 {delegations} 项任务正在这部作品上执行或暂停。", "AI 管家"))
 
     leases = _project_leases(db, project_id, m4)
     blocking = [lease for lease in leases if lease.status in ("ACTIVE", "RECONCILE_REQUIRED")]
     if blocking:
-        blockers.append(_blocker(
-            "GPU_LEASE_ACTIVE", f"这部作品占着 {len(blocking)} 个显卡租约，删除会卡住本机后续所有生产。",
+        locks.append(_blocker(
+            "GPU_LEASE_ACTIVE", f"这部作品占着 {len(blocking)} 个显卡租约。",
             "左侧「后台」控制窗"))
     waiting = [lease for lease in leases if lease.status == "WAITING" and lease.expires_at > now]
     if waiting:
-        blockers.append(_blocker(
+        locks.append(_blocker(
             "GPU_LEASE_WAITING",
-            f"有 {len(waiting)} 项任务正在排队等待显卡；等它开始，或停止 Worker 约一分钟后即可删除。",
+            f"有 {len(waiting)} 项任务正在排队等待显卡。",
             "左侧「后台」控制窗"))
 
     if m4 is not None:
-        blockers.extend(_m4_blockers(m4, project_id))
-    return blockers
+        locks.extend(_m4_blockers(m4, project_id))
+    return locks
+
+
+def deletion_blockers(db: Session, project_id: str, *, m4: Session | None = None) -> list[dict[str, Any]]:
+    """System-level barriers that stop this work from being deleted right now.
+
+    Read-only.  Project-level task, review, delegation and lease locks are no
+    longer barriers to deletion: :func:`delete_project` releases them through
+    the single lock-release executor before removing the work.  Only an active
+    machine-wide storage migration blocks deletion here.
+    """
+    from shine.media.output_layout import storage_migration_active
+
+    if storage_migration_active(db):
+        return [_blocker("STORAGE_MIGRATION_IN_PROGRESS", "输出目录正在迁移，等迁移结束后再删除。", "设置 · 输出目录")]
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +456,7 @@ def _stacks_to_close(stacks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from shine.workstacks import RENDERER_LABELS
 
     return [{"target_id": row["target_id"], "label": RENDERER_LABELS.get(row["kind"], row["kind"])}
-            for row in stacks if row["state"] != "STOPPED"]
+            for row in stacks if row["state"] not in {"STOPPED", "UNVERIFIED"}]
 
 
 def _stack_blockers(stacks: list[dict[str, Any]] | None, *, released: bool) -> list[dict[str, Any]]:
@@ -575,13 +593,522 @@ def _named_dirs(root: Path, data_dir: Path, m4_root: Path | None, project_id: st
 
 
 # ---------------------------------------------------------------------------
-# the executor
+# the lock-release executor
+
+
+def _settle_app_setting_stage(
+    db: Session, key: str, *, reason: str, now_iso: str, only_reconcile_required: bool,
+) -> None:
+    row = db.get(AppSetting, key)
+    if row is None or not isinstance(row.value, dict):
+        return
+    stage = row.value.get("stage")
+    if only_reconcile_required:
+        if stage != "RECONCILE_REQUIRED":
+            return
+    elif stage == "RECONCILE_COMPLETE":
+        return
+    row.value = {
+        **row.value,
+        "stage": "RECONCILE_COMPLETE",
+        "last_confirmed_stage": stage,
+        "reason": reason,
+        "reconciled_at": now_iso,
+    }
+
+
+def _release_project_locks_in_session(
+    db: Session,
+    project_id: str,
+    *,
+    m4: Session | None,
+    actor: str,
+    reason: str,
+    skip_lease_ids: set[str] | frozenset[str] = frozenset(),
+    skip_all_leases: bool = False,
+) -> dict[str, int]:
+    """Release every task, run, delegation and lease lock of one work inside an open transaction.
+
+    This is the single lock-release write path shared by ``release_project_locks``
+    and ``delete_project`` (and rolled back during ``preview_project_deletion``).
+    It never invents ``NOT_SENT_PROVEN`` for unknown requests: every abandoned
+    item preserves its history and records an explicit user-initiated release.
+    """
+    from shine.api_llm import LIVE_ROUTE_CHANGE_STATUSES
+    from shine.comfyops.production_series import cancel_orders_for_series, cancel_series_in_session
+    from shine.comfyops.relay_stage import RELAY_ITEM_LIVE_STATUSES
+    from shine.comfyops.renderer_release import IN_FLIGHT_JOB_STATUSES, UNRESOLVED_ATTEMPT_STATES
+    from shine.comfyops.scheduler import ResourceScheduler
+    from shine.director.pipeline import _send_outcome_unknown
+    from shine.literary import ledger as literary_ledger
+    from shine.production.models import ACTIVE_RUN_STATUSES
+    from shine.production.runner import _job_submission_settled, _series_has_inflight_work
+    from shine.support import grants as support_grants
+
+    now = utcnow()
+    now_iso = now.isoformat()
+    task_lock_statuses = LIVE_ROUTE_CHANGE_STATUSES | _TASK_EXECUTING_STATUSES
+    counts: dict[str, int] = {
+        "text_tasks": 0,
+        "llm_calls": 0,
+        "jobs": 0,
+        "job_attempts": 0,
+        "series": 0,
+        "runs": 0,
+        "materials": 0,
+        "deliveries": 0,
+        "relays": 0,
+        "delegations": 0,
+        "m4_items": 0,
+        "leases": 0,
+    }
+
+    # 1. Text / agent tasks (also unblocks LLM profile & agent-route edits).
+    for task in db.scalars(select(AgentTaskRecord).where(AgentTaskRecord.project_id == project_id)).all():
+        open_outcome = _task_outcome_open(task.trace, _send_outcome_unknown)
+        if task.status not in task_lock_statuses and not open_outcome:
+            continue
+        prior = task.status
+        trace = dict(task.trace or {})
+        trace["reconciliation"] = {
+            "outcome": "UNKNOWN_REQUIRES_NEW_ATTEMPT",
+            "reason": reason,
+            "actor": actor,
+            "decided_at": now_iso,
+            "prior_status": prior,
+        }
+        task.trace = trace
+        if task.status in task_lock_statuses:
+            task.status = "ABANDONED"
+        task.lease_owner = None
+        task.lease_expires_at = None
+        task.state_version = int(task.state_version or 0) + 1
+        counts["text_tasks"] += 1
+
+    # 2. Literary LLM call ledger rows stuck in SENDING or unresolved UNKNOWN.
+    for call in db.scalars(select(LLMCallAttempt).where(
+        LLMCallAttempt.project_id == project_id,
+        or_(
+            LLMCallAttempt.status == "SENDING",
+            (LLMCallAttempt.status == "FINISHED") & (LLMCallAttempt.external_outcome == "UNKNOWN"),
+        ),
+    )).all():
+        if call.finished_at is None:
+            call.finished_at = now
+        literary_ledger.reconcile(db, call.id, outcome="abandoned", evidence=reason, actor=actor)
+        counts["llm_calls"] += 1
+
+    # 3. Render jobs, attempts and handoff journals.
+    jobs = db.scalars(select(Job).where(Job.project_id == project_id)).all()
+    job_ids = [job.id for job in jobs]
+    if job_ids:
+        for attempt in db.scalars(select(JobAttempt).where(JobAttempt.job_id.in_(tuple(job_ids)))).all():
+            unresolved = (attempt.reconciliation_state or "").lower() in UNRESOLVED_ATTEMPT_STATES
+            non_terminal = attempt.status not in _JOB_ATTEMPT_TERMINAL
+            if unresolved or non_terminal:
+                attempt.reconciliation_state = "abandoned"
+                attempt.reconciled_at = now
+                if non_terminal:
+                    attempt.status = "FAILED"
+                    attempt.failure_code = attempt.failure_code or reason
+                counts["job_attempts"] += 1
+            _settle_app_setting_stage(db, f"handoff:{attempt.id}", reason=reason, now_iso=now_iso,
+                                      only_reconcile_required=True)
+            _settle_app_setting_stage(db, f"renderer-activation:{attempt.id}", reason=reason, now_iso=now_iso,
+                                      only_reconcile_required=True)
+    for job in jobs:
+        _settle_app_setting_stage(db, f"handoff-reservation:{job.id}", reason=reason, now_iso=now_iso,
+                                  only_reconcile_required=False)
+        locked = (
+            job.status in IN_FLIGHT_JOB_STATUSES
+            or job.status == "NEEDS_REVIEW"
+            or bool(job.lease_owner or job.lease_expires_at)
+            or (job.status in {"FAILED", "CANCELLED"} and not _job_submission_settled(db, job))
+        )
+        if not locked:
+            continue
+        job.lease_owner = None
+        job.lease_expires_at = None
+        if job.status in IN_FLIGHT_JOB_STATUSES or job.status == "NEEDS_REVIEW":
+            job.status = "FAILED"
+            job.failure_code = reason
+            job.state_version = int(job.state_version or 0) + 1
+        db.add(ExternalJobReconciliation(
+            job_id=job.id,
+            provider_job_id=job.provider_job_id,
+            action="user_abandon",
+            result="abandoned",
+            evidence={"resubmitted": False, "reason": reason, "actor": actor},
+        ))
+        counts["jobs"] += 1
+
+    # 4. Production series: pre-submit queued series still use cancel_series_in_session
+    #    so NOT_SENT_PROVEN pre-submit lease evidence is preserved.
+    for series in db.scalars(select(ProductionSeries).where(
+        ProductionSeries.project_id == project_id,
+        ProductionSeries.status.not_in(("COMPLETED", "FAILED", "CANCELLED")),
+    )).all():
+        if not _series_has_inflight_work(db, series):
+            cancel_series_in_session(db, series.id, reason=reason, actor=actor)
+        else:
+            series.status = "CANCELLED"
+            series.failure_code = reason
+            series.worker_id = None
+            series.lease_expires_at = None
+            series.finalization_state = "RELEASED"
+            series.finished_at = series.finished_at or now
+            series.state_version = int(series.state_version or 0) + 1
+            for item in db.scalars(select(ProductionSeriesItem).where(
+                ProductionSeriesItem.series_id == series.id,
+            )).all():
+                if item.status not in {"PASSED", "FAILED", "CANCELLED"}:
+                    item.status = "CANCELLED"
+                    item.failure_code = reason
+                if item.job_id:
+                    series_job = db.get(Job, item.job_id)
+                    if series_job is not None and series_job.status == "QUEUED":
+                        series_job.stale = True
+                        series_job.status = "CANCELLED"
+                        series_job.failure_code = reason
+            cancel_orders_for_series(db, series.id)
+        counts["series"] += 1
+
+    # 5. Whole-film production runs.
+    for run in db.scalars(select(ProductionRun).where(
+        ProductionRun.project_id == project_id,
+        or_(
+            ProductionRun.status.in_(tuple(s for s in ACTIVE_RUN_STATUSES if s not in _RUN_IDLE_STATUSES)),
+            ProductionRun.claim_owner.is_not(None),
+            ProductionRun.claim_expires_at.is_not(None),
+        ),
+    )).all():
+        run.status = "CANCELLED"
+        run.claim_owner = None
+        run.claim_expires_at = None
+        run.control_reason = reason
+        run.finished_at = run.finished_at or now
+        run.state_version = int(run.state_version or 0) + 1
+        counts["runs"] += 1
+
+    # 6. Material preparation attempts, items and runs.
+    for attempt in db.scalars(select(MaterialImageAttempt).where(
+        MaterialImageAttempt.project_id == project_id,
+        or_(
+            MaterialImageAttempt.active_intent_key.is_not(None),
+            MaterialImageAttempt.external_outcome == material_states.OUTCOME_UNKNOWN,
+            func.lower(MaterialImageAttempt.reconciliation_state).in_(UNRESOLVED_ATTEMPT_STATES),
+            MaterialImageAttempt.status.not_in(tuple(material_states.ATTEMPT_TERMINAL)),
+        ),
+    )).all():
+        attempt.payload = {
+            **(attempt.payload or {}),
+            "lock_released": {
+                "actor": actor,
+                "at": now_iso,
+                "previous_outcome": attempt.external_outcome,
+                "previous_status": attempt.status,
+                "reason": reason,
+            },
+        }
+        attempt.active_intent_key = None
+        attempt.external_outcome = material_states.OUTCOME_FAILED
+        attempt.reconciliation_state = material_states.RECONCILE_COMPLETE
+        if attempt.status not in material_states.ATTEMPT_TERMINAL or attempt.status == material_states.ATTEMPT_UNKNOWN:
+            attempt.status = material_states.ATTEMPT_FAILED
+        attempt.error_code = attempt.error_code or reason
+        counts["materials"] += 1
+
+    settled_item_statuses = (
+        material_states.ITEM_CANDIDATE_READY,
+        material_states.ITEM_FAILED,
+        material_states.ITEM_CANCELLED,
+    )
+    for item in db.scalars(select(MaterialItem).where(
+        MaterialItem.project_id == project_id,
+        or_(
+            MaterialItem.status.not_in(settled_item_statuses),
+            MaterialItem.worker_id.is_not(None),
+            MaterialItem.lease_owner.is_not(None),
+            MaterialItem.lease_expires_at.is_not(None),
+        ),
+    )).all():
+        if item.status not in settled_item_statuses:
+            item.status = (
+                material_states.ITEM_FAILED
+                if item.status == material_states.ITEM_NEEDS_REVIEW
+                else material_states.ITEM_CANCELLED
+            )
+            item.error_code = reason
+        item.worker_id = None
+        item.lease_owner = None
+        item.lease_expires_at = None
+        item.state_version = int(item.state_version or 0) + 1
+        counts["materials"] += 1
+
+    for mat_run in db.scalars(select(MaterialRun).where(
+        MaterialRun.project_id == project_id,
+        MaterialRun.status.not_in((
+            material_states.RUN_COMPLETED,
+            material_states.RUN_PARTIAL_FAILED,
+            material_states.RUN_CANCELLED,
+        )),
+    )).all():
+        mat_run.status = material_states.RUN_CANCELLED
+        mat_run.cancel_requested = True
+        mat_run.state_version = int(mat_run.state_version or 0) + 1
+        counts["materials"] += 1
+
+    # 7. Auto-delivery orders actively assembling.
+    for order in db.scalars(select(DeliveryOrder).where(
+        DeliveryOrder.project_id == project_id,
+        DeliveryOrder.status == "ASSEMBLING",
+    )).all():
+        order.status = "CANCELLED"
+        order.worker_id = None
+        order.failure_code = reason
+        order.state_version = int(order.state_version or 0) + 1
+        counts["deliveries"] += 1
+
+    # 8. RelayVSR upscale items in flight or unknown.
+    for relay_item in db.scalars(select(RelayUpscaleItem).where(
+        RelayUpscaleItem.project_id == project_id,
+        or_(
+            RelayUpscaleItem.status.in_(tuple(s for s in RELAY_ITEM_LIVE_STATUSES if s != "PENDING")),
+            RelayUpscaleItem.external_outcome == "UNKNOWN",
+            RelayUpscaleItem.lease_owner.is_not(None),
+            RelayUpscaleItem.lease_expires_at.is_not(None),
+        ),
+    )).all():
+        relay_item.payload = {
+            **(relay_item.payload or {}),
+            "lock_released": {
+                "actor": actor,
+                "at": now_iso,
+                "previous_outcome": relay_item.external_outcome,
+                "previous_status": relay_item.status,
+                "reason": reason,
+            },
+        }
+        relay_item.status = "FAILED"
+        relay_item.external_outcome = "FAILED"
+        relay_item.worker_id = None
+        relay_item.lease_owner = None
+        relay_item.lease_expires_at = None
+        relay_item.error_code = reason
+        relay_item.state_version = int(relay_item.state_version or 0) + 1
+        counts["relays"] += 1
+
+    # 9. Copilot delegations via the single grant writer.
+    for delegation in db.scalars(select(SupportDelegation).join(
+        SupportSession, SupportSession.id == SupportDelegation.session_id,
+    ).where(
+        SupportSession.project_id == project_id,
+        SupportDelegation.status.in_(("RUNNING", "PAUSED")),
+    )).all():
+        if support_grants.revoke_in_session(delegation, actor=actor, reason=reason):
+            counts["delegations"] += 1
+
+    # 10. Manual4 production runs and jobs.
+    if m4 is not None:
+        from shine.manual4.storage.models import M4Job, M4JobAttempt, M4ProductionRun
+
+        for m4_run in m4.scalars(select(M4ProductionRun).where(M4ProductionRun.project_id == project_id)).all():
+            if m4_run.status not in _M4_RUN_IDLE_STATUSES or m4_run.worker_id or m4_run.lease_owner:
+                if m4_run.status not in _M4_RUN_IDLE_STATUSES:
+                    m4_run.status = "CANCELLED"
+                m4_run.worker_id = None
+                m4_run.lease_owner = None
+                m4_run.error_code = reason
+                counts["m4_items"] += 1
+        m4_jobs = m4.scalars(select(M4Job).where(M4Job.project_id == project_id)).all()
+        m4_job_ids = [job.id for job in m4_jobs]
+        for m4_job in m4_jobs:
+            if m4_job.status not in _M4_JOB_IDLE_STATUSES:
+                m4_job.status = "CANCELLED"
+                m4_job.failure_code = reason
+                m4_job.state_version = int(m4_job.state_version or 0) + 1
+                counts["m4_items"] += 1
+        if m4_job_ids:
+            for m4_attempt in m4.scalars(select(M4JobAttempt).where(
+                M4JobAttempt.job_id.in_(tuple(m4_job_ids)),
+                M4JobAttempt.status.not_in(tuple(_M4_ATTEMPT_TERMINAL)),
+            )).all():
+                m4_attempt.status = "FAILED"
+                m4_attempt.error_code = reason
+                counts["m4_items"] += 1
+
+    # 11. Project GPU leases not held by an unstopped managed stack.
+    if not skip_all_leases:
+        for lease in _project_leases(db, project_id, m4):
+            if lease.status != "RELEASED" and lease.id not in skip_lease_ids:
+                ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
+                counts["leases"] += 1
+
+    db.flush()
+    if m4 is not None:
+        m4.flush()
+    return counts
+
+
+def _open_stack_lease_ids(stacks: list[dict[str, Any]] | None) -> tuple[set[str], bool]:
+    """Lease ids still bound to a non-stopped managed stack, plus whether stacks were unreadable."""
+    if stacks is None:
+        return set(), True
+    ids = {
+        str(row["lease_id"])
+        for row in stacks
+        if row.get("state") != "STOPPED" and row.get("lease_id")
+    }
+    return ids, False
+
+
+def release_project_locks(
+    factory,
+    project_id: str,
+    *,
+    actor: str,
+    m4_factory=None,
+    reason: str = "PROJECT_LOCKS_RELEASED",
+    stack_reason_prefix: str = "project_release_locks",
+    emit_audit: bool = True,
+) -> dict[str, Any]:
+    """Release all stuck/pending/active locks of one work without deleting it.
+
+    Order:
+    1. Settle DB task/job/attempt/series/run/delegation locks first so
+       ``release_managed_processes_guarded`` is not blocked by stale in-flight
+       or unresolved attempt states on this work.
+    2. Close verified owned managed stacks belonging to this work through the
+       single guarded release path (never blind-killing ``UNVERIFIED`` stacks).
+    3. Retire any remaining project GPU leases not bound to a still-open stack,
+       and record one ``PROJECT_LOCKS_RELEASED`` audit entry.
+    """
+    from shine.comfyops.scheduler import ResourceScheduler
+
+    with factory() as db:
+        project = db.get(Project, project_id)
+        if project is None:
+            return {
+                "project_id": project_id,
+                "title": None,
+                "released": False,
+                "already_idle": False,
+                "released_count": 0,
+                "counts": {},
+                "stacks_closed": [],
+                "blockers": _not_found(project_id)["blockers"],
+            }
+        title = project.title
+        needs_m4 = _needs_m4(db, project_id)
+        if needs_m4 and m4_factory is None:
+            return {
+                "project_id": project_id,
+                "title": title,
+                "released": False,
+                "already_idle": False,
+                "released_count": 0,
+                "counts": {},
+                "stacks_closed": [],
+                "blockers": _m4_unavailable(project_id, title)["blockers"],
+            }
+        stacks = _project_stacks(db, project_id)
+        to_close = _stacks_to_close(stacks) if stacks is not None else []
+        skip_lease_ids, skip_all_leases = _open_stack_lease_ids(stacks)
+
+    # 1. Settle DB locks (holding off leases bound to open managed stacks).
+    with factory() as db:
+        with _optional_session(m4_factory if needs_m4 else None) as m4:
+            if needs_m4 and m4 is None:
+                return {
+                    "project_id": project_id,
+                    "title": title,
+                    "released": False,
+                    "already_idle": False,
+                    "released_count": 0,
+                    "counts": {},
+                    "stacks_closed": [],
+                    "blockers": _m4_unavailable(project_id, title)["blockers"],
+                }
+            _open_write(db)
+            _open_write(m4)
+            counts = _release_project_locks_in_session(
+                db, project_id, m4=m4, actor=actor, reason=reason,
+                skip_lease_ids=skip_lease_ids, skip_all_leases=skip_all_leases,
+            )
+            db.commit()
+            if m4 is not None:
+                m4.commit()
+
+    # 2. Close verified owned stacks through the single guarded release path.
+    closed: list[str] = []
+    release_error: dict[str, Any] | None = None
+    if to_close:
+        from shine.comfyops.renderer_release import release_managed_processes_guarded
+
+        try:
+            report = release_managed_processes_guarded(
+                factory, actor=actor, reason=f"{stack_reason_prefix}:{project_id}",
+                only={row["target_id"] for row in to_close},
+            )
+            closed = [f"{row.get('kind')}:{row.get('id')}" for row in report.get("stopped", [])]
+        except Exception as exc:  # noqa: BLE001 - report release failure honestly
+            release_error = _blocker(
+                "STACK_RELEASE_FAILED", f"关闭后台进程时出错（{type(exc).__name__}）。",
+                "左侧「后台」控制窗",
+            )
+
+    # 3. Re-check stacks (if we closed any), retire remaining safe leases, write audit.
+    with factory() as db:
+        with _optional_session(m4_factory if needs_m4 else None) as m4:
+            after_stacks = _project_stacks(db, project_id) if to_close else stacks
+            remaining_skip_ids, remaining_skip_all = _open_stack_lease_ids(after_stacks)
+            extra_leases = 0
+            if not remaining_skip_all and (to_close or skip_lease_ids):
+                _open_write(db)
+                for lease in _project_leases(db, project_id, m4):
+                    if lease.status != "RELEASED" and lease.id not in remaining_skip_ids:
+                        ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
+                        extra_leases += 1
+                counts["leases"] += extra_leases
+                db.commit()
+
+            total_released = sum(counts.values())
+            blockers = ([release_error] if release_error is not None else []) + _stack_blockers(
+                after_stacks, released=bool(to_close),
+            )
+            if emit_audit and (total_released > 0 or closed):
+                add_audit(
+                    db, actor, "PROJECT_LOCKS_RELEASED", "project", project_id,
+                    {
+                        "title": title,
+                        "reason": reason,
+                        "counts": counts,
+                        "total_released": total_released,
+                        "stacks_closed": closed,
+                        "remaining_blockers": [item["code"] for item in blockers],
+                    },
+                    project_id=project_id,
+                )
+                db.commit()
+
+    return {
+        "project_id": project_id,
+        "title": title,
+        "released": not bool(blockers),
+        "already_idle": total_released == 0 and not closed and not blockers,
+        "released_count": total_released,
+        "counts": counts,
+        "stacks_closed": closed,
+        "blockers": blockers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# the delete executor
 
 
 def _delete_rows(db: Session, project: Project, m4: Session | None, *, actor: str) -> dict[str, Any]:
     """Delete every row of the work in ``shine.db``.  The caller owns the transaction."""
-    from shine.comfyops.production_series import cancel_series_in_session
-    from shine.comfyops.scheduler import ResourceScheduler
     from shine.media.output_layout import _referenced_paths
     from shine.support.memory.index import drop_memory_index
 
@@ -590,21 +1117,14 @@ def _delete_rows(db: Session, project: Project, m4: Session | None, *, actor: st
     named = _referenced_paths(db, project_id)
     work_folder = _folder_of(db, project)
 
-    # A series that never started rendering is cancelled by its own cancel path
-    # first: that path retires a queued job's waiting reservation by the rule
-    # the ledger already trusts, and cancels the orders waiting on the series.
+    # Release any remaining project locks/series/leases through the single lock
+    # executor before deleting rows.  Queued pre-submit series still run through
+    # cancel_series_in_session so NOT_SENT_PROVEN lease evidence is preserved.
     series_ids = db.scalars(
         select(ProductionSeries.id).where(ProductionSeries.project_id == project_id)).all()
-    for series_id in series_ids:
-        cancel_series_in_session(db, series_id, reason="PROJECT_DELETED", actor=actor)
-
-    # A lease carries no project and does not cascade.  The verdict proved none
-    # of them is active or kept alive, so what is left is only retired here.
-    retired: list[str] = []
-    for lease in _project_leases(db, project_id, m4):
-        if lease.status != "RELEASED":
-            ResourceScheduler().release(db, lease.id, lease.owner)
-            retired.append(lease.id)
+    lock_counts = _release_project_locks_in_session(
+        db, project_id, m4=m4, actor=actor, reason="PROJECT_DELETED",
+    )
 
     if series_ids:
         db.execute(delete(AppSetting).where(AppSetting.key.in_(
@@ -613,9 +1133,9 @@ def _delete_rows(db: Session, project: Project, m4: Session | None, *, actor: st
     run_ids = db.scalars(select(ProductionRun.id).where(ProductionRun.project_id == project_id)).all()
     memory_ids = db.scalars(select(CopilotMemory.id).where(CopilotMemory.project_id == project_id)).all()
 
-    # The cancel path and the lease release change rows through the ORM.  Write
-    # those changes out before the Core deletes remove the same rows, or the
-    # commit would try to update rows that are gone.
+    # The lock-release path changed rows through the ORM.  Write those changes
+    # out before the Core deletes remove the same rows, or the commit would try
+    # to update rows that are gone.
     db.flush()
 
     db.execute(delete(ProductionRunEpisode).where(ProductionRunEpisode.project_id == project_id))
@@ -639,8 +1159,9 @@ def _delete_rows(db: Session, project: Project, m4: Session | None, *, actor: st
         # The work named these too, but somebody else still does.  They stay.
         "shared": sorted(named & after),
         "work_folder": work_folder,
-        "series_cancelled": len(series_ids),
-        "leases_retired": retired,
+        "series_cancelled": lock_counts["series"],
+        "leases_retired": lock_counts["leases"],
+        "locks_released": lock_counts,
     }
 
 
@@ -695,6 +1216,7 @@ def _delete_in_transaction(db: Session, project_id: str, *, m4: Session | None, 
         "workflow_kind": kind,
         "series_cancelled": plan["series_cancelled"],
         "leases_retired": plan["leases_retired"],
+        "locks_released": plan["locks_released"],
         "stacks_closed": stacks_closed,
         "library_versions_sourced": library_sourced,
         "files": len(sized),
@@ -740,8 +1262,9 @@ def preview_project_deletion(factory, project_id: str, *, root: Path, m4_factory
     """What deleting this work would do, computed by doing it and rolling back.
 
     Nothing is closed and nothing is committed, so the machine is left exactly
-    as it was.  A work that may not be deleted comes back with the reasons the
-    real run would give.
+    as it was.  Project-level pending/active locks are reported in
+    ``locks_to_release`` and no longer block deletion; only system-level
+    barriers (storage migration, unverified stacks) return ``deletable=False``.
     """
     with factory() as db:
         project = db.get(Project, project_id)
@@ -753,9 +1276,16 @@ def preview_project_deletion(factory, project_id: str, *, root: Path, m4_factory
             if needs_m4 and m4 is None:
                 return _m4_unavailable(project_id, title)
             stacks = _project_stacks(db, project_id)
+            locks = project_locks(db, project_id, m4=m4)
             blockers = deletion_blockers(db, project_id, m4=m4) + _stack_blockers(stacks, released=False)
             if blockers:
-                return {"project_id": project_id, "title": title, "deletable": False, "blockers": blockers}
+                return {
+                    "project_id": project_id,
+                    "title": title,
+                    "deletable": False,
+                    "blockers": blockers,
+                    "locks_to_release": locks,
+                }
             to_close = _stacks_to_close(stacks)
             try:
                 _open_write(db)
@@ -764,7 +1294,13 @@ def preview_project_deletion(factory, project_id: str, *, root: Path, m4_factory
                     db, project_id, m4=m4, actor="deletion-preview", root=Path(root),
                     stacks_closed=[row["target_id"] for row in to_close])
             except DeletionRefused as exc:
-                return {"project_id": project_id, "title": title, "deletable": False, "blockers": exc.blockers}
+                return {
+                    "project_id": project_id,
+                    "title": title,
+                    "deletable": False,
+                    "blockers": exc.blockers,
+                    "locks_to_release": locks,
+                }
             finally:
                 db.rollback()
                 if m4 is not None:
@@ -775,6 +1311,7 @@ def preview_project_deletion(factory, project_id: str, *, root: Path, m4_factory
         "workflow_kind": plan["workflow_kind"],
         "deletable": True,
         "blockers": [],
+        "locks_to_release": locks,
         "stacks_to_close": to_close,
         "file_count": len(plan["sized"]),
         "byte_size": sum(size for _relative, size in plan["sized"]),
@@ -788,7 +1325,7 @@ def preview_project_deletion(factory, project_id: str, *, root: Path, m4_factory
 
 def delete_project(factory, project_id: str, *, actor: str, root: Path, data_dir: Path,
                    m4_root: Path | None = None, m4_factory=None) -> dict[str, Any]:
-    """Delete one work: close its stacks, remove its rows, then its files.
+    """Delete one work: release its locks, close its stacks, remove its rows, then its files.
 
     The ledger commits before any file is removed.  An interruption can
     therefore only leave files that no ledger names any more - never a ledger
@@ -810,15 +1347,31 @@ def delete_project(factory, project_id: str, *, actor: str, root: Path, data_dir
                 return {"project_id": project_id, "title": title, "deleted": False, "deletable": False,
                         "blockers": blockers}
             to_close = _stacks_to_close(stacks)
+            open_lease_ids, _ = _open_stack_lease_ids(stacks)
 
     def refused(reasons: list[dict[str, Any]]) -> dict[str, Any]:
         return {"project_id": project_id, "title": title, "deleted": False, "deletable": False,
                 "blockers": reasons}
 
-    # 1. Close the work's stacks.  The release owns its own transactions and
-    #    installation locks, so it runs outside any transaction opened here.
+    # 1. Close the work's stacks.  When stacks are open, settle DB job/attempt
+    #    locks first so the guarded release path is not blocked by stale
+    #    in-flight/unknown records belonging to this very work.
     closed: list[str] = []
     if to_close:
+        with factory() as db:
+            with _optional_session(m4_factory if needs_m4 else None) as m4:
+                if needs_m4 and m4 is None:
+                    return _m4_unavailable(project_id, title)
+                _open_write(db)
+                _open_write(m4)
+                _release_project_locks_in_session(
+                    db, project_id, m4=m4, actor=actor, reason="PROJECT_DELETED",
+                    skip_lease_ids=open_lease_ids,
+                )
+                db.commit()
+                if m4 is not None:
+                    m4.commit()
+
         from shine.comfyops.renderer_release import release_managed_processes_guarded
 
         try:
@@ -831,14 +1384,14 @@ def delete_project(factory, project_id: str, *, actor: str, root: Path, data_dir
                 "左侧「后台」控制窗")])
         closed = [f"{row.get('kind')}:{row.get('id')}" for row in report.get("stopped", [])]
 
-    # 2. Verdict again under the write lock, then delete and commit.
+    # 2. Verdict again under the write lock, then release remaining locks, delete and commit.
     mirror_left = False
     with factory() as db:
         with _optional_session(m4_factory if needs_m4 else None) as m4:
             if needs_m4 and m4 is None:
                 return _m4_unavailable(project_id, title)
-            after = _project_stacks(db, project_id)
-            reasons = deletion_blockers(db, project_id, m4=m4) + _stack_blockers(after, released=True)
+            after = _project_stacks(db, project_id) if to_close else stacks
+            reasons = deletion_blockers(db, project_id, m4=m4) + _stack_blockers(after, released=bool(to_close))
             if reasons:
                 return refused(reasons)
             try:

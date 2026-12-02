@@ -343,6 +343,33 @@ def revoke(db, grant_id: str, *, actor: str, reason: str = "") -> GrantRow:
     return _persist_grant(db, updated.row, grant)
 
 
+def revoke_in_session(row: SupportDelegation, *, actor: str, reason: str = "") -> bool:
+    """Revoke one active/paused delegation inside the caller's write transaction.
+
+    Keeps ``shine.support.grants`` as the single writer of
+    ``SupportDelegation.payload["grant"]`` without committing mid-transaction.
+    """
+    if row.status not in {"RUNNING", "PAUSED"}:
+        return False
+    now_iso = utcnow().replace(microsecond=0).isoformat()
+    payload = dict(row.payload or {})
+    grant = payload.get("grant")
+    if isinstance(grant, dict):
+        payload["grant"] = {
+            **grant,
+            "status": "REVOKED",
+            "paused_reason": reason or "用户释放项目锁定",
+            "revoked_at": now_iso,
+            "revoked_by": actor,
+            "updated_at": now_iso,
+        }
+        payload["status"] = "REVOKED"
+    row.payload = payload
+    row.status = "CANCELLED"
+    row.budget_version = int(row.budget_version or 0) + 1
+    return True
+
+
 def _persist_grant(db, row: SupportDelegation, grant: dict[str, Any]) -> GrantRow:
     for _ in range(CAS_ATTEMPTS):
         db.refresh(row)

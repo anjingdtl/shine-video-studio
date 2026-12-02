@@ -164,7 +164,7 @@ function App() {
     system, systemChecked, apiOnline, checkConnection, refreshWorkspace, production, profiles, routes, workflowProfiles, audit, preview, setPreview,
     notices, report, dismissNotice, busy, dataEpoch,
     loadAudit, refreshAll,
-    createProject, createManual4Project, removeProjects,
+    createProject, createManual4Project, removeProjects, releaseLocksForProjects,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze,
     previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,
@@ -988,6 +988,7 @@ function App() {
                 onCreate={() => void createProjectAndEnter()}
                 onPreviewDeletion={previewProjectDeletion}
                 onDelete={removeProjects}
+                onReleaseLocks={releaseLocksForProjects}
               />
             </div>}
 

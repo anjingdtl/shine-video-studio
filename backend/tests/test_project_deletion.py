@@ -23,6 +23,7 @@ HASH = "0" * 64
 LOCAL = {"x-shine-local-action": "1"}
 DELETE = "/api/v1/platform/projects/delete"
 PREVIEW = "/api/v1/platform/projects/deletion-preview"
+RELEASE_LOCKS = "/api/v1/platform/projects/release-locks"
 
 
 def _preview(client, *project_ids):
@@ -37,8 +38,18 @@ def _delete(client, *project_ids):
     return response.json()
 
 
+def _release_locks(client, *project_ids):
+    response = client.post(RELEASE_LOCKS, json={"project_ids": list(project_ids)}, headers=LOCAL)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def _codes(report):
     return [blocker["code"] for blocker in report["blockers"]]
+
+
+def _lock_codes(report):
+    return [lock["code"] for lock in report.get("locks_to_release", [])]
 
 
 def _rows_naming(db, project_id, *, skip=frozenset()):
@@ -546,39 +557,43 @@ def _unknown_attempt(db, project_id, job_id):
     db.commit()
 
 
-def test_a_rendering_work_is_refused_and_left_untouched(api):
+def test_a_rendering_work_lists_its_locks_and_can_be_deleted_directly(api):
     client, factory, _settings = api
     project_id = create_project(client, "正在出片")
     with factory() as db:
-        job_id = _shot_job(db, project_id, status="RUNNING")
+        _shot_job(db, project_id, status="RUNNING")
 
     preview = _preview(client, project_id)["items"][0]
     report = _delete(client, project_id)
 
-    assert preview["deletable"] is False and _codes(preview) == ["JOB_IN_FLIGHT"]
-    assert report["deleted"] == []
-    assert _codes(report["refused"][0]) == ["JOB_IN_FLIGHT"]
+    assert preview["deletable"] is True
+    assert preview["blockers"] == []
+    assert _lock_codes(preview) == ["JOB_IN_FLIGHT"]
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
+    assert report["refused"] == []
     with factory() as db:
-        from shine.models import AuditEvent, Job, Project
+        from shine.models import AuditEvent, Project
 
-        assert db.get(Project, project_id) is not None
-        assert db.get(Job, job_id).status == "RUNNING"
+        assert db.get(Project, project_id) is None
         assert db.scalar(select(func.count()).select_from(AuditEvent).where(
-            AuditEvent.event_type == "PROJECT_DELETED")) == 0
+            AuditEvent.event_type == "PROJECT_DELETED")) == 1
 
 
 @pytest.mark.parametrize(("job_values", "code"), [
     ({"status": "NEEDS_REVIEW"}, "JOB_NEEDS_REVIEW"),
     ({"status": "FAILED", "provider_job_id": "external-1"}, "JOB_OUTCOME_UNKNOWN"),
 ])
-def test_a_job_that_awaits_a_decision_stops_the_deletion(api, job_values, code):
+def test_a_job_that_awaits_a_decision_is_reported_and_deleted_cleanly(api, job_values, code):
     client, factory, _settings = api
     project_id = create_project(client, "待核对")
     with factory() as db:
         _shot_job(db, project_id, **job_values)
 
-    assert _codes(_preview(client, project_id)["items"][0]) == [code]
-    assert _codes(_delete(client, project_id)["refused"][0]) == [code]
+    preview = _preview(client, project_id)["items"][0]
+    assert preview["deletable"] is True
+    assert _lock_codes(preview) == [code]
+    report = _delete(client, project_id)
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
 
 
 @pytest.mark.parametrize(("make", "code"), [
@@ -590,41 +605,62 @@ def test_a_job_that_awaits_a_decision_stops_the_deletion(api, job_values, code):
     (_copilot_delegation, "COPILOT_DELEGATION_ACTIVE"),
     (_open_model_call, "LLM_CALL_IN_FLIGHT"),
 ])
-def test_every_kind_of_work_in_flight_stops_the_deletion(api, make, code):
+def test_every_kind_of_work_lock_is_reported_and_released_on_deletion(api, make, code):
     client, factory, _settings = api
     project_id = create_project(client, "在途")
     with factory() as db:
         make(db, project_id, _shot_job(db, project_id, status="PASSED"))
 
-    assert _codes(_preview(client, project_id)["items"][0]) == [code]
-    assert _codes(_delete(client, project_id)["refused"][0]) == [code]
+    preview = _preview(client, project_id)["items"][0]
+    assert preview["deletable"] is True
+    assert _lock_codes(preview) == [code]
+    report = _delete(client, project_id)
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
     with factory() as db:
         from shine.models import Project
 
-        assert db.get(Project, project_id) is not None
+        assert db.get(Project, project_id) is None
 
 
 @pytest.mark.parametrize(("status", "trace", "code"), [
     ("RUNNING", {}, "TEXT_TASK_IN_FLIGHT"),
     ("WAITING_EXECUTOR", {}, "TEXT_TASK_IN_FLIGHT"),
+    ("NEEDS_REVIEW", {}, "TEXT_TASK_OUTCOME_UNKNOWN"),
+    ("QUEUED", {}, "TEXT_TASK_QUEUED"),
     ("FAILED", {"external_outcome": "UNKNOWN"}, "TEXT_TASK_OUTCOME_UNKNOWN"),
     ("FAILED", {"external_outcome": "UNKNOWN", "reconciliation": {"outcome": "UNCONFIRMABLE"}},
      "TEXT_TASK_OUTCOME_UNKNOWN"),
     # The person was told the request is lost and must authorise a new one.
     ("FAILED", {"external_outcome": "UNKNOWN", "reconciliation": {"outcome": "UNKNOWN_REQUIRES_NEW_ATTEMPT"}}, None),
-    # Queued and paused tasks are given up with the work.
-    ("QUEUED", {}, None),
+    # Paused tasks do not hold a live lock.
     ("PAUSED", {}, None),
 ])
-def test_a_text_task_stops_the_deletion_only_while_it_runs_or_nobody_decided(api, status, trace, code):
+def test_a_text_task_lock_is_classified_accurately_and_does_not_block_deletion(api, status, trace, code):
     client, factory, _settings = api
     project_id = create_project(client, "文本任务")
     with factory() as db:
         _task(db, project_id, status, trace)
 
-    assert _codes(_preview(client, project_id)["items"][0]) == ([code] if code else [])
+    preview = _preview(client, project_id)["items"][0]
+    assert preview["deletable"] is True
+    assert _lock_codes(preview) == ([code] if code else [])
     report = _delete(client, project_id)
-    assert [row["project_id"] for row in (report["refused"] if code else report["deleted"])] == [project_id]
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
+
+
+def test_storage_migration_still_refuses_deletion(api, monkeypatch):
+    client, factory, _settings = api
+    project_id = create_project(client, "迁移期间")
+    import shine.media.output_layout as layout
+
+    monkeypatch.setattr(layout, "storage_migration_active", lambda db: True)
+
+    assert _codes(_preview(client, project_id)["items"][0]) == ["STORAGE_MIGRATION_IN_PROGRESS"]
+    assert _codes(_delete(client, project_id)["refused"][0]) == ["STORAGE_MIGRATION_IN_PROGRESS"]
+    with factory() as db:
+        from shine.models import Project
+
+        assert db.get(Project, project_id) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +690,7 @@ def test_the_preview_is_the_real_deletion_rolled_back(api):
     assert item["stacks_to_close"] == []
     assert (item["shared_file_count"], item["shared_byte_size"]) == (0, 0)
     assert result["totals"] == {
-        "file_count": 2, "byte_size": 13, "shared_file_count": 0, "stacks_to_close": 0}
+        "file_count": 2, "byte_size": 13, "shared_file_count": 0, "stacks_to_close": 0, "locks_to_release": 0}
     with factory() as db:
         from shine.models import AppSetting, AuditEvent, ProductionSeries, Project
 
@@ -913,7 +949,7 @@ def test_a_queued_series_is_cancelled_by_its_own_path_and_its_reservation_retire
     ("RECONCILE_REQUIRED", "GPU_LEASE_ACTIVE"),
     ("WAITING", "GPU_LEASE_WAITING"),
 ])
-def test_a_live_gpu_lease_stops_the_deletion(api, status, code):
+def test_a_gpu_lease_is_retired_when_the_work_is_deleted(api, status, code):
     client, factory, _settings = api
     project_id = create_project(client, "占着显卡")
     with factory() as db:
@@ -927,14 +963,18 @@ def test_a_live_gpu_lease_stops_the_deletion(api, status, code):
         db.commit()
         lease_id = lease.id
 
-    assert _codes(_preview(client, project_id)["items"][0]) == [code]
-    assert _codes(_delete(client, project_id)["refused"][0]) == [code]
+    preview = _preview(client, project_id)["items"][0]
+    assert preview["deletable"] is True
+    assert _lock_codes(preview) == [code]
+    report = _delete(client, project_id)
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
     with factory() as db:
         from shine.comfyops.models import ResourceLease
         from shine.models import Project
 
-        assert db.get(Project, project_id) is not None
-        assert db.get(ResourceLease, lease_id).status == status
+        assert db.get(Project, project_id) is None
+        # The machine-wide lease ledger row stays and is retired cleanly.
+        assert db.get(ResourceLease, lease_id).status == "RELEASED"
 
 
 # ---------------------------------------------------------------------------
@@ -973,7 +1013,7 @@ def test_a_four_stage_work_leaves_both_ledgers_and_its_folder(api):
     assert not folder.exists()
 
 
-def test_a_four_stage_work_in_production_is_refused(api):
+def test_a_four_stage_work_in_production_is_deleted_after_releasing_its_locks(api):
     client, factory, _settings = api
     project_id = _create_manual4(client)
     with client.app.state.m4_session_factory() as m4:
@@ -990,12 +1030,226 @@ def test_a_four_stage_work_in_production_is_refused(api):
                                idempotency_key="run-1", scope_kind="all", status="RUNNING"))
         m4.commit()
 
-    assert _codes(_preview(client, project_id)["items"][0]) == ["M4_PRODUCTION_IN_FLIGHT"]
-    assert _codes(_delete(client, project_id)["refused"][0]) == ["M4_PRODUCTION_IN_FLIGHT"]
+    preview = _preview(client, project_id)["items"][0]
+    assert preview["deletable"] is True
+    assert _lock_codes(preview) == ["M4_PRODUCTION_IN_FLIGHT"]
+    report = _delete(client, project_id)
+    assert [row["project_id"] for row in report["deleted"]] == [project_id]
     with factory() as db:
         from shine.models import Project
 
+        assert db.get(Project, project_id) is None
+
+
+# ---------------------------------------------------------------------------
+# batch lock release (without deleting the work)
+
+
+def test_release_locks_unblocks_llm_reconfiguration_while_keeping_the_work(api):
+    client, factory, _settings = api
+    project_id = create_project(client, "卡在文本阶段的作品")
+
+    # Create a real OpenAI-compatible provider profile and route outline to it.
+    created = client.post("/api/v1/provider-profiles", json={
+        "name": "测试模型",
+        "kind": "openai_compatible",
+        "base_url": "https://api.example.com/v1",
+        "model": "gpt-old",
+        "api_key": "sk-old-secret",
+    })
+    assert created.status_code == 201, created.text
+    profile_id = created.json()["id"]
+    other = client.post("/api/v1/provider-profiles", json={
+        "name": "新模型",
+        "kind": "openai_compatible",
+        "base_url": "https://api.example.com/v1",
+        "model": "gpt-new",
+        "api_key": "sk-new-secret",
+    })
+    assert other.status_code == 201, other.text
+    other_id = other.json()["id"]
+    route_resp = client.put("/api/v1/agent-routes", json={"role": "scriptwriter", "provider_profile_id": profile_id})
+    assert route_resp.status_code == 200, route_resp.text
+
+    # Insert deadlocked AgentTaskRecords (NEEDS_REVIEW, RUNNING, QUEUED) plus a broken-snapshot task.
+    with factory() as db:
+        from shine.models import AgentTaskRecord, RulePack
+
+        db.add(RulePack(id="rp-llm-lock", manifest={}, sha256=HASH))
+        for status, mp, mid in (
+            ("NEEDS_REVIEW", profile_id, "gpt-old"),
+            ("RUNNING", profile_id, "gpt-old"),
+            ("QUEUED", "missing-profile-id", "stale-model"),
+        ):
+            db.add(AgentTaskRecord(
+                project_id=project_id, role_id="scriptwriter", input_hash=HASH, asset_manifest_hash=HASH,
+                rulepack_id="rp-llm-lock", rulepack_hash=HASH, model_profile_id=mp, model_id=mid,
+                status=status, trace={"external_outcome": "UNKNOWN"},
+            ))
+        db.commit()
+
+    # Before releasing locks, editing the profile, rotating its key, and re-routing are all blocked (409).
+    assert client.put(f"/api/v1/provider-profiles/{profile_id}", json={"model": "gpt-updated"}).status_code == 409
+    assert client.put(f"/api/v1/provider-profiles/{profile_id}/key", json={"api_key": "sk-rotated"}).status_code == 409
+    assert client.put(
+        "/api/v1/agent-routes", json={"role": "scriptwriter", "provider_profile_id": other_id},
+    ).status_code == 409
+
+    # Batch release project locks.
+    report = _release_locks(client, project_id)
+    assert len(report["released"]) == 1
+    assert report["refused"] == []
+    item = report["released"][0]
+    assert item["project_id"] == project_id
+    assert item["released"] is True
+    assert item["already_idle"] is False
+    assert item["counts"]["text_tasks"] == 3
+
+    # The project still exists, has zero remaining locks, and LLM reconfiguration immediately succeeds.
+    with factory() as db:
+        from shine.models import AuditEvent, Project
+        from shine.project_deletion import project_locks
+
         assert db.get(Project, project_id) is not None
+        assert project_locks(db, project_id) == []
+        assert db.scalar(select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.event_type == "PROJECT_LOCKS_RELEASED",
+            AuditEvent.project_id == project_id,
+        )) == 1
+
+    assert client.put(f"/api/v1/provider-profiles/{profile_id}", json={"model": "gpt-updated"}).status_code == 200
+    assert client.put(f"/api/v1/provider-profiles/{profile_id}/key", json={"api_key": "sk-rotated"}).status_code == 200
+    assert client.put(
+        "/api/v1/agent-routes", json={"role": "scriptwriter", "provider_profile_id": other_id},
+    ).status_code == 200
+
+
+def test_release_locks_clears_every_lock_kind_and_preserves_project_and_passed_jobs(api):
+    client, factory, _settings = api
+    project_id = create_project(client, "多项死锁")
+    with factory() as db:
+        from shine.comfyops.models import ResourceLease
+        from shine.models import Job
+        from shine.models import utcnow as now
+        from shine.support.models import SupportDelegation, SupportSession
+
+        passed_job_id = _shot_job(db, project_id, status="PASSED")
+        passed_job = db.get(Job, passed_job_id)
+        stuck_job = Job(
+            project_id=project_id, shot_id=passed_job.shot_id, shot_revision=1,
+            style_version_id=passed_job.style_version_id, request={},
+            idempotency_key=f"stuck-{project_id}", status="NEEDS_REVIEW",
+        )
+        db.add(stuck_job)
+        db.flush()
+        stuck_job_id = stuck_job.id
+        _unknown_attempt(db, project_id, stuck_job_id)
+        _whole_film_run(db, project_id, passed_job_id)
+        _material_item(db, project_id, passed_job_id)
+        _assembling_delivery(db, project_id, passed_job_id)
+        _relay_item(db, project_id, passed_job_id)
+        _open_model_call(db, project_id, passed_job_id)
+        _task(db, project_id, "FAILED", {"external_outcome": "UNKNOWN"})
+        session = SupportSession(project_id=project_id, expires_at=now() + timedelta(days=1))
+        db.add(session)
+        db.flush()
+        delegation = SupportDelegation(
+            session_id=session.id, authorization_key=f"grant-{project_id}", status="PAUSED",
+            payload={"grant": {"status": "PAUSED_USER_DECISION", "grant_id": "g-1"}},
+        )
+        db.add(delegation)
+        lease = ResourceLease(owner=f"h3:{stuck_job_id}", budget_mb=1, exclusive=True, priority=1,
+                              status="RECONCILE_REQUIRED", expires_at=now() + timedelta(hours=1))
+        db.add(lease)
+        db.commit()
+        delegation_id, lease_id = delegation.id, lease.id
+
+    report = _release_locks(client, project_id)
+    assert len(report["released"]) == 1
+    assert report["refused"] == []
+    assert report["released"][0]["released_count"] >= 9
+
+    with factory() as db:
+        from shine.comfyops.models import ResourceLease
+        from shine.models import Job, Project
+        from shine.project_deletion import project_locks
+        from shine.support.models import SupportDelegation
+
+        assert db.get(Project, project_id) is not None
+        assert db.get(Job, passed_job_id).status == "PASSED"
+        assert db.get(Job, stuck_job_id).status == "FAILED"
+        assert db.get(ResourceLease, lease_id).status == "RELEASED"
+        d = db.get(SupportDelegation, delegation_id)
+        assert d.status == "CANCELLED"
+        assert d.payload["grant"]["status"] == "REVOKED"
+        assert project_locks(db, project_id) == []
+
+    # Calling release-locks a second time is idempotent and reports already_idle.
+    again = _release_locks(client, project_id)
+    assert again["released"][0]["already_idle"] is True
+    assert again["released"][0]["released_count"] == 0
+
+
+def test_release_locks_closes_verified_stack_and_never_blind_kills_unverified_stack(api, monkeypatch):
+    client, factory, _settings = api
+    owned_id = create_project(client, "已核验后台")
+    unverified_id = create_project(client, "归属不明后台")
+    with factory() as db:
+        owned_job = _shot_job(db, owned_id, status="RUNNING")
+        unverified_job = _shot_job(db, unverified_id, status="PASSED")
+        _task(db, unverified_id, "NEEDS_REVIEW", {})
+
+    import shine.comfyops.renderer_release as module
+
+    states = iter([
+        [{"kind": "renderer", "id": "svc-owned", "state": "RUNNING", "job_id": owned_job}],
+        [{"kind": "renderer", "id": "svc-owned", "state": "STOPPED", "job_id": owned_job}],
+        [{"kind": "renderer", "id": "svc-unknown", "state": "UNVERIFIED", "job_id": unverified_job}],
+    ])
+    monkeypatch.setattr(module, "describe_managed_processes", lambda db: next(states))
+    releases = _fake_release(monkeypatch, stopped=1)
+
+    report = _release_locks(client, owned_id, unverified_id)
+
+    assert [row["project_id"] for row in report["released"]] == [owned_id]
+    assert report["released"][0]["stacks_closed"] == ["renderer:svc-1"]
+    assert [row["project_id"] for row in report["refused"]] == [unverified_id]
+    assert _codes(report["refused"][0]) == ["STACK_UNVERIFIED"]
+    # Only the verified owned stack was sent to release_managed_processes_guarded.
+    assert releases == [{"actor": "local-user", "reason": f"project_release_locks:{owned_id}",
+                         "only": {"renderer:svc-owned"}}]
+    # Even when the GPU stack was UNVERIFIED, the project's text-task lock was still cleared.
+    with factory() as db:
+        from shine.project_deletion import project_locks
+
+        assert project_locks(db, unverified_id) == []
+
+
+def test_release_locks_clears_four_stage_production_locks(api):
+    client, factory, _settings = api
+    project_id = _create_manual4(client)
+    with client.app.state.m4_session_factory() as m4:
+        from shine.manual4.storage.models import M4ExecutionSnapshot, M4ProductionRun, M4StoryboardRevision
+
+        revision = M4StoryboardRevision(project_id=project_id, revision=1)
+        m4.add(revision)
+        m4.flush()
+        snapshot = M4ExecutionSnapshot(project_id=project_id, storyboard_revision_id=revision.id,
+                                       snapshot_sha256=HASH)
+        m4.add(snapshot)
+        m4.flush()
+        m4.add(M4ProductionRun(project_id=project_id, execution_snapshot_id=snapshot.id,
+                               idempotency_key="run-m4-lock", scope_kind="all", status="RUNNING"))
+        m4.commit()
+
+    report = _release_locks(client, project_id)
+    assert [row["project_id"] for row in report["released"]] == [project_id]
+    assert report["released"][0]["counts"]["m4_items"] == 1
+    with client.app.state.m4_session_factory() as m4:
+        from shine.manual4.storage.models import M4ProductionRun
+
+        assert m4.scalar(select(M4ProductionRun.status).where(
+            M4ProductionRun.project_id == project_id)) == "CANCELLED"
 
 
 # ---------------------------------------------------------------------------
@@ -1011,17 +1265,17 @@ def test_each_work_in_a_batch_stands_on_its_own(api):
     preview = _preview(client, busy, idle, missing)
     report = _delete(client, busy, idle, missing)
 
-    assert (preview["deletable_count"], preview["refused_count"]) == (1, 2)
-    assert [row["project_id"] for row in report["deleted"]] == [idle]
+    assert (preview["deletable_count"], preview["refused_count"]) == (2, 1)
+    assert [row["project_id"] for row in report["deleted"]] == [busy, idle]
     assert {row["project_id"]: _codes(row) for row in report["refused"]} == {
-        busy: ["JOB_IN_FLIGHT"], missing: ["PROJECT_NOT_FOUND"]}
+        missing: ["PROJECT_NOT_FOUND"]}
 
 
 def test_a_request_without_the_local_marker_is_refused(api):
     client, factory, _settings = api
     project_id = create_project(client, "受保护")
 
-    for path in (PREVIEW, DELETE):
+    for path in (PREVIEW, DELETE, RELEASE_LOCKS):
         assert client.post(path, json={"project_ids": [project_id]}).status_code == 403
         assert client.post(path, json={"project_ids": [project_id]},
                            headers={**LOCAL, "Origin": "http://other.example"}).status_code == 403
@@ -1034,7 +1288,8 @@ def test_a_request_without_the_local_marker_is_refused(api):
 def test_the_request_refuses_an_empty_oversized_or_loose_list(api):
     client, _factory, _settings = api
 
-    assert client.post(DELETE, json={"project_ids": []}, headers=LOCAL).status_code == 422
-    assert client.post(DELETE, json={"project_ids": [f"p{i}" for i in range(101)]},
-                       headers=LOCAL).status_code == 422
-    assert client.post(DELETE, json={"project_ids": ["p"], "also": True}, headers=LOCAL).status_code == 422
+    for path in (DELETE, RELEASE_LOCKS):
+        assert client.post(path, json={"project_ids": []}, headers=LOCAL).status_code == 422
+        assert client.post(path, json={"project_ids": [f"p{i}" for i in range(101)]},
+                           headers=LOCAL).status_code == 422
+        assert client.post(path, json={"project_ids": ["p"], "also": True}, headers=LOCAL).status_code == 422

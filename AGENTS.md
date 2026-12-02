@@ -161,7 +161,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 完成态与进度只来自服务端（journey、台账）：前端不得另算就绪、不得累计自己的进度。三处配置入口同读 `GET /api/v1/setup/verdict`。
 - ⑦后期成片是单一选集链路；字幕的生成、批准、应用只在⑦；字幕事实读 `shot.spec.dialogue`，时码与装配同源。每集秒数的唯一裁决是 `episode_video_seconds`；画幅只在⑤一个控制节点。
 - 成片库是既有台账的只读视图；成片删除是墓碑，不改写历史；「当前采用版本」只在用户显式选中时改变（`media/video_layout.py`）。全机只有一个输出根目录（`media/output_layout.py::output_root`），变更只走 `PUT /api/v1/settings/output-directory`：保存即迁移，逐字节核验通过才在一个事务里切换。
-- 删除作品不可逆、没有回收站，只能由用户在项目管理页勾选后经清单式确认触发（连文件一并删除，2026-11-30 用户裁定）：`project_deletion.deletion_blockers` 是「现在能否删除」的唯一裁决，`delete_project` 是唯一执行者（批量即逐部调用，每部独立成败），预览是同一执行者跑到提交前再回滚。后台栈只经 `release_managed_processes_guarded(only=…)` 定向关闭；正在出片、结果未知或持有活的 GPU 租约的作品具名拒绝、绝不中断，排队未开始的随作品放弃。文件归属只看台账（`output_layout._referenced_paths`）：只删不再被任何台账行引用的文件，绝不整棵删除作品文件夹。审计、支持台账与安装历史保留；删除作品的能力不声明给 Copilot。（2026-11-30 修订）
+- 删除作品不可逆、没有回收站，只能由用户在项目管理页勾选后经清单式确认触发（连文件一并删除，2026-11-30 用户裁定；2026-12-02 用户裁定解除项目级待核对/死锁拦截并新增批量「释放项目进程锁定」）：`project_deletion.project_locks` 是项目级锁定的唯一清点，`project_deletion.release_project_locks` 是释放项目进程锁定的唯一执行者（解除待核对/排队/运行任务以解禁 LLM 重配置、撤销 AI 管家授权、定向关闭受管后台并释放显卡租约，保留作品与素材），`project_deletion.deletion_blockers` 仅拦截系统/物理级障碍（输出目录迁移中、四阶库未开、归属不明或无法关闭的后台进程），`delete_project` 在删库删文件前先复用同一锁释放执行者，预览同源回滚。后台栈只经 `release_managed_processes_guarded(only=…)` 定向关闭，归属不明进程绝不盲杀。文件归属只看台账（`output_layout._referenced_paths`）：只删不再被任何台账行引用的文件，绝不整棵删除作品文件夹。审计、支持台账与安装历史保留；删除与锁释放能力均不声明给 Copilot。（2026-12-02 修订）
 
 **Copilot（AI 管家）**
 
@@ -223,7 +223,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 环境就绪与能力标签 / 运行身份 | `foundation/environment.py` / `source_identity.py` |
 | 页面步骤完成态 / 排产镜头范围 | `GET /projects/{id}/journey` / 其 storyboard `planned_shot_ids` |
 | Copilot 能力声明 / 授权事实 / 执行入口 | `copilot/declarations.py` / `SupportDelegation.payload["grant"]` / `execute_under_grant` |
-| 作品可否删除 / 删除执行者 / 作品文件归属 | `project_deletion.deletion_blockers` / `project_deletion.delete_project`（预览同源，回滚） / `output_layout._referenced_paths` |
+| 作品锁定清点与释放 / 删除裁决与执行 / 文件归属 | `project_deletion.project_locks` 与 `release_project_locks` / `deletion_blockers` 与 `delete_project`（预览同源，回滚） / `output_layout._referenced_paths` |
 | 目标是否完成 / 最小修复范围 | `copilot/objective_verify.py` / `support/diagnostics.minimal_repair_scope` |
 | 整栈启动 / 停止 / 代码更新 / 栈存活裁决 | `scripts/start_shine.ps1` / `scripts/stop_shine.py` / `scripts/update_checkout.ps1` / `shine_supervisor.py::_stack_live` |
 
@@ -265,7 +265,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 整栈启动 / 恢复 | `scripts/start_shine.ps1` | 选端口、收尾旧栈、迁移数据库、换代判定、写 `processes.json` |
 | 整栈停止（含隔离栈） | `scripts/stop_shine.py --data-dir <目录>` | 唯一的进程身份核验与收尾，含 supervisor |
 | 关闭本机后台并释放显存 | `POST /api/v1/setup/managed-processes/release` | 工作台唯一的关闭动作 |
-| 批量删除作品 | `POST /api/v1/platform/projects/delete`（先经 `…/platform/projects/deletion-preview` 核对，再逐项确认） | 每部作品走同一个删除执行者；挂 `/platform` 前缀以同时覆盖七阶与四阶 |
+| 批量释放项目进程锁定 | `POST /api/v1/platform/projects/release-locks` | 每部作品走 `project_deletion.release_project_locks`，解除死锁与 LLM 路由锁定，不删作品与文件；覆盖七阶与四阶 |
+| 批量删除作品 | `POST /api/v1/platform/projects/delete`（先经 `…/platform/projects/deletion-preview` 核对，再逐项确认） | 每部作品先经同一锁释放执行者再删库删文件；挂 `/platform` 前缀以同时覆盖七阶与四阶 |
 | 后端全量回归 | `.\run_backend_shards.ps1 -WorkRoot <测试根>`（8 分片） | 唯一的全量执行者（§5.4） |
 | 定向测试 | 仓库根 `pytest … --basetemp=<测试根>\manual\<轮次>\bt` | 测试根见 §2；不用 `%TEMP%` 的默认目录 |
 | 前端全量 | `frontend\` 下 `npx vitest run --no-file-parallelism`、`tsc --noEmit`、`npm run build` | tinypool worker 在部分机器上会崩，与代码无关 |

@@ -323,17 +323,43 @@ def preview_project_deletions(
             "byte_size": sum(item["byte_size"] for item in deletable),
             "shared_file_count": sum(item["shared_file_count"] for item in deletable),
             "stacks_to_close": sum(len(item["stacks_to_close"]) for item in deletable),
+            "locks_to_release": sum(len(item.get("locks_to_release") or []) for item in deletable),
         },
     }
+
+
+@router.post("/projects/release-locks")
+def release_project_locks_route(body: ProjectDeletionBody, request: Request, actor: Operator) -> dict[str, Any]:
+    """Release stuck/pending/active process and task locks for selected works.
+
+    Every work goes through the single lock-release executor without deleting
+    the work or its files, unblocking LLM reconfiguration and GPU leases.
+    """
+    from shine.project_deletion import release_project_locks
+
+    context = _deletion_context(request)
+    factory = request.app.state.session_factory
+    released: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    for project_id in dict.fromkeys(body.project_ids):
+        result = release_project_locks(
+            factory, project_id, actor=actor, m4_factory=context["m4_factory"],
+        )
+        (released if result["released"] else refused).append(result)
+        logger.info(
+            "project_release_locks id=%s released=%s count=%s stacks=%s",
+            project_id, result["released"], result.get("released_count"), result.get("stacks_closed"),
+        )
+    return {"released": released, "refused": refused}
 
 
 @router.post("/projects/delete")
 def delete_projects_route(body: ProjectDeletionBody, request: Request, actor: Operator) -> dict[str, Any]:
     """Delete these works, each on its own.
 
-    Every work goes through the one deletion executor, so one work that is
-    refused - it started rendering, an outcome is still unknown - never stops
-    the others and is never deleted partly.
+    Every work goes through the one deletion executor: project-level locks are
+    released automatically before removing rows and files, while system-level
+    barriers (storage migration, unverified stacks) still refuse cleanly.
     """
     from shine.project_deletion import delete_project
 

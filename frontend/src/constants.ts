@@ -270,7 +270,7 @@ export const auditEntityLabels: Record<string, string> = {
 
 /** 审计事件：精编过的事件名。键必须与后端实际写下的事件码一致。 */
 export const auditEventLabels: Record<string, string> = {
-  PROJECT_CREATED: '创建项目', PROJECT_DELETED: '删除项目', PROJECT_SETTINGS_UPDATED: '修改项目设置',
+  PROJECT_CREATED: '创建项目', PROJECT_DELETED: '删除项目', PROJECT_LOCKS_RELEASED: '释放项目进程锁定', PROJECT_SETTINGS_UPDATED: '修改项目设置',
   PROJECT_TERMINOLOGY_SAVED: '保存人名对照表',
   ASSET_UPLOADED: '上传素材', ASSET_APPROVED: '批准素材', ASSET_LOCKED: '锁定素材',
   ASSET_METADATA_UPDATED: '修改素材信息', ASSET_UNFROZEN: '解冻素材',

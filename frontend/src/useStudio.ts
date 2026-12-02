@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError, api, createManual4Project as apiCreateManual4Project, deleteProjects as apiDeleteProjects,
-  getPlatformProjects, json, noteSupervisorPort, timeoutSignal,
+  getPlatformProjects, json, noteSupervisorPort, releaseProjectLocks as apiReleaseProjectLocks, timeoutSignal,
   type AgentRoute, type Asset, type AuditPage, type Job, type Project, type ProjectDeletionResult,
-  type PromptPreview, type ProviderProfile, type QCReport, type QualityGate, type RepairSuggestion,
-  type Shot, type Style, type StyleVersion, type SystemStatus, type WorkflowKind, type WorkflowProfile,
+  type ProjectLockReleaseResult, type PromptPreview, type ProviderProfile, type QCReport, type QualityGate,
+  type RepairSuggestion, type Shot, type Style, type StyleVersion, type SystemStatus, type WorkflowKind,
+  type WorkflowProfile,
 } from './api';
 import { emptyStyle } from './constants';
 
@@ -375,6 +376,27 @@ export function useStudio() {
       report(`已删除 ${outcome.deleted.length} 部作品；${outcome.refused.length} 部未能删除（已保留勾选）。`, 'error');
     } else {
       report(`没有删除任何作品：${outcome.refused.length} 部现在不能删（已保留勾选）。`, 'error');
+    }
+    return outcome;
+  }
+
+  /** 批量释放作品的进程与任务锁定（不删除作品与文件），解除待核对/死锁对 LLM 配置与显存租约的占用。 */
+  async function releaseLocksForProjects(ids: string[]): Promise<ProjectLockReleaseResult> {
+    const outcome = await apiReleaseProjectLocks(ids);
+    await refreshWorkspace().catch(() => undefined);
+    const totalReleased = outcome.released.reduce((sum, row) => sum + (row.released_count ?? 0), 0);
+    const closedStacks = outcome.released.reduce((sum, row) => sum + (row.stacks_closed?.length ?? 0), 0);
+    if (outcome.released.length && !outcome.refused.length) {
+      if (totalReleased === 0 && closedStacks === 0) {
+        report(`所选 ${outcome.released.length} 部作品均处于空闲，没有待释放的进程锁定。`);
+      } else {
+        const stackPart = closedStacks ? `、关闭 ${closedStacks} 个后台进程` : '';
+        report(`已释放 ${outcome.released.length} 部作品的进程锁定（共解除 ${totalReleased} 项锁定${stackPart}）。`);
+      }
+    } else if (outcome.released.length) {
+      report(`已释放 ${outcome.released.length} 部作品的锁定；${outcome.refused.length} 部仍有未核验后台进程（已保留勾选）。`, 'error');
+    } else {
+      report(`未能完全释放所选作品的锁定：${outcome.refused.length} 部存在未核验后台进程（已保留勾选）。`, 'error');
     }
     return outcome;
   }
@@ -750,7 +772,7 @@ export function useStudio() {
     // loaders
     loadAudit, refreshAll,
     // actions
-    createProject, createManual4Project, removeProjects, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
+    createProject, createManual4Project, removeProjects, releaseLocksForProjects, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze, unlockAsset,
     setShotContinuity, previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,

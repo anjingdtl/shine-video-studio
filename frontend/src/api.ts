@@ -2490,6 +2490,8 @@ export type ProjectDeletionPreviewItem = {
   workflow_kind?: WorkflowKind;
   deletable: boolean;
   blockers: DeletionBlocker[];
+  /** 删除前将自动释放的项目级进行中/待核对锁定。 */
+  locks_to_release?: DeletionBlocker[];
   /** 删除前会先关闭的后台进程（这部作品拉起的渲染器或审片服务）。 */
   stacks_to_close?: Array<{ target_id: string; label: string }>;
   file_count?: number;
@@ -2509,6 +2511,7 @@ export type ProjectDeletionPreview = {
     byte_size: number;
     shared_file_count: number;
     stacks_to_close: number;
+    locks_to_release?: number;
   };
 };
 
@@ -2533,11 +2536,45 @@ export type ProjectDeletionResult = {
   refused: ProjectDeletionResultItem[];
 };
 
+export type ProjectLockReleaseCounts = {
+  text_tasks?: number;
+  llm_calls?: number;
+  jobs?: number;
+  job_attempts?: number;
+  series?: number;
+  runs?: number;
+  materials?: number;
+  deliveries?: number;
+  relays?: number;
+  delegations?: number;
+  m4_items?: number;
+  leases?: number;
+};
+
+export type ProjectLockReleaseItem = {
+  project_id: string;
+  title: string | null;
+  released: boolean;
+  already_idle: boolean;
+  released_count: number;
+  counts: ProjectLockReleaseCounts;
+  stacks_closed: string[];
+  blockers: DeletionBlocker[];
+};
+
+export type ProjectLockReleaseResult = {
+  released: ProjectLockReleaseItem[];
+  refused: ProjectLockReleaseItem[];
+};
+
 export const previewProjectDeletion = (projectIds: string[]) =>
   api<ProjectDeletionPreview>('/platform/projects/deletion-preview', json('POST', { project_ids: projectIds }));
 
 export const deleteProjects = (projectIds: string[]) =>
   api<ProjectDeletionResult>('/platform/projects/delete', json('POST', { project_ids: projectIds }));
+
+export const releaseProjectLocks = (projectIds: string[]) =>
+  api<ProjectLockReleaseResult>('/platform/projects/release-locks', json('POST', { project_ids: projectIds }));
 
 export type GpuTelemetry = {
   index: number;

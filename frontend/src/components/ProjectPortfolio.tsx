@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Clapperboard, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Clapperboard, Plus, Trash2, Unlock } from 'lucide-react';
 import {
   api, type Asset, type Journey, type Project, type ProjectDeletionPreview, type ProjectDeletionResult,
-  type StyleVersion, type WorkflowKind,
+  type ProjectLockReleaseCounts, type ProjectLockReleaseResult, type StyleVersion, type WorkflowKind,
 } from '../api';
 import type { M4Overview } from '../manual4/api/client';
 import { RequiredAction } from './RequiredAction';
@@ -63,9 +63,11 @@ type Props = {
   refreshEpoch: number;
   onOpen: (projectId: string) => void;
   onCreate: () => void;
-  /** 两个都在时才出现勾选列与「删除所选」。能否删除、会关哪些后台、会删哪些文件，全部由服务端的预览回答。 */
+  /** 两个都在时才出现「删除所选」。能否删除、会释放哪些锁定、会关哪些后台、会删哪些文件，全部由服务端的预览回答。 */
   onPreviewDeletion?: (projectIds: string[]) => Promise<ProjectDeletionPreview>;
   onDelete?: (projectIds: string[]) => Promise<ProjectDeletionResult>;
+  /** 接入时支持批量勾选后「释放项目进程锁定」，解除待核对/死锁对 LLM 配置与显存租约的占用。 */
+  onReleaseLocks?: (projectIds: string[]) => Promise<ProjectLockReleaseResult>;
 };
 
 function byteLabel(bytes: number): string {
@@ -79,6 +81,32 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const LOCK_COUNT_LABELS: Array<[keyof ProjectLockReleaseCounts, string]> = [
+  ['text_tasks', '剧本/模型任务'],
+  ['llm_calls', '模型请求'],
+  ['jobs', '镜头任务'],
+  ['job_attempts', '渲染尝试'],
+  ['series', '拍摄序列'],
+  ['runs', '整片生产'],
+  ['materials', '素材任务'],
+  ['deliveries', '成片装配'],
+  ['relays', '放大任务'],
+  ['delegations', 'AI 管家授权'],
+  ['m4_items', '四阶制片'],
+  ['leases', '显卡租约'],
+];
+
+function summarizeLockCounts(counts: ProjectLockReleaseCounts | undefined): string {
+  if (!counts) return '';
+  return LOCK_COUNT_LABELS
+    .map(([key, label]) => {
+      const value = counts[key] ?? 0;
+      return value > 0 ? `${label} ${value}` : '';
+    })
+    .filter(Boolean)
+    .join('、');
+}
+
 /**
  * 项目管理：每个作品一行，素材、风格、分镜、制作方式、产出物和下一步都在同一行。
  * 按作品所属生产线分别读取对应只读接口：七阶读七阶接口，四阶只读 `/manual4/projects/{id}/overview`。
@@ -89,17 +117,21 @@ function errorText(error: unknown): string {
 export function ProjectPortfolio({
   projects, workflowKinds, currentProjectId, productionLabel, productionDetail,
   projectTitle, setProjectTitle, newWorkflowKind = 'director7', onChangeNewWorkflowKind,
-  busy, refreshEpoch, onOpen, onCreate, onPreviewDeletion, onDelete,
+  busy, refreshEpoch, onOpen, onCreate, onPreviewDeletion, onDelete, onReleaseLocks,
 }: Props) {
   const [rows, setRows] = useState<ProjectRow[]>(() =>
     projects.map((project) => emptyRow(project, workflowKinds?.[project.id] ?? 'director7')),
   );
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [phase, setPhase] = useState<'idle' | 'checking' | 'confirming' | 'deleting'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'checking' | 'confirming' | 'deleting' | 'confirming_release' | 'releasing'>('idle');
   const [preview, setPreview] = useState<ProjectDeletionPreview | null>(null);
   const [result, setResult] = useState<ProjectDeletionResult | null>(null);
   const [deleteError, setDeleteError] = useState('');
+  const [releaseResult, setReleaseResult] = useState<ProjectLockReleaseResult | null>(null);
+  const [releaseError, setReleaseError] = useState('');
   const canDelete = Boolean(onPreviewDeletion && onDelete);
+  const canReleaseLocks = Boolean(onReleaseLocks);
+  const canBatch = canDelete || canReleaseLocks;
 
   useEffect(() => {
     let alive = true;
@@ -188,6 +220,8 @@ export function ProjectPortfolio({
     stackLabels[stack.label] = (stackLabels[stack.label] ?? 0) + 1;
   }
   const librarySourced = deletable.reduce((sum, item) => sum + (item.library_versions_sourced ?? 0), 0);
+  const locksToReleaseCount = deletable.reduce((sum, item) => sum + (item.locks_to_release?.length ?? 0), 0);
+  const selectedProjects = projects.filter((project) => selected.has(project.id));
   const allSelected = projects.length > 0 && selected.size === projects.length;
   const resultFiles = {
     deleted: result?.deleted.reduce((sum, item) => sum + (item.files_deleted ?? 0), 0) ?? 0,
@@ -213,12 +247,38 @@ export function ProjectPortfolio({
     setPhase('idle');
     setPreview(null);
     setDeleteError('');
+    setReleaseError('');
+  }
+
+  function askToReleaseLocks() {
+    if (!onReleaseLocks || selected.size === 0 || phase !== 'idle') return;
+    setReleaseError('');
+    setDeleteError('');
+    setReleaseResult(null);
+    setPhase('confirming_release');
+  }
+
+  async function confirmReleaseLocks() {
+    if (!onReleaseLocks || selected.size === 0 || phase !== 'confirming_release') return;
+    setPhase('releasing');
+    setReleaseError('');
+    try {
+      const outcome = await onReleaseLocks([...selected]);
+      setReleaseResult(outcome);
+      // 未能完全释放的（如归属不明后台）保持勾选，其余释放完自然取消勾选。
+      setSelected(new Set(outcome.refused.map((item) => item.project_id)));
+      setPhase('idle');
+    } catch (error) {
+      setReleaseError(`释放锁定时出错：${errorText(error)}`);
+      setPhase('confirming_release');
+    }
   }
 
   async function askToDelete() {
     if (!onPreviewDeletion || selected.size === 0 || phase !== 'idle') return;
     setPhase('checking');
     setDeleteError('');
+    setReleaseError('');
     setPreview(null);
     setResult(null);
     try {
@@ -284,26 +344,31 @@ export function ProjectPortfolio({
       </div>
     </div>
 
-    {canDelete && selected.size > 0 && <div className="library-toolbar portfolio-toolbar" role="region" aria-label="删除所选作品">
+    {canBatch && selected.size > 0 && <div className="library-toolbar portfolio-toolbar" role="region" aria-label="批量操作所选作品">
       <span className="library-selection-note" role="status">
-        已勾选 <b>{selected.size}</b> 部作品；正在出片或结果未知的会被拦下，不会中断。
+        已勾选 <b>{selected.size}</b> 部作品；可批量释放卡住的进程锁定，或直接删除（删除前会自动释放锁定与后台进程）。
       </span>
       <button type="button" className="btn-text" disabled={phase !== 'idle'} onClick={() => setSelected(new Set())}>
         清空勾选
       </button>
-      <button type="button" className="btn-danger" disabled={phase !== 'idle'} onClick={() => void askToDelete()}>
+      {canReleaseLocks && <button type="button" className="btn-secondary" disabled={phase !== 'idle'} onClick={askToReleaseLocks}>
+        <Unlock size={14} aria-hidden="true" />
+        {phase === 'releasing' ? '正在释放…' : `释放项目进程锁定（${selected.size}）`}
+      </button>}
+      {canDelete && <button type="button" className="btn-danger" disabled={phase !== 'idle'} onClick={() => void askToDelete()}>
         <Trash2 size={14} aria-hidden="true" />
         {phase === 'checking' ? '正在核对…' : `删除所选（${selected.size}）`}
-      </button>
+      </button>}
     </div>}
     {deleteError && phase === 'idle' && <p className="failure" role="alert">{deleteError}</p>}
+    {releaseError && phase === 'idle' && <p className="failure" role="alert">{releaseError}</p>}
 
     <div className="portfolio-table-wrap">
       <table className="portfolio-table">
         <thead>
           <tr>
             <th scope="col">
-              {canDelete && <input type="checkbox" className="portfolio-check" checked={allSelected}
+              {canBatch && <input type="checkbox" className="portfolio-check" checked={allSelected}
                 aria-label="全选作品" onChange={toggleAll} />}
               作品
             </th>
@@ -321,7 +386,7 @@ export function ProjectPortfolio({
             const current = row.id === currentProjectId;
             return <tr key={row.id} className={`${current ? 'current' : ''}${selected.has(row.id) ? ' selected' : ''}`}>
               <th scope="row" className="portfolio-work">
-                {canDelete && <input type="checkbox" className="portfolio-check" checked={selected.has(row.id)}
+                {canBatch && <input type="checkbox" className="portfolio-check" checked={selected.has(row.id)}
                   aria-label={`选择 ${row.title}`} onChange={() => toggle(row.id)} />}
                 <span className="portfolio-icon"><Clapperboard size={14} /></span>
                 <span className="portfolio-work-copy">
@@ -390,6 +455,9 @@ export function ProjectPortfolio({
       {(totals?.stacks_to_close ?? 0) > 0 && (
         <p>删除前会先关闭这些作品留下的后台进程（{Object.entries(stackLabels).map(([label, count]) => `${label} ×${count}`).join('、')}），释放显存。</p>
       )}
+      {locksToReleaseCount > 0 && (
+        <p>删除前会自动释放这些作品的 <b>{locksToReleaseCount}</b> 类进行中或待核对锁定，无需逐部点进去处理。</p>
+      )}
       {librarySourced > 0 && (
         <p>素材中心里有 {librarySourced} 项素材来自这些作品：素材本身会保留，但它们的来源授权记录会一并删除。</p>
       )}
@@ -403,6 +471,9 @@ export function ProjectPortfolio({
           {item.title ?? item.project_id}
           {item.workflow_kind === 'manual4' && '（H3 自主四阶）'}
           {item.file_count ? ` · ${item.file_count} 个文件` : ' · 没有本机文件'}
+          {(item.locks_to_release?.length ?? 0) > 0 && (
+            <> · 自动释放：{item.locks_to_release!.map((lock) => lock.message).join(' ')}</>
+          )}
         </p>)}
       </div>
       {refusedPreview.length > 0 && <div className="library-confirm-files">
@@ -437,6 +508,50 @@ export function ProjectPortfolio({
         </button>
       </div>
     </dialog>}
+
+    {(phase === 'confirming_release' || phase === 'releasing') && <dialog className="library-confirm" open aria-label="确认释放项目进程锁定">
+      <h3>确认释放项目进程锁定</h3>
+      <p>将释放所选 <b>{selectedProjects.length}</b> 部作品的进程与任务锁定：终止或放弃处于排队、执行中、待核对的剧本/分镜/素材/镜头任务，撤销 AI 管家授权，关闭这些作品留下的受管后台进程并释放显卡租约。</p>
+      <p>作品记录、已批准的素材与已生成的成片都会保留；释放后即可重新配置 LLM 模型与路由。</p>
+      <div className="library-confirm-files">
+        <b>将释放锁定的作品：</b>
+        {selectedProjects.map((project) => <p key={project.id}>
+          {project.title}
+          {(workflowKinds?.[project.id] ?? 'director7') === 'manual4' && '（H3 自主四阶）'}
+        </p>)}
+      </div>
+      {releaseError && <p className="failure" role="alert">{releaseError}</p>}
+      <div className="library-actions">
+        <button type="button" className="btn-secondary" disabled={phase === 'releasing'} onClick={closeConfirm}>取消</button>
+        <button type="button" className="btn-primary" disabled={phase === 'releasing' || selectedProjects.length === 0}
+          onClick={() => void confirmReleaseLocks()}>
+          {phase === 'releasing' ? '正在释放…' : `确认释放锁定（${selectedProjects.length} 部）`}
+        </button>
+      </div>
+    </dialog>}
+
+    {releaseResult && <section className="card" role="status" aria-label="上次释放锁定结果">
+      <div className="panel-header"><h2>上次释放锁定结果</h2></div>
+      <p>已处理 <b>{releaseResult.released.length}</b> 部作品
+        {releaseResult.refused.length > 0 && `，另有 ${releaseResult.refused.length} 部仍有未核验后台进程（已保留勾选）`}。</p>
+      {releaseResult.released.length > 0 && <div className="library-result-list">
+        <b>已释放锁定：</b>
+        {releaseResult.released.map((item) => {
+          const detail = summarizeLockCounts(item.counts);
+          const stacksPart = item.stacks_closed.length > 0 ? `；关闭后台 ${item.stacks_closed.length} 个` : '';
+          return <p key={item.project_id}>
+            {item.title ?? item.project_id}：
+            {item.already_idle ? '已处于空闲，无待释放锁定' : `已解除 ${item.released_count} 项锁定${detail ? `（${detail}）` : ''}${stacksPart}`}
+          </p>;
+        })}
+      </div>}
+      {releaseResult.refused.length > 0 && <div className="library-result-list">
+        <b>存在未关闭后台进程（已保留勾选）：</b>
+        {releaseResult.refused.map((item) => <p key={item.project_id}>
+          {item.title ?? item.project_id}：{item.blockers.map((blocker) => blocker.message).join('；')}
+        </p>)}
+      </div>}
+    </section>}
 
     {result && <section className="card" role="status" aria-label="上次删除结果">
       <div className="panel-header"><h2>上次删除结果</h2></div>
