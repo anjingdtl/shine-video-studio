@@ -43,6 +43,7 @@ import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/Style
 type Props = {
   overview: M4Overview;
   stage?: M4StageSummary;
+  refreshTrigger?: number;
   onRefresh: () => Promise<void>;
   onNextStage: () => void;
   onGoToStoryboard?: () => void;
@@ -67,7 +68,7 @@ type M4ScheduleConfigSnapshot = {
   resolutionScale: number;
   seed: number;
   secondPassEnabled: boolean;
-  secondPassScale: number;
+  upscaleEnabled: boolean;
   styleLoras: StyleLoraConfig[];
 };
 
@@ -121,7 +122,7 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
       resolutionScale: typeof parsed.resolutionScale === 'number' && parsed.resolutionScale > 0 ? parsed.resolutionScale : 0.5,
       seed: typeof parsed.seed === 'number' && Number.isFinite(parsed.seed) ? parsed.seed : 77,
       secondPassEnabled: Boolean(parsed.secondPassEnabled),
-      secondPassScale: typeof parsed.secondPassScale === 'number' && parsed.secondPassScale >= 1 ? parsed.secondPassScale : 1.0,
+      upscaleEnabled: Boolean(parsed.upscaleEnabled),
       styleLoras: sanitizeM4Loras(parsed.styleLoras),
     };
   } catch {
@@ -172,7 +173,7 @@ function quickBindCandidatesForUnresolved(
   return promotedAssets.filter((a) => !boundAssetIds.has(a.id) && families.has(a.family));
 }
 
-export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextStage, onGoToStoryboard, onMessage }: Props) {
+export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRefresh, onNextStage, onGoToStoryboard, onMessage }: Props) {
   const projectId = overview.project.id;
   const initialSnapshotRef = useRef<M4ScheduleConfigSnapshot | null>(readScheduleSnapshot(projectId));
   const hasPersistedOrEditedRef = useRef<boolean>(initialSnapshotRef.current !== null);
@@ -216,7 +217,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   const [resolutionScale, setResolutionScale] = useState(initialSnapshotRef.current?.resolutionScale ?? 0.5);
   const [seed, setSeed] = useState(initialSnapshotRef.current?.seed ?? 77);
   const [secondPassEnabled, setSecondPassEnabled] = useState(initialSnapshotRef.current?.secondPassEnabled ?? false);
-  const [secondPassScale, setSecondPassScale] = useState(initialSnapshotRef.current?.secondPassScale ?? 1.0);
+  const [upscaleEnabled, setUpscaleEnabled] = useState(initialSnapshotRef.current?.upscaleEnabled ?? false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(initialSnapshotRef.current?.styleLoras ?? []);
   const [snapshotPreview, setSnapshotPreview] = useState<{
     snapshot_sha256: string;
@@ -240,10 +241,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       resolutionScale,
       seed,
       secondPassEnabled,
-      secondPassScale,
+      upscaleEnabled,
       styleLoras,
     });
-  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassEnabled, secondPassScale, styleLoras]);
+  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassEnabled, upscaleEnabled, styleLoras]);
 
   const markEdited = () => {
     hasPersistedOrEditedRef.current = true;
@@ -276,10 +277,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           if (typeof cfg.seed === 'number') setSeed(cfg.seed);
           if (cfg.second_pass && cfg.second_pass.enabled) {
             setSecondPassEnabled(true);
-            if (typeof cfg.second_pass.latent_scale === 'number') setSecondPassScale(cfg.second_pass.latent_scale);
           } else {
             setSecondPassEnabled(false);
           }
+          setUpscaleEnabled(Boolean(cfg.upscale && cfg.upscale.enabled));
           setStyleLoras(sanitizeM4Loras(cfg.style_loras));
         }
       }
@@ -295,6 +296,10 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       });
       if (data.options.second_pass && !data.options.second_pass.supported) {
         setSecondPassEnabled(false);
+      }
+      const hasReadyUpscale = (data.options.upscale ?? []).some((row) => row.enabled);
+      if (Array.isArray(data.options.upscale) && !hasReadyUpscale) {
+        setUpscaleEnabled(false);
       }
       if (data.episodes.length > 0) {
         setSelectedEpId((prev) => (prev && data.episodes.some((e) => e.id === prev) ? prev : data.episodes[0].id));
@@ -313,9 +318,17 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
   }, [load]);
 
   const hasActiveRun = Boolean(
-    state?.runs.some((r) => r.status === 'PENDING' || r.status === 'CLAIMED' || r.status === 'RUNNING'),
+    state?.runs.some((r) =>
+      ['PENDING', 'CLAIMED', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED'].includes(r.status),
+    ),
   );
   const prevHasActiveRunRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (refreshTrigger && refreshTrigger > 0) {
+      void load({ silent: true });
+    }
+  }, [refreshTrigger, load]);
 
   useEffect(() => {
     if (prevHasActiveRunRef.current && !hasActiveRun) {
@@ -353,6 +366,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     setSelectedShotIds(Array.from(new Set(ids.filter((id) => allShotIdSet.has(id)))));
   };
 
+  const upscaleReady = (state?.options.upscale ?? []).some((row) => row.enabled);
+  const secondPassReady = state?.options.second_pass ? state.options.second_pass.supported : true;
+  const upscaleOption = (state?.options.upscale ?? [])[0];
   const buildConfig = useCallback(
     (overrideScopeKind?: string, overrideTargets?: string[]): M4RunConfigInput => ({
       scope_kind: overrideScopeKind ?? scopeKind,
@@ -366,14 +382,17 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
       variant_id: variantId,
       accelerator_id: acceleratorId,
       resolution_scale: resolutionScale,
-      second_pass: secondPassEnabled
-        ? { enabled: true, denoise: 0.25, latent_scale: secondPassScale, nfe: '8' }
+      second_pass: secondPassEnabled && secondPassReady
+        ? { enabled: true, denoise: 0.25, latent_scale: 1.0, nfe: '8' }
+        : null,
+      upscale: upscaleEnabled && upscaleReady
+        ? { enabled: true, engine: 'relayvsr', variant: 'x2', quality_preset: 'balanced' }
         : null,
       seed,
       provider: 'comfyui',
       style_loras: styleLoras,
     }),
-    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassEnabled, secondPassScale, seed, styleLoras],
+    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassEnabled, secondPassReady, upscaleEnabled, upscaleReady, seed, styleLoras],
   );
 
   const applyState = async (next: M4ProductionState) => {
@@ -760,7 +779,21 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
     try {
       const res = await controlM4Run(projectId, runId, action);
       await applyState(res.state);
-      onMessage?.(`批次状态已更新为 ${res.run.status}。`);
+      if (action === 'pause') {
+        onMessage?.(
+          res.run.status === 'PAUSE_REQUESTED'
+            ? '已请求暂停：等待当前镜头安全落盘后暂停，已产出镜头全部保留。'
+            : '已暂停排片，已产出镜头全部保留。',
+        );
+      } else if (action === 'resume') {
+        onMessage?.('已恢复排片，后台 Worker 将继续执行未完成镜头。');
+      } else {
+        onMessage?.(
+          res.run.status === 'CANCEL_REQUESTED'
+            ? '已请求取消：等待当前镜头收尾，已产出镜头全部保留。'
+            : '已取消本批次，已产出镜头全部保留。',
+        );
+      }
     } catch (err) {
       onMessage?.(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -1163,31 +1196,39 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
               onChange={(e) => { markEdited(); setSeed(Number(e.target.value) || 0); }}
             />
           </label>
-          <label className="m4-toolbar">
-            <input
-              type="checkbox"
-              checked={secondPassEnabled}
-              disabled={state?.options.second_pass ? !state.options.second_pass.supported : false}
-              onChange={(e) => { markEdited(); setSecondPassEnabled(e.target.checked); }}
-            />
-            二采精修/潜空间放大
-            {state?.options.second_pass && !state.options.second_pass.supported ? '（可选未就绪）' : ''}
-          </label>
-          {secondPassEnabled && (
-            <label>
-              放大倍率：
+          <div className="m4-toolbar" role="group" aria-label="画质增强（与七阶统一）">
+            <span className="m4-footer-note">画质增强：</span>
+            <label className="m4-toolbar">
               <input
-                type="number"
-                step="0.25"
-                min={1}
-                max={2}
-                className="m4-input"
-                style={{ width: 80 }}
-                value={secondPassScale}
-                onChange={(e) => { markEdited(); setSecondPassScale(Number(e.target.value) || 1); }}
+                type="checkbox"
+                checked={secondPassEnabled && secondPassReady}
+                disabled={state?.options.second_pass ? !state.options.second_pass.supported : false}
+                title={
+                  state?.options.second_pass && !state.options.second_pass.supported
+                    ? (state.options.second_pass.blockers?.[0]?.detail || state.options.second_pass.blockers?.[0]?.code || '本机还没就绪')
+                    : undefined
+                }
+                onChange={(e) => { markEdited(); setSecondPassEnabled(e.target.checked); }}
               />
+              二次精修（第二次采样精修画面）
+              {state?.options.second_pass && !state.options.second_pass.supported ? '（本机还没就绪）' : ''}
             </label>
-          )}
+            <label className="m4-toolbar">
+              <input
+                type="checkbox"
+                checked={upscaleEnabled && upscaleReady}
+                disabled={!upscaleReady}
+                title={
+                  !upscaleReady
+                    ? (upscaleOption?.blockers?.[0]?.detail || upscaleOption?.blockers?.[0]?.code || 'RelayVSR 2X 本机还没就绪，请先到基础配置一键整备')
+                    : undefined
+                }
+                onChange={(e) => { markEdited(); setUpscaleEnabled(e.target.checked && upscaleReady); }}
+              />
+              RelayVSR 2 倍超分
+              {!upscaleReady ? '（本机还没就绪）' : ''}
+            </label>
+          </div>
         </div>
 
         {scopeKind === 'shot' && (
@@ -1303,8 +1344,14 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
           <button
             type="button"
             className="btn-primary"
-            disabled={busyKey !== null || missingShotSelection}
-            title={missingShotSelection ? '请先勾选至少 1 个要拍摄的镜次' : undefined}
+            disabled={busyKey !== null || missingShotSelection || hasActiveRun}
+            title={
+              hasActiveRun
+                ? '当前已有排片批次正在执行，请先在顶部进度条暂停或等待完成'
+                : missingShotSelection
+                  ? '请先勾选至少 1 个要拍摄的镜次'
+                  : undefined
+            }
             onClick={() => void handleConfirmAndStart()}
           >
             {scopeKind === 'shot'
@@ -2302,11 +2349,13 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                 <div className="m4-toolbar">
                   <span>
                     批次 {r.id.slice(0, 8)} · 范围 {r.scope_kind} · 状态 <strong>{r.status}</strong> · 镜头数 {r.jobs.length}
+                    {r.config?.second_pass?.enabled ? ' · 二次精修' : ''}
+                    {r.config?.upscale?.enabled ? ' · RelayVSR 2X' : ''}
                     {r.config?.style_loras?.length
                       ? ` · LoRA(${r.config.style_loras.map((l) => `${l.lora_name}@${l.strength_model}`).join('+')})`
                       : ''}
                   </span>
-                  {(r.status === 'PENDING' || r.status === 'RUNNING') && (
+                  {['PENDING', 'CLAIMED', 'RUNNING'].includes(r.status) && (
                     <button
                       type="button"
                       className="btn-secondary"
@@ -2316,7 +2365,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       暂停
                     </button>
                   )}
-                  {r.status === 'PAUSED' && (
+                  {(r.status === 'PAUSED' || r.status === 'PAUSE_REQUESTED') && (
                     <button
                       type="button"
                       className="btn-secondary"
@@ -2326,7 +2375,7 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                       恢复继续
                     </button>
                   )}
-                  {r.status !== 'COMPLETED' && r.status !== 'CANCELLED' && (
+                  {!['COMPLETED', 'CANCELLED', 'FAILED', 'CANCEL_REQUESTED'].includes(r.status) && (
                     <button
                       type="button"
                       className="btn-secondary"
@@ -2335,6 +2384,9 @@ export function ScheduleProduceStagePage({ overview, stage, onRefresh, onNextSta
                     >
                       取消
                     </button>
+                  )}
+                  {r.status === 'CANCEL_REQUESTED' && (
+                    <span className="m4-badge busy">正在安全取消…</span>
                   )}
                 </div>
                 {reviewJobs.map((rj) => {

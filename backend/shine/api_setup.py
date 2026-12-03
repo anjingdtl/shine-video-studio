@@ -1802,9 +1802,10 @@ class PrepareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_id: str | None = None
     capabilities: list[Literal[
-        "h3", "image", "moss_krea2", "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
+        "h3", "image", "moss_krea2", "moss_fast_lora", "moss_base",
+        "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
     ]] = Field(
-        min_length=1, max_length=8,
+        min_length=1, max_length=10,
     )
     installation_path: str | None = Field(default=None, max_length=1024)
     port: int | None = Field(default=None, ge=1024, le=65535)

@@ -54,6 +54,7 @@ from shine.foundation.h3 import (
     format_comfy_history_error,
     low_vram_threshold_from_env,
     reconcile_submission,
+    run_relayvsr_x2_upscale,
 )
 from shine.foundation.materials import resolve_library_version_file
 from shine.manual4.comfy.managed_instance import managed_m4_comfyui, reconcile_m4_renderer
@@ -218,7 +219,9 @@ def reconcile_stalled_m4_runs(
 
     with m4_factory.begin() as db:
         active_runs = db.scalars(
-            select(M4ProductionRun).where(M4ProductionRun.status.in_(["CLAIMED", "RUNNING"]))
+            select(M4ProductionRun).where(
+                M4ProductionRun.status.in_(["CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"])
+            )
         ).all()
         for run in active_runs:
             worker = db.get(M4WorkerInstance, run.worker_id) if run.worker_id else None
@@ -294,6 +297,21 @@ def reconcile_stalled_m4_runs(
             if len(pending_reconcile) == pending_before:
                 if has_uncertain:
                     run.status = "NEEDS_REVIEW"
+                elif run.status == "CANCEL_REQUESTED":
+                    for qjob in jobs:
+                        if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
+                            qjob.status = "CANCELLED"
+                            qjob.state_version += 1
+                            qjob.updated_at = now
+                    run.status = "CANCELLED"
+                    run.worker_id = None
+                    run.lease_id = None
+                    run.lease_owner = None
+                elif run.status == "PAUSE_REQUESTED" and has_queued:
+                    run.status = "PAUSED"
+                    run.worker_id = None
+                    run.lease_id = None
+                    run.lease_owner = None
                 elif has_queued:
                     run.status = "PENDING"
                     run.worker_id = None
@@ -430,8 +448,24 @@ def reconcile_stalled_m4_runs(
             jobs = db.scalars(select(M4Job).where(M4Job.run_id == run_id)).all()
             if any(j.status == "NEEDS_REVIEW" for j in jobs):
                 run.status = "NEEDS_REVIEW"
+            elif run.status == "CANCEL_REQUESTED":
+                now_c = m4_utcnow()
+                for qjob in jobs:
+                    if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
+                        qjob.status = "CANCELLED"
+                        qjob.state_version += 1
+                        qjob.updated_at = now_c
+                run.status = "CANCELLED"
+                run.worker_id = None
+                run.lease_id = None
+                run.lease_owner = None
             elif jobs and all(j.status == "PASSED" for j in jobs):
                 run.status = "COMPLETED"
+            elif run.status == "PAUSE_REQUESTED" and any(j.status == "QUEUED" for j in jobs):
+                run.status = "PAUSED"
+                run.worker_id = None
+                run.lease_id = None
+                run.lease_owner = None
             elif any(j.status == "QUEUED" for j in jobs):
                 run.status = "PENDING"
                 run.worker_id = None
@@ -545,7 +579,7 @@ def _execute_single_job(
         job = db.get(M4Job, job_id)
         if run is None or job is None or job.status != "QUEUED":
             return "SKIPPED"
-        if run.status in {"PAUSED", "PAUSE_REQUESTED", "CANCELLED"}:
+        if run.status in {"PAUSED", "PAUSE_REQUESTED", "CANCELLED", "CANCEL_REQUESTED"}:
             return "STOPPED"
 
         exec_gen = int(getattr(job, "execution_generation", exec_gen) or exec_gen)
@@ -664,6 +698,12 @@ def _execute_single_job(
         variant_id = str(cfg.get("variant_id", "h3-ref2va-int8-convrot"))
         accelerator_id = str(cfg.get("accelerator_id", "pdd8"))
         raw_style_loras = list(cfg.get("style_loras") or [])
+        raw_upscale = cfg.get("upscale")
+        upscale_cfg = (
+            dict(raw_upscale)
+            if isinstance(raw_upscale, dict) and raw_upscale.get("enabled")
+            else None
+        )
 
     # 2. Disk I/O, SHA checks & FFmpeg continuity extraction OUTSIDE any SQLite transaction
     h3_refs: list[H3ReferenceInput] = []
@@ -1006,6 +1046,7 @@ def _execute_single_job(
     submitted_graph_sha = ""
     oom_fallback_triggered = False
     low_vram_attention_used: bool | None = None
+    upscale_provenance: dict[str, Any] | None = None
 
     def _persist_submit_intent(graph_sha: str, _graph: dict[str, Any] | None = None) -> None:
         nonlocal attempt_id, expected_state_ver, submitted_graph_sha
@@ -1159,6 +1200,38 @@ def _execute_single_job(
             prompt_id = receipt.prompt_id or prompt_id
             submitted_graph_sha = receipt.prompt_graph_sha256
 
+        if upscale_cfg is not None:
+            if is_mock_run:
+                upscale_provenance = {
+                    "enabled": True,
+                    "stage": "relayvsr_x2",
+                    "engine": str(upscale_cfg.get("engine") or "relayvsr"),
+                    "variant": str(upscale_cfg.get("variant") or "x2"),
+                    "quality_preset": str(upscale_cfg.get("quality_preset") or "balanced"),
+                    "source_sha256": sha256_bytes(out_bytes),
+                    "is_mock": True,
+                }
+            else:
+                out_bytes, upscale_provenance = run_relayvsr_x2_upscale(
+                    comfy_client,
+                    out_bytes,
+                    object_info=object_info,
+                    quality_preset=str(upscale_cfg.get("quality_preset") or "balanced"),
+                    seed=seed,
+                    idempotency_key=f"{idempotency_key}:relayvsr",
+                    ffmpeg_path=(getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg",
+                    ffprobe_path=(getattr(settings, "ffprobe_path", "ffprobe") if settings else None) or "ffprobe",
+                    poll_timeout_s=float(
+                        max(60, int(getattr(settings, "comfy_render_timeout_seconds", 3600) or 3600))
+                    ),
+                    on_heartbeat=lambda: heartbeat_m4_worker(
+                        m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"]
+                    ),
+                )
+                heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"])
+                stem = Path(out_filename).stem or snap_item["shot_code"]
+                out_filename = safe_m4_filename(f"{stem}-relayvsr-x2.mp4")
+
     except ComfySubmissionUncertain as exc:
         with m4_factory.begin() as db:
             j_row = db.get(M4Job, job_id)
@@ -1225,6 +1298,8 @@ def _execute_single_job(
         )
 
     final_status = _qc_status_for(qc)
+    if upscale_provenance is not None:
+        qc["upscale"] = upscale_provenance
     with m4_factory.begin() as db:
         j_row = db.get(M4Job, job_id)
         a_row = db.get(M4JobAttempt, attempt_id) if attempt_id else None
@@ -1268,6 +1343,7 @@ def _execute_single_job(
                     "is_mock": is_mock_run,
                     "oom_fallback_triggered": oom_fallback_triggered,
                     "low_vram_attention_used": low_vram_attention_used,
+                    **({"upscale": upscale_provenance} if upscale_provenance is not None else {}),
                 },
             )
         )
@@ -1344,7 +1420,7 @@ def execute_next_m4_run(
                 m4_factory,
                 settings,
                 m4_root,
-                owner=f"m4-worker-{worker_id}-{run_id[:8]}",
+                owner=f"m4-worker-{worker_id[:16]}-{run_id[:8]}-{uuid4().hex[:8]}",
                 on_lease_acquired=_on_lease,
                 on_heartbeat=_on_hb,
             ) as (client, _spec):
@@ -1391,10 +1467,18 @@ def execute_next_m4_run(
     finally:
         with m4_factory.begin() as db:
             r = db.get(M4ProductionRun, run_id)
-            if r and r.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED"}:
+            if r and r.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"}:
                 jobs = db.scalars(select(M4Job).where(M4Job.run_id == run_id)).all()
                 if r.status == "PAUSE_REQUESTED":
                     r.status = "PAUSED"
+                elif r.status == "CANCEL_REQUESTED":
+                    now = m4_utcnow()
+                    for qjob in jobs:
+                        if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
+                            qjob.status = "CANCELLED"
+                            qjob.state_version += 1
+                            qjob.updated_at = now
+                    r.status = "CANCELLED"
                 elif any(j.status == "NEEDS_REVIEW" for j in jobs):
                     r.status = "NEEDS_REVIEW"
                 elif jobs and all(j.status == "PASSED" for j in jobs):
@@ -1405,6 +1489,9 @@ def execute_next_m4_run(
                     r.status = "FAILED"
                 else:
                     r.status = "PAUSED"
+                r.worker_id = None
+                r.lease_id = None
+                r.lease_owner = None
                 r.updated_at = m4_utcnow()
             if r and r.status == "FAILED":
                 now = m4_utcnow()

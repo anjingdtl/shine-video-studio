@@ -45,6 +45,8 @@ RELAYVSR_COMPONENTS = deployment.RELAYVSR_COMPONENTS
 CATALOG_FILE_BY_CAPABILITY = {
     "image": IMAGE_CATALOG,
     "moss_krea2": deployment.MOSS_KREA2_CATALOG,
+    "moss_fast_lora": deployment.MOSS_KREA2_CATALOG,
+    "moss_base": deployment.MOSS_KREA2_CATALOG,
     "relayvsr": RELAYVSR_CATALOG,
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
@@ -55,6 +57,8 @@ CAPABILITY_LABELS = {
     "h3": "H3 视频生成",
     "image": "素材出图（Qwen-Image 2.1）",
     "moss_krea2": "MOSS + Krea 2 电影质感出图",
+    "moss_fast_lora": "MOSS 4步加速 LoRA",
+    "moss_base": "MOSS Base 底座模式",
     "vlm": "画面审片",
     "asr": "语音核对",
     "relayvsr": "RelayVSR 2X 精修",
@@ -63,8 +67,13 @@ CAPABILITY_LABELS = {
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
-OPTIONAL_CAPABILITIES = frozenset({"moss_krea2", "vlm", "asr", "relayvsr", "image_loras", "character_sheet"})
+OPTIONAL_CAPABILITIES = frozenset({
+    "moss_krea2", "moss_fast_lora", "moss_base",
+    "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
+})
 IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
+MOSS_OPTIONAL_CAPABILITIES = frozenset({"moss_fast_lora", "moss_base"})
+MOSS_ALL_CAPABILITIES = frozenset({"moss_krea2", *MOSS_OPTIONAL_CAPABILITIES})
 
 
 # --- installation selection -------------------------------------------------
@@ -485,6 +494,10 @@ def _component_ids_for(capability: str, catalog: dict) -> set[str]:
         return set(IMAGE_COMPONENTS)
     if capability == "moss_krea2":
         return set(_catalog_components(catalog)).intersection(deployment.MOSS_KREA2_COMPONENTS)
+    if capability == "moss_fast_lora":
+        return set(_catalog_components(catalog)).intersection(deployment.MOSS_FAST_LORA_COMPONENTS)
+    if capability == "moss_base":
+        return set(_catalog_components(catalog)).intersection(deployment.MOSS_BASE_COMPONENTS)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
     if capability == "image_loras":
@@ -522,7 +535,7 @@ def _effective_models_root(settings, capability: str, installation: dict | None)
     runtime must not be told they are missing just because no external
     installation was scanned.
     """
-    if capability in {"image", "moss_krea2"} and not installation:
+    if capability in {"image", *MOSS_ALL_CAPABILITIES} and not installation:
         from shine.materialprep import runtime
 
         config = runtime.load_config(settings)
@@ -661,7 +674,8 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     extra = (runtime_root(settings, Path(installation["root"]), installation["instance_id"])
              / "shine-node-paths.yaml" if installation and installation.get("adopted") else None)
     declared = (declared_model_family_roots(Path(installation["root"]), extra_config=extra)
-                if installation and installation.get("root") and capability in {"h3", "image", "moss_krea2"} else {})
+                if installation and installation.get("root") and capability in {"h3", "image", *MOSS_ALL_CAPABILITIES}
+                else {})
     presence = model_file_presence(served_root, catalog, component_ids, package_root=package_root,
                                    declared=declared)
     served_roots = [root for root in (served_root,) if root]
@@ -678,7 +692,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     # as owned bytes, and unfound files under an incomplete/truncated/depth-limited
     # scan stay UNKNOWN instead of claiming MISSING.
     unknown_keys: set[tuple[str, str]] = set()
-    if db is not None and capability in {"h3", "image", "moss_krea2"}:
+    if db is not None and capability in {"h3", "image", *MOSS_ALL_CAPABILITIES}:
         from shine.comfyops import resource_discovery
 
         discovery = resource_discovery.report(db)
@@ -786,19 +800,24 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
                                              and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"])
             advisories.extend(report.get("blockers") or [])
-        elif capability == "moss_krea2":
+        elif capability in MOSS_ALL_CAPABILITIES:
             from shine.asset_center.evidence import validated_library_task
             from shine.materialprep import runtime
             from shine.materialprep.engines import moss_krea2
             from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
 
+            variant_params = {
+                "moss_krea2": dict(moss_krea2.DEFAULT_PARAMS),
+                "moss_fast_lora": {**moss_krea2.DEFAULT_PARAMS, "moss_variant": "sft", "use_moss_fast_lora": True},
+                "moss_base": {**moss_krea2.DEFAULT_PARAMS, "moss_variant": "base", "use_moss_fast_lora": False},
+            }[capability]
             binding = _image_binding_state(settings)
             config = runtime.load_config(settings)
             facts["BINDING_STATE"] = binding["binding_state"]
             facts["RECIPE_READY"] = binding["recipe"]["state"] == "READY"
             facts["INSTANCE_BOUND"] = binding["binding_state"] == "READY"
             reports = runtime.moss_runtime_evidence(
-                db, settings, config, params=moss_krea2.DEFAULT_PARAMS, object_info=None,
+                db, settings, config, params=variant_params, object_info=None,
             )
             t2i = reports["T2I"]
             i2i = reports["I2I"]
@@ -810,14 +829,21 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                     db, "T2I", t2i_fp, category_family=family, settings=settings, engine_id=ENGINE_MOSS_KREA2,
                 ))
             }
-            refine_sample = validated_library_task(
-                db, "I2I", i2i_fp, settings=settings, engine_id=ENGINE_MOSS_KREA2,
-            )
             all_families_verified = len(moss_families) == len(runtime.FAMILIES)
-            facts["WORKFLOW_VALIDATED"] = bool(
-                t2i["layer"] == runtime.LAYER_GRAPH_VERIFIED and i2i["layer"] == runtime.LAYER_GRAPH_VERIFIED
-            )
-            facts["RENDER_VERIFIED"] = bool(all_families_verified and refine_sample is not None)
+            if capability == "moss_krea2":
+                refine_sample = validated_library_task(
+                    db, "I2I", i2i_fp, settings=settings, engine_id=ENGINE_MOSS_KREA2,
+                )
+                refine_ok = refine_sample is not None
+                graph_ok = (
+                    t2i["layer"] == runtime.LAYER_GRAPH_VERIFIED
+                    and i2i["layer"] == runtime.LAYER_GRAPH_VERIFIED
+                )
+            else:
+                refine_ok = True
+                graph_ok = t2i["layer"] == runtime.LAYER_GRAPH_VERIFIED
+            facts["WORKFLOW_VALIDATED"] = bool(graph_ok)
+            facts["RENDER_VERIFIED"] = bool(all_families_verified and refine_ok)
             facts["PRODUCTION_READY"] = bool(
                 facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
                 and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"]
@@ -849,7 +875,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                 runtime_missing = role.get("runtime_packages_missing") or []
                 advisories.append({
                     "code": role["code"],
-                    "message": (f"审片资源未就绪：模型文件 "
+                    "message": (f"{CAPABILITY_LABELS.get(capability, '审片')}资源未就绪：模型文件 "
                                 f"{role.get('model_files_present', 0)}/{role.get('model_files_expected', 0)}"
                                 + (f"，运行时包缺 {'、'.join(runtime_missing)}" if runtime_missing else "")),
                 })
@@ -963,7 +989,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
                         unknown_files: list | None = None,
                         relay_runtime_gap: dict | None = None) -> tuple[str, str, dict | None]:
     """The one sentence a person reads, and the single action behind it."""
-    if capability in {"image", "moss_krea2"} and facts.get("BINDING_STATE") == "PENDING_RECIPE":
+    if capability in {"image", *MOSS_ALL_CAPABILITIES} and facts.get("BINDING_STATE") == "PENDING_RECIPE":
         # The dominant fact is not "a file is missing": the person already
         # chose this renderer, the binding is saved and the weights may be
         # verified.  What is absent is the startable recipe, so that is the one
@@ -1012,7 +1038,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if not (facts.get("INSTANCE_BOUND") or facts.get("RUNTIME_SERVICES_VERIFIED")):
-        if capability in {"image", "moss_krea2"}:
+        if capability in {"image", *MOSS_ALL_CAPABILITIES}:
             return "VERIFIED", "已经找到出图资源，尚需完善本机运行配置。", {
                 "code": "PENDING_RECIPE", "label": "完善本机运行配置",
                 "reason": "文件已核验，本机还缺一份可启动的运行配置。", "action": "PREPARE_ENVIRONMENT",
@@ -1040,6 +1066,16 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "BOUND", "MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。", {
                 "code": "TRIAL_NOT_RUN", "label": "生成 MOSS + Krea 2 验证样片",
                 "reason": "真实小样会占用显存并验证 MOSS + Krea 2 文生图与精修。", "action": "TRIAL",
+            }
+        if capability == "moss_fast_lora":
+            return "BOUND", "MOSS 4步加速 LoRA 与节点已核对，尚需生成验证样片（三类文生图）。", {
+                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS 4步加速 LoRA 验证样片",
+                "reason": "真实小样会占用显存并验证 4 步加速出图。", "action": "TRIAL",
+            }
+        if capability == "moss_base":
+            return "BOUND", "MOSS Base 底座权重与节点已核对，尚需生成验证样片（三类文生图）。", {
+                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS Base 验证样片",
+                "reason": "真实小样会占用显存并验证 Base 底座出图。", "action": "TRIAL",
             }
         return "READY", "视频制作环境已就绪，可在作品「⑥ 视频生产」正式出片。", {
             "code": "TRIAL_NOT_RUN", "label": "去作品正式出片",

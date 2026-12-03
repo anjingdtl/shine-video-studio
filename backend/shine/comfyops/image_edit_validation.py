@@ -277,22 +277,30 @@ def queue_moss_validation(
     task_id: str = "",
     actor: str = "worker:setup",
     size: int = 512,
+    engine_params: dict[str, Any] | None = None,
+    include_refine: bool = True,
 ) -> dict[str, list[str]]:
-    """Queue missing MOSS + Krea 2 T2I family samples and Krea 2 I2I refine sample."""
+    """Queue missing MOSS + Krea 2 T2I family samples and optional Krea 2 I2I refine sample."""
     from fastapi import HTTPException
 
     from shine.api_asset_center import ImageJobRequest, ImageReference, _capabilities, create_image_jobs
     from shine.asset_center import service
+    from shine.materialprep.engines import moss_krea2
     from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
     from shine.materialprep.service import VALIDATION_BRIEFS
 
+    params = {**moss_krea2.DEFAULT_PARAMS, **(engine_params or {})}
+    variant = str(params.get("moss_variant") or "sft")
+    fast = bool(params.get("use_moss_fast_lora"))
+    variant_tag = f"{variant}-fast" if fast else variant
+
     with factory() as db:
-        caps = _capabilities(db, settings)["image_capabilities"]
+        caps = _capabilities(db, settings, engine_params=params)["image_capabilities"]
     t2i_cap = caps.get("MOSS_KREA2_T2I") or {}
     i2i_cap = caps.get("MOSS_KREA2_I2I_REFINE") or {}
     verified_families = set(t2i_cap.get("verified_families") or [])
     pending_families = [family for family in families if family not in verified_families]
-    need_refine = not bool(i2i_cap.get("can_generate"))
+    need_refine = bool(include_refine and not bool(i2i_cap.get("can_generate")))
     if not pending_families and not need_refine:
         return {}
     if pending_families and not t2i_cap.get("can_validate"):
@@ -317,8 +325,8 @@ def queue_moss_validation(
     for family in pending_families:
         brief = VALIDATION_BRIEFS[family]
         body = ImageJobRequest(
-            idempotency_key=f"setup-moss-t2i-{family}-{suffix}",
-            title=f"基础配置 MOSS + Krea 2 {family} 验证小样",
+            idempotency_key=f"setup-moss-t2i-{variant_tag}-{family}-{suffix}",
+            title=f"基础配置 MOSS ({variant_tag}) {family} 验证小样",
             mode="T2I",
             prompt=str(brief["appearance"]),
             negative_prompt=", ".join(brief.get("avoid") or []),
@@ -327,6 +335,7 @@ def queue_moss_validation(
             candidate_count=1,
             validation_only=True,
             image_engine=ENGINE_MOSS_KREA2,
+            engine_params=params,
         )
         with factory() as db:
             result = create_image_jobs(body=body, settings=settings, db=db)
@@ -391,11 +400,17 @@ def queue_moss_validation(
     return tasks
 
 
-def moss_validation_state(db, settings, task_ids: dict[str, Any]) -> dict[str, str]:
+def moss_validation_state(
+    db,
+    settings,
+    task_ids: dict[str, Any],
+    *,
+    engine_params: dict[str, Any] | None = None,
+) -> dict[str, str]:
     """Read authoritative MOSS + Krea 2 sample validation status from _capabilities."""
     from shine.api_asset_center import _capabilities
 
-    caps = _capabilities(db, settings)["image_capabilities"]
+    caps = _capabilities(db, settings, engine_params=engine_params)["image_capabilities"]
     verified_families = set((caps.get("MOSS_KREA2_T2I") or {}).get("verified_families") or [])
     refine_ready = bool((caps.get("MOSS_KREA2_I2I_REFINE") or {}).get("can_generate"))
     state: dict[str, str] = {}

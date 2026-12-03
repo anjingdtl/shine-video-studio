@@ -103,6 +103,15 @@ class M4SecondPassBody(BaseModel):
     nfe: str = "8"
 
 
+class M4UpscaleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    engine: Literal["relayvsr"] = "relayvsr"
+    variant: Literal["x2"] = "x2"
+    quality_preset: Literal["balanced", "quality", "fast"] = "balanced"
+
+
 class M4SnapshotConfigBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -112,6 +121,7 @@ class M4SnapshotConfigBody(BaseModel):
     accelerator_id: str = "pdd8"
     resolution_scale: float = Field(default=1.0, ge=0.3, le=1.0)
     second_pass: M4SecondPassBody | None = None
+    upscale: M4UpscaleBody | None = None
     seed: int = Field(default=77, ge=0)
     provider: str = "comfyui"
     idempotency_key: str | None = None
@@ -327,6 +337,7 @@ def m4_preview_snapshot(
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
         second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,
         style_loras=[item.model_dump() for item in body.style_loras],
@@ -356,6 +367,7 @@ def m4_create_run(
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
         second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,
         idempotency_key=body.idempotency_key,
@@ -405,6 +417,7 @@ def m4_retake_shot(
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
         second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,
         style_loras=[item.model_dump() for item in body.style_loras],

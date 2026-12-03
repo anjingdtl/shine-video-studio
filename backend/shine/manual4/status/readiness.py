@@ -628,7 +628,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
         select(M4ProductionRun)
         .where(
             M4ProductionRun.project_id == project_id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED"]),
+            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
         )
         .order_by(M4ProductionRun.created_at.desc())
         .limit(1)
@@ -662,7 +662,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
     next_queued = next((j for j in jobs if j.status == "QUEUED"), None)
     active_job = in_progress or (next_queued if run.status in {"PENDING", "CLAIMED", "RUNNING"} else None)
 
-    is_working = run.status in {"PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED"}
+    is_working = run.status in {"PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"}
     if run.status == "COMPLETED":
         phase = "COMPLETED"
         phase_label = "本批次全部镜头已通过"
@@ -678,6 +678,9 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
     elif run.status == "PAUSED":
         phase = "PAUSED"
         phase_label = "已暂停，可随时恢复继续"
+    elif run.status == "CANCEL_REQUESTED":
+        phase = "CANCEL_REQUESTED"
+        phase_label = "正在等待当前镜落盘后安全取消"
     elif run.status == "NEEDS_REVIEW":
         phase = "NEEDS_REVIEW"
         phase_label = "存在未知结果镜头，等待人工对账"

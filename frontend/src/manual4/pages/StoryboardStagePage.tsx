@@ -1194,11 +1194,16 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleSaveDraft()}>
             保存草稿
           </button>
-          <button type="button" className="btn-primary" disabled={busy || payload.episodes.length === 0} onClick={() => void handleConfirm()}>
-            确认并冻结分镜计划
+          <button
+            type="button"
+            className={stage?.done ? 'btn-secondary' : 'btn-primary'}
+            disabled={busy || payload.episodes.length === 0}
+            onClick={() => void handleConfirm()}
+          >
+            {stage?.done ? '重新冻结分镜计划' : '确认并冻结分镜计划'}
           </button>
           {stage?.done && (
-            <button type="button" className="btn-secondary" onClick={onNextStage}>
+            <button type="button" className="btn-primary" onClick={onNextStage}>
               下一步：素材生成
             </button>
           )}

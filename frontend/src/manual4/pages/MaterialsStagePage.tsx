@@ -399,7 +399,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     setImageEngine(nextEngine);
     void updateM4ProjectImageEngine(projectId, {
       image_engine: nextEngine,
-      engine_params: mossParams,
+      engine_params: nextEngine === 'moss_krea2' ? mossParams : {},
     })
       .then((res) => {
         setState(res.state);
@@ -532,7 +532,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         character_sheet_mode: req.family === 'character' && characterSheetMode,
         scene_sheet_mode: req.family === 'scene' && sceneSheetMode,
         image_engine: imageEngine,
-        engine_params: mossParams,
+        ...(imageEngine === 'moss_krea2' ? { engine_params: mossParams } : {}),
         ...llmRequestFields,
       });
       await applyNewState(res.state);
@@ -775,7 +775,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         ...(action === 'generate'
           ? {
             image_engine: imageEngine,
-            engine_params: mossParams,
+            ...(imageEngine === 'moss_krea2' ? { engine_params: mossParams } : {}),
             ...llmRequestFields,
           }
           : {}),

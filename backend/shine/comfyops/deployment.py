@@ -756,10 +756,14 @@ MOSS_KREA2_COMPONENTS = (
     "krea-clip",
     "krea-vae",
 )
+MOSS_FAST_LORA_COMPONENTS = ("moss-fast-lora",)
+MOSS_BASE_COMPONENTS = ("moss-base",)
+MOSS_OPTIONAL_COMPONENTS = (*MOSS_FAST_LORA_COMPONENTS, *MOSS_BASE_COMPONENTS)
 ALL_IMAGE_LORA_COMPONENTS = (*IMAGE_LORA_COMPONENTS, *CHARACTER_SHEET_COMPONENTS)
 OPTIONAL_INSTALL_COMPONENTS = frozenset({
     *REVIEW_COMPONENTS.values(), *RELAYVSR_COMPONENTS, RELAYVSR_CORE, *ALL_IMAGE_LORA_COMPONENTS,
     *MOSS_KREA2_COMPONENTS,
+    *MOSS_OPTIONAL_COMPONENTS,
     "relayvsr-comfy-kitchen", "relayvsr-comfy-aimdo",
 })
 
@@ -843,7 +847,7 @@ def advisory_review_readiness(settings: Settings) -> dict:
             "model_files_present": present,
             "model_files_expected": len(files),
             "runtime_ready": runtime_ready,
-            "runtime_packages_missing": [Path(name).name.split("-")[0] for name in runtime_missing],
+            "runtime_packages_missing": sorted({Path(name).name.split("-")[0] for name in runtime_missing}),
             "code": None if model_ready and runtime_ready else "ADVISORY_REVIEW_RESOURCES_NOT_READY",
         }
     return result

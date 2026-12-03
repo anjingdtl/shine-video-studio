@@ -190,11 +190,21 @@ def _sanitize_run_config(raw: dict[str, Any] | None) -> dict[str, Any] | None:
                 "trigger_word": str(item.get("trigger_word") or ""),
             }
         )
+    up_raw = raw.get("upscale")
+    upscale: dict[str, Any] | None = None
+    if isinstance(up_raw, dict) and up_raw.get("enabled"):
+        upscale = {
+            "enabled": True,
+            "engine": str(up_raw.get("engine") or "relayvsr"),
+            "variant": str(up_raw.get("variant") or "x2"),
+            "quality_preset": str(up_raw.get("quality_preset") or "balanced"),
+        }
     return {
         "variant_id": str(raw.get("variant_id") or "h3-ref2va-int8-convrot"),
         "accelerator_id": str(raw.get("accelerator_id") or "native20"),
         "resolution_scale": float(raw.get("resolution_scale", 0.5)),
         "second_pass": second_pass,
+        **({"upscale": upscale} if upscale is not None else {}),
         "seed": int(raw.get("seed", 77)),
         "provider": str(raw.get("provider") or "comfyui"),
         "style_loras": loras_out,
@@ -232,7 +242,7 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
         select(M4ProductionRun)
         .where(
             M4ProductionRun.project_id == project.id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING"]),
+            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
         )
         .order_by(M4ProductionRun.created_at.desc())
         .limit(1)

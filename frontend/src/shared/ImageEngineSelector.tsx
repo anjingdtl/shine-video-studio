@@ -168,11 +168,21 @@ export function ImageEngineSelector({
           </span>
         ) : (
           <span className="material-hint">
-            {mossCap?.reason || 'MOSS + Krea 2 尚未完成本机整备。'}
+            {mossCap?.reason || (
+              params.moss_variant === 'base'
+                ? 'MOSS Base 底座模式尚未完成本机整备。'
+                : params.use_moss_fast_lora
+                  ? 'MOSS 4步加速 LoRA 尚未完成本机整备。'
+                  : 'MOSS + Krea 2 尚未完成本机整备。'
+            )}
             {mossCap?.blockers?.length ? `（${mossCap.blockers.map((b) => (b.filename ? `${b.filename}：${BLOCKER_TEXT[b.code] ?? b.code}` : (BLOCKER_TEXT[b.code] ?? b.code))).join('；')}）` : ''}
             {' '}
             <button type="button" className="btn-text" onClick={goSetup}>
-              前往「设置 → 制作环境」整备 MOSS + Krea 2
+              {params.moss_variant === 'base'
+                ? '前往「设置 → 制作环境」下载并整备 MOSS Base 底座'
+                : params.use_moss_fast_lora
+                  ? '前往「设置 → 制作环境」下载并整备 MOSS 4步加速 LoRA'
+                  : '前往「设置 → 制作环境」整备 MOSS + Krea 2'}
             </button>
           </span>
         )

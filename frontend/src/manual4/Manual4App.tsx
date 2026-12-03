@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Loader2, Pause, Play, RefreshCw, Square } from 'lucide-react';
 import { SETUP_CAPABILITY_LABEL } from '../api';
 import './styles/manual4.css';
 import {
+  controlM4Run,
   fetchM4Overview,
   fetchM4SystemStatus,
   type M4Overview,
@@ -39,6 +40,19 @@ const EXEC_PHASES: Array<{ key: string; label: string; phases: string[] }> = [
   { key: 'done', label: '5. 完成入库', phases: ['COMPLETED'] },
 ];
 
+const RUN_STATUS_LABELS: Record<string, string> = {
+  PENDING: '排队中',
+  CLAIMED: '正在认领',
+  RUNNING: '拍摄中',
+  PAUSE_REQUESTED: '等待当前镜后暂停',
+  PAUSED: '已暂停',
+  CANCEL_REQUESTED: '安全取消中',
+  CANCELLED: '已取消',
+  NEEDS_REVIEW: '待人工对账',
+  FAILED: '存在失败',
+  COMPLETED: '已完成',
+};
+
 const SCOPE_LABELS: Record<string, string> = {
   project: '全片排片',
   episode: '按集排片',
@@ -53,6 +67,9 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [activeStage, setActiveStage] = useState<M4StageKey>(initialStage ?? 'storyboard');
+  const [runControlBusy, setRunControlBusy] = useState<'pause' | 'resume' | 'cancel' | null>(null);
+  const [cancelArmedRunId, setCancelArmedRunId] = useState<string | null>(null);
+  const [runVersion, setRunVersion] = useState(0);
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
   const autoLandedProjectRef = useRef<string | null>(null);
@@ -110,7 +127,46 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
   const environment = sysStatus?.environment;
   const h3 = SETUP_CAPABILITY_LABEL[environment?.capabilities.h3?.state ?? 'UNKNOWN'];
   const image = SETUP_CAPABILITY_LABEL[environment?.capabilities.image?.state ?? 'UNKNOWN'];
+  const moss = SETUP_CAPABILITY_LABEL[environment?.capabilities.moss_krea2?.state ?? 'UNKNOWN'];
   const comfyUI = environment?.services_verified ? '已就绪' : environment?.comfyui_root ? '待核验' : '待配置';
+
+  const handleGlobalRunControl = async (runId: string, action: 'pause' | 'resume' | 'cancel') => {
+    if (action === 'cancel' && cancelArmedRunId !== runId) {
+      setCancelArmedRunId(runId);
+      return;
+    }
+    setCancelArmedRunId(null);
+    setRunControlBusy(action);
+    try {
+      const res = await controlM4Run(projectId, runId, action);
+      await refresh({ silent: true });
+      setRunVersion((n) => n + 1);
+      if (action === 'pause') {
+        onMessageRef.current?.(
+          res.run.status === 'PAUSE_REQUESTED'
+            ? '已请求暂停：等待当前镜头安全落盘后暂停，已产出镜头全部保留。'
+            : '已暂停排片，已产出镜头全部保留，可随时恢复继续。',
+          'success',
+        );
+      } else if (action === 'resume') {
+        onMessageRef.current?.('已恢复拍摄，四阶 Worker 将从下一未完成镜头继续。', 'success');
+      } else {
+        onMessageRef.current?.(
+          res.run.status === 'CANCEL_REQUESTED'
+            ? '已请求取消：等待当前镜头与显卡资源收尾，已产出镜头全部保留。'
+            : '已取消本批次运行，已产出镜头全部保留。',
+          'success',
+        );
+      }
+    } catch (error) {
+      onMessageRef.current?.(
+        `运行控制失败：${error instanceof Error ? error.message : String(error)}`,
+        'error',
+      );
+    } finally {
+      setRunControlBusy(null);
+    }
+  };
 
   const selectStage = (key: M4StageKey) => {
     autoLandedProjectRef.current = projectId;
@@ -132,7 +188,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
             />
             <p className="m4-subtitle">
               {environment
-                ? `ComfyUI ${comfyUI} · H3 ${h3} · Qwen 出图${image}`
+                ? `ComfyUI ${comfyUI} · H3 ${h3} · Qwen 出图${image} · MOSS+Krea2 ${moss}`
                 : loading ? '正在读取本机基础环境…' : '本机基础环境状态读取失败'}
               {' · '}Worker {overview ? (overview.worker_online ? '在线' : '待启动') : '状态未知'}
             </p>
@@ -203,7 +259,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
                   ? `本批次生产完成（${progress.passed_jobs} / ${progress.total_jobs} 镜全部通过）`
                   : progress.is_working
                     ? `正在生成第 ${progress.current_shot_no} / ${progress.total_jobs} 镜${progress.active_job ? `（${progress.active_job.shot_code}）` : ''}`
-                    : `排片批次 ${progress.status} · 已通过 ${progress.passed_jobs} / ${progress.total_jobs} 镜`}
+                    : `排片批次 ${RUN_STATUS_LABELS[progress.status] ?? progress.status} · 已通过 ${progress.passed_jobs} / ${progress.total_jobs} 镜`}
               </strong>
               <span className={`m4-badge ${progress.status === 'COMPLETED' ? 'ok' : progress.is_working ? 'busy' : 'warn'}`}>
                 {progress.phase_label}
@@ -251,6 +307,54 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
               {' · 后台 Worker 持续推进，页面跟读同一份台账。'}
             </span>
             <div className="m4-toolbar">
+              {['PENDING', 'CLAIMED', 'RUNNING'].includes(progress.status) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={runControlBusy !== null}
+                  onClick={() => void handleGlobalRunControl(progress.run_id, 'pause')}
+                >
+                  {runControlBusy === 'pause' ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Pause size={13} aria-hidden="true" />} 暂停拍摄
+                </button>
+              )}
+              {(progress.status === 'PAUSED' || progress.status === 'PAUSE_REQUESTED') && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={runControlBusy !== null}
+                  onClick={() => void handleGlobalRunControl(progress.run_id, 'resume')}
+                >
+                  {runControlBusy === 'resume' ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Play size={13} aria-hidden="true" />} 恢复继续
+                </button>
+              )}
+              {!['COMPLETED', 'CANCELLED', 'FAILED', 'CANCEL_REQUESTED'].includes(progress.status) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={runControlBusy !== null}
+                  onClick={() => void handleGlobalRunControl(progress.run_id, 'cancel')}
+                >
+                  {runControlBusy === 'cancel' ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Square size={13} aria-hidden="true" />}{' '}
+                  {cancelArmedRunId === progress.run_id ? '再点一次确认取消' : '取消'}
+                </button>
+              )}
+              {progress.status === 'CANCEL_REQUESTED' && (
+                <button type="button" className="btn-secondary" disabled>
+                  <Loader2 size={13} className="spin" aria-hidden="true" /> 正在安全取消…
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={loading || runControlBusy !== null}
+                onClick={() => {
+                  setCancelArmedRunId(null);
+                  void refresh();
+                  setRunVersion((n) => n + 1);
+                }}
+              >
+                <RefreshCw size={13} aria-hidden="true" /> 刷新进度
+              </button>
               {activeStage !== 'production' && (
                 <button type="button" className="btn-secondary" onClick={() => selectStage('production')}>
                   查看③排片详情
@@ -288,6 +392,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
         <ScheduleProduceStagePage
           overview={overview}
           stage={stageByKey.production}
+          refreshTrigger={runVersion}
           onRefresh={refresh}
           onNextStage={() => selectStage('delivery')}
           onGoToStoryboard={() => selectStage('storyboard')}

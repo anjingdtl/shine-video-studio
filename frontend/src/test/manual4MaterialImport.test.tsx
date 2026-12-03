@@ -646,7 +646,8 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
           variant_id: 'h3-ref2va-int8-convrot',
           accelerator_id: 'pdd8',
           resolution_scale: 1.0,
-          second_pass: { enabled: true, denoise: 0.25, latent_scale: 1.5, nfe: '8' },
+          second_pass: { enabled: true, denoise: 0.25, latent_scale: 1.0, nfe: '8' },
+          upscale: { enabled: true, engine: 'relayvsr', variant: 'x2', quality_preset: 'balanced' },
           seed: 123,
         },
         status: 'COMPLETED',
@@ -664,6 +665,7 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
         { id: 'native20', steps: 20, requires_pdd: false, label: '原生 20 步', verified: true },
       ],
       second_pass: { supported: true },
+      upscale: [{ engine: 'relayvsr', variant: 'x2', enabled: true, status: 'READY', blockers: [] }],
       frames: [
         { orientation: 'landscape', aspect_ratio: '16:9', scale: 0.5, width: 672, height: 384 },
         { orientation: 'landscape', aspect_ratio: '16:9', scale: 1.0, width: 1344, height: 768 },
@@ -690,8 +692,9 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
   expect(screen.getByLabelText(/Ref2VA 采样/)).toHaveValue('pdd8');
   expect(screen.getByLabelText(/分辨率档位/)).toHaveValue('1');
   expect(screen.getByLabelText(/随机种子/)).toHaveValue(123);
-  expect(screen.getByLabelText(/二采精修/)).toBeChecked();
-  expect(screen.getByLabelText(/放大倍率/)).toHaveValue(1.5);
+  expect(screen.getByLabelText(/二次精修/)).toBeChecked();
+  expect(screen.getByLabelText(/RelayVSR 2 倍超分/)).toBeChecked();
+  expect(screen.queryByLabelText(/放大倍率/)).not.toBeInTheDocument();
 
   // 2) User changes to ep-1 + seed 888, unmounts (simulating tab switch), and remounts -> preserved!
   await user.selectOptions(screen.getByLabelText(/选择分集/), 'ep-1');
@@ -711,7 +714,8 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
   expect(screen.getByLabelText(/随机种子/)).toHaveValue(888);
   expect(screen.getByLabelText(/Ref2VA 采样/)).toHaveValue('pdd8');
   expect(screen.getByLabelText(/分辨率档位/)).toHaveValue('1');
-  expect(screen.getByLabelText(/二采精修/)).toBeChecked();
+  expect(screen.getByLabelText(/二次精修/)).toBeChecked();
+  expect(screen.getByLabelText(/RelayVSR 2 倍超分/)).toBeChecked();
 });
 
 it('远程分镜解析未勾选授权前直接提示并阻止 409 往返，且排片批次卡片内提供对账按钮', async () => {

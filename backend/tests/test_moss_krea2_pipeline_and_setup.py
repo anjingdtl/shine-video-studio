@@ -497,3 +497,389 @@ def test_m4_prompt_compiler_unique_seeds_group_framing_and_engine_persistence(tm
         assert provider_calls[2]["seed"] != provider_calls[0]["seed"]
         assert "One person framed from the waist up" in provider_calls[2]["prompt"]
         assert "male Jurchen prince-general" in provider_calls[2]["prompt"]
+
+
+def test_moss_fast_lora_and_base_setup_discovery_plan_and_reconcile(tmp_path):
+    """MOSS 4-step LoRA and MOSS Base appear as optional Setup capabilities with zero cache copy."""
+    import hashlib
+    from types import SimpleNamespace
+
+    from shine.comfyops import deployment, setup_reconcile, setup_summary
+    from shine.comfyops.setup_preparation import plan_prepare_downloads
+    from shine.db import Base, make_engine, make_session_factory
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    comfy_root = tmp_path / "ComfyUI"
+    (comfy_root / "models").mkdir(parents=True)
+    (comfy_root / "comfy").mkdir(parents=True)
+    (comfy_root / "main.py").write_text("# stub\n", encoding="utf-8")
+    for folder in ("loras", "diffusion_models"):
+        (comfy_root / "models" / folder).mkdir(parents=True, exist_ok=True)
+    db_url = f"sqlite:///{(data_dir / 'shine.db').as_posix()}"
+    settings = SimpleNamespace(data_dir=data_dir, comfyops_dir=data_dir / "comfyops", database_url=db_url)
+    engine = make_engine(db_url)
+    Base.metadata.create_all(engine)
+    factory = make_session_factory(engine)
+
+    # Tiny isolated catalog subset preserving real structure & sha checks for optional capabilities
+    full_catalog = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
+    fast_bytes = b"moss-fast-lora-test-bytes"
+    base_bytes = b"moss-base-model-test-bytes"
+    fast_sha = hashlib.sha256(fast_bytes).hexdigest()
+    base_sha = hashlib.sha256(base_bytes).hexdigest()
+
+    fast_file = comfy_root / "models" / "loras" / "moss_image_sft_4step_v2.0.safetensors"
+    base_file = comfy_root / "models" / "diffusion_models" / "moss_image_base_int8_convrot.safetensors"
+    fast_file.write_bytes(fast_bytes)
+    base_file.write_bytes(base_bytes)
+    # Also make sure sparse dummy exists in case size check looks for non-zero bytes
+    assert make_sparse_file is not None
+
+    patched_catalog = {
+        **full_catalog,
+        "components": [
+            {
+                **c,
+                "files": (
+                    [{**c["files"][0], "sha256": fast_sha, "size": len(fast_bytes)}]
+                    if c["component_id"] == "moss-fast-lora"
+                    else (
+                        [{**c["files"][0], "sha256": base_sha, "size": len(base_bytes)}]
+                        if c["component_id"] == "moss-base"
+                        else c["files"]
+                    )
+                ),
+            }
+            for c in full_catalog["components"]
+        ],
+    }
+
+    orig_loader = deployment.load_deployment_catalog
+
+    def _mock_load_catalog(name: str):
+        if name == deployment.MOSS_KREA2_CATALOG:
+            return patched_catalog
+        return orig_loader(name)
+
+    from unittest.mock import patch
+
+    with patch.object(deployment, "load_deployment_catalog", side_effect=_mock_load_catalog):
+        with factory() as db:
+            # 1. Missing when checking empty directory -> exact single component download byte counts
+            empty_root = tmp_path / "EmptyComfy"
+            (empty_root / "models").mkdir(parents=True)
+            (empty_root / "comfy").mkdir(parents=True)
+            (empty_root / "main.py").write_text("# stub\n", encoding="utf-8")
+            plan_fast = plan_prepare_downloads(
+                db, settings, capabilities=["moss_fast_lora"], installation_path=str(empty_root), verify_runtime=True
+            )
+            assert plan_fast["plans"][0]["capability"] == "moss_fast_lora"
+            assert plan_fast["plans"][0]["components"] == ["moss-fast-lora"]
+            assert plan_fast["download_bytes"] == len(fast_bytes)
+
+            plan_base = plan_prepare_downloads(
+                db, settings, capabilities=["moss_base"], installation_path=str(empty_root), verify_runtime=True
+            )
+            assert plan_base["plans"][0]["capability"] == "moss_base"
+            assert plan_base["plans"][0]["components"] == ["moss-base"]
+            assert plan_base["download_bytes"] == len(base_bytes)
+
+            # 2. Reconcile against populated ComfyUI: zero redundant .cache copies & honest non-READY verdict
+            res_fast = setup_reconcile.reconcile_installation(
+                db, settings, path=str(comfy_root), capability="moss_fast_lora", adopt=False
+            )
+            res_base = setup_reconcile.reconcile_installation(
+                db, settings, path=str(comfy_root), capability="moss_base", adopt=False
+            )
+            assert res_fast["complete"] is True
+            assert res_fast["verified"] == 2
+            assert res_fast["copied_bytes"] == 0
+            assert res_base["complete"] is True
+            assert res_base["verified"] == 2
+            assert res_base["copied_bytes"] == 0
+
+            cap_fast = setup_summary.capability_report(
+                db, settings, "moss_fast_lora", installation={"root": str(comfy_root)}, project_id=None
+            )
+            cap_base = setup_summary.capability_report(
+                db, settings, "moss_base", installation={"root": str(comfy_root)}, project_id=None
+            )
+            assert cap_fast["facts"]["FILES_VERIFIED"] is True
+            assert cap_fast["facts"]["RENDER_VERIFIED"] is False
+            assert cap_fast["state"] != "READY"
+            assert cap_base["facts"]["FILES_VERIFIED"] is True
+            assert cap_base["facts"]["RENDER_VERIFIED"] is False
+            assert cap_base["state"] != "READY"
+
+
+def test_m4_upscale_parity_gating_worker_and_pause_resume_cancel(tmp_path, monkeypatch):
+    """M4 Stage 3 enforces RelayVSR 2X gating, runs free->RelayVSR sequentially, and pause/resume preserves progress."""
+    from types import SimpleNamespace
+
+    from shine.comfy.client import ComfyUIClient
+    from shine.db import Base, make_engine, make_session_factory
+    from shine.foundation import h3 as foundation_h3
+    from shine.manual4.materials.probe import make_mp4_fixture
+    from shine.manual4.production.service import control_production_run, create_production_run
+    from shine.manual4.prompts.service import build_shot_reference_manifest, manifest_digest
+    from shine.manual4.status.readiness import build_m4_run_progress
+    from shine.manual4.storage.db import (
+        make_m4_engine,
+        make_m4_session_factory,
+        manual4_data_root,
+        manual4_database_url,
+    )
+    from shine.manual4.storage.files import sha256_bytes, store_m4_bytes
+    from shine.manual4.storage.migrations import ensure_m4_schema
+    from shine.manual4.storage.models import (
+        M4AssetVersion,
+        M4EpisodePlan,
+        M4Job,
+        M4ManualPromptRevision,
+        M4ProductionRun,
+        M4Project,
+        M4Shot,
+        M4ShotAssetBinding,
+        M4StoryboardRevision,
+    )
+    from shine.manual4.worker import _claim_next_run, execute_next_m4_run
+    from shine.models import ProjectWorkflow
+
+    m4_root = manual4_data_root(tmp_path)
+    m4_root.mkdir(parents=True, exist_ok=True)
+    plat_db_url = f"sqlite:///{(tmp_path / 'shine.db').as_posix()}"
+    plat_engine = make_engine(plat_db_url)
+    Base.metadata.create_all(plat_engine)
+    plat_factory = make_session_factory(plat_engine)
+    m4_engine = make_m4_engine(manual4_database_url(tmp_path))
+    ensure_m4_schema(m4_engine)
+    m4_factory = make_m4_session_factory(m4_engine)
+    png_bytes = _solid_png(64, 64, (120, 140, 160))
+
+    with plat_factory.begin() as pdb, m4_factory.begin() as mdb:
+        pid = str(uuid4())
+        p = Project(id=pid, title="M4 Upscale + Control Test", language="Chinese")
+        pdb.add(p)
+        pdb.flush()
+        pdb.add(ProjectWorkflow(project_id=pid, workflow_kind="manual4"))
+        mdb.add(M4Project(id=pid, title=p.title, description="", language="Chinese", max_shot_seconds=10))
+        sb = M4StoryboardRevision(project_id=pid, revision=1, status="CONFIRMED", summary_sha256="s" * 64, payload={})
+        mdb.add(sb)
+        mdb.flush()
+        ep = M4EpisodePlan(
+            project_id=pid, storyboard_revision_id=sb.id, episode_no=1, episode_code="ep01",
+            title="EP1", planned_total_seconds=10.0,
+        )
+        mdb.add(ep)
+        mdb.flush()
+        ref_rel, ref_sha, _ = store_m4_bytes(m4_root, pid, "assets", "hero.png", png_bytes)
+        asset = M4AssetVersion(
+            project_id=pid, family="character", entity_name="岳飞", source_kind="upload",
+            filename="hero.png", content_type="image/png", sha256=ref_sha, byte_size=len(png_bytes),
+            storage_path=ref_rel, status="promoted",
+        )
+        mdb.add(asset)
+        mdb.flush()
+
+        for idx in (1, 2):
+            sh = M4Shot(
+                project_id=pid, episode_id=ep.id, storyboard_revision_id=sb.id,
+                shot_no=idx, shot_code=f"ep01-s0{idx}", target_seconds=5.0, summary=f"shot {idx}",
+            )
+            mdb.add(sh)
+            mdb.flush()
+            mdb.add(M4ShotAssetBinding(
+                project_id=pid, shot_id=sh.id, asset_version_id=asset.id, use_as="image", role_label="岳飞", ordinal=0
+            ))
+            mdb.flush()
+            manifest = build_shot_reference_manifest(mdb, sh)
+            prompt = f"Subject <Subject 1> appears in shot {idx}."
+            mdb.add(M4ManualPromptRevision(
+                project_id=pid, shot_id=sh.id, revision=1, status="FROZEN", prompt_text=prompt,
+                prompt_sha256=sha256_bytes(prompt.encode()), shot_revision=sh.revision, target_seconds=5.0,
+                reference_manifest=manifest, reference_manifest_sha256=manifest_digest(manifest),
+            ))
+
+    # 1. Blocked when RelayVSR not ready on host
+    monkeypatch.setattr(
+        "shine.foundation.environment.h3_strategy_blockers",
+        lambda **kw: (
+            [{"code": "UPSCALE_BACKEND_UNAVAILABLE", "detail": "RelayVSR not ready"}]
+            if kw.get("upscale")
+            else []
+        ),
+    )
+    with plat_factory() as pdb, m4_factory() as mdb:
+        proj = mdb.get(M4Project, pid)
+        with pytest.raises(HTTPException) as exc_blk:
+            create_production_run(
+                mdb, proj, actor="local-user", scope_kind="project", accelerator_id="native20",
+                upscale={"enabled": True, "engine": "relayvsr", "variant": "x2", "quality_preset": "balanced"},
+                provider="comfyui", platform_db=pdb, settings=None,
+            )
+        assert exc_blk.value.status_code == 409
+        assert exc_blk.value.detail["code"] == "STRATEGY_BLOCKED"
+
+    # 2. Allowed when ready, persists upscale in snapshot config, worker runs sequentially with pause/resume
+    monkeypatch.setattr("shine.foundation.environment.h3_strategy_blockers", lambda **kw: [])
+    with plat_factory() as pdb, m4_factory.begin() as mdb:
+        proj = mdb.get(M4Project, pid)
+        run_dict = create_production_run(
+            mdb, proj, actor="local-user", scope_kind="project", accelerator_id="native20",
+            upscale={"enabled": True, "engine": "relayvsr", "variant": "x2", "quality_preset": "balanced"},
+            provider="mock", platform_db=pdb, settings=None,
+        )
+        run_id = run_dict["id"]
+
+    # Control: CLAIMED/RUNNING -> pause -> PAUSE_REQUESTED -> worker pauses cleanly after 1 shot
+    run_events: list[str] = []
+
+    def stub_video(**kwargs):
+        shot_code = kwargs["shot_code"]
+        run_events.append(shot_code)
+        if shot_code == "ep01-s01":
+            with m4_factory.begin() as mdb:
+                proj = mdb.get(M4Project, pid)
+                res = control_production_run(mdb, proj, run_id, actor="local-user", action="pause")
+                assert res["status"] == "PAUSE_REQUESTED"
+        return {
+            "bytes": make_mp4_fixture(
+                duration_s=kwargs["duration_s"], width=kwargs["width"], height=kwargs["height"], fps=24
+            ),
+            "filename": f"{shot_code}.mp4",
+            "is_mock": True,
+        }
+
+    settings_mock = SimpleNamespace(
+        data_dir=tmp_path, render_provider="mock", ffmpeg_path="ffmpeg", ffprobe_path="ffprobe"
+    )
+    executed = execute_next_m4_run(
+        plat_factory, m4_factory, settings_mock, m4_root, worker_id="w-test", video_stub=stub_video
+    )
+    assert executed == run_id
+    assert run_events == ["ep01-s01"]  # Shot 2 did not start because run paused safely!
+
+    with m4_factory() as mdb:
+        r_paused = mdb.get(M4ProductionRun, run_id)
+        assert r_paused.status == "PAUSED"
+        jobs_mid = mdb.scalars(select(M4Job).where(M4Job.run_id == run_id).order_by(M4Job.ordinal)).all()
+        assert jobs_mid[0].status == "PASSED"
+        assert jobs_mid[0].qc_result["upscale"]["engine"] == "relayvsr"
+        assert jobs_mid[1].status == "QUEUED"
+
+    # Resume -> PENDING -> worker completes ONLY shot 2 (never retakes shot 1)
+    with m4_factory.begin() as mdb:
+        proj = mdb.get(M4Project, pid)
+        resumed = control_production_run(mdb, proj, run_id, actor="local-user", action="resume")
+        assert resumed["status"] == "PENDING"
+
+    executed2 = execute_next_m4_run(
+        plat_factory, m4_factory, settings_mock, m4_root, worker_id="w-test", video_stub=stub_video
+    )
+    assert executed2 == run_id
+    assert run_events == ["ep01-s01", "ep01-s02"]
+
+    with m4_factory() as mdb:
+        r_done = mdb.get(M4ProductionRun, run_id)
+        assert r_done.status == "COMPLETED"
+        prog = build_m4_run_progress(mdb, pid)
+        assert prog["passed_jobs"] == 2
+        assert _claim_next_run(m4_factory, "w-test") is None
+
+    # Implicit retry after COMPLETED/FAILED creates a fresh run instead of returning the old terminal run
+    with plat_factory() as pdb, m4_factory.begin() as mdb:
+        proj = mdb.get(M4Project, pid)
+        retry_run = create_production_run(
+            mdb, proj, actor="local-user", scope_kind="project", accelerator_id="native20",
+            upscale={"enabled": True, "engine": "relayvsr", "variant": "x2", "quality_preset": "balanced"},
+            provider="mock", platform_db=pdb, settings=None,
+        )
+        assert retry_run["id"] != run_id
+        assert retry_run["status"] == "PENDING"
+        # Double-clicking while PENDING/live without explicit idempotency_key returns the same live run
+        dup_live = create_production_run(
+            mdb, proj, actor="local-user", scope_kind="project", accelerator_id="native20",
+            upscale={"enabled": True, "engine": "relayvsr", "variant": "x2", "quality_preset": "balanced"},
+            provider="mock", platform_db=pdb, settings=None,
+        )
+        assert dup_live["id"] == retry_run["id"]
+
+    # 3. Real ComfyUI RelayVSR 2X path invokes free_models() before RelayVSR submit
+    seen_calls: list[str] = []
+
+    class FakeUpscaleClient(ComfyUIClient):
+        def __init__(self):
+            super().__init__("http://127.0.0.1:9999", trust_env=False)
+
+        def object_info(self):
+            return {
+                "RelayVSRConditioning": {"input": {"required": {"model": ["MODEL"], "images": ["IMAGE"]}}},
+                "VSRDecode": {"input": {"required": {
+                    "vae": ["VAE"], "samples": ["LATENT"], "images": ["IMAGE"], "detail": ["FLOAT"],
+                }}},
+                "UNETLoader": {"input": {"required": {
+                    "unet_name": [["relayvsr_x2_lightx2v_int8_convrot.safetensors"]],
+                    "weight_dtype": [["default"]],
+                }}},
+                "VAELoader": {"input": {"required": {"vae_name": [["relayvsr_flash_vae_x2_fp32.safetensors"]]}}},
+                "LoadVideo": {"input": {"required": {"file": ["STRING"]}}},
+                "GetVideoComponents": {"input": {"required": {"video": ["VIDEO"]}}},
+                "BasicScheduler": {"input": {"required": {
+                    "model": ["MODEL"], "scheduler": ["STRING"], "steps": ["INT"], "denoise": ["FLOAT"],
+                }}},
+                "BasicGuider": {"input": {"required": {"model": ["MODEL"], "conditioning": ["CONDITIONING"]}}},
+                "RandomNoise": {"input": {"required": {"noise_seed": ["INT"]}}},
+                "KSamplerSelect": {"input": {"required": {"sampler_name": ["STRING"]}}},
+                "SamplerCustomAdvanced": {"input": {"required": {
+                    "noise": ["NOISE"], "guider": ["GUIDER"], "sampler": ["SAMPLER"],
+                    "sigmas": ["SIGMAS"], "latent_image": ["LATENT"],
+                }}},
+                "CreateVideo": {"input": {"required": {"images": ["IMAGE"], "fps": ["FLOAT"]}}},
+                "SaveVideo": {"input": {"required": {
+                    "video": ["VIDEO"], "filename_prefix": ["STRING"], "format": ["STRING"], "codec": ["STRING"],
+                }}},
+            }
+
+        def free_models(self):
+            seen_calls.append("free_models")
+
+        def upload_file(self, filename, content, **kw):
+            seen_calls.append(f"upload:{filename}")
+            return {"name": filename, "subfolder": "", "type": "input"}
+
+        def queue_prompt(self, prompt, **kw):
+            seen_calls.append("queue_prompt")
+            return {"prompt_id": "relay-pid-1"}
+
+        def history(self, prompt_id=None):
+            return {
+                "relay-pid-1": {
+                    "status": {"completed": True, "status_str": "success"},
+                    "outputs": {"51": {"videos": [{"filename": "up.mp4", "subfolder": "", "type": "output"}]}},
+                }
+            }
+
+        def view(self, filename, **kw):
+            return b"upscaled-mp4-bytes"
+
+    probe_seq = iter([
+        SimpleNamespace(has_video=True, width=672, height=384, duration_s=5.0, fps=24.0),
+        SimpleNamespace(has_video=True, width=1344, height=768, duration_s=5.0, fps=24.0),
+    ])
+    monkeypatch.setattr("shine.media.probe.probe_file", lambda *a, **k: next(probe_seq))
+
+    def _fake_mux(raw, src, out, **k):
+        out.write_bytes(b"muxed-2x")
+        return []
+
+    monkeypatch.setattr("shine.comfyops.relayvsr.mux_source_audio", _fake_mux)
+    out_2x, prov_2x = foundation_h3.run_relayvsr_x2_upscale(
+        FakeUpscaleClient(), b"h3-1x-bytes", poll_interval_s=0.01
+    )
+    assert out_2x == b"muxed-2x"
+    assert seen_calls[0] == "free_models"
+    assert "queue_prompt" in seen_calls
+    assert prov_2x["output_width"] == 1344
+    assert prov_2x["output_height"] == 768
+

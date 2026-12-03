@@ -790,8 +790,10 @@ font-family:'DM Sans','Noto Sans SC',sans-serif;color:var(--ink);background:var(
 .first-run-art{width:56px;height:56px;border-radius:16px;background:var(--mint);display:flex;align-items:center;justify-content:center;color:var(--olive-dark)}
 .first-run h2{font-size:var(--fs-page);margin:4px 0 0}
 .first-run p{color:var(--muted);font-size:var(--fs-body);line-height:var(--lh-body);margin:0}
-.first-run .create-project{width:100%;display:flex;gap:8px}
-.first-run .create-project input{flex:1}
+.first-run .create-project{width:100%;max-width:none;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center}
+.first-run .create-project select{width:auto;flex:0 0 auto}
+.first-run .create-project input{flex:1 1 210px;min-width:190px;width:auto}
+.first-run .create-project button{flex:0 0 auto;white-space:nowrap}
 .advanced-fold{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:0}
 .advanced-fold summary{cursor:pointer;padding:11px 14px;font-size:var(--fs-caption);font-weight:600;color:var(--ink-2);list-style:none;display:flex;align-items:center;gap:6px}
 .advanced-fold summary::before{content:'▸';color:var(--faint);font-size:var(--fs-caption)}
@@ -1932,7 +1934,7 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 }
 
 /* ---- toast 队列（最多 3 条堆叠，error 常驻） ---- */
-.toast-stack{position:fixed;right:var(--sp-5);bottom:var(--sp-5);z-index:8;display:flex;flex-direction:column;gap:var(--sp-2);max-width:420px}
+.toast-stack{position:fixed;right:var(--sp-5);top:70px;bottom:auto;z-index:8;display:flex;flex-direction:column;gap:var(--sp-2);max-width:420px}
 .toast{position:static;right:auto;bottom:auto;min-width:280px;max-width:420px;padding:var(--sp-3);border:1px solid var(--line-2);border-radius:var(--radius-sm);background:var(--paper);box-shadow:0 12px 40px var(--toast-shadow);display:flex;align-items:flex-start;gap:var(--sp-2);font-size:var(--fs-body);color:var(--ink-mid);animation:toast-in var(--dur-toast) ease}
 .toast>span{color:var(--ok);display:grid;place-items:center;flex:none;margin-top:1px}
 .toast.error>span{color:var(--danger-ink)}
@@ -2493,7 +2495,7 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .setup-cap-advisories{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 .setup-cap-advisories li{display:flex;align-items:flex-start;gap:6px;font-size:var(--fs-caption);color:var(--warn-ink);line-height:1.5}
 .setup-cap-advisories li svg{flex-shrink:0;margin-top:2px}
-.setup-cap-state{font-size:var(--fs-caption);padding:1px 8px;border-radius:999px;border:1px solid var(--line-2);color:var(--muted)}
+.setup-cap-state{font-size:var(--fs-caption);padding:1px 8px;border-radius:999px;border:1px solid var(--line-2);color:var(--muted);white-space:nowrap;flex-shrink:0}
 .setup-cap-verified_render .setup-cap-state,.setup-cap-ready .setup-cap-state{border-color:var(--ok-line);background:var(--ok-bg-2);color:var(--ok-ink-2)}
 .setup-cap-missing .setup-cap-state{border-color:var(--warn-line);background:var(--warn-bg-3);color:var(--warn-ink)}
 .setup-cap-facts{display:flex;flex-wrap:wrap;gap:4px}

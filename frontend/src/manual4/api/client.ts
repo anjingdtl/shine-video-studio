@@ -697,6 +697,7 @@ export type M4ProductionRun = {
     accelerator_id?: string;
     resolution_scale?: number;
     second_pass?: { enabled?: boolean; denoise?: number; latent_scale?: number; nfe?: string } | null;
+    upscale?: { enabled?: boolean; engine?: string; variant?: string; quality_preset?: string } | null;
     seed?: number;
     provider?: string;
     style_loras?: M4StyleLoraConfig[];
@@ -791,6 +792,13 @@ export type M4ProductionState = {
       recipes?: string[];
       blockers?: Array<{ code?: string; detail?: string }>;
     };
+    upscale?: Array<{
+      engine: string;
+      variant?: string;
+      enabled: boolean;
+      status?: string;
+      blockers?: Array<{ code?: string; detail?: string }>;
+    }>;
     optional_capabilities?: Record<string, unknown>;
     frames: Array<{ orientation: string; aspect_ratio: string; scale: number; width: number; height: number }>;
   };
@@ -804,6 +812,7 @@ export type M4RunConfigInput = {
   accelerator_id: string;
   resolution_scale: number;
   second_pass?: { enabled: boolean; denoise: number; latent_scale: number; nfe: string } | null;
+  upscale?: { enabled: boolean; engine?: 'relayvsr'; variant?: 'x2'; quality_preset?: 'balanced' | 'quality' | 'fast' } | null;
   seed: number;
   provider?: string;
   style_loras?: M4StyleLoraConfig[];

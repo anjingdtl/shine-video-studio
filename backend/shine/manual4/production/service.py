@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -370,6 +371,7 @@ def get_production_state(
             "variants": verified_variants_catalog(),
             "accelerators": accelerators_out,
             "second_pass": opts.get("second_pass"),
+            "upscale": opts.get("upscale") or [],
             "reference_loaders": opts.get("reference_loaders"),
             "optional_capabilities": opts.get("optional_capabilities"),
             "frames": frame_options(),
@@ -645,6 +647,20 @@ def _resolve_scope_shots(
     return selected
 
 
+def _normalize_upscale_config(upscale: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(upscale, dict) or not upscale.get("enabled"):
+        return None
+    preset = str(upscale.get("quality_preset") or "balanced").strip().lower()
+    if preset not in {"balanced", "quality", "fast"}:
+        preset = "balanced"
+    return {
+        "enabled": True,
+        "engine": str(upscale.get("engine") or "relayvsr").strip().lower(),
+        "variant": str(upscale.get("variant") or "x2").strip().lower(),
+        "quality_preset": preset,
+    }
+
+
 def _build_snapshot_payload(
     m4_db: Session,
     project: M4Project,
@@ -655,6 +671,7 @@ def _build_snapshot_payload(
     accelerator_id: str,
     resolution_scale: float,
     second_pass: dict[str, Any] | None,
+    upscale: dict[str, Any] | None = None,
     seed: int,
     provider: str,
     style_loras: list[dict[str, Any]] | None = None,
@@ -901,6 +918,7 @@ def _build_snapshot_payload(
             }
         )
 
+    normalized_upscale = _normalize_upscale_config(upscale)
     if platform_db is not None and provider == "comfyui":
         from shine.foundation.environment import h3_strategy_blockers
 
@@ -909,6 +927,7 @@ def _build_snapshot_payload(
                 variant_id=variant_id,
                 accelerator_id=accelerator_id,
                 second_pass=second_pass,
+                upscale=normalized_upscale,
                 style_loras=[spec.canonical_dict() for spec in resolved_loras] if resolved_loras else None,
                 db=platform_db,
                 settings=settings,
@@ -941,6 +960,8 @@ def _build_snapshot_payload(
         "seed": int(seed),
         "provider": provider,
     }
+    if normalized_upscale is not None:
+        config_json["upscale"] = normalized_upscale
     if resolved_loras:
         config_json["style_loras"] = [spec.canonical_dict() for spec in resolved_loras]
     snap_sha = _canonical_sha(
@@ -974,6 +995,7 @@ def preview_execution_snapshot(
     accelerator_id: str = "pdd8",
     resolution_scale: float = 1.0,
     second_pass: dict[str, Any] | None = None,
+    upscale: dict[str, Any] | None = None,
     seed: int = 77,
     provider: str = "comfyui",
     style_loras: list[dict[str, Any]] | None = None,
@@ -989,6 +1011,7 @@ def preview_execution_snapshot(
         accelerator_id=accelerator_id,
         resolution_scale=resolution_scale,
         second_pass=second_pass,
+        upscale=upscale,
         seed=seed,
         provider=provider,
         style_loras=style_loras,
@@ -1015,6 +1038,7 @@ def create_production_run(
     accelerator_id: str = "pdd8",
     resolution_scale: float = 1.0,
     second_pass: dict[str, Any] | None = None,
+    upscale: dict[str, Any] | None = None,
     seed: int = 77,
     provider: str = "comfyui",
     idempotency_key: str | None = None,
@@ -1032,6 +1056,7 @@ def create_production_run(
         accelerator_id=accelerator_id,
         resolution_scale=resolution_scale,
         second_pass=second_pass,
+        upscale=upscale,
         seed=seed,
         provider=provider,
         style_loras=style_loras,
@@ -1040,22 +1065,41 @@ def create_production_run(
         settings=settings,
     )
 
-    idem = (idempotency_key or "").strip() or f"m4run:{project.id}:{snap_sha[:24]}"
-    existing = m4_db.scalar(
-        select(M4ProductionRun).where(
-            M4ProductionRun.project_id == project.id,
-            M4ProductionRun.idempotency_key == idem,
+    raw_idem = (idempotency_key or "").strip()
+    if raw_idem:
+        idem = raw_idem
+        existing = m4_db.scalar(
+            select(M4ProductionRun).where(
+                M4ProductionRun.project_id == project.id,
+                M4ProductionRun.idempotency_key == idem,
+            )
         )
-    )
-    if existing is not None:
-        jobs = m4_db.scalars(select(M4Job).where(M4Job.run_id == existing.id).order_by(M4Job.ordinal)).all()
-        return _serialize_run(existing, [_serialize_job(j) for j in jobs])
+        if existing is not None:
+            jobs = m4_db.scalars(select(M4Job).where(M4Job.run_id == existing.id).order_by(M4Job.ordinal)).all()
+            return _serialize_run(existing, [_serialize_job(j) for j in jobs])
+    else:
+        base_idem = f"m4run:{project.id}:{snap_sha[:24]}"
+        existing_live = m4_db.scalar(
+            select(M4ProductionRun).where(
+                M4ProductionRun.project_id == project.id,
+                M4ProductionRun.idempotency_key.like(f"{base_idem}%"),
+                M4ProductionRun.status.in_(
+                    ["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "PAUSED", "CANCEL_REQUESTED"]
+                ),
+            ).limit(1)
+        )
+        if existing_live is not None:
+            jobs = m4_db.scalars(
+                select(M4Job).where(M4Job.run_id == existing_live.id).order_by(M4Job.ordinal)
+            ).all()
+            return _serialize_run(existing_live, [_serialize_job(j) for j in jobs])
+        idem = f"{base_idem}:{uuid4().hex[:8]}"
 
     active_run = m4_db.scalar(
         select(M4ProductionRun)
         .where(
             M4ProductionRun.project_id == project.id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING"]),
+            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
         )
         .limit(1)
     )
@@ -1215,6 +1259,7 @@ def create_retake_job_run(
     accelerator_id: str = "pdd8",
     resolution_scale: float = 1.0,
     second_pass: dict[str, Any] | None = None,
+    upscale: dict[str, Any] | None = None,
     seed: int = 99,
     provider: str = "comfyui",
     style_loras: list[dict[str, Any]] | None = None,
@@ -1254,6 +1299,7 @@ def create_retake_job_run(
         accelerator_id=accelerator_id,
         resolution_scale=resolution_scale,
         second_pass=second_pass,
+        upscale=upscale,
         seed=seed,
         provider=provider,
         idempotency_key=unique_key,
@@ -1277,24 +1323,65 @@ def control_production_run(
         raise HTTPException(404, {"code": "M4_RUN_NOT_FOUND", "message": "排片批次不存在。"})
     act = (action or "").strip().lower()
     now = m4_utcnow()
+    jobs = m4_db.scalars(select(M4Job).where(M4Job.run_id == run.id).order_by(M4Job.ordinal)).all()
     if act == "pause":
-        if run.status not in {"PENDING", "CLAIMED", "RUNNING"}:
+        if run.status in {"PAUSED", "PAUSE_REQUESTED"}:
+            pass
+        elif run.status in {"CLAIMED", "RUNNING"}:
+            # 正在执行中：先置为 PAUSE_REQUESTED，等当前镜安全落盘后再由 Worker 收口为 PAUSED
+            run.status = "PAUSE_REQUESTED"
+        elif run.status == "PENDING":
+            run.status = "PAUSED"
+        else:
             raise HTTPException(409, {"code": "M4_RUN_CANNOT_PAUSE", "message": f"状态 {run.status} 不可暂停。"})
-        run.status = "PAUSED"
     elif act == "resume":
-        if run.status != "PAUSED":
-            raise HTTPException(409, {"code": "M4_RUN_CANNOT_RESUME", "message": "仅 PAUSED 状态可恢复继续跑。"})
-        run.status = "PENDING"
+        if run.status == "PAUSE_REQUESTED":
+            has_inflight = any(j.status in {"SUBMITTING", "RUNNING", "QC_PENDING"} for j in jobs)
+            if has_inflight or run.worker_id:
+                run.status = "RUNNING"
+            else:
+                run.status = "PENDING"
+                run.worker_id = None
+                run.lease_id = None
+                run.lease_owner = None
+        elif run.status == "PAUSED":
+            if any(j.status == "NEEDS_REVIEW" for j in jobs):
+                raise HTTPException(
+                    409,
+                    {"code": "M4_RUN_NEEDS_REVIEW", "message": "批次存在待核对镜头，请先完成人工对账后再继续。"},
+                )
+            run.status = "PENDING"
+            run.worker_id = None
+            run.lease_id = None
+            run.lease_owner = None
+        else:
+            raise HTTPException(
+                409,
+                {"code": "M4_RUN_CANNOT_RESUME", "message": "仅 PAUSED 或暂停中状态可恢复继续跑。"},
+            )
     elif act == "cancel":
         if run.status in {"COMPLETED", "CANCELLED"}:
             raise HTTPException(409, {"code": "M4_RUN_ALREADY_TERMINAL", "message": "批次已结束。"})
-        run.status = "CANCELLED"
-        for job in m4_db.scalars(
-            select(M4Job).where(M4Job.run_id == run.id, M4Job.status.in_(["QUEUED", "NEEDS_REVIEW"]))
-        ).all():
-            job.status = "CANCELLED"
-            job.state_version += 1
-            job.updated_at = now
+        has_inflight = any(j.status in {"SUBMITTING", "RUNNING", "QC_PENDING"} for j in jobs) or (
+            run.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED"} and bool(run.worker_id)
+        )
+        if has_inflight or run.status == "CANCEL_REQUESTED":
+            for job in jobs:
+                if job.status == "QUEUED":
+                    job.status = "CANCELLED"
+                    job.state_version += 1
+                    job.updated_at = now
+            run.status = "CANCEL_REQUESTED"
+        else:
+            run.status = "CANCELLED"
+            run.worker_id = None
+            run.lease_id = None
+            run.lease_owner = None
+            for job in jobs:
+                if job.status in {"QUEUED", "NEEDS_REVIEW"}:
+                    job.status = "CANCELLED"
+                    job.state_version += 1
+                    job.updated_at = now
     else:
         raise HTTPException(422, {"code": "M4_RUN_ACTION_INVALID", "message": f"不支持的批次控制动作：{act}"})
     run.updated_at = now
@@ -1309,7 +1396,6 @@ def control_production_run(
             payload={"status": run.status},
         )
     )
-    jobs = m4_db.scalars(select(M4Job).where(M4Job.run_id == run.id).order_by(M4Job.ordinal)).all()
     job_ids = [j.id for j in jobs]
     attempts_by_job: dict[str, list[M4JobAttempt]] = {}
     if job_ids:

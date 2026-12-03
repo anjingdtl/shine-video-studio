@@ -36,12 +36,14 @@ CAPABILITY_RELAYVSR = "relayvsr"
 CAPABILITY_IMAGE_LORAS = "image_loras"
 CAPABILITY_CHARACTER_SHEET = "character_sheet"
 CAPABILITY_MOSS_KREA2 = "moss_krea2"
+CAPABILITY_MOSS_FAST_LORA = "moss_fast_lora"
+CAPABILITY_MOSS_BASE = "moss_base"
 
 #: Every capability a plan may carry.  A capability outside this set is
 #: refused by name instead of silently falling back to a default.
 CAPABILITIES = (CAPABILITY_BASE_TOOLS, CAPABILITY_H3, CAPABILITY_IMAGE, CAPABILITY_REVIEW,
                 CAPABILITY_RELAYVSR, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
-                CAPABILITY_MOSS_KREA2)
+                CAPABILITY_MOSS_KREA2, CAPABILITY_MOSS_FAST_LORA, CAPABILITY_MOSS_BASE)
 
 #: Catalog file name -> (capability, expected catalog id).
 #:
@@ -319,7 +321,13 @@ def runtime_requirements(capability: str, catalog: dict, component_ids: list[str
     on a machine that cannot run it yet; what must not happen is that the
     machine is told the capability is ready.
     """
-    if capability in (CAPABILITY_IMAGE, CAPABILITY_RELAYVSR, CAPABILITY_MOSS_KREA2):
+    if capability in (
+        CAPABILITY_IMAGE,
+        CAPABILITY_RELAYVSR,
+        CAPABILITY_MOSS_KREA2,
+        CAPABILITY_MOSS_FAST_LORA,
+        CAPABILITY_MOSS_BASE,
+    ):
         platform = catalog.get("platform") or {}
         return {
             "min_vram_mb": platform.get("min_vram_mb"),

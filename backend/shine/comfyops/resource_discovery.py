@@ -489,7 +489,7 @@ def report(db) -> dict:
             required_h3_ids = None
         elif catalog_id in _MOSS_KREA2_CATALOG_IDS:
             default_cap = "moss_krea2"
-            required_h3_ids = set(deployment.MOSS_KREA2_COMPONENTS)
+            required_h3_ids = None
         else:
             default_cap = "h3"
             from shine.comfyops.setup_summary import REVIEW_COMPONENTS
@@ -513,8 +513,15 @@ def report(db) -> dict:
                     capability = "pdd" if "pdd" in cid else "h3"
                 else:
                     capability = "h3"
-            elif default_cap == "moss_krea2" and required_h3_ids is not None and cid not in required_h3_ids:
-                continue
+            elif default_cap == "moss_krea2":
+                if cid in deployment.MOSS_FAST_LORA_COMPONENTS:
+                    capability = "moss_fast_lora"
+                elif cid in deployment.MOSS_BASE_COMPONENTS:
+                    capability = "moss_base"
+                elif cid in deployment.MOSS_KREA2_COMPONENTS:
+                    capability = "moss_krea2"
+                else:
+                    continue
             else:
                 capability = default_cap
             bucket = per_capability.setdefault(capability, {

@@ -3919,7 +3919,7 @@
       "body": {
         "fields": {
           "capabilities": {
-            "maxItems": 8,
+            "maxItems": 10,
             "minItems": 1,
             "type": "array"
           },
@@ -3957,6 +3957,8 @@
                   "h3",
                   "image",
                   "moss_krea2",
+                  "moss_fast_lora",
+                  "moss_base",
                   "vlm",
                   "asr",
                   "relayvsr",
@@ -3965,7 +3967,7 @@
                 ],
                 "type": "string"
               },
-              "maxItems": 8,
+              "maxItems": 10,
               "minItems": 1,
               "type": "array"
             },
@@ -4027,7 +4029,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "ec280e04b616624f0f9efd3b4babd3deac46cefd01eb4a760a1c66d6fed0d403"
+        "schema_digest": "c842d0e8b8d9634c8a1542a889ea38abcbbf74bf0cd68db87c0fa043c9dd1c17"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4738,7 +4740,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "428dc2dd48c56ec134f7c1fe2dd3820f50b1f293e057c84d5a6a8532895ff8ff",
+      "api_contract_digest": "528da1188e8954951adf85884041a756aaf4efd200b57e088e8fdf89cdb30abb",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4747,7 +4749,7 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "bf8269af62318f4ed027a3790273ac006b036d0177b526a9ef2d898b7ae6c54b",
+      "contract_digest": "75046af5e45b4b6e0462ed4fedd3a15a9b5ae7ddd40967ef68df8616941224f2",
       "contract_revision": 6,
       "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照按用户选择单独整备。",
       "dispatch": "setup_repair",
@@ -4775,6 +4777,8 @@
             "h3",
             "image",
             "moss_krea2",
+            "moss_fast_lora",
+            "moss_base",
             "vlm",
             "asr",
             "relayvsr",
@@ -4782,7 +4786,7 @@
             "character_sheet"
           ],
           "has_default": false,
-          "max_length": 8,
+          "max_length": 10,
           "min_length": 1,
           "name": "capabilities",
           "nullable": false,
@@ -4894,7 +4898,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "428dc2dd48c56ec134f7c1fe2dd3820f50b1f293e057c84d5a6a8532895ff8ff",
+      "api_contract_digest": "528da1188e8954951adf85884041a756aaf4efd200b57e088e8fdf89cdb30abb",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -9299,9 +9303,9 @@
     }
   ],
   "digests": {
-    "api_contract": "0f3252ab42c5c50b997541c3b948d254130e0444c00555c6aa008658170a91ad",
-    "api_schema": "c1d2924419fa5738074ed6047d5f2ee0d7607b6f8eadb2f15f537a5ce165f1b9",
-    "contracts": "4ca01eba6b9408a5559a8dd76c5740b555858a5f4f324f4890d39d9c6eec45c4"
+    "api_contract": "671d1d61f79b2022d7e43b9f0b7267bfe5f877c653bd117df8bbddc8bc4bee71",
+    "api_schema": "585bc85a349470b6faac3766077f5979b934af2ff9b679201948eb1c430154db",
+    "contracts": "6c08662a32b4d214875a4aabfe423905c6f017c8da885b1bf561f9a80355a11f"
   },
   "discovered": [
     {

@@ -167,13 +167,22 @@ def _required_capability_files(catalog: dict, capability: str) -> set[tuple[str,
             if component.get("kind") == "model"
             for item in component.get("files", [])
         }
-    if capability == "moss_krea2":
-        from shine.comfyops.deployment import MOSS_KREA2_COMPONENTS
+    if capability in {"moss_krea2", "moss_fast_lora", "moss_base"}:
+        from shine.comfyops.deployment import (
+            MOSS_BASE_COMPONENTS,
+            MOSS_FAST_LORA_COMPONENTS,
+            MOSS_KREA2_COMPONENTS,
+        )
 
+        allowed = {
+            "moss_krea2": MOSS_KREA2_COMPONENTS,
+            "moss_fast_lora": MOSS_FAST_LORA_COMPONENTS,
+            "moss_base": MOSS_BASE_COMPONENTS,
+        }[capability]
         return {
             (component["component_id"], item["relative_path"], item["sha256"], item["size"])
             for component in catalog.get("components", [])
-            if component.get("kind") == "model" and component.get("component_id") in MOSS_KREA2_COMPONENTS
+            if component.get("kind") == "model" and component.get("component_id") in allowed
             for item in component.get("files", [])
         }
     raise HTTPException(409, "ADOPTION_CAPABILITY_UNKNOWN")

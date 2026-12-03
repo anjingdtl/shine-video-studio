@@ -52,6 +52,17 @@ function buildRetakeConfig(
     accelerator_id: base?.accelerator_id || 'native20',
     resolution_scale: typeof base?.resolution_scale === 'number' && base.resolution_scale > 0 ? base.resolution_scale : 0.5,
     second_pass: base?.second_pass && base.second_pass.enabled ? base.second_pass : null,
+    upscale: base?.upscale && base.upscale.enabled
+      ? {
+          enabled: true,
+          engine: 'relayvsr',
+          variant: 'x2',
+          quality_preset:
+            base.upscale.quality_preset === 'quality' || base.upscale.quality_preset === 'fast'
+              ? base.upscale.quality_preset
+              : 'balanced',
+        }
+      : null,
     seed: Number.isFinite(seed) && seed >= 0 ? Math.round(seed) : 78,
     provider: base?.provider || selectedJob?.provider || 'comfyui',
     style_loras: Array.isArray(base?.style_loras) ? base.style_loras : [],

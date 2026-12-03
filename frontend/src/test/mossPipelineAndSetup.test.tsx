@@ -246,4 +246,84 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
       stub.restore();
     }
   });
+
+  it('unifies M4 Stage 3 enhancement options (second pass + RelayVSR 2X) and top shooting pause/resume controls', async () => {
+    const { ScheduleProduceStagePage } = await import('../manual4/pages/ScheduleProduceStagePage');
+    const { Manual4App } = await import('../manual4/Manual4App');
+    const { StudioStub, jsonResponse } = await import('./studioStub');
+
+    const overviewRunning = {
+      project: { id: 'p-ctrl', title: '控制测试', description: '', language: 'Chinese', max_shot_seconds: 10, workflow_kind: 'manual4', created_at: '' },
+      readiness: {
+        project_id: 'p-ctrl', workflow_kind: 'manual4', next_stage: 'production', all_done: false,
+        stages: [
+          { key: 'storyboard', title: '① 人工分镜', done: true, status: 'done', blocker_count: 0, blockers: [], facts: {} },
+          { key: 'materials', title: '② 素材生成', done: true, status: 'done', blocker_count: 0, blockers: [], facts: {} },
+          { key: 'production', title: '③ 排片生产', done: false, status: 'active', blocker_count: 0, blockers: [], facts: { shots_total: 2, prompts_frozen: 2 } },
+          { key: 'delivery', title: '④ 产出成片', done: false, status: 'pending', blocker_count: 1, blockers: [], facts: {} },
+        ],
+        can_confirm_storyboard: true, can_start_production: true, can_assemble_delivery: false, summary: {},
+      },
+      worker_online: true,
+      gpu: { busy: true, active_leases: [], reconcile_required: [] },
+      production_progress: {
+        run_id: 'run-1', status: 'RUNNING', scope_kind: 'project', provider: 'comfyui',
+        phase: 'RENDERING', phase_label: 'H3 正在渲染视频', is_working: true, progress_pct: 28,
+        total_jobs: 2, passed_jobs: 0, failed_jobs: 0, needs_review_jobs: 0, queued_jobs: 1,
+        current_shot_no: 1, active_job: { id: 'j1', shot_id: 's1', shot_code: 'ep01-s01', status: 'RUNNING', ordinal: 0 },
+      },
+      recent_events: [],
+    };
+    const prodState = {
+      confirmed_revision: { id: 'sb1', revision: 1 },
+      promoted_assets: [],
+      episodes: [{ id: 'ep1', episode_no: 1, episode_code: 'ep01', title: '第1集', planned_total_seconds: 10, shots: [] }],
+      runs: [],
+      options: {
+        variants: [{ variant_id: 'h3-ref2va-int8-convrot', label: 'INT8', verified: true, lora_supported: true, accelerators: ['native20'] }],
+        accelerators: [{ id: 'native20', steps: 20, requires_pdd: false, label: '原生 20 步', verified: true }],
+        second_pass: { supported: true, recipes: ['h3-tail-refine-v1'], blockers: [] },
+        upscale: [{ engine: 'relayvsr', variant: 'x2', enabled: true, status: 'AVAILABLE', blockers: [] }],
+        frames: [{ orientation: 'landscape', aspect_ratio: '16:9', scale: 0.5, width: 672, height: 384 }],
+      },
+      readiness: overviewRunning.readiness,
+    };
+
+    const stub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-ctrl\/overview$/, respond: () => jsonResponse(overviewRunning) },
+      { method: 'GET', pattern: /system\/status$/, respond: () => jsonResponse({ environment: { services_verified: true, capabilities: {} } }) },
+      { method: 'GET', pattern: /manual4\/projects\/p-ctrl\/production\/state$/, respond: () => jsonResponse(prodState) },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-ctrl\/production\/runs\/run-1\/pause$/,
+        respond: () => jsonResponse({ run: { id: 'run-1', status: 'PAUSE_REQUESTED', jobs: [] }, state: prodState }),
+      },
+      { method: 'POST', pattern: /manual4\/projects\/p-ctrl\/production\/snapshot\/preview$/, respond: () => jsonResponse({ snapshot_sha256: 'abc', items: [] }) },
+    ]);
+
+    try {
+      const { unmount } = render(<Manual4App projectId="p-ctrl" initialStage="production" onBackToProjects={() => {}} />);
+      const pauseBtn = await screen.findByRole('button', { name: /暂停拍摄/ });
+      fireEvent.click(pauseBtn);
+      expect(stub.callsOf('POST', /runs\/run-1\/pause$/)).toHaveLength(1);
+      unmount();
+
+      render(
+        <ScheduleProduceStagePage
+          overview={overviewRunning as any}
+          onRefresh={async () => {}}
+          onNextStage={() => {}}
+        />,
+      );
+      expect(screen.queryByLabelText(/放大倍率/)).not.toBeInTheDocument();
+      const relayCheckbox = await screen.findByLabelText(/RelayVSR 2 倍超分/);
+      fireEvent.click(relayCheckbox);
+      fireEvent.click(screen.getByRole('button', { name: /预览提交快照/ }));
+      const snaps = stub.callsOf('POST', /production\/snapshot\/preview$/);
+      expect(snaps).toHaveLength(1);
+      expect((snaps[0].body as any).upscale).toMatchObject({ enabled: true, engine: 'relayvsr', variant: 'x2' });
+    } finally {
+      stub.restore();
+    }
+  });
 });

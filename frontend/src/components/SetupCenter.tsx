@@ -101,6 +101,8 @@ type ImageReadiness = {
 
 const IMAGE_BYTES = 17.3 * 1024 ** 3;
 const MOSS_KREA2_BYTES = 31995772096;
+const MOSS_FAST_LORA_BYTES = 1189176752;
+const MOSS_BASE_BYTES = 5413698958;
 const REVIEW_BYTES = { vlm: 10.6 * 1024 ** 3, asr: 1.9 * 1024 ** 3 };
 const RELAYVSR_BYTES = 5291054712;
 
@@ -110,6 +112,7 @@ const TIER_LABELS: Record<string, string> = {
 
 const CAP_LABELS: Record<CapabilityKey, string> = {
   h3: 'H3 视频生成', image: '素材出图（Qwen-Image 2.1）', moss_krea2: 'MOSS + Krea 2 电影质感出图',
+  moss_fast_lora: 'MOSS 4步加速 LoRA', moss_base: 'MOSS Base 底座模式',
   vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
   image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照',
 };
@@ -154,8 +157,8 @@ type DetectionSnapshot = {
 };
 
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
-  h3: false, image: false, moss_krea2: false, vlm: false, asr: false, relayvsr: false,
-  image_loras: false, character_sheet: false,
+  h3: false, image: false, moss_krea2: false, moss_fast_lora: false, moss_base: false,
+  vlm: false, asr: false, relayvsr: false, image_loras: false, character_sheet: false,
 };
 
 function readSnapshot(): DetectionSnapshot | null {
@@ -356,9 +359,13 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   // 出图权重是否已有，读后端能力结论与受管运行时 readiness，不再自查第二套扫描。
   const imagePresent = !!capFacts('image')?.FILES_FOUND;
   const mossPresent = !!capFacts('moss_krea2')?.FILES_FOUND;
+  const mossFastPresent = !!capFacts('moss_fast_lora')?.FILES_FOUND;
+  const mossBasePresent = !!capFacts('moss_base')?.FILES_FOUND;
   const h3Want = caps.h3 && !h3Complete;
   const imageWant = caps.image && !imagePresent;
   const mossWant = caps.moss_krea2 && !mossPresent;
+  const mossFastWant = caps.moss_fast_lora && !mossFastPresent;
+  const mossBaseWant = caps.moss_base && !mossBasePresent;
   const vlmWant = caps.vlm && !vlmReady;
   const asrWant = caps.asr && !asrReady;
   const relayvsrPresent = !!summary?.capabilities?.relayvsr?.facts?.FILES_FOUND;
@@ -379,6 +386,8 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const downloadBytes = (h3Want ? capDownloadBytes('h3', h3Bytes) ?? 0 : 0)
     + (imageWant ? capDownloadBytes('image', imageBytes) ?? 0 : 0)
     + (mossWant ? capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES) ?? 0 : 0)
+    + (mossFastWant ? capDownloadBytes('moss_fast_lora', MOSS_FAST_LORA_BYTES) ?? 0 : 0)
+    + (mossBaseWant ? capDownloadBytes('moss_base', MOSS_BASE_BYTES) ?? 0 : 0)
     + (vlmWant ? capDownloadBytes('vlm', REVIEW_BYTES.vlm) ?? 0 : 0)
     + (asrWant ? capDownloadBytes('asr', REVIEW_BYTES.asr) ?? 0 : 0)
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
@@ -391,13 +400,15 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (h3Want) rows.push({ key: 'h3', label: selectedVariant && !selectedVariant.auto_download_allowed ? 'H3 候选模型' : 'H3 视频权重', bytes: capDownloadBytes('h3', h3Bytes) });
     if (imageWant) rows.push({ key: 'image', label: '素材出图权重（Qwen）', bytes: capDownloadBytes('image', imageBytes) });
     if (mossWant) rows.push({ key: 'moss_krea2', label: 'MOSS + Krea 2 权重', bytes: capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES) });
+    if (mossFastWant) rows.push({ key: 'moss_fast_lora', label: CAP_LABELS.moss_fast_lora, bytes: capDownloadBytes('moss_fast_lora', MOSS_FAST_LORA_BYTES) });
+    if (mossBaseWant) rows.push({ key: 'moss_base', label: CAP_LABELS.moss_base, bytes: capDownloadBytes('moss_base', MOSS_BASE_BYTES) });
     if (vlmWant) rows.push({ key: 'vlm', label: '画面审片权重', bytes: capDownloadBytes('vlm', REVIEW_BYTES.vlm) });
     if (asrWant) rows.push({ key: 'asr', label: '语音核对权重', bytes: capDownloadBytes('asr', REVIEW_BYTES.asr) });
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 精修权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -417,20 +428,24 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       return pendingRepair ? '自动补装缺失基础工具' : '勾选上方能力后开始准备';
     }
     if (!capabilityRows.length) {
-      if (caps.relayvsr || caps.image_loras || caps.character_sheet) return '确认整备所选能力';
+      if (caps.relayvsr || caps.image_loras || caps.character_sheet || caps.moss_fast_lora || caps.moss_base) {
+        return '确认整备所选能力';
+      }
       return pendingRepair ? '自动补装缺失基础工具' : '确认并完成配置（不下载）';
     }
     if (capabilityRows.length > 1) return '确认整备所选能力';
     const row = capabilityRows[0];
     if (row.key === 'image') return `确认下载素材出图权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'moss_krea2') return `确认准备 MOSS + Krea 2 权重（约 ${gib(row.bytes)}）`;
+    if (row.key === 'moss_fast_lora') return `确认准备 MOSS 4步加速 LoRA（约 ${gib(row.bytes)}）`;
+    if (row.key === 'moss_base') return `确认准备 MOSS Base 底座权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'vlm') return `确认下载画面审片权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'asr') return `确认下载语音核对权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 精修权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'image_loras' || row.key === 'character_sheet') return '确认整备所选能力';
     if (selectedVariant && !selectedVariant.auto_download_allowed) return '确认准备 H3 候选模型';
     return `确认准备 H3 权重（约 ${gib(row.bytes)}）`;
-  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.image_loras, caps.character_sheet, pendingRepair, selectedVariant]);
+  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.image_loras, caps.character_sheet, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
 
   // The H3 scheme is a condition of the H3 capability alone: preparing only
   // image or review weights must not wait for an H3 variant that was never
@@ -640,6 +655,44 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                       ? '扫描未完成，待核验'
                       : summary?.capabilities?.moss_krea2
                         ? `需要下载 ${gib(capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES))}`
+                        : '正在读取本机文件状态'}</em></span>
+        </label>
+        <label className="setup-cap">
+          <input type="checkbox" checked={caps.moss_fast_lora} disabled={!!running}
+            onChange={(event) => toggleCap('moss_fast_lora', event.target.checked)} />
+          <Sparkles size={14} /><span><b>MOSS 4步加速 LoRA（SFT 4 步极速起底，可选，约 1.1 GiB）</b>
+            <em className={mossFastPresent ? 'cap-found-warn' : undefined}>
+              {capFacts('moss_fast_lora')?.RENDER_VERIFIED
+                ? 'LoRA 权重、节点与 4 步验证小样均已通过'
+                : capFacts('moss_fast_lora')?.FILES_VERIFIED
+                  ? (capFacts('moss_fast_lora')?.WORKFLOW_VALIDATED
+                    ? '权重与原生节点已核验，待验证小样'
+                    : '权重已逐字节核验，待核对原生节点与小样')
+                  : mossFastPresent
+                    ? '本机已找到 LoRA 权重，待核验与节点核对'
+                    : summary?.capabilities?.moss_fast_lora?.state === 'UNKNOWN'
+                      ? '扫描未完成，待核验'
+                      : summary?.capabilities?.moss_fast_lora
+                        ? `需要下载 ${gib(capDownloadBytes('moss_fast_lora', MOSS_FAST_LORA_BYTES))}`
+                        : '正在读取本机文件状态'}</em></span>
+        </label>
+        <label className="setup-cap">
+          <input type="checkbox" checked={caps.moss_base} disabled={!!running}
+            onChange={(event) => toggleCap('moss_base', event.target.checked)} />
+          <Sparkles size={14} /><span><b>MOSS Base 底座模式（生图可选底座，约 5.0 GiB）</b>
+            <em className={mossBasePresent ? 'cap-found-warn' : undefined}>
+              {capFacts('moss_base')?.RENDER_VERIFIED
+                ? 'Base 权重、节点与验证小样均已通过'
+                : capFacts('moss_base')?.FILES_VERIFIED
+                  ? (capFacts('moss_base')?.WORKFLOW_VALIDATED
+                    ? '权重与原生节点已核验，待验证小样'
+                    : '权重已逐字节核验，待核对原生节点与小样')
+                  : mossBasePresent
+                    ? '本机已找到 Base 权重，待核验与节点核对'
+                    : summary?.capabilities?.moss_base?.state === 'UNKNOWN'
+                      ? '扫描未完成，待核验'
+                      : summary?.capabilities?.moss_base
+                        ? `需要下载 ${gib(capDownloadBytes('moss_base', MOSS_BASE_BYTES))}`
                         : '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">

@@ -123,7 +123,7 @@
 .asset-blocker-list em { font-style: normal; color: var(--muted); font-size: var(--fs-caption); }
 .asset-blocker-reference { border-top: 1px dashed var(--asset-warn-line); padding-top: 6px; }
 .btn-primary, .btn-secondary {display: inline-flex;align-items: center;justify-content: center;gap: 7px;border-radius: 8px;cursor: pointer}
-.btn-primary {width: 100%;margin-top: 14px}
+.asset-center-shell .btn-primary, .btn-primary.btn-wide {width: 100%;margin-top: 14px}
 .btn-primary:disabled, .btn-secondary:disabled {cursor: not-allowed}
 .btn-secondary {white-space: nowrap}
 .btn-secondary.full {width: 100%}

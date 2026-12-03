@@ -243,6 +243,11 @@ _SHOT_RE = re.compile(
 )
 _FIELD_RE = re.compile(rf"{_LINE_PREFIX}(?P<label>[^:：]{{1,26}})[:：]\s*(?P<value>.*)$")
 _DURATION_RE = re.compile(r"^\s*(\d+(?:[.．]\d+)?)\s*(秒钟|秒|seconds?|secs?|s)?", re.IGNORECASE)
+_DURATION_RANGE_RE = re.compile(
+    r"^\s*(\d+(?:[.．]\d+)?)\s*(?:秒钟|秒|seconds?|secs?|s)?\s*[–—\-~～至到]\s*"
+    r"(\d+(?:[.．]\d+)?)\s*(秒钟|秒|seconds?|secs?|s)?",
+    re.IGNORECASE,
+)
 _DURATION_BRACKET_RE = re.compile(r"[（(\[【]([^）)\]】]+)[）)\]】]")
 _BRACKET_DURATION_LABEL_RE = re.compile(r"^(?:镜头时长|目标总时长|总时长|时长|target|duration)\s*", re.IGNORECASE)
 _TABLE_PIPE_RE = re.compile(r"(?<!\\)\|")
@@ -298,8 +303,17 @@ def _field(line: str) -> tuple[str | None, str]:
     return _field_key(label), value
 
 
-def _duration(value: str, *, require_unit: bool = False) -> tuple[float | None, str]:
+def _duration(value: str, *, require_unit: bool = False, allow_range: bool = False) -> tuple[float | None, str]:
     value = value.strip().removeprefix("**").removeprefix("__").lstrip()
+    if allow_range:
+        range_match = _DURATION_RANGE_RE.match(value)
+        if range_match and (not require_unit or range_match[3]):
+            tail = value[range_match.end():].lstrip().removeprefix("**").removeprefix("__").lstrip()
+            if not tail or tail[0] in "（(，,。；;：:·|｜":
+                start_s = float(range_match[1].replace("．", "."))
+                end_s = float(range_match[2].replace("．", "."))
+                if math.isfinite(start_s) and math.isfinite(end_s) and end_s > start_s:
+                    return round(end_s - start_s, 3), tail
     match = _DURATION_RE.match(value)
     if not match or (require_unit and not match[2]):
         return None, value
@@ -331,14 +345,23 @@ def _heading_details(tail: str, *, episode: bool = False) -> tuple[float | None,
         if bracket.start() != 0 and bracket.end() != len(tail):
             continue
         key, value = _field(bracket[1])
+        had_label = key is not None or bool(_BRACKET_DURATION_LABEL_RE.match(value.lstrip()))
         if key is None:
             value = _BRACKET_DURATION_LABEL_RE.sub("", value.lstrip())
-        seconds, extra = _duration(value, require_unit=key not in duration_keys)
+        seconds, extra = _duration(
+            value,
+            require_unit=key not in duration_keys,
+            allow_range=not episode and not had_label,
+        )
         if seconds is not None and not extra and (key is None or key in duration_keys):
             return seconds, _trim_heading(tail[:bracket.start()] + tail[bracket.end():])
     key, value = _field(tail)
     if key in duration_keys or not episode:
-        seconds, rest = _duration(value if key in duration_keys else tail, require_unit=key not in duration_keys)
+        seconds, rest = _duration(
+            value if key in duration_keys else tail,
+            require_unit=key not in duration_keys,
+            allow_range=not episode and key not in duration_keys,
+        )
         if seconds is not None:
             return seconds, _trim_heading(rest)
     return None, tail
@@ -1176,7 +1199,8 @@ def extract_h3_reference_anchors(
                     item = normalize_requested_asset(family, label, raw_val.rstrip("."))
             _add(item)
 
-    for ext in _extract_outside_line_assets(outside_lines):
+    outside_candidates = [*(outside_lines or ()), *(prompt_text or "").splitlines()]
+    for ext in _extract_outside_line_assets(outside_candidates):
         _add(ext)
 
     if include_context_hints:
