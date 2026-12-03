@@ -30,7 +30,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 REDIRECT_POLICY_BY_ORIGIN = {
-    "huggingface.co": {"us.aws.cdn.hf.co"},
+    "huggingface.co": {"us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"},
     "github.com": {"codeload.github.com", "release-assets.githubusercontent.com"},
 }
 
@@ -44,8 +44,14 @@ class PackageFile(BaseModel):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     size: int = Field(gt=0)
     redirect_hosts: list[
-        Literal["huggingface.co", "us.aws.cdn.hf.co", "codeload.github.com", "release-assets.githubusercontent.com"]
-    ] = Field(default_factory=list, max_length=2)
+        Literal[
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co",
+            "codeload.github.com",
+            "release-assets.githubusercontent.com",
+        ]
+    ] = Field(default_factory=list, max_length=3)
 
     @model_validator(mode="after")
     def redirect_policy(self):

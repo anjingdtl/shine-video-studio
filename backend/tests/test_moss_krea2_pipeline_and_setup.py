@@ -25,8 +25,15 @@ pytestmark = pytest.mark.integration
 
 def test_setup_summary_and_preparation_include_moss_krea2_capability(api, tmp_path):
     """Setup card exposes moss_krea2, reuses Qwen/qwen_image_vae, and queues MOSS_VERIFY/MOSS_SAMPLES."""
+    from shine.comfyops import installer
+
     catalog = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
     assert capability.catalog_capability(deployment.MOSS_KREA2_CATALOG, catalog) == capability.CAPABILITY_MOSS_KREA2
+    # Every pinned MOSS+Krea2 file (including XetHub redirect host) must pass installer.PackageFile validation.
+    for comp in catalog["components"]:
+        for entry in comp["files"]:
+            pf = installer.PackageFile.model_validate(entry)
+            assert pf.sha256 == entry["sha256"]
 
     comfy_root = tmp_path / "ComfyUI"
     (comfy_root / "main.py").parent.mkdir(parents=True, exist_ok=True)

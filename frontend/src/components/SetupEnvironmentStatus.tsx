@@ -364,7 +364,7 @@ export function SetupEnvironmentStatus({
                 return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
                   title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Check size={12} /> 一键整备 MOSS + Krea 2（核对节点并验证小样）
+                  <Check size={12} /> 一键整备 MOSS + Krea 2
                 </button>;
               }
               // 文件已齐但运行未核验：交给同一个「一键准备」后台任务核对运行

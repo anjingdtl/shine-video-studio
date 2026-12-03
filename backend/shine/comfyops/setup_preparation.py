@@ -1423,8 +1423,11 @@ def _step_recipe(factory, settings, task) -> dict[str, Any]:
         return {"status": "DONE", "detail": "运行合同已激活，沿用现有配置，无需重新生成。"}
     # Both capabilities share one physical recipe. H3 owns it when requested,
     # and the image binding consumes that exact recipe instead of rewriting it.
-    capability = "h3" if "h3" in capabilities else "image"
-    if capability not in capabilities:
+    capability = (
+        "h3" if "h3" in capabilities
+        else ("image" if ("image" in capabilities or "moss_krea2" in capabilities) else "")
+    )
+    if not capability:
         return {"status": "SKIPPED", "detail": "这次没有需要生成运行配置的能力。"}
     guard = _claim_guard_for(task)
     gen_extra = {"claim_guard": guard} if _accepts_kwarg(deployment.generate_configuration, "claim_guard") else {}
