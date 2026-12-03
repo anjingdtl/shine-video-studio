@@ -697,8 +697,12 @@ def test_same_scene_cut_window_derivation_and_multi_source_invalidation(tmp_path
         tight_camera = {**spec3.camera, "shot_size": "medium close-up", "camera_setup": "single_focus"}
         solo = spec3.model_copy(update={"camera": tight_camera, "characters": ["Li Wei"]})
         assert continuity_source_jobs(db, proj_id, solo) == []
-        matching_cast = spec3.model_copy(update={"camera": tight_camera})
-        assert [(role, job.id) for role, job in continuity_source_jobs(db, proj_id, matching_cast)] == [
+        # Cross-scale wide -> medium close also routes to the scene plate (R4 Phase B B6 showed shot-type collapse).
+        matching_cast_tight = spec3.model_copy(update={"camera": tight_camera})
+        assert continuity_source_jobs(db, proj_id, matching_cast_tight) == []
+        # Same-scale coaxial same-cast keeps the still scene_anchor.
+        matching_cast_same_scale = spec3.model_copy(update={"camera": {**spec3.camera, "camera_setup": "single_focus"}})
+        assert [(role, job.id) for role, job in continuity_source_jobs(db, proj_id, matching_cast_same_scale)] == [
             ("scene_anchor", j1_id),
         ]
 
@@ -1222,3 +1226,405 @@ def test_manual4_same_scene_cut_end_to_end(tmp_path: Path):
     finally:
         eng.dispose()
         app.state.m4_engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 1.7 R4 Counterexample audit: cast subset, blocking change, 180/OTS, messy
+# camera fields, missing/unreadable scene plates, package vs job consistency,
+# and series resume unpack
+# ---------------------------------------------------------------------------
+
+
+def test_same_scene_cut_r4_routing_counterexamples_and_resume_plan(tmp_path: Path):
+    from shine.comfyops.production_series import peek_series_resume_plan
+    from shine.media.continuity import is_reverse_scene_view, same_scene_cut_source_intents
+    from shine.schemas import CharacterPlacement, Facing, FrameZone, ShotBlocking
+
+    db_path = tmp_path / "r4_counter.db"
+    eng = make_engine(f"sqlite:///{db_path.as_posix()}")
+    Base.metadata.create_all(eng)
+    session_factory = make_session_factory(eng)
+    try:
+        with session_factory.begin() as db:
+            proj = Project(title="R4 Counterexamples", language="Chinese")
+            db.add(proj)
+            db.flush()
+            sv = StyleVersion(
+                project_id=proj.id,
+                version=1,
+                snapshot=_style_en().model_dump(mode="json"),
+                sha256="c" * 64,
+                approved_by="user",
+            )
+            db.add(sv)
+            db.flush()
+
+            anchor_blocking = ShotBlocking(
+                axis="study-axis",
+                placements=[
+                    CharacterPlacement(
+                        character="Li Wei", zone=FrameZone.LEFT_MG, facing=Facing.FACING_RIGHT, posture="seated calmly"
+                    ),
+                    CharacterPlacement(
+                        character="Shen Qing",
+                        zone=FrameZone.RIGHT_MG,
+                        facing=Facing.FACING_LEFT,
+                        posture="seated calmly",
+                    ),
+                ],
+            )
+            anchor_shot = Shot(
+                project_id=proj.id,
+                name="S1-anchor",
+                revision=1,
+                spec=ShotSpec(
+                    style_version_id=sv.id,
+                    story_beat="Wide two-shot across the study desk.",
+                    characters=["Li Wei", "Shen Qing"],
+                    duration_target_s=5.0,
+                    camera={"scene_angle": "front", "camera_height": "eye_level", "shot_size": "medium wide shot"},
+                    blocking=anchor_blocking,
+                    continuity=ContinuitySettings(mode=ContinuityMode.CUT),
+                ).model_dump(mode="json"),
+            )
+            db.add(anchor_shot)
+            db.flush()
+
+            prev_same_cam_shot = Shot(
+                project_id=proj.id,
+                name="S2-prev-same",
+                revision=1,
+                spec=ShotSpec(
+                    style_version_id=sv.id,
+                    story_beat="Li Wei rises from his chair beside the desk.",
+                    characters=["Li Wei", "Shen Qing"],
+                    duration_target_s=5.0,
+                    camera={"scene_angle": "Front ", "camera_height": "eye-level", "shot_size": "Medium Wide (MWS)"},
+                    blocking=anchor_blocking,
+                    continuity=ContinuitySettings(mode=ContinuityMode.SAME_SCENE_CUT, anchor_shot_id=anchor_shot.id),
+                ).model_dump(mode="json"),
+            )
+            db.add(prev_same_cam_shot)
+            db.flush()
+
+            def _spec(
+                *,
+                camera: dict,
+                characters: list[str] | None = None,
+                blocking: ShotBlocking | None = None,
+                carry_prev_tail: bool = False,
+                previous_shot_id: str | None = None,
+            ) -> ShotSpec:
+                return ShotSpec(
+                    style_version_id=sv.id,
+                    story_beat="Test beat",
+                    characters=characters if characters is not None else ["Li Wei", "Shen Qing"],
+                    duration_target_s=5.0,
+                    camera=camera,
+                    blocking=blocking,
+                    continuity=ContinuitySettings(
+                        mode=ContinuityMode.SAME_SCENE_CUT,
+                        anchor_shot_id=anchor_shot.id,
+                        previous_shot_id=previous_shot_id or anchor_shot.id,
+                        carry_prev_tail=carry_prev_tail,
+                    ),
+                )
+
+            # 1) Positive: same axis, same cast, inconsistent camera formatting -> keeps still anchor.
+            pos_still = _spec(
+                camera={"scene_angle": " Front ", "camera_height": "eye-level", "shot_size": "Medium Wide (MWS)"},
+                blocking=anchor_blocking,
+            )
+            assert [i.role_slot for i in same_scene_cut_source_intents(db, proj.id, pos_still)] == ["scene_anchor"]
+
+            # 2) Positive: compatible tail with changed blocking & carry_prev_tail=True -> anchor + prev_tail.
+            moved_blocking = ShotBlocking(
+                axis="study-axis",
+                placements=[
+                    CharacterPlacement(
+                        character="Li Wei",
+                        zone=FrameZone.RIGHT_BG,
+                        facing=Facing.FACING_LEFT,
+                        posture="standing upright",
+                    ),
+                    CharacterPlacement(
+                        character="Shen Qing",
+                        zone=FrameZone.RIGHT_MG,
+                        facing=Facing.FACING_LEFT,
+                        posture="seated calmly",
+                    ),
+                ],
+            )
+            pos_tail = _spec(
+                camera={"scene_angle": "front", "camera_height": "eye_level", "shot_size": "MWS"},
+                blocking=moved_blocking,
+                carry_prev_tail=True,
+                previous_shot_id=prev_same_cam_shot.id,
+            )
+            assert [(i.role_slot, i.shot_id) for i in same_scene_cut_source_intents(db, proj.id, pos_tail)] == [
+                ("scene_anchor", anchor_shot.id),
+                ("prev_tail", prev_same_cam_shot.id),
+            ]
+
+            # 3) Counterexample: cast subset even at SAME wide scale -> must route to empty scene plate.
+            subset_wide = _spec(
+                camera={"scene_angle": "front", "camera_height": "eye_level", "shot_size": "medium wide shot"},
+                characters=["Li Wei"],
+            )
+            assert same_scene_cut_source_intents(db, proj.id, subset_wide) == []
+
+            # 4) Counterexample: same camera & cast, blocking changed without carry_prev_tail -> empty plate.
+            changed_blocking_no_tail = _spec(
+                camera={"scene_angle": "front", "camera_height": "eye_level", "shot_size": "medium wide shot"},
+                blocking=moved_blocking,
+                carry_prev_tail=False,
+            )
+            assert same_scene_cut_source_intents(db, proj.id, changed_blocking_no_tail) == []
+
+            # 5) Counterexample: 180-degree / OTS spelling variants -> reverse view & empty plate.
+            for rev_cam in (
+                {"scene_angle": "Reverse ", "shot_size": "medium wide shot"},
+                {"angle": "reverse_angle", "shot_size": "medium wide shot"},
+                {"composition": "180-degree reverse shot across the desk"},
+                {"composition": "Counter-shot over the shoulder"},
+                {"camera_setup": "OTS_Focus", "shot_size": "medium wide shot"},
+            ):
+                assert is_reverse_scene_view(rev_cam) is True
+                assert same_scene_cut_source_intents(db, proj.id, _spec(camera=rev_cam)) == []
+
+            # 6) Counterexample: missing/inconsistent shot_size, height, or None values -> empty plate, never crash.
+            from shine.media.continuity import same_scene_cut_needs_scene_plate
+
+            for messy_cam in (
+                {"scene_angle": "front", "shot_size": "closeup"},
+                {"scene_angle": "front", "composition": "Tight close-up on both hands"},
+                {"scene_angle": "front", "shot_size": "medium wide shot", "camera_height": "Low-Angle"},
+                {"scene_angle": "front", "shot_size": "medium wide shot", "composition": "Low-angle framing"},
+                {"composition": "Unstructured framing note without angle or scale"},
+            ):
+                assert same_scene_cut_source_intents(db, proj.id, _spec(camera=messy_cam)) == []
+            assert same_scene_cut_needs_scene_plate(
+                {"scene_angle": None, "shot_size": "ECU", "camera_height": None},
+                {"scene_angle": "front", "shot_size": "medium wide shot"},
+                anchor_has_extra_performers=False,
+            ) is True
+
+            # 7) peek_series_resume_plan must unpack 4-tuple _source_items without crashing.
+            series = ProductionSeries(
+                project_id=proj.id, status="NEEDS_REVIEW", provider="comfyui", shot_count=2, completed_count=0,
+            )
+            db.add(series)
+            db.flush()
+            j1_fail = Job(
+                project_id=proj.id, shot_id=anchor_shot.id, shot_revision=1, style_version_id=sv.id,
+                request={}, idempotency_key="r4-resume-j1", status="FAILED", failure_code="TEST_FAIL",
+                provider="comfyui", generation_mode="Ref2VA",
+            )
+            db.add(j1_fail)
+            db.flush()
+            it1 = ProductionSeriesItem(
+                series_id=series.id, shot_id=anchor_shot.id, position=0, status="BLOCKED",
+                job_id=j1_fail.id, continuity_mode="cut",
+            )
+            it2 = ProductionSeriesItem(
+                series_id=series.id, shot_id=prev_same_cam_shot.id, position=1, status="PENDING",
+                continuity_mode="same_scene_cut",
+            )
+            db.add_all([it1, it2])
+            db.flush()
+            plan = peek_series_resume_plan(db, series)
+            assert plan["resumable"] is False
+            assert plan["reason"] == "SERIES_NO_RUNNABLE_ITEMS"
+    finally:
+        eng.dispose()
+
+
+def test_same_scene_cut_missing_or_unreadable_reverse_plate_never_falls_back_to_front(tmp_path: Path):
+    from fastapi import HTTPException
+
+    from shine.director.models import DirectorEpisodePlan
+    from shine.director.package import build_package, package_readiness
+    from shine.models import Asset, ShotAssetBinding, WorkflowProfile
+    from shine.schemas import CreateJob, RenderProvider
+    from shine.services import SceneAnglePlateError, make_render_request
+
+    # 1) Direct resolver/manifest: missing 'reverse' view key must NOT pick 'front'/'left'/'right' or master.
+    partial_views = {
+        angle: {
+            "storage_path": f"assets/scene_{angle}.png",
+            "sha256": hashlib.sha256(f"scene:{angle}".encode()).hexdigest(),
+        }
+        for angle in ("front", "left", "right")
+    }
+    scene_no_reverse = _make_asset(
+        "scene-no-rev",
+        role="scene",
+        entity_id="Study Room",
+        provenance={"scene_sheet": {"version": 1, "views": partial_views}},
+    )
+    rev_spec = ShotSpec(
+        style_version_id="sv-1",
+        story_beat="Over-the-shoulder reverse shot on Shen Qing.",
+        characters=["Shen Qing"],
+        duration_target_s=5.0,
+        camera={"camera_setup": "ots_focus", "scene_angle": "reverse", "shot_size": "medium close-up"},
+        continuity=ContinuitySettings(mode=ContinuityMode.SAME_SCENE_CUT, anchor_shot_id="s1"),
+    )
+    with pytest.raises(SceneAnglePlateError) as exc_missing:
+        resolve_scene_angle_views(scene_no_reverse, rev_spec, same_scene_cut=True)
+    assert exc_missing.value.code == "SCENE_ANGLE_VIEW_MISSING"
+
+    # Also refuses when reverse is implied only by camera_setup without explicit scene_angle.
+    implied_rev_spec = rev_spec.model_copy(
+        update={"camera": {"camera_setup": "ots_focus", "shot_size": "medium close-up"}}
+    )
+    with pytest.raises(SceneAnglePlateError) as exc_implied:
+        resolve_scene_angle_views(scene_no_reverse, implied_rev_spec, same_scene_cut=True)
+    assert exc_implied.value.code == "SCENE_ANGLE_VIEW_MISSING"
+
+    # 2) Unreadable reverse file on disk: package_readiness and make_render_request must both fail closed.
+    db_path = tmp_path / "r4_plates.db"
+    eng = make_engine(f"sqlite:///{db_path.as_posix()}")
+    Base.metadata.create_all(eng)
+    session_factory = make_session_factory(eng)
+    settings = Settings(data_dir=tmp_path, database_url=f"sqlite:///{db_path.as_posix()}")
+    (tmp_path / "assets").mkdir(parents=True, exist_ok=True)
+    char_png = _minimal_png(16, 16)
+    char_sha = hashlib.sha256(char_png).hexdigest()
+    scene_png = _minimal_png(24, 16)
+    scene_sha = hashlib.sha256(scene_png).hexdigest()
+    front_png = _minimal_png(32, 16)
+    front_sha = hashlib.sha256(front_png).hexdigest()
+    reverse_png = _minimal_png(40, 16)
+    reverse_sha = hashlib.sha256(reverse_png).hexdigest()
+    (tmp_path / "assets" / "char.png").write_bytes(char_png)
+    (tmp_path / "assets" / "scene_master.png").write_bytes(scene_png)
+    (tmp_path / "assets" / "scene_front.png").write_bytes(front_png)
+    # Intentionally omit assets/scene_reverse.png on disk first.
+
+    try:
+        with session_factory.begin() as db:
+            proj = Project(title="R4 Plate Consistency", language="Chinese")
+            db.add(proj)
+            db.flush()
+            sv = StyleVersion(
+                project_id=proj.id,
+                version=1,
+                snapshot=_style_en().model_dump(mode="json"),
+                sha256="p" * 64,
+                approved_by="user",
+            )
+            db.add(sv)
+            db.flush()
+            proj.frozen_style_version_id = sv.id
+
+            a_char = Asset(
+                project_id=proj.id, kind="image", role="character", entity_id="Shen Qing",
+                filename="char.png", content_type="image/png", storage_path="assets/char.png",
+                sha256=char_sha, byte_size=len(char_png), approved=True, locked=True, provenance={},
+            )
+            a_scene = Asset(
+                project_id=proj.id, kind="image", role="scene", entity_id="Study Room",
+                filename="scene_master.png", content_type="image/png", storage_path="assets/scene_master.png",
+                sha256=scene_sha, byte_size=len(scene_png), approved=True, locked=True,
+                provenance={
+                    "scene_sheet": {
+                        "version": 1,
+                        "views": {
+                            "front": {"storage_path": "assets/scene_front.png", "sha256": front_sha},
+                            "reverse": {"storage_path": "assets/scene_reverse.png", "sha256": reverse_sha},
+                        },
+                    }
+                },
+            )
+            db.add_all([a_char, a_scene])
+            db.flush()
+
+            s1 = Shot(
+                project_id=proj.id, name="S1", revision=1,
+                spec=ShotSpec(
+                    style_version_id=sv.id, story_beat="Establish room.", characters=["Shen Qing"],
+                    duration_target_s=5.0,
+                    camera={"scene_angle": "front", "shot_size": "medium wide shot", "camera_height": "eye_level"},
+                    continuity=ContinuitySettings(mode=ContinuityMode.CUT),
+                ).model_dump(mode="json"),
+            )
+            db.add(s1)
+            db.flush()
+            s2 = Shot(
+                project_id=proj.id, name="S2-reverse", revision=1,
+                spec=ShotSpec(
+                    style_version_id=sv.id, story_beat="Reverse close-up on Shen Qing.", characters=["Shen Qing"],
+                    duration_target_s=5.0,
+                    camera={"scene_angle": "reverse", "camera_setup": "reverse_focus", "shot_size": "close-up"},
+                    continuity=ContinuitySettings(mode=ContinuityMode.SAME_SCENE_CUT, anchor_shot_id=s1.id),
+                ).model_dump(mode="json"),
+            )
+            db.add(s2)
+            db.flush()
+            for sh in (s1, s2):
+                db.add_all([
+                    ShotAssetBinding(shot_id=sh.id, asset_id=a_char.id, use_as="subject", ordinal=0),
+                    ShotAssetBinding(shot_id=sh.id, asset_id=a_scene.id, use_as="picture", ordinal=1),
+                ])
+            profile = WorkflowProfile(
+                project_id=proj.id, name="ref2va-test", mode="Ref2VA",
+                graph={"1": {"class_type": "Prompt", "inputs": {"text": ""}}},
+                graph_sha256="g" * 64,
+                parameter_map={
+                    "prompt": "1.inputs.text",
+                    "reference_subject_1": "2.inputs.image",
+                    "reference_picture_1": "3.inputs.image",
+                },
+                media_transfers={},
+            )
+            db.add(profile)
+            db.flush()
+            from shine.director.contracts import derive_episode_plan
+
+            plan_payload = derive_episode_plan([s1, s2], target_seconds=10, tolerance_seconds=5).model_dump(mode="json")
+            ep_plan = DirectorEpisodePlan(
+                project_id=proj.id, version=1, status="CONFIRMED",
+                target_seconds=10, tolerance_seconds=5,
+                payload=plan_payload,
+                sha256="e" * 64,
+            )
+            db.add(ep_plan)
+            db.flush()
+            pkg = build_package(db, proj, workflow_profile_id=profile.id, plan=ep_plan)
+
+            readiness_missing = package_readiness(db, pkg, asset_root=tmp_path)
+            assert readiness_missing["ready"] is False
+            assert any(
+                b["code"] == "SCENE_ANGLE_VIEW_UNREADABLE" and b.get("shot_id") == s2.id
+                for b in readiness_missing["blockers"]
+            )
+            assert not any(
+                b.get("shot_id") == s2.id for b in readiness_missing["pending_dependencies"]
+            )
+
+            with pytest.raises(HTTPException) as job_exc:
+                make_render_request(
+                    db, proj, s2,
+                    CreateJob(shot_id=s2.id, provider=RenderProvider.COMFYUI, workflow_profile_id=profile.id),
+                    offline=True, settings=settings,
+                )
+            assert job_exc.value.status_code == 409
+            assert job_exc.value.detail["code"] == "SCENE_ANGLE_VIEW_UNREADABLE"
+
+            # Restoring the reverse plate unblocks both package_readiness and make_render_request consistently.
+            (tmp_path / "assets" / "scene_reverse.png").write_bytes(reverse_png)
+            readiness_ok = package_readiness(db, pkg, asset_root=tmp_path)
+            assert readiness_ok["ready"] is True, readiness_ok["blockers"]
+            req, _, _ = make_render_request(
+                db, proj, s2,
+                CreateJob(shot_id=s2.id, provider=RenderProvider.COMFYUI, workflow_profile_id=profile.id),
+                offline=True, settings=settings,
+            )
+            scene_refs = [item for item in req.reference_manifest if item.asset_role == "scene"]
+            assert len(scene_refs) == 1
+            assert scene_refs[0].role == "scene_angle:reverse"
+            assert scene_refs[0].storage_key == "assets/scene_reverse.png"
+            assert scene_refs[0].sha256 == reverse_sha
+    finally:
+        eng.dispose()

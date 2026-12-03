@@ -1090,6 +1090,16 @@ def _is_same_scene_cut(shot_spec: ShotSpec | Mapping[str, Any] | None) -> bool:
     return False
 
 
+class SceneAnglePlateError(ValueError):
+    """Raised when a required directional scene plate is missing or unreadable."""
+
+    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
 def resolve_scene_angle_views(
     asset: Asset,
     shot_spec: ShotSpec | Mapping[str, Any] | None = None,
@@ -1102,31 +1112,74 @@ def resolve_scene_angle_views(
     """Deterministically expand a 4-view scene master asset into 1 or 2 full-size angle views.
 
     Returns an empty list when the asset has no valid ``provenance["scene_sheet"]["views"]``
-    (preserving 100% passthrough compatibility for legacy single-image scenes) or when the
-    opening angle file is missing on disk.
+    (preserving 100% passthrough compatibility for legacy single-image scenes), or for a
+    non-reverse, non-same_scene_cut shot when the opening angle file is missing on disk.
+    For ``same_scene_cut`` or reverse/OTS shots backed by a scene sheet, a missing or
+    unreadable target angle plate raises :class:`SceneAnglePlateError` instead of falling
+    back to the front view or composite sheet master.
     """
     from shine.asset_center.scene_sheet import scene_sheet_views_from_provenance
 
-    views = scene_sheet_views_from_provenance(getattr(asset, "provenance", None))
+    provenance = getattr(asset, "provenance", None)
+    has_scene_sheet = isinstance(provenance, Mapping) and isinstance(provenance.get("scene_sheet"), Mapping)
+    views = scene_sheet_views_from_provenance(provenance)
     if not views:
+        if has_scene_sheet and same_scene_cut:
+            raise SceneAnglePlateError(
+                "SCENE_ANGLE_VIEW_MISSING",
+                "场景四视图缺少可用的方向空景板，拒绝回退到场景主图",
+                details={"asset_id": getattr(asset, "id", None), "angle": None, "available_angles": []},
+            )
         return []
 
     camera, motivation, placements = _extract_shot_camera_and_context(shot_spec)
+    reverse_shot = is_reverse_scene_view(camera)
+    strict_plate = same_scene_cut or reverse_shot
     raw_angle = str(camera.get("scene_angle") or "").strip().lower()
-    if raw_angle in views:
-        opening_angle = raw_angle
-    elif same_scene_cut and is_reverse_scene_view(camera):
-        # Prefer the approved reverse plate for reverse/OTS when the shot has
-        # no explicit eligible view.
-        opening_angle = next(
-            (cand for cand in ("reverse", "left", "right", "front") if cand in views),
-            next(iter(views)),
-        )
+    if raw_angle:
+        if raw_angle in views:
+            opening_angle = raw_angle
+        elif strict_plate:
+            raise SceneAnglePlateError(
+                "SCENE_ANGLE_VIEW_MISSING",
+                f"场景空景板缺少镜头所需的 {raw_angle} 视角，拒绝回退到其他方向或场景主图",
+                details={
+                    "asset_id": getattr(asset, "id", None),
+                    "angle": raw_angle,
+                    "available_angles": sorted(views),
+                },
+            )
+        else:
+            opening_angle = _infer_default_scene_angle(views, motivation=motivation, placements=placements)
+    elif reverse_shot:
+        if "reverse" in views:
+            opening_angle = "reverse"
+        else:
+            raise SceneAnglePlateError(
+                "SCENE_ANGLE_VIEW_MISSING",
+                "反打/过肩镜头缺少 reverse 方向空景板，拒绝送入正面图或场景主图",
+                details={
+                    "asset_id": getattr(asset, "id", None),
+                    "angle": "reverse",
+                    "available_angles": sorted(views),
+                },
+            )
     else:
         opening_angle = _infer_default_scene_angle(views, motivation=motivation, placements=placements)
 
     opening_view = views.get(opening_angle)
     if not opening_view or not _view_file_readable(asset_root, opening_view["storage_path"]):
+        if strict_plate:
+            raise SceneAnglePlateError(
+                "SCENE_ANGLE_VIEW_UNREADABLE",
+                f"镜头所需的 {opening_angle} 方向空景板文件缺失或不可读，拒绝回退到场景主图",
+                details={
+                    "asset_id": getattr(asset, "id", None),
+                    "angle": opening_angle,
+                    "storage_path": opening_view.get("storage_path") if opening_view else None,
+                    "available_angles": sorted(views),
+                },
+            )
         logger.warning(
             "Scene sheet opening angle file missing or unreadable; falling back to master asset",
             extra={"asset_id": getattr(asset, "id", None), "angle": opening_angle},
@@ -1684,10 +1737,16 @@ def make_render_request(
         from shine.media.output_layout import output_root
 
         asset_root = output_root(db, settings)
-    manifest = build_reference_manifest(
-        ordered, assets, shot_spec=spec, asset_root=asset_root,
-        same_scene_slots=tuple(intent.role_slot for intent in same_scene_intents),
-    )
+    try:
+        manifest = build_reference_manifest(
+            ordered, assets, shot_spec=spec, asset_root=asset_root,
+            same_scene_slots=tuple(intent.role_slot for intent in same_scene_intents),
+        )
+    except SceneAnglePlateError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": exc.message, "shot_id": shot.id, **exc.details},
+        ) from exc
     if len(manifest) > MAX_TOTAL_REFERENCES:
         raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
     profile = None

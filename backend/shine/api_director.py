@@ -531,23 +531,27 @@ def list_package_episodes(package_id: str, db: DBSession) -> list[dict[str, Any]
 
 
 @router.get("/director-packages/{package_id}/readiness")
-def package_readiness_endpoint(package_id: str, db: DBSession) -> dict[str, Any]:
+def package_readiness_endpoint(package_id: str, request: Request, db: DBSession) -> dict[str, Any]:
+    from shine.media.output_layout import output_root_for_request
+
     package = db.get(DirectorPackageVersion, package_id)
     if package is None:
         raise HTTPException(404, "DIRECTOR_PACKAGE_NOT_FOUND")
-    return package_readiness(db, package)
+    return package_readiness(db, package, asset_root=output_root_for_request(request, db))
 
 
 @router.post("/director-packages/{package_id}/confirm")
-def confirm_package_endpoint(package_id: str, actor: Operator, db: DBSession,
+def confirm_package_endpoint(package_id: str, request: Request, actor: Operator, db: DBSession,
                              body: dict[str, Any] | None = None) -> dict[str, Any]:
+    from shine.media.output_layout import output_root_for_request
+
     package = db.get(DirectorPackageVersion, package_id)
     if package is None:
         raise HTTPException(404, "DIRECTOR_PACKAGE_NOT_FOUND")
     if body and body.get("expected_manifest_sha256") and \
             body["expected_manifest_sha256"] != package.manifest_sha256:
         raise HTTPException(409, "DIRECTOR_PACKAGE_CHANGED")
-    confirm_package(db, package, actor=actor)
+    confirm_package(db, package, actor=actor, asset_root=output_root_for_request(request, db))
     db.commit()
     db.refresh(package)
     return package_public(package, episodes=package_episodes(db, package.id))

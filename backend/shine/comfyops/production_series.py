@@ -1822,7 +1822,7 @@ def peek_series_resume_plan(db, series: ProductionSeries) -> dict[str, Any]:
             continue
         if item.continuity_mode != "cut":
             dep_blocked = False
-            for _role_slot, dep_item, _dep_shot_id in _source_items(db, item, items):
+            for _role_slot, dep_item, _dep_shot_id, _explicit_job in _source_items(db, item, items):
                 if dep_item is not None:
                     source = jobs.get(dep_item.job_id) if dep_item.job_id else None
                     if source is None or source.status != "PASSED" or source.stale:

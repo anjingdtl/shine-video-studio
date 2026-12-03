@@ -679,7 +679,11 @@ def _dispatch_next_batch(db: Session, run: ProductionRun, *, settings) -> Produc
     # Package confirmation is not a permanent start licence: every dispatch
     # re-verifies the frozen identities, so a workflow/style/preproduction
     # change under a confirmed package blocks the next batch with its reason.
-    readiness = package_readiness(db, package)
+    from shine.media.output_layout import output_root
+
+    readiness = package_readiness(
+        db, package, asset_root=output_root(db, settings) if settings is not None else None,
+    )
     if not readiness["startable"]:
         blocker = readiness["blockers"][0] if readiness["blockers"] else {"code": "PACKAGE_NOT_STARTABLE"}
         for episode in episodes:

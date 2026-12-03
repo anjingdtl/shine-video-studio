@@ -247,3 +247,124 @@
 - 以 `POST /api/v1/setup/managed-processes/release` 核验受管后台，随后用 `scripts/stop_shine.py --data-dir <本轮 data>` 停隔离栈，退出码为 0。`processes.json` 和 `supervisor.json` 已撤销。8151、5201、8801、8249 均无监听。36 条租约全部 `RELEASED`。RTX 5080 由验收峰值回落至 1,651 MiB。
 - `scripts/clean_test_workspace.py --work-root <测试根> --apply --prune-links` 按演练清单执行，保留本机约定中的旧备份及 R1/R2 轮次。移除 R3 隔离数据 625.5 MiB、R3 定向 basetemp 22.4 MiB、两次失败分片留下的 basetemp 9,534.6 MiB。合计 **10,182.5 MiB**，错误 0，复查待清 0.0 MiB。清理后占盘约 **1,228.5 MiB（1.20 GiB）**，满足 2 GiB 预算。三个轮次各自的 16、8、20 支原片均可读取。
 - 仓库 `.env` SHA-256 为 `931B8BBAAE2E803225ACD56A00E512329509EB00F5F99025B9A98F355C25D5C8`。运行与复验范围限定在隔离目录，日常启动复验按本轮零访问日常数据的要求留空。最终工作区 diff 为本轮证据目录的 `same-scene-cut-r3.diff`，`main` 的 HEAD 为开始时的基线，暂存区为空。
+
+---
+
+## 7. R4 复核、反例修订与有区分度实机对照
+
+2026-12-03 在主仓 `main` 原地完成。接手基线为 `c1d571dd0de300fd470d7ee9544019a64efad046`（父提交 `5e5945d9fcd9f8cb6c2b308b5730f900e9420539`），当前编译器为 `shine-h3-compiler/2.18.0`（本轮未变更提示词输出规则，`compiler.py` 与 `c1d571dd` 逐字节一致）。本轮所有证据位于 `<测试根>\acceptance\20261203_h3_same_scene_cut_r4\evidence\`。接手前已核对 R3 开镜拼图、边界拼图、S8 交叉帧及 `r3-closeout-technical-audit.json`，R1/R2/R3 原样保留。
+
+### 7.1 审片身份与 VLM/ASR 校准核查
+
+- **钉住文件核查**：逐项比对 `5e5945d9..c1d571dd` 中 `backend/shine/quality/client_identity.py::_FILES` 全部 27 个文件的 Git 对象，仅 `backend/shine/schemas.py` 存在接手前已合入的 22 行增量（blob `fb648d9d3e5f` → `1454906af0dd`）。`review_client_identity()` 由父提交的 `15e89a1188cc28bceaab9cbd95951ebd048766763ed4cd20c1096cfa64fa2926` 变为 `7e103d3532a23eadc5d851e5c4879e048f75775af69a3a1e14198d95e7cb7a9d`。本轮对全部 27 个钉住文件及 `backend/shine/literary/drama.py` 保持相对 `c1d571dd` 零改动。
+- **旧回执与制片计划适用性**：经核对 `backend/shine/comfyops/native.py` 与 `backend/shine/preproduction.py`，凡钉住旧 `client_review_sha256` 的历史 `VLM_REVIEW` `WorkflowRevision` 在 `native_errors()` 中触发 `NATIVE_REVIEW_CLIENT_CHANGED`；旧 `AgentTaskRecord` 审片回执无法通过 `valid_call()`，不可复用；凡引用旧 `VLM_REVIEW` revision 的冻结 `PreProductionPlan` 在真实生产（`offline=False`）下明确阻塞，不静默替换，必须完成新身份真实正负校准、发布新 revision 并重新分析冻结制片计划后方可放行。
+- **本机实机校准缺失前置项（只读核查，零访问日常数据目录）**：
+  1. 受管隔离环境未安装且本机受管 `ComfyUI\models\` 中未发现受管目录包 `qwen3-vl-8b-fp8` 与 `qwen3-asr-0.6b`（`deployment.py::advisory_review_readiness` 要求位于 `<data_dir>\comfyops\isolated-packages\` 及 `setup\review-runtime`），隔离栈下报 `VLM_ROUTE_NOT_CONFIGURED` / `ASR_ROUTE_NOT_CONFIGURED`。
+  2. 本机嵌入式 ComfyUI Python 为 `3.13.11`（含 `torch`/`transformers`/`accelerate`/`fastapi`/`uvicorn`），但缺少 `qwen_asr`、`nagisa`、`vllm`（`nagisa` 上游 wheel 存在 Python 3.13 ABI 缺口）。
+  3. 因此，当前客户端身份 `7e103d3532a2...` 的真实 VLM/ASR 正负校准、新 revision 发布及制片计划重冻结在本轮如实记为**未校准 / 缺前置条件阻塞**，未做任何绕过。
+
+### 7.2 七阶路由反例核查与最小收敛修订
+
+沿 `media/continuity.py::same_scene_cut_source_intents` → `director/package.py::package_readiness` → `comfyops/production_series.py` → `services.py::build_reference_manifest` / `make_render_request` → 实际提交图 → `mark_stale_descendants` 逐段反例核查，仅修可复现偏差（7 个文件，0 个新增开关/状态/入口）：
+
+1. **`backend/shine/media/continuity.py`**：
+   - 归一化机位文本读取（大小写、空白、连字符/下划线、`None` 安全）；扩展 `is_reverse_scene_view` 覆盖 `reverse_angle` / `reverse_shot` / `reverse_ots` / `180-degree reverse` / `180°` / `counter-shot`；扩展 `_shot_scale`（去除括号缩写如 `Medium Close-Up (MCU)`、支持 `closeup` / `medium two-shot` / `wide establishing` 及 `shot_size` 缺失时从 `composition` 回推）与 `_camera_height`（归一化 `eye-level` / `low-angle` 并扫描 `angle` + `composition`）。
+   - 新增 `_blocking_changed_from_anchor` 比较共有演员的 `zone` 与粗姿态桶（`seated` / `standing` / `kneeling` / `lying`）：同机位同演员但走位/姿态已变且未显式 `carry_prev_tail=True` 时走空景板，避免被早期定场静帧拉回旧姿态。
+   - 收紧 `same_scene_cut_needs_scene_plate`：任意景别下的演员子集（`anchor_has_extra_performers`）均走空景板；机位角度与景别同时缺失而锚点存在结构化机位字段时保守走空景板；结合 R4 Phase B `B6` 实机证伪结果（`wide → medium close` 携带定场静帧仍在 `0.00s–2.50s` 锁死全景并于 `4.70s` 硬切），收紧所有跨景别切镜（含 `wide → medium close`）均走空景板，仅同轴同景别同演员保留定场静帧，兼容尾段保留无音频 2.0s 视频参考。
+2. **`backend/shine/services.py`**：新增 `SceneAnglePlateError`（`SCENE_ANGLE_VIEW_MISSING` / `SCENE_ANGLE_VIEW_UNREADABLE`）。对带 4-view `scene_sheet` 的场景，在 `same_scene_cut` 或反打机位（`is_reverse_scene_view(camera)`）下，目标视角（如 `reverse`）缺失或磁盘文件不可读时具名阻断（`409`），**绝不回落至 `front`/`left`/`right` 或四宫格合图主素材**；保留传统非反打 `cut` 的既有回落语义及单图传统场景行为。
+3. **`backend/shine/director/package.py`、`backend/shine/api_director.py`、`backend/shine/production/runner.py`**：为 `package_readiness` / `confirm_package` 增加可选 `asset_root` 透传，并在 `_compiled_shot_blockers` 中捕获 `SceneAnglePlateError` 转为具名阻塞项，使导演包预检与实际建单裁决严格一致。
+4. **`backend/shine/comfyops/production_series.py`**：修复 `peek_series_resume_plan` 中解包 `_source_items()` 少一列（3 元组误解 4 元组）导致的 `ValueError` 崩溃。
+5. **`backend/tests/test_same_scene_cut_v218.py`**：补全同轴静帧/兼容尾段正例、演员子集、同机位走位变化、180°/OTS/非常规拼写、机位缺失、跨景别 `wide → medium close`、`peek_series_resume_plan` 恢复路径，以及反打空景板缺失/不可读时 `package_readiness` 与 `make_render_request` 一致性测试。
+
+### 7.3 R4 三阶段 RTX 5080 实机对照与技术审计
+
+通过 `scripts/start_eval_instance.ps1 -Provider comfyui`（不传 `-Install`，复用既有 `.venv` 与 `node_modules`，0 次 `npm ci` / `uv sync`，绑定本轮 `<data>\runtime.env`）启动隔离栈（API `8153`、Web `5203`、受管 ComfyUI `8251`）。整备计划 `prepare-plan` 下载量 0 字节，执行后 `verdict=READY`、`services_verified=True`。全部 16 次实机提交均走 `Ref2VA`、`h3-ref2va-int8-convrot`、`pdd8`、`0.5x / 672×384 / 24 fps / 5.0s`、无二采/无 2X、`self_review_scope="basic"`、角色原图不裁剪、`non_diegetic_music=N/A`（director7）。
+
+| 阶段 / 批次 | 场景与种子 | Series / Run ID | 耗时 / 峰值显存 | 技术结果 |
+| --- | --- | --- | --- | --- |
+| Phase A（单变量对照） | 雨夜书房，`seed=77` | Series `f3af9670-64c9-4ada-9468-ea80653de8e2` | 991.8s / `15,471 MiB` | **7/7 `PASSED`**，`COMPLETED / RELEASED` |
+| Phase B（第二场景 4-view） | 香积寺外平原（真 4-view `scene_sheet`），`seed=77` | Series `84765570-0fe0-4b92-b327-2e1573312024` | 618.9s / `15,475 MiB` | **6/6 `PASSED`**，`COMPLETED / RELEASED` |
+| Phase C（独立四阶闭环） | 雨夜书房（`manual4` 人工绑定 + 冻结原文），`seed=131..133` | Run `d57fe803-b1ee-4cae-a1c7-39949517d21d` | 297.3s / `15,705 MiB` | **3/3 `PASSED`**，`COMPLETED` |
+
+16/16 支成片均通过 FFmpeg 全片解码（`672×384`、124 帧、约 5.166 秒、H.264 + AAC），磁盘成片 SHA-256 与台账 16/16 一致；剔除 ComfyUI `is_changed` 缓存字段后的 MP4 内嵌图与回执 canonical graph SHA-256 16/16 一致；13/13 个 director7 冻结 `2.18.0` 请求重放逐字节一致且 `acceptance_status="pending_review"`（艺术验收保留给用户）；3/3 个 `manual4` 冻结原文 SHA-256 一致；日志无 OOM / HostBuffer / `H3_REFERENCE_LIMIT`；全库 23/23 条 `resource_leases` 全部 `RELEASED`。详细回执见 `r4-technical-audit.json`。
+
+#### Phase A：雨夜书房单变量控制对照（固定 ShotSpec、主素材哈希、`seed=77`、配方）
+
+| 镜号 | 模式 / 参考槽 | 提交图 SHA-256 前缀 | 成片 SHA-256 前缀 | 对照要点 |
+| --- | --- | --- | --- | --- |
+| `A0_est_anchor` | `cut` / 双角色 + 正面空景 | `82edfc2c48b6` | `473e7e3a0b08` | 同轴定场源（提取 `scene_anchor` PNG `db2fdbe3f1b2`） |
+| `A1_still_anchor` | `same_scene_cut` / + `<Picture 4>` 静帧 `db2fdbe3f1b2`（0 Video, 0 Guide） | `d819a62d179c` | `84c57399ec97` | 与 `A1_plate_control` 仅参考槽不同，其余完全固定 |
+| `A1_plate_control` | `cut` / 仅双角色 + 正面空景 | `e58dc6d3dac2` | `59235235ceb3` | `A1_still_anchor` 的纯空景单变量对照 |
+| `A2_rise_prev_tail_source` | `same_scene_cut` / + `<Picture 4>` `db2fdbe3f1b2` | `48e0d65ebf33` | `22a81d05ebf4` | 桌边起身持笔记本源镜（提取 2.0s 无音频尾段 `a7129c688846`） |
+| `A3_compatible_tail` | `same_scene_cut` + `carry_prev_tail=True` / + `<Picture 4>` `db2fdbe3f1b2` + `<Video 1>` `a7129c688846`（0 Guide） | `2acecadd06ad` | `356eed6ba7f0` | 与 `A3_plate_control` 仅参考槽不同，其余完全固定 |
+| `A3_plate_control` | `cut` / 仅双角色 + 正面空景 | `de730d3e33fa` | `076b2565c082` | `A3_compatible_tail` 的纯空景单变量对照 |
+| `A4_S8_window_handoff` | `last_frame` / + `<Picture 4>` A3 尾帧 `b83183481f3d`（`MiniMaxH3AddGuide=1`） | `fb5df6d7ab50` | `418e19179508` | S7→S8 窗边交接风险镜验证 |
+
+#### Phase B：第二场景（香积寺 4-view `scene_sheet`，`front=268c6ee35193`、`reverse=3b5625670775`，`seed=77`）
+
+| 镜号 | 模式 / 实际挂载视角板与依赖 | 提交图 SHA-256 前缀 | 成片 SHA-256 前缀 | 路由验证 |
+| --- | --- | --- | --- | --- |
+| `B1_est_standoff` | `cut` / 双将 + `scene_angle:front` | `9492928aa88e` | `66bc6438a315` | 宽景定场源（衍生静帧 `7981403eae4f`） |
+| `B2_S2_solo_mcu_dialogue` | `same_scene_cut` / 单将 + `scene_angle:front`（0 依赖） | `1b103976a111` | `850b138c5867` | 演员子集自动脱离静帧走空景板 |
+| `B3_S3_ots_reverse_dialogue` | `same_scene_cut` / 双将 + `scene_angle:reverse`（0 依赖） | `07322cf9ebe5` | `a3cea46540d4` | 180° OTS 精确命中 `reverse` 视角板 |
+| `B4_S5_reverse_cu` | `same_scene_cut` / 单将 + `scene_angle:reverse`（0 依赖） | `d737548acd4b` | `bba28fba46f1` | 反打特写精确命中 `reverse` 视角板 |
+| `B5_S6_low_angle_ms` | `same_scene_cut` / 单将 + `scene_angle:front`（0 依赖） | `dc3e2fd58393` | `629c85174291` | 低机位中景走正面空景板 |
+| `B6_coaxial_two_mcu_still` | `same_scene_cut` / 双将 + `front` + `<Picture 4>` `7981403eae4f`（收紧跨景别前拍摄） | `540026c6bd9e` | `71eebd340fcd` | 实机证伪 `wide → medium close` 带静帧仍全景吸附，据此收紧规则 |
+
+#### Phase C：独立 `manual4` 实机闭环（雨夜书房，`seed=131..133`）
+
+| 镜号 | 模式 / 实际加载槽（`LoadImage` / `VHS_LoadVideo` / `AddGuide`） | 提交图 SHA-256 前缀 | 成片 SHA-256 前缀 | 人工绑定与原文核对 |
+| --- | --- | --- | --- | --- |
+| `ep01-s01` | `cut` / 3 `LoadImage`, 0 Video, 0 Guide（`seed=131`） | `3b0a8ae83a44` | `c4428deb8312` | 冻结原文 SHA-256 精确一致 |
+| `ep01-s02` | `same_scene_cut` / 4 `LoadImage`（含 `scene_anchor.png`）, 0 Video, 0 Guide（`seed=132`） | `015aa57ab401` | `2a8946f54125` | 冻结原文与锚点源精确一致 |
+| `ep01-s03` | `same_scene_cut` + `carry_prev_tail` / 4 `LoadImage` + 1 `VHS_LoadVideo`（`prev_tail.mp4`）, 0 Guide（`seed=133`） | `96111dee6ec6` | `872d84362ff4` | 冻结原文、锚点与尾段源精确一致 |
+
+### 7.4 逐帧视觉核验结论（按实机拼图如实记录）
+
+拼图文件：`r4-phaseA-single-variable-control.jpg`、`r4-phaseA-continuity-edges.jpg`、`r4-phaseB-xiangji-4view.jpg`、`r4-phaseC-manual4-seed131.jpg`。
+
+- **单变量正例证明（Phase A）**：
+  - `A1_still_anchor` 较 `A1_plate_control` 明显更严格地锁定了 `A0` 的开镜机位、人物坐姿与书桌/绿灯/书架相对位置（`A1_plate_control` 在 `0.00s` 存在轻微姿态漂移）。
+  - **`A3_compatible_tail` vs `A3_plate_control` 给出决定性单变量证据**：在完全相同的 `ShotSpec`、主素材与 `seed=77` 下，`A3_compatible_tail`（静帧 + 2.0s 无音频尾段）从 `0.00s` 无缝承接 `A2` 的站立持笔记本状态并走近雨窗；而纯空景对照 `A3_plate_control` 在 `0.00s` 直接退回双人坐姿，动作连续性断裂。
+  - `A4_S8_window_handoff`：`0.00s` 接缝平滑，`2.50s` 左右人物可辨（女主暗剪影在左、男主受光在右），但 **`4.70s` 女主退入左侧木柱暗影中几乎难以辨认**（如实记为尾段光照/遮挡瑕疵，不宣称艺术通过）。
+- **第二场景 4-view 与跨景别边界（Phase B）**：
+  - `B1` 定场清晰；`B3`（180° OTS）从 `0.00s` 直接进入正确过肩反打机位；`B4`（反打特写）使用 `reverse` 板，`0.00s–0.62s` 偏紧（背侧后脑），`2.50s` 转头朝左可辨。
+  - **`B6_coaxial_two_mcu_still` 证伪跨景别静帧保留**：该镜在收紧跨景别规则前拍摄，因携带 `B1` 宽景定场静帧，`0.00s–2.50s` 锁死在宽景构图，直到 `4.70s` 才突然跳切到中近景——据此已将 `same_scene_cut_needs_scene_plate` 收紧为所有跨景别变化均走空景板。
+  - `B2` 与 `B5` 出现双人同框/背景古塔，复查原因在于测试脚本的 `XIANGJI_STYLE["shot_blocking"]` 文本中写入了双将对峙与古塔描述（复核归档原空景板实为平缓旷野与小亭，无古塔），属测试夹具 Style Bible 措辞引入的污染，不归因于路由；路由与视角板挂载经图审计确认无误。
+- **独立四阶实机闭环（Phase C）**：`ep01-s01 → ep01-s02 → ep01-s03` 画面、布景与对白衔接顺畅无伪影；`ep01-s03` 在 `0.00s` 准确承接 `ep01-s02` 双手按笔记本前倾的尾态并自然起身持本。
+
+### 7.5 Gate 1 终验、停栈与清理量化结果
+
+| 检查项 | 最终源码结果 |
+| --- | --- |
+| 后端 8 分片全量 | **PASS**。清除 `SHINE_RUNTIME_ENV_PATH` 后运行 `run_backend_shards.ps1 -WorkRoot <测试根> -Shards 8 -KeepRuns 2`：352 模块，**4,315 passed / 3 skipped / 0 failed / 0 errors**（共 4,318 项），8/8 退出码 0，0 条失败标记，耗时 792.9 秒；归档 `<测试根>\shards-20261203-145936-814\`，`bt-*` 已自动清理。 |
+| 定向回归 | **PASS**。`test_same_scene_cut_v218.py`、`test_scene_sheet_and_angle_routing.py`、`manual4/test_isolation_static.py`、`test_workspace_hygiene.py` 合计 **30/30 passed**。 |
+| 历史编译器回放 | **PASS**。对比 `5e5945d9` 25 个历史版本 × 5 组输入 = **125/125 逐字节一致**；`compiler.py` 与 `c1d571dd` 逐字节一致，13/13 份 R4 冻结 `2.18.0` 请求重放一致。 |
+| Ruff 与 Git 格式 | **PASS**。`ruff check --no-cache backend/shine backend/tests` 与 `git diff --check` 均为 0 错误。 |
+| Copilot 双契约 | **PASS**。隔离 `SHINE_DATA_DIR` 下两份生成器 `--check` 通过，`app=2.2.0 actions=40 knowledge=22 discovered=471`。 |
+| Alembic 迁移 | **PASS**。隔离 SQLite 升至 `f180f0010010 (head)`。 |
+| 前端检查 | **PASS**。`tsc --noEmit` 通过；`npm run build` 通过（1.78s）；`vitest run --no-file-parallelism` **104/104 文件 / 558/558 项通过**。 |
+| 红线核查 | **PASS**。相对 `c1d571dd`：`client_review_identity._FILES` 27 个文件 0 改动，`literary/drama.py` 0 改动；仓库 `.env` SHA-256 保持 `931B8BBAAE2E803225ACD56A00E512329509EB00F5F99025B9A98F355C25D5C8`，`backend/uv.lock`（`395DB8197E9B...`）与 `frontend/package-lock.json`（`FF4DBD809D73...`）哈希未变。 |
+
+- **停栈与释放**：通过 `POST /api/v1/setup/managed-processes/release` 释放受管后台，并执行 `scripts/stop_shine.py --data-dir <本轮 data>`（退出码 0）。端口 `8153 / 5203 / 8251 / 8790` 均无监听，23/23 条租约全部 `RELEASED`，RTX 5080 显存由 `15,705 MiB` 回落至 `2,257 MiB`。
+- **清理量化**：先演练（`cleanup-dry-run.log`）后正式执行 `scripts/clean_test_workspace.py --work-root <测试根> --apply --prune-links`（`cleanup-apply.log`），清理 **`928.7 MiB`（错误 0 个）**，含本轮隔离 `data\`（`780.6 MiB`）与审计 basetemp（`148.1 MiB`）；复查待清 `0.0 MiB`（`cleanup-after.log`）。清理后 `<测试根>` 实占 **`1,248.4 MiB`（`1.219 GiB < 2 GiB`）**；R1（16 片 / 21.2 MiB）、R2（8 片 / 12.8 MiB）、R3（20 片 / 22.0 MiB）、R4（16 片 / 16.8 MiB）证据目录全部完好可读。
+- **本地交付状态**：本轮完整 diff 归档为 `<测试根>\acceptance\20261203_h3_same_scene_cut_r4\evidence\same-scene-cut-r4.diff`；`main` HEAD 维持 `c1d571dd0de300fd470d7ee9544019a64efad046`，未做新 commit 或 push。Qwen 派生空景板继续保留为待确认备选。
+
+### 7.6 R4b 香积寺洁净补拍（收紧 `wide → medium close` 路由 + 剔除 Style Bible 污染）
+
+经用户确认，在 R4 最终源码（零新增代码改动）上独立起栈（API `8155`、Web `5205`、受管 ComfyUI `8253`，复用 `.venv` 与 `node_modules`，`prepare-plan` 下载量 0 字节，`verdict=READY`、`services_verified=True`），使用同一批归档香积寺主素材与 4-view `scene_sheet`（`front=268c6ee35193`、`reverse=3b5625670775`）、相同配方与 `seed=77`，完成 4 镜洁净复拍（Series `da58df12-9528-4a73-a29b-7c6e549423e0`，**4/4 `PASSED`**，`COMPLETED / RELEASED`，耗时 `660.0s`，峰值显存 `15,578 MiB`）。证据位于 `<测试根>\acceptance\20261203_h3_same_scene_cut_r4b\evidence\`。
+
+- **夹具净化**：从 `XIANGJI_STYLE_CLEAN` 与 `x_env_clean` 剔除了 R4 夹具中写死的双人对峙全局走位和归档空景板中并不存在的“多层唐塔”描述，仅保留与原图一致的“干枯秋原 + 远景小亭 + 阴天天空”。
+- **技术审计**：4/4 通过 FFmpeg 全片解码、磁盘/台账 SHA-256 核对、剔除 `is_changed` 后的 MP4 内嵌 canonical graph SHA-256 核对及 `2.18.0` 冻结请求逐字节重放；4/4 `acceptance_status="pending_review"`、`non_diegetic_music=N/A`；日志零 OOM/HostBuffer/`H3_REFERENCE_LIMIT`；7/7 条 `resource_leases` 全部 `RELEASED`。详见 `r4b-technical-audit.json`。
+
+| 镜号 | 模式 / 实际挂载槽与依赖 | 提交图 SHA-256 前缀 | 成片 SHA-256 前缀 | 复拍结果（`0.00s–4.70s` 7 帧密采） |
+| --- | --- | --- | --- | --- |
+| `B1_est_standoff` | `cut` / 3 `LoadImage`（双将 + `front`），0 dep | `f69b2bb54777` | `2d0cf9839b60` | 干净双人对峙中全景，秋原 + 远景小亭，无唐塔、无跳切 |
+| `B2_S2_solo_mcu_dialogue` | `same_scene_cut` / 2 `LoadImage`（李嗣业 + `front`），0 dep | `35f28288a630` | `b21c81a3cd8c` | **克隆第二将军与唐塔彻底消除**；`0.00s–4.70s` 严格单人 MCU，无锁死/跳切 |
+| `B5_S6_low_angle_ms` | `same_scene_cut` / 2 `LoadImage`（李嗣业 + `front`），0 dep | `7d02f6342a0d` | `7d2bf0108e86` | **克隆第二将军与唐塔彻底消除**；`0.00s–4.70s` 严格单人低机位，无锁死/跳切 |
+| `B6_coaxial_two_mcu_empty_plate` | `same_scene_cut`（`wide→MCU`） / 3 `LoadImage`（双将 + `front`，**0 `<Picture 4>` 静帧**），**0 dep** | `7b0bddf095d1` | `27a627b0da14` | **R4 的 `0.00s–2.50s` 全景锁死与 `4.70s` 突兀硬切彻底消除**；`0.00s–4.70s` 全程稳定双人 MCU |
+
+- **逐帧视觉核验与尚存轻度瑕疵**（拼图 `r4b-xiangji-dense-7frames.jpg`、`r4-vs-r4b-B2-B5-B6-compare.jpg`）：
+  - 四镜全程未见越轴、景别锁死、构图冻结或中途/末尾跳切。
+  - 如实记录剩余轻度画面瑕疵（艺术验收保留给用户）：右侧铁盔将军在 `B1` 与 `B6` 间存在轻度头盔几何漂移；`B6` 右侧盔顶上缘留白偏紧；`B5` 景别略松（接近膝上中全景）；`B1/B2/B6` 正面视角透视较接近且主体肢体动作克制。
+- **R4b 停栈与清理**：经 `/api/v1/setup/managed-processes/release` 与 `scripts/stop_shine.py` 停栈后，端口 `8155/5205/8253/8790` 无监听，显存回落至 `1,368 MiB`（0%）。清理演练后正式执行，移除 R4b 隔离 `data\` 共 **`473.9 MiB`（0 错误）**，复查待清 `0.0 MiB`；`<测试根>` 总实占 **`1,253.1 MiB`（`1.224 GiB < 2 GiB`）**，R1/R2/R3/R4/R4b 五轮证据目录均完整保留。仓库 `.env` 与双锁文件 SHA-256 保持不变。

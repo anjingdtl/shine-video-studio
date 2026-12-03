@@ -516,6 +516,8 @@ def _profile_execution_drift(pinned: dict[str, Any], profile: WorkflowProfile) -
 def _compiled_shot_blockers(
     db: Session, project: Project, manifest: dict[str, Any], episodes: list[Any],
     policy_warnings: list[dict[str, Any]] | None = None,
+    *,
+    asset_root=None,
 ) -> list[dict[str, Any]]:
     """Re-run the one H3 compiler over every shot this package freezes.
 
@@ -530,8 +532,11 @@ def _compiled_shot_blockers(
     """
     from shine.comfy.capabilities import continuity_capability, profile_metadata
     from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
+    from shine.media.output_layout import configured_output_root
     from shine.schemas import ShotBindingInput, StyleBible
-    from shine.services import build_reference_manifest, order_bindings_for_cast
+    from shine.services import SceneAnglePlateError, build_reference_manifest, order_bindings_for_cast
+
+    effective_asset_root = asset_root if asset_root is not None else configured_output_root(db, None)
 
     binding = manifest.get("binding") or {}
     profile = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
@@ -620,7 +625,18 @@ def _compiled_shot_blockers(
             from shine.director.prompt_revisions import resolve_manual_prompt
 
             ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
-            reference_manifest = build_reference_manifest(ordered, assets, shot_spec=spec, same_scene_slots=())
+            try:
+                reference_manifest = build_reference_manifest(
+                    ordered, assets, shot_spec=spec, asset_root=effective_asset_root, same_scene_slots=(),
+                )
+            except SceneAnglePlateError as exc:
+                problems.append(_blocker(
+                    exc.code,
+                    f"镜头「{shot.name}」{exc.message}",
+                    shot_id=shot.id,
+                    **exc.details,
+                ))
+                continue
             try:
                 compiled = compiler.compile(
                     spec=spec, style=bible, manifest=reference_manifest,
@@ -821,7 +837,7 @@ def _execution_fingerprint(
     })
 
 
-def package_readiness(db: Session, package: DirectorPackageVersion) -> dict[str, Any]:
+def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_root=None) -> dict[str, Any]:
     """Everything that must be true before this package may really be started.
 
     The checks are read-only and repeatable.  A missing dynamic last frame is a
@@ -977,7 +993,7 @@ def package_readiness(db: Session, package: DirectorPackageVersion) -> dict[str,
     # continuity reference stays a declared dependency instead of a refusal.
     policy_warnings: list[dict[str, Any]] = []
     compile_problems = _compiled_shot_blockers(
-        db, project, manifest, episodes, policy_warnings)
+        db, project, manifest, episodes, policy_warnings, asset_root=asset_root)
     blockers.extend(compile_problems)
     if policy_warnings:
         # A person's frozen prompt that no longer describes this shot is a fact
@@ -1142,14 +1158,16 @@ def package_readiness(db: Session, package: DirectorPackageVersion) -> dict[str,
     }
 
 
-def confirm_package(db: Session, package: DirectorPackageVersion, *, actor: str) -> DirectorPackageVersion:
+def confirm_package(
+    db: Session, package: DirectorPackageVersion, *, actor: str, asset_root=None,
+) -> DirectorPackageVersion:
     from shine.services import add_audit
 
     if package.status == "CONFIRMED":
         return package
     if package.stale:
         raise HTTPException(409, "DIRECTOR_PACKAGE_STALE")
-    readiness = package_readiness(db, package)
+    readiness = package_readiness(db, package, asset_root=asset_root)
     if not readiness["ready"]:
         raise HTTPException(409, {
             "code": "DIRECTOR_PACKAGE_NOT_READY",

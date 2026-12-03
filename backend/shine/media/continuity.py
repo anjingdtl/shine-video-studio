@@ -157,57 +157,185 @@ class ContinuitySourceIntent:
     job_id: str | None
 
 
-_REVERSE_VIEW = re.compile(r"\b(?:reverse[- ](?:angle|shot|focus)|over[-_ ](?:the[-_ ])?shoulder|ots)\b", re.I)
-_CHANGED_HEIGHT = re.compile(r"\b(?:low[- ]angle|high[- ]angle|ground[- ]level|overhead)\b", re.I)
+_REVERSE_VIEW = re.compile(
+    r"\b(?:reverse[-_ ]?(?:angle|shot|focus|ots)|180(?:°|[- ]?deg(?:ree)?)?[- ]?reverse"
+    r"|over[-_ ]?(?:the[-_ ])?shoulder|ots|counter[-_ ]?shot)\b",
+    re.I,
+)
+_CHANGED_HEIGHT = re.compile(
+    r"\b(?:low[-_ ]?angle|high[-_ ]?angle|ground[-_ ]?level|overhead"
+    r"|bird'?s[- ]?eye|worm'?s[- ]?eye|dutch[-_ ]?angle)\b",
+    re.I,
+)
 _SHOT_SCALE = {
     "ews": "wide", "extreme wide": "wide", "ws": "wide", "wide": "wide",
+    "wide establishing": "wide", "establishing": "wide", "establishing wide": "wide",
     "mws": "wide", "medium wide": "wide", "full": "wide", "long": "wide",
     "ms": "medium", "medium": "medium", "mid": "medium",
+    "medium two": "medium", "two": "medium",
     "mcu": "medium close", "medium close": "medium close", "medium close up": "medium close",
-    "cu": "close", "close up": "close", "close": "close", "ecu": "close", "extreme close up": "close",
+    "cu": "close", "close up": "close", "closeup": "close", "close": "close",
+    "ecu": "close", "extreme close up": "close", "extreme closeup": "close",
     "insert": "close", "detail": "close",
 }
+_SCALE_IN_PROSE = (
+    (
+        re.compile(r"\b(?:extreme[-_ ]?close[-_ ]?up|extreme[-_ ]?closeup|ecu|insert|detail[-_ ]?shot)\b", re.I),
+        "close",
+    ),
+    (re.compile(r"\b(?:medium[-_ ]?close[-_ ]?up|medium[-_ ]?close|mcu)\b", re.I), "medium close"),
+    (re.compile(r"\b(?:close[-_ ]?up|closeup|\bcu\b)\b", re.I), "close"),
+    (
+        re.compile(
+            r"\b(?:extreme[-_ ]?wide|medium[-_ ]?wide|wide[-_ ]?establishing|wide[-_ ]?shot"
+            r"|establishing[-_ ]?wide|full[-_ ]?shot|long[-_ ]?shot|\bmws\b|\bews\b|\bws\b)\b",
+            re.I,
+        ),
+        "wide",
+    ),
+    (
+        re.compile(r"\b(?:medium[-_ ]?two[-_ ]?shot|medium[-_ ]?shot|mid[-_ ]?shot|two[-_ ]?shot|\bms\b)\b", re.I),
+        "medium",
+    ),
+)
+_POSTURE_BUCKETS = (
+    ("seated", re.compile(r"\b(?:seat(?:ed|ing)?|sit(?:s|ting)?|sat|chair)\b", re.I)),
+    (
+        "standing",
+        re.compile(
+            r"\b(?:stand(?:s|ing)?|stood|walk(?:s|ing)?|step(?:s|ping)?|pace|pacing"
+            r"|stride|striding|cross(?:es|ing)?|rise|rising|rose|upright)\b",
+            re.I,
+        ),
+    ),
+    ("kneeling", re.compile(r"\b(?:kneel(?:s|ing)?|knelt|crouch(?:es|ing)?|squat(?:s|ting)?)\b", re.I)),
+    ("lying", re.compile(r"\b(?:ly(?:ing)?|lie(?:s)?|lain|reclin(?:e|ed|ing)|prone|supine)\b", re.I)),
+)
+
+
+def _cam_text(camera: Mapping[str, object], key: str) -> str:
+    return str(camera.get(key) or "").strip().lower()
+
+
+def _normalize_token(raw: object) -> str:
+    return " ".join(re.sub(r"[\s_-]+", " ", str(raw or "").lower()).split())
 
 
 def is_reverse_scene_view(camera: Mapping[str, str]) -> bool:
+    prose = " ".join(str(camera.get(key) or "") for key in ("angle", "composition", "shot_size"))
     return (
-        camera.get("scene_angle", "").lower() == "reverse"
-        or camera.get("camera_setup", "").lower() in {"reverse_focus", "ots_focus"}
-        or camera.get("angle", "").strip().lower() == "reverse"
-        or bool(_REVERSE_VIEW.search(" ".join(camera.get(key, "") for key in ("angle", "composition", "shot_size"))))
+        _cam_text(camera, "scene_angle") == "reverse"
+        or _cam_text(camera, "camera_setup") in {"reverse_focus", "ots_focus"}
+        or _cam_text(camera, "angle") == "reverse"
+        or bool(_REVERSE_VIEW.search(prose))
     )
 
 
 def _shot_scale(camera: Mapping[str, str]) -> str | None:
-    normalized = " ".join(re.sub(r"[\s_-]+", " ", camera.get("shot_size", "").lower()).split())
-    return _SHOT_SCALE.get(normalized.removesuffix(" shot"))
+    raw_size = str(camera.get("shot_size") or "")
+    if raw_size.strip():
+        stripped = re.sub(r"\([^)]*\)", " ", raw_size)
+        normalized = _normalize_token(stripped)
+        scale = _SHOT_SCALE.get(normalized.removesuffix(" shot").strip())
+        if scale:
+            return scale
+        for pattern, candidate in _SCALE_IN_PROSE:
+            if pattern.search(raw_size):
+                return candidate
+    composition = str(camera.get("composition") or "")
+    if composition.strip():
+        for pattern, candidate in _SCALE_IN_PROSE:
+            if pattern.search(composition):
+                return candidate
+    return None
 
 
 def _camera_height(camera: Mapping[str, str]) -> str:
-    height = camera.get("camera_height", "").lower().replace("_", " ")
+    height = _normalize_token(camera.get("camera_height"))
     if height:
         return height
-    described = _CHANGED_HEIGHT.search(camera.get("angle", ""))
-    return described[0].lower().replace("-", " ") if described else "eye level"
+    described = _CHANGED_HEIGHT.search(" ".join(str(camera.get(key) or "") for key in ("angle", "composition")))
+    return _normalize_token(described[0]) if described else "eye level"
+
+
+def _posture_bucket(text: object) -> str | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for bucket, pattern in _POSTURE_BUCKETS:
+        if pattern.search(raw):
+            return bucket
+    return None
+
+
+def _blocking_placements_map(spec_like: object) -> dict[str, tuple[str, str | None]]:
+    from shine.asset_identity import character_reference_key
+
+    blocking = getattr(spec_like, "blocking", None) if not isinstance(spec_like, Mapping) else spec_like.get("blocking")
+    if blocking is None:
+        return {}
+    raw_placements = (
+        blocking.get("placements") if isinstance(blocking, Mapping) else getattr(blocking, "placements", None)
+    ) or []
+    result: dict[str, tuple[str, str | None]] = {}
+    for item in raw_placements:
+        if isinstance(item, Mapping):
+            name = item.get("character")
+            zone = item.get("zone")
+            posture = item.get("posture")
+        else:
+            name = getattr(item, "character", None)
+            zone = getattr(item, "zone", None)
+            posture = getattr(item, "posture", None)
+        key = character_reference_key(str(name or ""))
+        if not key:
+            continue
+        zone_val = zone.value if hasattr(zone, "value") else str(zone or "")
+        result[key] = (zone_val.strip().lower(), _posture_bucket(posture))
+    return result
+
+
+def _blocking_changed_from_anchor(spec: object, anchor_spec: Mapping[str, object]) -> bool:
+    cur_map = _blocking_placements_map(spec)
+    anc_map = _blocking_placements_map(anchor_spec)
+    if cur_map and anc_map:
+        for key in set(cur_map) & set(anc_map):
+            cur_zone, cur_posture = cur_map[key]
+            anc_zone, anc_posture = anc_map[key]
+            if cur_zone and anc_zone and cur_zone != anc_zone:
+                return True
+            if cur_posture and anc_posture and cur_posture != anc_posture:
+                return True
+    return False
 
 
 def same_scene_cut_needs_scene_plate(
-    camera: Mapping[str, str], anchor_camera: Mapping[str, str], *, anchor_has_extra_performers: bool,
+    camera: Mapping[str, str],
+    anchor_camera: Mapping[str, str],
+    *,
+    anchor_has_extra_performers: bool,
+    blocking_changed: bool = False,
 ) -> bool:
     """Keep a populated anchor only for framing compatible with the established view."""
-    opening = camera.get("scene_angle", "")
-    anchor_view = anchor_camera.get("scene_angle", "")
-    setup = camera.get("camera_setup", "")
+    opening = _cam_text(camera, "scene_angle")
+    anchor_view = _cam_text(anchor_camera, "scene_angle")
+    setup = _cam_text(camera, "camera_setup")
     scale, anchor_scale = _shot_scale(camera), _shot_scale(anchor_camera)
     if (
         is_reverse_scene_view(camera)
         or setup in {"flank_axis_two_shot", "dynamic_orbit", "insert_detail"}
         or _camera_height(camera) != _camera_height(anchor_camera)
         or (opening and anchor_view and opening != anchor_view)
+        or (opening and not anchor_view and opening != "front")
+        or (anchor_view and not opening and anchor_view != "front")
+        or anchor_has_extra_performers
+        or blocking_changed
     ):
         return True
-    # A single may otherwise inherit the establishing shot's other performers.
-    if scale == "medium close" and anchor_has_extra_performers:
+    has_camera_data = any(str(v or "").strip() for v in camera.values())
+    if not opening and scale is None and (anchor_view or anchor_scale) and has_camera_data:
+        return True
+    if scale is not None and anchor_scale is not None and scale != anchor_scale:
         return True
     return scale in {"medium", "close"} and scale != anchor_scale
 
@@ -216,8 +344,8 @@ def _tail_matches_opening(camera: Mapping[str, str], previous_camera: Mapping[st
     if not camera and not previous_camera:
         # Legacy explicitly authored continuity before structured camera data.
         return True
-    opening = camera.get("scene_angle", "")
-    tail_view = previous_camera.get("scene_angle_end") or previous_camera.get("scene_angle")
+    opening = _cam_text(camera, "scene_angle")
+    tail_view = _cam_text(previous_camera, "scene_angle_end") or _cam_text(previous_camera, "scene_angle")
     scale = _shot_scale(camera)
     return bool(
         opening and opening == tail_view and scale and scale == _shot_scale(previous_camera)
@@ -255,21 +383,27 @@ def same_scene_cut_source_intents(
     if anchor_job_id is None and anchor_shot_id == previous_shot_id:
         anchor_job_id = continuity.previous_job_id
     anchor_spec = shot_spec(anchor_shot_id)
+    blocking_changed = _blocking_changed_from_anchor(spec, anchor_spec)
     if same_scene_cut_needs_scene_plate(
         spec.camera, anchor_spec.get("camera") or {},
         anchor_has_extra_performers=bool(cast_keys(anchor_spec.get("characters") or []) - cast_keys(spec.characters)),
+        blocking_changed=blocking_changed and not continuity.carry_prev_tail,
     ):
         return []
 
     sources = [ContinuitySourceIntent("scene_anchor", anchor_shot_id, anchor_job_id)]
-    if not continuity.carry_prev_tail or not previous_shot_id or previous_shot_id == anchor_shot_id:
+    if not continuity.carry_prev_tail or not previous_shot_id:
+        return [] if blocking_changed else sources
+    if previous_shot_id == anchor_shot_id and not blocking_changed:
         return sources
     if not _tail_matches_opening(spec.camera, shot_spec(previous_shot_id).get("camera") or {}):
         # The prior take changed blocking. Its camera would pull the opening
         # off angle, and the older anchor would rewind the performers' poses.
         return []
-    if not continuity.previous_job_id or continuity.previous_job_id != anchor_job_id:
-        sources.append(ContinuitySourceIntent("prev_tail", previous_shot_id, continuity.previous_job_id))
+    tail_job_id = continuity.previous_job_id or (anchor_job_id if previous_shot_id == anchor_shot_id else None)
+    distinct_tail = not continuity.previous_job_id or continuity.previous_job_id != anchor_job_id
+    if previous_shot_id == anchor_shot_id or distinct_tail:
+        sources.append(ContinuitySourceIntent("prev_tail", previous_shot_id, tail_job_id))
     return sources
 
 
