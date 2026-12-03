@@ -174,6 +174,35 @@ def continuity_mode(shot: Any) -> str:
         return "cut"
 
 
+def shot_continuity_dependency_ids(
+    shot: Any, ordered_shot_ids: list[str] | None = None, *, db,
+) -> list[str | None]:
+    """Return the required upstream shot IDs, retaining unresolved photographed sources."""
+    try:
+        spec = ShotSpec.model_validate(shot.spec)
+    except Exception:
+        return []
+    continuity = spec.continuity
+    mode = continuity.mode.value
+    if mode == "cut":
+        return []
+    shot_id = getattr(shot, "id", None)
+    prior_id: str | None = None
+    if ordered_shot_ids and shot_id in ordered_shot_ids:
+        idx = ordered_shot_ids.index(shot_id)
+        if idx > 0:
+            prior_id = ordered_shot_ids[idx - 1]
+    if mode == "same_scene_cut":
+        from shine.media.continuity import same_scene_cut_source_intents
+
+        return [
+            intent.shot_id
+            for intent in same_scene_cut_source_intents(db, shot.project_id, spec, preceding_shot_id=prior_id)
+        ]
+    prev_id = continuity.previous_shot_id or prior_id
+    return [prev_id] if prev_id else []
+
+
 def planned_seconds(shot: Any) -> float:
     try:
         return float(ShotSpec.model_validate(shot.spec).duration_target_s)

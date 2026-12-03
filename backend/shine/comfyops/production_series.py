@@ -29,6 +29,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, text
 
 from shine.comfyops.models import ResourceLease
+from shine.media.continuity import same_scene_cut_source_intents
 from shine.media.delivery_engine import DeliveryBlock, cancel_orders_for_series, enqueue_auto_delivery
 from shine.models import (
     AppSetting,
@@ -127,7 +128,14 @@ def _continuity_mode(shot: Shot) -> str:
         return "cut"
 
 
-def _effective_spec(shot: Shot, *, previous_job_id: str | None, previous_shot_id: str | None) -> ShotSpec:
+def _effective_spec(
+    shot: Shot,
+    *,
+    previous_job_id: str | None,
+    previous_shot_id: str | None,
+    anchor_job_id: str | None = None,
+    anchor_shot_id: str | None = None,
+) -> ShotSpec:
     """The shot spec with its continuity source bound to a real job.
 
     The stored shot spec carries the *intent* of a continuity relation.  The
@@ -135,8 +143,17 @@ def _effective_spec(shot: Shot, *, previous_job_id: str | None, previous_shot_id
     source is bound here, at job creation time, and never guessed.
     """
     spec = ShotSpec.model_validate(shot.spec)
-    if spec.continuity.mode.value == "cut":
+    mode = spec.continuity.mode.value
+    if mode == "cut":
         return spec
+    if mode == "same_scene_cut":
+        continuity = spec.continuity.model_copy(update={
+            "anchor_job_id": anchor_job_id,
+            "anchor_shot_id": anchor_shot_id or spec.continuity.anchor_shot_id,
+            "previous_job_id": previous_job_id or anchor_job_id,
+            "previous_shot_id": previous_shot_id or spec.continuity.previous_shot_id,
+        })
+        return spec.model_copy(update={"continuity": continuity})
     continuity = spec.continuity.model_copy(update={
         "previous_job_id": previous_job_id,
         "previous_shot_id": previous_shot_id,
@@ -722,19 +739,46 @@ def _item_is_done(item: ProductionSeriesItem, job: Job | None) -> bool:
     return job.status == "PASSED" and not job.stale
 
 
-def _source_item(db, item: ProductionSeriesItem, items: list[ProductionSeriesItem]):
-    """Resolve declared earlier shots without substituting an unrelated take."""
+def _source_items(
+    db,
+    item: ProductionSeriesItem,
+    items: list[ProductionSeriesItem],
+) -> list[tuple[str, ProductionSeriesItem | None, str | None, str | None]]:
+    """Resolve photographed sources as ``(role, earlier item, shot id, explicit job id)``."""
     shot = db.get(Shot, item.shot_id)
     if shot is None:
-        return None
+        return []
     spec = ShotSpec.model_validate(shot.spec)
-    earlier = [row for row in items if row.position < item.position]
-    if spec.continuity.previous_shot_id:
-        return next((row for row in earlier if row.shot_id == spec.continuity.previous_shot_id), None)
-    return next((row for row in earlier if row.position == item.position - 1), None)
+    mode = spec.continuity.mode.value
+    if mode == "cut":
+        return []
+    earlier = {row.shot_id: row for row in items if row.position < item.position}
+    preceding = next((row for row in earlier.values() if row.position == item.position - 1), None)
+    if mode == "same_scene_cut":
+        return [
+            (intent.role_slot, earlier.get(intent.shot_id), intent.shot_id, intent.job_id)
+            for intent in same_scene_cut_source_intents(
+                db, shot.project_id, spec, preceding_shot_id=preceding.shot_id if preceding else None,
+            )
+        ]
+    prev_shot_id = spec.continuity.previous_shot_id or (preceding.shot_id if preceding else None)
+    return [("primary", earlier.get(prev_shot_id), prev_shot_id, spec.continuity.previous_job_id)]
 
 
-def _run_source_job(db, series: ProductionSeries, shot: Shot) -> Job | None:
+def _source_item(db, item: ProductionSeriesItem, items: list[ProductionSeriesItem]):
+    """Resolve declared earlier shots without substituting an unrelated take."""
+    deps = _source_items(db, item, items)
+    return deps[0][1] if deps else None
+
+
+def _run_source_job_for_shot(
+    db,
+    series: ProductionSeries,
+    shot: Shot,
+    *,
+    target_shot_id: str | None = None,
+    explicit_job_id: str | None = None,
+) -> Job | None:
     """Resolve a prior shot only through the owning run's own completed items."""
     from shine.production.models import ProductionRunBatch, ProductionRunEpisode
     from shine.production.runner import run_owned_passed_jobs
@@ -751,15 +795,63 @@ def _run_source_job(db, series: ProductionSeries, shot: Shot) -> Job | None:
         raise HTTPException(409, "CONTINUITY_RUN_SHOT_AMBIGUOUS")
     position = ordered.index(shot.id)
     spec = ShotSpec.model_validate(shot.spec)
-    source_shot_id = spec.continuity.previous_shot_id or (ordered[position - 1] if position else None)
+    source_shot_id = target_shot_id or spec.continuity.previous_shot_id or (ordered[position - 1] if position else None)
     if not source_shot_id or source_shot_id not in ordered[:position]:
         raise HTTPException(409, "CONTINUITY_RUN_SOURCE_NOT_PRIOR")
     source = run_owned_passed_jobs(db, batch.run_id, episodes).get(source_shot_id)
     if source is None:
         raise HTTPException(409, "CONTINUITY_RUN_SOURCE_NOT_PASSED")
-    if spec.continuity.previous_job_id and spec.continuity.previous_job_id != source.id:
+    if explicit_job_id and explicit_job_id != source.id:
         raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_MISMATCH")
     return source
+
+
+def _run_source_job(db, series: ProductionSeries, shot: Shot) -> Job | None:
+    spec = ShotSpec.model_validate(shot.spec)
+    return _run_source_job_for_shot(
+        db, series, shot,
+        target_shot_id=spec.continuity.previous_shot_id,
+        explicit_job_id=spec.continuity.previous_job_id,
+    )
+
+
+def _resolve_item_sources(
+    db,
+    series: ProductionSeries,
+    item: ProductionSeriesItem,
+    shot: Shot,
+) -> list[tuple[str, Job]]:
+    spec = ShotSpec.model_validate(shot.spec)
+    mode = spec.continuity.mode.value
+    if mode != "same_scene_cut":
+        return [("primary", _resolve_item_source(db, series, item, shot))]
+
+    from shine.media.continuity import _latest_passed_job_for_shot
+
+    items = _items(db, series.id)
+    deps = _source_items(db, item, items)
+    resolved: list[tuple[str, Job]] = []
+    for role_slot, dep_item, dep_shot_id, explicit_job_id in deps:
+        source = db.get(Job, dep_item.job_id) if dep_item and dep_item.job_id else None
+        if source is None:
+            source = _run_source_job_for_shot(
+                db, series, shot,
+                target_shot_id=dep_shot_id,
+                explicit_job_id=explicit_job_id,
+            )
+        if source is None and explicit_job_id:
+            source = db.get(Job, explicit_job_id)
+        if source is None and dep_shot_id:
+            source = _latest_passed_job_for_shot(db, series.project_id, dep_shot_id)
+        if source is None or source.project_id != series.project_id or source.status != "PASSED" or source.stale:
+            raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_NOT_PASSED")
+        src_shot = db.get(Shot, source.shot_id)
+        if src_shot is None or source.shot_revision != src_shot.revision:
+            raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_NOT_PASSED")
+        if (dep_shot_id and dep_shot_id != source.shot_id) or (explicit_job_id and explicit_job_id != source.id):
+            raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_MISMATCH")
+        resolved.append((role_slot, source))
+    return resolved
 
 
 def _resolve_item_source(db, series: ProductionSeries, item: ProductionSeriesItem, shot: Shot) -> Job:
@@ -805,13 +897,17 @@ def _next_runnable_item(db, series_id: str) -> tuple[ProductionSeriesItem | None
             item.failure_code = job.failure_code or "SERIES_SHOT_NEEDS_REVIEW"
             continue
         if item.continuity_mode != "cut":
-            previous = _source_item(db, item, items)
-            if previous is not None:
-                source = db.get(Job, previous.job_id) if previous.job_id else None
-                if source is None or source.status != "PASSED" or source.stale:
-                    item.status = "BLOCKED"
-                    item.failure_code = "SERIES_SOURCE_NOT_PASSED"
-                    continue
+            blocked_by_dep = False
+            for _role_slot, dep_item, _dep_shot_id, _explicit_job in _source_items(db, item, items):
+                if dep_item is not None:
+                    source = db.get(Job, dep_item.job_id) if dep_item.job_id else None
+                    if source is None or source.status != "PASSED" or source.stale:
+                        item.status = "BLOCKED"
+                        item.failure_code = "SERIES_SOURCE_NOT_PASSED"
+                        blocked_by_dep = True
+                        break
+            if blocked_by_dep:
+                continue
         return item, job
     return None, None
 
@@ -838,15 +934,19 @@ def _sync_items(db, series: ProductionSeries) -> None:
 
 
 def _create_item_job(session_factory, series_id: str, item_id: str, *, settings, offline: bool = False):
-    """Create the job of one series item, binding its continuity source.
+    """Create the job of one series item, binding its continuity source(s).
 
-    The source job must already have passed; the dependency edge and the
-    compiled prompt then reference that real job.
+    The source job(s) must already have passed; the dependency edges and the
+    compiled prompt then reference those real jobs.
     """
     from shine.services import create_render_job
 
-    source_id = None
+    source_slots: list[tuple[str, str]] = []
     derivative_id = None
+    derivative_ids: dict[str, str] = {}
+    mode = "cut"
+    start_s = None
+    end_s = None
     with session_factory() as db:
         series = db.get(ProductionSeries, series_id)
         item = db.get(ProductionSeriesItem, item_id)
@@ -857,18 +957,29 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             return item.job_id
         project_id = series.project_id
         if item.continuity_mode != "cut":
-            source = _resolve_item_source(db, series, item, shot)
-            source_id = source.id
+            sources = _resolve_item_sources(db, series, item, shot)
+            source_slots = [(role_slot, src.id) for role_slot, src in sources]
             spec = ShotSpec.model_validate(shot.spec)
             mode = spec.continuity.mode.value
             start_s, end_s = spec.continuity.reference_start_s, spec.continuity.reference_end_s
-    if source_id and not offline:
+    if source_slots and not offline:
         from shine.media.continuity import prepare_continuity_artifact
 
         try:
-            derivative_id = prepare_continuity_artifact(
-                session_factory, settings, project_id, source_id, mode, start_s=start_s, end_s=end_s,
-            )
+            for role_slot, src_id in source_slots:
+                art_id = prepare_continuity_artifact(
+                    session_factory,
+                    settings,
+                    project_id,
+                    src_id,
+                    mode,
+                    start_s=start_s if role_slot in {"primary", "scene_anchor"} else None,
+                    end_s=end_s if role_slot in {"primary", "scene_anchor"} else None,
+                    role_slot=role_slot if mode == "same_scene_cut" else None,
+                )
+                derivative_ids[role_slot] = art_id
+                if derivative_id is None:
+                    derivative_id = art_id
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -885,17 +996,39 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             raise HTTPException(409, "PRODUCTION_SERIES_ITEM_MISSING")
         previous_job_id = None
         previous_shot_id = None
+        anchor_job_id = None
+        anchor_shot_id = None
         if item.continuity_mode != "cut":
-            previous_job = _resolve_item_source(db, series, item, shot)
-            if previous_job.id != source_id:
+            sources = _resolve_item_sources(db, series, item, shot)
+            if [(slot, src.id) for slot, src in sources] != source_slots:
                 raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_CHANGED")
-            previous_job_id = previous_job.id
-            previous_shot_id = previous_job.shot_id
-        spec = _effective_spec(shot, previous_job_id=previous_job_id, previous_shot_id=previous_shot_id)
+            by_slot = dict(sources)
+            if "scene_anchor" in by_slot:
+                anchor_job = by_slot["scene_anchor"]
+                anchor_job_id = anchor_job.id
+                anchor_shot_id = anchor_job.shot_id
+                if prev_job := by_slot.get("prev_tail"):
+                    previous_job_id = prev_job.id
+                    previous_shot_id = prev_job.shot_id
+            elif sources:
+                primary_job = sources[0][1]
+                previous_job_id = primary_job.id
+                previous_shot_id = primary_job.shot_id
+            elif item.position:
+                preceding = next(row for row in _items(db, series.id) if row.position == item.position - 1)
+                previous_shot_id = ShotSpec.model_validate(shot.spec).continuity.previous_shot_id or preceding.shot_id
+        spec = _effective_spec(
+            shot,
+            previous_job_id=previous_job_id,
+            previous_shot_id=previous_shot_id,
+            anchor_job_id=anchor_job_id,
+            anchor_shot_id=anchor_shot_id,
+        )
         body = _create_body(series, shot)
         job, _meta = create_render_job(
             db, project, shot, body, settings=settings, offline=offline, spec=spec,
             continuity_artifact_id=derivative_id,
+            continuity_artifact_ids=derivative_ids or None,
             series_item_id=item.id,
         )
         item.job_id = job.id
@@ -1688,12 +1821,16 @@ def peek_series_resume_plan(db, series: ProductionSeries) -> dict[str, Any]:
             blocked_items.append(item)
             continue
         if item.continuity_mode != "cut":
-            previous = _source_item(db, item, items)
-            if previous is not None:
-                source = jobs.get(previous.job_id) if previous.job_id else None
-                if source is None or source.status != "PASSED" or source.stale:
-                    blocked_items.append(item)
-                    continue
+            dep_blocked = False
+            for _role_slot, dep_item, _dep_shot_id in _source_items(db, item, items):
+                if dep_item is not None:
+                    source = jobs.get(dep_item.job_id) if dep_item.job_id else None
+                    if source is None or source.status != "PASSED" or source.stale:
+                        blocked_items.append(item)
+                        dep_blocked = True
+                        break
+            if dep_blocked:
+                continue
         if next_item is None:
             next_item = item
             next_job = job

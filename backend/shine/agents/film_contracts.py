@@ -43,11 +43,31 @@ class ScriptBreakdown(APIModel):
     beats: list[SceneBeat] = Field(min_length=1, max_length=100)
 
 
+class SceneSpatialLayout(APIModel):
+    """Lightweight scene-level spatial topology & establishing anchor declaration."""
+
+    landmarks: list[str] = Field(default_factory=list, max_length=6)
+    initial_positions: list[str] = Field(default_factory=list, max_length=12)
+    establishing_anchor_shot_id: str | None = Field(default=None, max_length=80)
+
+
 class ShotIntentContinuity(APIModel):
     """The shot boundary the director wants, materialised by apply-camera."""
 
-    mode: Literal["cut", "last_frame"] = "cut"
+    mode: Literal["cut", "same_scene_cut", "last_frame"] = "cut"
     note: str = Field(default="", max_length=1000)
+    carry_prev_tail: bool = False
+    blocking_anchor: str = Field(default="", max_length=240)
+
+    @model_serializer(mode="wrap")
+    def _omit_default_same_scene_fields(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            if not self.carry_prev_tail:
+                data.pop("carry_prev_tail", None)
+            if not (self.blocking_anchor or "").strip():
+                data.pop("blocking_anchor", None)
+        return data
 
 
 class EditorialCut(APIModel):

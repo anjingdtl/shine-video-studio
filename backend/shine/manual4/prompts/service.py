@@ -137,20 +137,65 @@ def label_ordered_m4_bindings(
     return labeled
 
 
+def _resolve_m4_same_scene_source_shots(
+    m4_db: Session,
+    shot: M4Shot,
+) -> list[tuple[str, M4Shot]]:
+    """Resolve ``[(role_slot, source_shot), ...]`` for a ``same_scene_cut`` M4Shot."""
+    if shot.continuity_mode != "same_scene_cut":
+        return []
+    prev_shot = m4_db.scalar(
+        select(M4Shot)
+        .where(
+            M4Shot.storyboard_revision_id == shot.storyboard_revision_id,
+            M4Shot.episode_id == shot.episode_id,
+            M4Shot.shot_no < shot.shot_no,
+        )
+        .order_by(M4Shot.shot_no.desc())
+        .limit(1)
+    )
+    anchor_shot: M4Shot | None = None
+    raw_anchor = str(getattr(shot, "anchor_shot_id", None) or "").strip()
+    if raw_anchor:
+        cand = m4_db.get(M4Shot, raw_anchor)
+        if (
+            cand is not None
+            and cand.storyboard_revision_id == shot.storyboard_revision_id
+            and cand.episode_id == shot.episode_id
+            and cand.shot_no < shot.shot_no
+        ):
+            anchor_shot = cand
+    if anchor_shot is None:
+        anchor_shot = prev_shot
+    if anchor_shot is None:
+        return []
+    sources: list[tuple[str, M4Shot]] = [("scene_anchor", anchor_shot)]
+    if (
+        bool(getattr(shot, "carry_prev_tail", False))
+        and prev_shot is not None
+        and prev_shot.id != anchor_shot.id
+    ):
+        sources.append(("prev_tail", prev_shot))
+    return sources
+
+
 def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str, Any]]:
     links = m4_db.scalars(
         select(M4ShotAssetBinding)
         .where(M4ShotAssetBinding.shot_id == shot.id)
         .order_by(M4ShotAssetBinding.ordinal)
     ).all()
-    if not links:
-        return []
-    asset_ids = [link.asset_version_id for link in links]
-    assets = {
-        a.id: a
-        for a in m4_db.scalars(select(M4AssetVersion).where(M4AssetVersion.id.in_(asset_ids))).all()
-    }
-    ordered_links = order_m4_shot_bindings(links, assets, shot)
+    assets = (
+        {
+            a.id: a
+            for a in m4_db.scalars(
+                select(M4AssetVersion).where(M4AssetVersion.id.in_([link.asset_version_id for link in links]))
+            ).all()
+        }
+        if links
+        else {}
+    )
+    ordered_links = order_m4_shot_bindings(links, assets, shot) if links else []
     manifest: list[dict[str, Any]] = []
     for link, asset, h3_label, image_slot in label_ordered_m4_bindings(ordered_links, assets):
         manifest.append(
@@ -170,6 +215,58 @@ def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str
                 "is_mock": bool(asset.is_mock),
             }
         )
+    if shot.continuity_mode == "same_scene_cut":
+        img_idx = sum(1 for item in manifest if item.get("use_as") == "image")
+        vid_idx = sum(1 for item in manifest if item.get("use_as") == "video")
+        next_ord = max((int(item.get("ordinal") or 0) for item in manifest), default=-1) + 1
+        for role_slot, src_shot in _resolve_m4_same_scene_source_shots(m4_db, shot):
+            if role_slot == "scene_anchor":
+                img_idx += 1
+                manifest.append(
+                    {
+                        "asset_version_id": f"continuity:{role_slot}:{src_shot.id}",
+                        "sha256": f"continuity:{role_slot}:{src_shot.id}:r{src_shot.revision}",
+                        "content_type": "image/png",
+                        "family": "continuity",
+                        "entity_name": f"same_scene_cut_{role_slot}",
+                        "use_as": "image",
+                        "role_label": f"同场景定场静帧锚点({src_shot.shot_code})",
+                        "role_slot": role_slot,
+                        "source_shot_id": src_shot.id,
+                        "source_shot_code": src_shot.shot_code,
+                        "ordinal": next_ord,
+                        "h3_label": f"<Picture {img_idx}>",
+                        "image_slot": img_idx,
+                        "storage_path": "",
+                        "media_url": None,
+                        "is_mock": False,
+                        "is_continuity_slot": True,
+                    }
+                )
+            else:
+                vid_idx += 1
+                manifest.append(
+                    {
+                        "asset_version_id": f"continuity:{role_slot}:{src_shot.id}",
+                        "sha256": f"continuity:{role_slot}:{src_shot.id}:r{src_shot.revision}",
+                        "content_type": "video/mp4",
+                        "family": "continuity",
+                        "entity_name": f"same_scene_cut_{role_slot}",
+                        "use_as": "video",
+                        "role_label": f"上一镜尾段空间更新({src_shot.shot_code})",
+                        "role_slot": role_slot,
+                        "source_shot_id": src_shot.id,
+                        "source_shot_code": src_shot.shot_code,
+                        "ordinal": next_ord,
+                        "h3_label": f"<Video {vid_idx}>",
+                        "image_slot": None,
+                        "storage_path": "",
+                        "media_url": None,
+                        "is_mock": False,
+                        "is_continuity_slot": True,
+                    }
+                )
+            next_ord += 1
     return manifest
 
 
@@ -815,10 +912,16 @@ def update_shot_render_options(
     actor: str,
     aspect_ratio: str | None = None,
     continuity_mode: str | None = None,
+    anchor_shot_id: str | None = None,
+    carry_prev_tail: bool | None = None,
+    blocking_anchor: str | None = None,
 ) -> dict[str, Any]:
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
     prev_ar = shot.aspect_ratio
     prev_cm = shot.continuity_mode
+    prev_anchor = shot.anchor_shot_id
+    prev_carry = bool(shot.carry_prev_tail)
+    prev_blocking = str(shot.blocking_anchor or "")
     if aspect_ratio is not None:
         ar = aspect_ratio.strip()
         if ar not in {"16:9", "9:16"}:
@@ -826,24 +929,55 @@ def update_shot_render_options(
         shot.aspect_ratio = ar
     if continuity_mode is not None:
         cm = continuity_mode.strip().lower()
-        if cm not in {"cut", "last_frame"}:
+        if cm not in {"cut", "same_scene_cut", "last_frame"}:
             raise HTTPException(422, {"code": "M4_CONTINUITY_MODE_INVALID", "message": f"不支持的衔接方式：{cm}"})
         shot.continuity_mode = cm
+    if anchor_shot_id is not None:
+        cleaned_anchor = anchor_shot_id.strip() or None
+        if cleaned_anchor is not None:
+            anchor_row = m4_db.get(M4Shot, cleaned_anchor)
+            if (
+                anchor_row is None
+                or anchor_row.project_id != project.id
+                or anchor_row.storyboard_revision_id != shot.storyboard_revision_id
+                or anchor_row.episode_id != shot.episode_id
+                or anchor_row.shot_no >= shot.shot_no
+            ):
+                raise HTTPException(
+                    422,
+                    {"code": "M4_ANCHOR_SHOT_INVALID", "message": "定场锚点镜必须为同集前序镜头。"},
+                )
+        shot.anchor_shot_id = cleaned_anchor
+    if carry_prev_tail is not None:
+        shot.carry_prev_tail = bool(carry_prev_tail)
+    if blocking_anchor is not None:
+        shot.blocking_anchor = blocking_anchor.strip()[:240]
 
-    changed = (shot.aspect_ratio != prev_ar) or (shot.continuity_mode != prev_cm)
+    changed = (
+        (shot.aspect_ratio != prev_ar)
+        or (shot.continuity_mode != prev_cm)
+        or (shot.anchor_shot_id != prev_anchor)
+        or (bool(shot.carry_prev_tail) != prev_carry)
+        or (str(shot.blocking_anchor or "") != prev_blocking)
+    )
     invalidated_count = 0
     if changed:
         shot.revision += 1
-        shot.content_sha256 = _canonical_sha(
-            {
-                "target_seconds": round(float(shot.target_seconds), 4),
-                "summary": str(shot.summary or ""),
-                "dialogue": list(shot.dialogue or []),
-                "requested_assets": list(shot.requested_assets or []),
-                "aspect_ratio": str(shot.aspect_ratio or "16:9"),
-                "continuity_mode": str(shot.continuity_mode or "cut"),
-            }
-        )
+        shot_sha_payload: dict[str, Any] = {
+            "target_seconds": round(float(shot.target_seconds), 4),
+            "summary": str(shot.summary or ""),
+            "dialogue": list(shot.dialogue or []),
+            "requested_assets": list(shot.requested_assets or []),
+            "aspect_ratio": str(shot.aspect_ratio or "16:9"),
+            "continuity_mode": str(shot.continuity_mode or "cut"),
+        }
+        if shot.anchor_shot_id:
+            shot_sha_payload["anchor_shot_id"] = shot.anchor_shot_id
+        if shot.carry_prev_tail:
+            shot_sha_payload["carry_prev_tail"] = True
+        if str(shot.blocking_anchor or "").strip():
+            shot_sha_payload["blocking_anchor"] = str(shot.blocking_anchor).strip()
+        shot.content_sha256 = _canonical_sha(shot_sha_payload)
         for pr in m4_db.scalars(
             select(M4ManualPromptRevision).where(
                 M4ManualPromptRevision.shot_id == shot.id,
@@ -876,6 +1010,18 @@ def update_shot_render_options(
                     if sh_copy.get("shot_code") == shot.shot_code:
                         sh_copy["aspect_ratio"] = shot.aspect_ratio
                         sh_copy["continuity_mode"] = shot.continuity_mode
+                        if shot.anchor_shot_id:
+                            sh_copy["anchor_shot_id"] = shot.anchor_shot_id
+                        else:
+                            sh_copy.pop("anchor_shot_id", None)
+                        if shot.carry_prev_tail:
+                            sh_copy["carry_prev_tail"] = True
+                        else:
+                            sh_copy.pop("carry_prev_tail", None)
+                        if str(shot.blocking_anchor or "").strip():
+                            sh_copy["blocking_anchor"] = str(shot.blocking_anchor).strip()
+                        else:
+                            sh_copy.pop("blocking_anchor", None)
                         touched = True
                     new_shots.append(sh_copy)
                 ep_copy["shots"] = new_shots
@@ -898,6 +1044,9 @@ def update_shot_render_options(
             payload={
                 "aspect_ratio": shot.aspect_ratio,
                 "continuity_mode": shot.continuity_mode,
+                "anchor_shot_id": shot.anchor_shot_id,
+                "carry_prev_tail": bool(shot.carry_prev_tail),
+                "blocking_anchor": str(shot.blocking_anchor or ""),
                 "shot_revision": shot.revision,
                 "invalidated_prompts": invalidated_count,
             },
@@ -909,6 +1058,9 @@ def update_shot_render_options(
         "shot_revision": shot.revision,
         "aspect_ratio": shot.aspect_ratio,
         "continuity_mode": shot.continuity_mode,
+        "anchor_shot_id": shot.anchor_shot_id,
+        "carry_prev_tail": bool(shot.carry_prev_tail),
+        "blocking_anchor": str(shot.blocking_anchor or ""),
     }
 
 

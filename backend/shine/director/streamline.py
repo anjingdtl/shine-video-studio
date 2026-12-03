@@ -2278,6 +2278,21 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
             "internal_cuts": cuts,
             "continuity_mode": continuity.get("mode") or "cut",
             "previous_shot_id": continuity.get("previous_shot_id"),
+            **(
+                {"anchor_shot_id": continuity.get("anchor_shot_id")}
+                if continuity.get("anchor_shot_id")
+                else {}
+            ),
+            **(
+                {"carry_prev_tail": True}
+                if continuity.get("carry_prev_tail")
+                else {}
+            ),
+            **(
+                {"blocking_anchor": continuity.get("blocking_anchor")}
+                if str(continuity.get("blocking_anchor") or "").strip()
+                else {}
+            ),
             "required_asset_ids": list(spec.get("required_asset_ids") or []),
             "requested_assets": requested,
             "prompt": {
@@ -2716,6 +2731,9 @@ def revise_director_shot(
     expected_revision: int | None = None,
     duration_target_s: float | None = None,
     continuity_mode: str | None = None,
+    anchor_shot_id: str | None = None,
+    carry_prev_tail: bool | None = None,
+    blocking_anchor: str | None = None,
     story_beat: str | None = None,
     actor: str = "local-user",
 ) -> dict[str, Any]:
@@ -2743,6 +2761,7 @@ def revise_director_shot(
                 {"code": "SHOT_DURATION_BELOW_DIALOGUE", "message": "成片秒数装不下这一镜的台词"},
             )
         update["duration_target_s"] = duration_target_s
+    continuity_patch: dict[str, Any] = {}
     if continuity_mode is not None:
         next_mode = ContinuityMode(continuity_mode)
         if str(next_mode.value).lower() == "last_frame":
@@ -2768,7 +2787,15 @@ def revise_director_shot(
                     409,
                     {"code": "CONTINUATION_OPENING_CONFLICT", "conflicts": conflicts},
                 )
-        update["continuity"] = spec.continuity.model_copy(update={"mode": next_mode})
+        continuity_patch["mode"] = next_mode
+    if anchor_shot_id is not None:
+        continuity_patch["anchor_shot_id"] = anchor_shot_id.strip() or None
+    if carry_prev_tail is not None:
+        continuity_patch["carry_prev_tail"] = bool(carry_prev_tail)
+    if blocking_anchor is not None:
+        continuity_patch["blocking_anchor"] = blocking_anchor.strip()[:240]
+    if continuity_patch:
+        update["continuity"] = spec.continuity.model_copy(update=continuity_patch)
     if story_beat is not None and story_beat.strip():
         update["story_beat"] = story_beat.strip()
     if not update:

@@ -209,6 +209,9 @@ class ShotView:
     mode: str = "cut"
     motivation: str = ""
     beat_cast: list[str] = field(default_factory=list)
+    anchor_shot_id: str | None = None
+    carry_prev_tail: bool = False
+    blocking_anchor: str = ""
 
     @property
     def beat_ids(self) -> list[str]:
@@ -376,7 +379,7 @@ def review_scene_board(
     _judge_coverage(verdict, views, beats)
     _judge_dialogue(verdict, views, beats)
     _judge_reverse_angle_coverage(verdict, views, shots, beats, token_map)
-    _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")))
+    _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")), board=board)
     if stage == "skeleton":
         return verdict
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
@@ -953,18 +956,148 @@ def _placed_sides(shot: dict[str, Any]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted((name, side) for name, side, _ in _placed(shot)))
 
 
-def _decide_boundaries(verdict: BoardVerdict, views: list[ShotView], shots: list[dict[str, Any]],
-                       has_predecessor: bool) -> None:
+_EXTREME_CLOSE_RE = re.compile(
+    r"\b(?:extreme\s+close[- ]?up|ecu|macro|insert(?:\s+detail)?|detail\s+shot)\b",
+    flags=re.IGNORECASE,
+)
+_BLOCKING_SIDE_RE = re.compile(
+    r"([A-Za-z0-9_{}][A-Za-z0-9_{} \-]{0,36}?)\s+(?:on|at)\s+(?:the\s+)?screen[- ]?(left|right)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_extreme_closeup_or_insert(shot: dict[str, Any]) -> bool:
+    cam = shot.get("camera") or {}
+    if str(cam.get("camera_setup") or "").strip().lower() == "insert_detail":
+        return True
+    size = str(cam.get("shot_size") or "").strip()
+    if size and _EXTREME_CLOSE_RE.search(size):
+        return True
+    return False
+
+
+def _declared_establishing_anchor_id(board: dict[str, Any] | None) -> str | None:
+    if not isinstance(board, dict):
+        return None
+    for candidate in (
+        board.get("establishing_anchor_shot_id"),
+        (board.get("spatial_layout") or {}).get("establishing_anchor_shot_id")
+        if isinstance(board.get("spatial_layout"), dict)
+        else None,
+        (board.get("scene_stage") or {}).get("establishing_anchor_shot_id")
+        if isinstance(board.get("scene_stage"), dict)
+        else None,
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return None
+
+
+def _pick_establishing_anchor(
+    board: dict[str, Any] | None,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    verdict: BoardVerdict,
+) -> str | None:
+    """Validate explicit establishing anchor (refusing extreme close-ups) or infer a fallback."""
+    by_id = {v.id: shots[v.index] for v in views}
+    explicit = _declared_establishing_anchor_id(board)
+    if explicit:
+        target = by_id.get(explicit)
+        if target is None:
+            verdict.refusals.append({
+                "code": "ESTABLISHING_ANCHOR_UNKNOWN",
+                "shot_id": explicit,
+            })
+            return None
+        if _is_extreme_closeup_or_insert(target):
+            verdict.refusals.append({
+                "code": "ESTABLISHING_ANCHOR_TOO_TIGHT",
+                "shot_id": explicit,
+                "shot_size": str((target.get("camera") or {}).get("shot_size") or ""),
+                "camera_setup": str((target.get("camera") or {}).get("camera_setup") or ""),
+            })
+            return None
+        return explicit
+
+    # Infer establishing anchor for same_scene_cut shots: prefer medium/wide in first 1-2 shots.
+    for view in views[:2]:
+        shot = shots[view.index]
+        if not _is_extreme_closeup_or_insert(shot) and _shot_scale_tier(shot) in {"wide", "medium"}:
+            return view.id
+    for view in views:
+        shot = shots[view.index]
+        if not _is_extreme_closeup_or_insert(shot):
+            return view.id
+    return views[0].id if views else None
+
+
+def _blocking_anchor_sides(text: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for raw_subj, side in _BLOCKING_SIDE_RE.findall(text or ""):
+        subj = " ".join(raw_subj.strip().split()).lower()
+        # Strip leading conjunctions/punctuation from clause splits.
+        subj = re.sub(r"^(?:and|while|with|,|;|\.)\s+", "", subj).strip()
+        if subj:
+            found[subj] = side.lower()
+    return found
+
+
+def _decide_boundaries(
+    verdict: BoardVerdict,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    has_predecessor: bool,
+    *,
+    board: dict[str, Any] | None = None,
+) -> None:
     """The mode of every boundary, from the director's stated reason."""
+    anchor_id = _pick_establishing_anchor(board, views, shots, verdict)
+    board_has_spatial_anchor = bool(
+        _declared_establishing_anchor_id(board)
+        or (isinstance(board, dict) and isinstance(board.get("spatial_layout"), dict))
+    )
+    anchor_index = next((v.index for v in views if v.id == anchor_id), 0)
+    anchor_loc = str(shots[anchor_index].get("location") or "").strip() if shots else ""
+
     consecutive_last_frame = 0
+    same_scene_cut_candidates = 0
+    same_scene_all_cut_count = 0
+    prev_same_scene_view: ShotView | None = None
+
     for view in views:
         cur_shot = shots[view.index]
         motivation = str(cur_shot.get("transition_motivation") or "")
+        explicit_mode = str(
+            cur_shot.get("continuity_mode")
+            or ((cur_shot.get("continuity") or {}).get("mode") if isinstance(cur_shot.get("continuity"), dict) else "")
+            or ""
+        ).strip().lower()
+        carry_prev_tail = bool(
+            cur_shot.get("carry_prev_tail")
+            or (
+                (cur_shot.get("continuity") or {}).get("carry_prev_tail")
+                if isinstance(cur_shot.get("continuity"), dict)
+                else False
+            )
+        )
+        blocking_anchor = str(
+            cur_shot.get("blocking_anchor")
+            or (
+                (cur_shot.get("continuity") or {}).get("blocking_anchor")
+                if isinstance(cur_shot.get("continuity"), dict)
+                else ""
+            )
+            or ""
+        ).strip()
         continues = motivation in CONTINUE_MOTIVATIONS
+        if explicit_mode == "same_scene_cut":
+            continues = False
+        cur_loc = str(cur_shot.get("location") or "").strip()
         if view.index > 0:
             prev_shot = shots[view.index - 1]
             prev_loc = str(prev_shot.get("location") or "").strip()
-            cur_loc = str(cur_shot.get("location") or "").strip()
             prev_scale = _shot_scale_tier(prev_shot)
             cur_scale = _shot_scale_tier(cur_shot)
             static_cam = _is_static_camera(cur_shot)
@@ -1000,7 +1133,7 @@ def _decide_boundaries(verdict: BoardVerdict, views: list[ShotView], shots: list
                             "added_characters": added_cast,
                         })
                         continues = False
-            elif motivation == "shot_reverse_shot":
+            elif motivation == "shot_reverse_shot" and explicit_mode != "same_scene_cut":
                 # Guard against pseudo shot-reverse-shot jump cuts: two consecutive static
                 # two-shots at the exact same location, axis, scale, and left-right blocking
                 # carry no editorial reverse-angle change and cause Ref2VA spatial teleports.
@@ -1034,8 +1167,86 @@ def _decide_boundaries(verdict: BoardVerdict, views: list[ShotView], shots: list
             # shot opens on a cut, and the board records that it does.
             verdict.warnings.append({"code": "CONTINUATION_IGNORED_WITHOUT_PREDECESSOR", "shot_id": view.id})
             continues = False
-        view.mode, view.motivation = ("last_frame" if continues else "cut"), motivation
-        verdict.boundaries.append({"shot_id": view.id, "mode": view.mode, "motivation": motivation})
+
+        wants_same_scene = False
+        if not continues:
+            same_place_as_anchor = not anchor_loc or not cur_loc or cur_loc == anchor_loc
+            after_anchor = view.index > anchor_index
+            if explicit_mode == "same_scene_cut":
+                if not after_anchor and not has_predecessor:
+                    verdict.warnings.append({
+                        "code": "SAME_SCENE_CUT_IGNORED_ON_ANCHOR_OR_OPENING",
+                        "shot_id": view.id,
+                    })
+                elif not same_place_as_anchor:
+                    verdict.warnings.append({
+                        "code": "SAME_SCENE_CUT_IGNORED_ON_LOCATION_CHANGE",
+                        "shot_id": view.id,
+                        "from": anchor_loc,
+                        "to": cur_loc,
+                    })
+                else:
+                    wants_same_scene = True
+            elif (
+                board_has_spatial_anchor
+                and explicit_mode != "cut"
+                and after_anchor
+                and same_place_as_anchor
+                and motivation not in {"time_or_space_jump", "establishing_reset"}
+            ):
+                wants_same_scene = True
+
+        if continues:
+            mode = "last_frame"
+        elif wants_same_scene:
+            mode = "same_scene_cut"
+        else:
+            mode = "cut"
+
+        view.mode, view.motivation = mode, motivation
+        view.blocking_anchor = blocking_anchor
+        if mode == "same_scene_cut":
+            view.anchor_shot_id = anchor_id if view.index > anchor_index else None
+            view.carry_prev_tail = carry_prev_tail
+            entry: dict[str, Any] = {
+                "shot_id": view.id,
+                "mode": mode,
+                "motivation": motivation,
+            }
+            if view.anchor_shot_id:
+                entry["anchor_shot_id"] = view.anchor_shot_id
+            if view.carry_prev_tail:
+                entry["carry_prev_tail"] = True
+            verdict.boundaries.append(entry)
+            if (
+                prev_same_scene_view is not None
+                and not view.carry_prev_tail
+                and prev_same_scene_view.blocking_anchor
+                and view.blocking_anchor
+            ):
+                prev_map = _blocking_anchor_sides(prev_same_scene_view.blocking_anchor)
+                cur_map = _blocking_anchor_sides(view.blocking_anchor)
+                flipped = [
+                    subj for subj in prev_map
+                    if subj in cur_map and prev_map[subj] != cur_map[subj]
+                ]
+                if flipped:
+                    verdict.warnings.append({
+                        "code": "SAME_SCENE_BLOCKING_AXIS_FLIP",
+                        "shot_id": view.id,
+                        "previous_shot_id": prev_same_scene_view.id,
+                        "subjects": sorted(flipped),
+                    })
+            prev_same_scene_view = view
+        else:
+            verdict.boundaries.append({"shot_id": view.id, "mode": mode, "motivation": motivation})
+            if view.index > 0 and motivation not in {"time_or_space_jump", "establishing_reset"}:
+                prev_loc = str(shots[view.index - 1].get("location") or "").strip()
+                if not prev_loc or not cur_loc or prev_loc == cur_loc:
+                    same_scene_cut_candidates += 1
+                    if mode == "cut":
+                        same_scene_all_cut_count += 1
+
         if view.mode == "last_frame":
             consecutive_last_frame += 1
             if consecutive_last_frame >= 3:
@@ -1046,6 +1257,13 @@ def _decide_boundaries(verdict: BoardVerdict, views: list[ShotView], shots: list
                 })
         else:
             consecutive_last_frame = 0
+
+    if same_scene_cut_candidates >= 3 and same_scene_all_cut_count == same_scene_cut_candidates:
+        verdict.warnings.append({
+            "code": "SAME_SCENE_ALL_CUT_WARNING",
+            "count": same_scene_all_cut_count,
+            "recommended_anchor_shot_id": anchor_id,
+        })
 
 
 def _placed(shot: dict[str, Any]) -> list[tuple[str, int, str]]:
@@ -2226,6 +2444,8 @@ REFUSAL_LABELS = {
     "CROSS_SHOT_PROP_STATE_CONFLICT": "相邻镜头间的武器/道具物理朝向或插地状态发生矛盾跳变",
     "CROSS_SHOT_MOUNT_CONFLICT": "同一角色在相邻镜头间无过渡地发生骑乘或站/坐/跪/躺姿态突变",
     "EXCLUDED_REFERENCE_USED": "镜头把风格图或末帧图当成了参考图",
+    "ESTABLISHING_ANCHOR_UNKNOWN": "指定的定场锚点镜头编号不在本场分镜中",
+    "ESTABLISHING_ANCHOR_TOO_TIGHT": "定场空间锚点不能是局部大特写或空镜细节，请改为本场前 1–2 镜的中全景或全景",
 }
 
 
@@ -2349,6 +2569,13 @@ _REPAIRS = {
                                  "this shot.",
     "EXCLUDED_REFERENCE_USED": "The previous answer listed a style or last-frame image in asset_ids. Those are "
                                "never shot references: list only character, place and prop masters.",
+    "ESTABLISHING_ANCHOR_UNKNOWN": (
+        "The previous answer set establishing_anchor_shot_id to an unknown shot id ({where}). "
+        "Pick an existing medium or wide shot from the first 1-2 shots of this scene."
+    ),
+    "ESTABLISHING_ANCHOR_TOO_TIGHT": "The previous answer picked an extreme close-up or detail insert as "
+                                     "establishing_anchor_shot_id ({where}). Pick a medium or wide shot from "
+                                     "the first 1-2 shots that clearly shows the fixed landmarks and staging.",
 }
 
 

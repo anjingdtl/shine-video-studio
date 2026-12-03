@@ -90,6 +90,7 @@ def evaluate_prompt_reference_alignment(
     mode: str = "Ref2VA",
     defined_labels: set[str] | None = None,
     continuity_guide_slot: int | None = None,
+    continuity_video_labels: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Single authoritative prompt <-> bound reference manifest alignment adjudicator.
 
@@ -148,6 +149,9 @@ def evaluate_prompt_reference_alignment(
                 pictures_by_subject[lbl] = pic_lbl
 
     continuity_label = f"<Picture {continuity_guide_slot}>" if continuity_guide_slot else None
+    extra_video_labels = {
+        str(lbl).strip() for lbl in (continuity_video_labels or ()) if str(lbl).strip()
+    }
 
     matched: list[dict[str, Any]] = []
     unresolved_labels: list[str] = []
@@ -179,6 +183,19 @@ def evaluate_prompt_reference_alignment(
                     "entity_name": "last_frame_continuity",
                     "role_label": "上一镜尾帧延续",
                     "use_as": "image",
+                }
+            )
+        elif lbl in extra_video_labels:
+            matched.append(
+                {
+                    "label": lbl,
+                    "h3_label": lbl,
+                    "image_slot": None,
+                    "asset_version_id": None,
+                    "family": "continuity",
+                    "entity_name": "same_scene_cut_continuity",
+                    "role_label": "同场景视觉记忆视频",
+                    "use_as": "video",
                 }
             )
         else:
@@ -241,6 +258,7 @@ def review_h3_prompt(
     defined_labels: set[str] | None = None,
     reference_manifest: list[dict[str, Any]] | None = None,
     continuity_guide_slot: int | None = None,
+    continuity_video_labels: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     text = (prompt or "").strip()
@@ -332,6 +350,7 @@ def review_h3_prompt(
             mode=mode,
             defined_labels=defined_labels,
             continuity_guide_slot=continuity_guide_slot,
+            continuity_video_labels=continuity_video_labels,
         )
         if alignment["unresolved_labels"]:
             findings.append(

@@ -139,4 +139,9 @@ def profile_metadata(graph, mode, parameter_map, media_transfers):
 
 
 def continuity_capability(mode):
-    return {"last_frame": SOFT, "hard_frame_anchor": HARD, "video_reference": VIDEO}.get(mode)
+    return {
+        "last_frame": SOFT,
+        "hard_frame_anchor": HARD,
+        "video_reference": VIDEO,
+        "same_scene_cut": SOFT,
+    }.get(mode)

@@ -86,6 +86,7 @@ def _serialize_job(job: M4Job, attempts: list[M4JobAttempt] | None = None) -> di
         "target_seconds": job.target_seconds,
         "continuity_mode": job.continuity_mode,
         "previous_job_id": job.previous_job_id,
+        "anchor_job_id": getattr(job, "anchor_job_id", None),
         "execution_generation": int(getattr(job, "execution_generation", 1) or 1),
         "provider": job.provider,
         "status": job.status,
@@ -270,6 +271,9 @@ def get_production_state(
                     "dialogue": sh.dialogue,
                     "aspect_ratio": sh.aspect_ratio,
                     "continuity_mode": sh.continuity_mode,
+                    "anchor_shot_id": sh.anchor_shot_id,
+                    "carry_prev_tail": bool(sh.carry_prev_tail),
+                    "blocking_anchor": str(sh.blocking_anchor or ""),
                     "stage1_source_prompt": seed_text or None,
                     "stage1_prompt_origin": (
                         seed_origin if seed_origin in {"source_prompt", "storyboard_summary"} else None
@@ -372,6 +376,145 @@ def get_production_state(
         },
         "readiness": verdict.model_dump(),
     }
+
+
+def _latest_matching_passed_m4_job(m4_db: Session, target_shot: M4Shot) -> M4Job | None:
+    target_prompt = m4_db.scalar(
+        select(M4ManualPromptRevision)
+        .where(
+            M4ManualPromptRevision.shot_id == target_shot.id,
+            M4ManualPromptRevision.status == "FROZEN",
+        )
+        .order_by(M4ManualPromptRevision.revision.desc())
+        .limit(1)
+    )
+    ok_prompt, _ = validate_frozen_prompt_for_shot(m4_db, target_shot, target_prompt)
+    target_manifest_sha = manifest_digest(build_shot_reference_manifest(m4_db, target_shot))
+    candidates = m4_db.scalars(
+        select(M4Job)
+        .where(
+            M4Job.shot_id == target_shot.id,
+            M4Job.status == "PASSED",
+            M4Job.shot_revision == target_shot.revision,
+        )
+        .order_by(M4Job.created_at.desc())
+    ).all()
+    for cand in candidates:
+        if (
+            ok_prompt
+            and target_prompt is not None
+            and (cand.prompt_sha256 == target_prompt.prompt_sha256 or cand.prompt_revision_id == target_prompt.id)
+            and cand.reference_manifest_sha256 == target_manifest_sha
+            and cand.output_storage_path
+        ):
+            return cand
+    return None
+
+
+def resolve_m4_same_scene_cut_sources(
+    m4_db: Session,
+    shot: M4Shot,
+    *,
+    explicit_anchor_job_id: str | None = None,
+    explicit_previous_job_id: str | None = None,
+) -> tuple[M4Job | None, M4Job | None]:
+    """Resolve ``(anchor_job, prev_tail_job)`` for a ``same_scene_cut`` M4Shot."""
+    if shot.continuity_mode != "same_scene_cut":
+        return None, None
+    prev_shot = m4_db.scalar(
+        select(M4Shot)
+        .where(
+            M4Shot.storyboard_revision_id == shot.storyboard_revision_id,
+            M4Shot.episode_id == shot.episode_id,
+            M4Shot.shot_no < shot.shot_no,
+        )
+        .order_by(M4Shot.shot_no.desc())
+        .limit(1)
+    )
+    anchor_shot: M4Shot | None = None
+    if shot.anchor_shot_id:
+        cand = m4_db.get(M4Shot, shot.anchor_shot_id)
+        if (
+            cand is None
+            or cand.storyboard_revision_id != shot.storyboard_revision_id
+            or cand.episode_id != shot.episode_id
+            or cand.shot_no >= shot.shot_no
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_CONTINUITY_SOURCE_INVALID",
+                    "message": "指定的同场景定场锚点镜无效或不是同集前序镜头。",
+                },
+            )
+        anchor_shot = cand
+    else:
+        anchor_shot = prev_shot
+    if anchor_shot is None:
+        return None, None
+
+    if explicit_anchor_job_id is not None:
+        anchor_job = m4_db.get(M4Job, explicit_anchor_job_id)
+        if (
+            anchor_job is None
+            or anchor_job.project_id != shot.project_id
+            or anchor_job.episode_id != shot.episode_id
+            or anchor_job.status != "PASSED"
+            or not anchor_job.output_storage_path
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_CONTINUITY_SOURCE_INVALID",
+                    "message": "指定的同场景定场源任务无效、非同一集或未通过质检。",
+                },
+            )
+    else:
+        anchor_job = _latest_matching_passed_m4_job(m4_db, anchor_shot)
+        if anchor_job is None:
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_CONTINUITY_SOURCE_MISSING",
+                    "message": (
+                        f"同场景定场镜 {anchor_shot.shot_code} 尚未产出匹配当前版本的通过成片，"
+                        "无法按 same_scene_cut 切镜。"
+                    ),
+                },
+            )
+
+    prev_tail_job: M4Job | None = None
+    if shot.carry_prev_tail and prev_shot is not None and prev_shot.id != anchor_shot.id:
+        if explicit_previous_job_id is not None and explicit_previous_job_id != anchor_job.id:
+            prev_tail_job = m4_db.get(M4Job, explicit_previous_job_id)
+            if (
+                prev_tail_job is None
+                or prev_tail_job.project_id != shot.project_id
+                or prev_tail_job.episode_id != shot.episode_id
+                or prev_tail_job.status != "PASSED"
+                or not prev_tail_job.output_storage_path
+            ):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "M4_CONTINUITY_SOURCE_INVALID",
+                        "message": "指定的上一镜尾段源任务无效、非同一集或未通过质检。",
+                    },
+                )
+        else:
+            prev_tail_job = _latest_matching_passed_m4_job(m4_db, prev_shot)
+            if prev_tail_job is None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "M4_CONTINUITY_SOURCE_MISSING",
+                        "message": (
+                            f"上一镜 {prev_shot.shot_code} 尚未产出匹配当前版本的通过成片，"
+                            "无法为 carry_prev_tail=true 派生尾段参考。"
+                        ),
+                    },
+                )
+    return anchor_job, prev_tail_job
 
 
 def resolve_m4_continuity_source_job(
@@ -641,7 +784,10 @@ def _build_snapshot_payload(
             and true_prev_shot_id is not None
             and selected_shots[idx - 1].id == true_prev_shot_id
         )
+        prior_batch_shot_ids = {s.id for s in selected_shots[:idx]}
         resolved_prev_job_id: str | None = None
+        resolved_anchor_job_id: str | None = None
+        in_batch_anchor_shot_id: str | None = None
         if sh.continuity_mode == "last_frame" and not in_batch_prev:
             resolved_prev_job = resolve_m4_continuity_source_job(
                 m4_db,
@@ -649,6 +795,28 @@ def _build_snapshot_payload(
                 explicit_previous_job_id=previous_passed_job_id if idx == 0 else None,
             )
             resolved_prev_job_id = resolved_prev_job.id if resolved_prev_job else None
+        elif sh.continuity_mode == "same_scene_cut":
+            eff_anchor_shot_id = sh.anchor_shot_id or true_prev_shot_id
+            if eff_anchor_shot_id and eff_anchor_shot_id in prior_batch_shot_ids:
+                in_batch_anchor_shot_id = eff_anchor_shot_id
+            elif eff_anchor_shot_id:
+                anchor_job, _prev_tail = resolve_m4_same_scene_cut_sources(
+                    m4_db,
+                    sh,
+                    explicit_anchor_job_id=previous_passed_job_id if idx == 0 and not sh.carry_prev_tail else None,
+                )
+                resolved_anchor_job_id = anchor_job.id if anchor_job else None
+            if sh.carry_prev_tail and true_prev_shot_id and true_prev_shot_id != eff_anchor_shot_id:
+                if not in_batch_prev:
+                    _anchor_job, prev_tail_job = resolve_m4_same_scene_cut_sources(
+                        m4_db,
+                        sh,
+                        explicit_previous_job_id=previous_passed_job_id if idx == 0 else None,
+                    )
+                    resolved_prev_job_id = prev_tail_job.id if prev_tail_job else None
+                    if resolved_anchor_job_id is None and _anchor_job is not None and in_batch_anchor_shot_id is None:
+                        resolved_anchor_job_id = _anchor_job.id
+
         has_continuity_source = sh.continuity_mode == "last_frame" and (
             in_batch_prev or resolved_prev_job_id is not None
         )
@@ -712,6 +880,9 @@ def _build_snapshot_payload(
                 "width": width,
                 "height": height,
                 "continuity_mode": sh.continuity_mode,
+                "anchor_shot_id": sh.anchor_shot_id,
+                "carry_prev_tail": bool(sh.carry_prev_tail),
+                "blocking_anchor": str(sh.blocking_anchor or ""),
                 "prompt_revision_id": latest_prompt.id,
                 "prompt_text": effective_prompt_text,
                 "prompt_sha256": effective_prompt_sha,
@@ -725,6 +896,8 @@ def _build_snapshot_payload(
                 "seed": int(seed) + idx,
                 "_in_batch_prev": in_batch_prev,
                 "_resolved_prev_job_id": resolved_prev_job_id,
+                "_in_batch_anchor_shot_id": in_batch_anchor_shot_id,
+                "_resolved_anchor_job_id": resolved_anchor_job_id,
             }
         )
 
@@ -923,9 +1096,11 @@ def create_production_run(
     m4_db.flush()
 
     prev_job_id: str | None = None
+    job_id_by_shot_id: dict[str, str] = {}
     created_jobs: list[M4Job] = []
     for item_idx, item in enumerate(items):
         job_idem = f"{run.id}:s{item['shot_id']}:o{item['ordinal']}"
+        eff_anchor_job_id: str | None = None
         if item["continuity_mode"] == "last_frame":
             if item.get("_in_batch_prev"):
                 eff_prev_job_id = prev_job_id
@@ -933,6 +1108,20 @@ def create_production_run(
                 eff_prev_job_id = previous_passed_job_id or item.get("_resolved_prev_job_id")
             else:
                 eff_prev_job_id = item.get("_resolved_prev_job_id")
+        elif item["continuity_mode"] == "same_scene_cut":
+            in_batch_anchor_sid = item.get("_in_batch_anchor_shot_id")
+            eff_anchor_job_id = (
+                job_id_by_shot_id.get(in_batch_anchor_sid)
+                if in_batch_anchor_sid
+                else item.get("_resolved_anchor_job_id")
+            )
+            if item.get("carry_prev_tail"):
+                if item.get("_in_batch_prev"):
+                    eff_prev_job_id = prev_job_id
+                else:
+                    eff_prev_job_id = item.get("_resolved_prev_job_id") or eff_anchor_job_id
+            else:
+                eff_prev_job_id = eff_anchor_job_id
         else:
             eff_prev_job_id = None
         job = M4Job(
@@ -949,6 +1138,7 @@ def create_production_run(
             target_seconds=item["target_seconds"],
             continuity_mode=item["continuity_mode"],
             previous_job_id=eff_prev_job_id,
+            anchor_job_id=eff_anchor_job_id,
             provider=provider,
             execution_generation=2,
             status="QUEUED",
@@ -958,6 +1148,7 @@ def create_production_run(
         m4_db.flush()
         created_jobs.append(job)
         prev_job_id = job.id
+        job_id_by_shot_id[item["shot_id"]] = job.id
 
     m4_db.add(
         M4AuditEvent(
@@ -1036,12 +1227,21 @@ def create_retake_job_run(
     if shot is None or shot.project_id != project.id:
         raise HTTPException(404, {"code": "M4_SHOT_NOT_FOUND", "message": "镜头不存在。"})
 
-    prev_job = resolve_m4_continuity_source_job(
-        m4_db,
-        shot,
-        explicit_previous_job_id=previous_passed_job_id,
-    )
-    prev_passed_id = prev_job.id if prev_job is not None else None
+    if shot.continuity_mode == "same_scene_cut":
+        anchor_job, prev_tail_job = resolve_m4_same_scene_cut_sources(
+            m4_db,
+            shot,
+            explicit_previous_job_id=previous_passed_job_id if shot.carry_prev_tail else None,
+            explicit_anchor_job_id=previous_passed_job_id if not shot.carry_prev_tail else None,
+        )
+        prev_passed_id = (prev_tail_job or anchor_job).id if (prev_tail_job or anchor_job) is not None else None
+    else:
+        prev_job = resolve_m4_continuity_source_job(
+            m4_db,
+            shot,
+            explicit_previous_job_id=previous_passed_job_id,
+        )
+        prev_passed_id = prev_job.id if prev_job is not None else None
 
     unique_key = f"retake:{project.id}:{shot_id}:{m4_utcnow().isoformat()}"
     return create_production_run(

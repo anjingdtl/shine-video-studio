@@ -175,7 +175,10 @@ LEGACY_HELD_SHAFT_V215_COMPILER_VERSION = "shine-h3-compiler/2.15.0"
 # 2.16.0: preserve the whole shaft and attached head when the prop is resting on a surface.
 LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION = "shine-h3-compiler/2.16.0"
 # 2.17.0: use one subject identity per bound performer and close lips during off-screen speech.
-COMPILER_VERSION = "shine-h3-compiler/2.17.0"
+LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION = "shine-h3-compiler/2.17.0"
+# 2.18.0: same-scene cut with a compatible photographed anchor or the opening set plate.
+# All <=2.17.0 historical versions stay byte-identical for provenance replay.
+COMPILER_VERSION = "shine-h3-compiler/2.18.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -201,6 +204,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_ANTIPITFALL_V214_COMPILER_VERSION,
     LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
     LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
+    LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -304,6 +308,10 @@ LEGACY_2150_VERSIONS = (
 LEGACY_2160_VERSIONS = (
     *LEGACY_2150_VERSIONS,
     LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
+)
+LEGACY_2170_VERSIONS = (
+    *LEGACY_2160_VERSIONS,
+    LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -413,6 +421,7 @@ class _Context:
     grounded_shaft_v216: bool = False
     subject_aliases: dict[str, str] = field(default_factory=dict)
     voiceover_lips_v217: bool = False
+    same_scene_cut_v218: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1014,10 +1023,10 @@ def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
             look_clause = f"toward {gaze_resolved}"
         else:
             look_clause = f"off-frame toward {gaze_resolved}"
-        return (
-            f"Camera cuts to a tight angle on {focal_lbl}, capturing them as they look "
-            f"{look_clause} without turning to the lens"
+        camera_action = "Camera opens on" if ctx is not None and _same_scene_cut_scene_plate(ctx) else (
+            "Camera cuts to a tight angle on"
         )
+        return f"{camera_action} {focal_lbl}, capturing them as they look {look_clause} without turning to the lens"
 
     if setup == "dynamic_orbit":
         if len(subjects) >= 2:
@@ -1217,6 +1226,54 @@ def _has_last_frame_continuity(ctx: _Context) -> bool:
     return bool(prev_shot_id) or any(ref.role == "continuity_derivative" for ref in ctx.manifest)
 
 
+def _same_scene_cut_refs(
+    ctx: _Context,
+) -> tuple[ReferenceManifestItem | None, ReferenceManifestItem | None]:
+    """Return ``(scene_anchor_ref, prev_tail_video)`` for a ``same_scene_cut`` shot.
+
+    ``scene_anchor_ref`` is normally the settled still PNG keyframe (``<Picture N>``)
+    extracted from the establishing anchor shot, or a legacy ``<Video 1>`` when replaying
+    a video-anchor manifest; ``prev_tail_video`` is the optional short ``<Video N>``
+    attached when ``carry_prev_tail=True``.
+    """
+    mode, _ = _continuity_mode(ctx.spec.continuity)
+    if not ctx.same_scene_cut_v218 or mode != ContinuityMode.SAME_SCENE_CUT:
+        return None, None
+    pictures = [
+        ref for ref in ctx.manifest
+        if ref.use_as == ReferenceUse.PICTURE and ref.role == "continuity_derivative"
+    ]
+    videos = [
+        ref for ref in ctx.manifest
+        if ref.use_as == ReferenceUse.VIDEO and ref.role == "continuity_derivative"
+    ]
+    if pictures:
+        anchor_ref = pictures[0]
+        prev_tail_video = videos[0] if videos else None
+        return anchor_ref, prev_tail_video
+    anchor_ref = videos[0] if len(videos) >= 1 else None
+    prev_tail_video = videos[1] if len(videos) >= 2 else None
+    return anchor_ref, prev_tail_video
+
+
+def _same_scene_cut_videos(
+    ctx: _Context,
+) -> tuple[ReferenceManifestItem | None, ReferenceManifestItem | None]:
+    """Backwards-compatible alias for ``_same_scene_cut_refs``."""
+    return _same_scene_cut_refs(ctx)
+
+
+def _same_scene_cut_scene_plate(ctx: _Context) -> ReferenceManifestItem | None:
+    if not ctx.same_scene_cut_v218 or _continuity_mode(ctx.spec.continuity)[0] != ContinuityMode.SAME_SCENE_CUT:
+        return None
+    if _same_scene_cut_refs(ctx)[0] is not None:
+        return None
+    return next((
+        ref for ref in ctx.manifest
+        if ref.use_as == ReferenceUse.PICTURE and ref.asset_role == "scene"
+    ), None)
+
+
 def _continuity_sentences(ctx: _Context) -> list[str]:
     """How the shot joins the one before it, from the derivative it was given.
 
@@ -1224,9 +1281,37 @@ def _continuity_sentences(ctx: _Context) -> list[str]:
     soft ``last_frame`` opening continuity at the top of ``[Shot 1]`` and
     anchors 0.0s posture and held props so actions from the previous shot
     are not reset or repeated; 2.4.0+ additionally locks white balance,
-    exposure, color grading, and strict forward motion without rewinding.
+    exposure, color grading, and strict forward motion without rewinding;
+    2.18.0+ places the new shot's own camera framing first at 0.0s and adds
+    purely positive ``same_scene_cut`` spatial/lighting/wardrobe consistency
+    and optional 180-degree ``blocking_anchor`` lock after it.
     """
     mode, prev_shot_id = _continuity_mode(ctx.spec.continuity)
+    if ctx.same_scene_cut_v218 and mode == ContinuityMode.SAME_SCENE_CUT:
+        anchor_ref, prev_tail_video = _same_scene_cut_refs(ctx)
+        sentences: list[str] = []
+        if anchor_ref is not None:
+            sentences.append(
+                f"Maintain the exact room landmarks, practical lighting temperature, color grade, "
+                f"wardrobe, and 180-degree spatial layout established in {anchor_ref.label} while "
+                "holding this shot's new camera framing and shot scale cleanly from 0.0s."
+            )
+            if prev_tail_video is not None:
+                sentences.append(
+                    f"Carry forward the updated performer positions, posture state, and held props "
+                    f"from {prev_tail_video.label} into this shot's framing."
+                )
+        elif scene_plate := _same_scene_cut_scene_plate(ctx):
+            sentences.append(
+                f"Keep the room landmarks and practical lighting from {scene_plate.label} visible "
+                "from this camera direction while holding the new framing from 0.0s."
+            )
+        blocking_anchor = str(getattr(ctx.spec.continuity, "blocking_anchor", "") or "").strip()
+        if blocking_anchor:
+            resolved_anchor = _resolve_character_tokens(blocking_anchor, ctx).rstrip(".")
+            if resolved_anchor:
+                sentences.append(f"Spatial axis lock: {resolved_anchor}.")
+        return sentences
     continuation = next((ref for ref in ctx.manifest if ref.role == "continuity_derivative"), None)
     if continuation:
         if mode == ContinuityMode.LAST_FRAME:
@@ -1827,21 +1912,22 @@ def _shot_text_thin(ctx: _Context) -> str:
         # The sub-shot that performs a moment: the last cut at or before it.
         return sum(1 for cut in cuts if cut.start_s <= seconds)
 
-    blocks[0].append("[Shot 1] " + _style_sentences(
+    style_prose = _style_sentences(
         _prompt_style(spec, ctx.style, legacy_style=ctx.legacy_style), spec.style_version_id,
         include_sound=bool(spec.dialogue), legacy_sound=ctx.legacy_sound,
         legacy_semantics=ctx.legacy_semantics, pre_sanitize=ctx.pre_sanitize, thin_shell=True,
         immersion_foley=ctx.immersion_foley_v29,
-    ))
+    )
+    blocks[0].append("[Shot 1] " + style_prose)
     cast = _cast_order(ctx)
     if cast:
         blocks[0].append(cast)
     blocks[0].append(_performance_sentence(ctx))
     mode, _ = _continuity_mode(spec.continuity)
-    top_last_frame_continuity = (
-        ctx.handoff_v23 and mode == ContinuityMode.LAST_FRAME
-    )
-    if top_last_frame_continuity:
+    # A soft continuation carries the prior pose, while a cut with an empty
+    # set plate opens with the requested camera and placement.
+    top_continuity = ctx.handoff_v23 and mode == ContinuityMode.LAST_FRAME
+    if top_continuity:
         blocks[0].extend(_continuity_sentences(ctx))
     include_story_beat = not (ctx.continuity_clean_v26 and bool(spec.timeline))
     camera_prose = _resolve_character_tokens(
@@ -1870,6 +1956,13 @@ def _shot_text_thin(ctx: _Context) -> str:
         if ctx.camera_world_v210
         else (placement_prose, entry_prose, beat_prose, camera_prose)
     )
+    if camera_prose and _same_scene_cut_scene_plate(ctx) is not None:
+        blocks[0][:1] = [
+            "[Shot 1] The first rendered frame is already in this camera setup.",
+            camera_prose, placement_prose, entry_prose, *_continuity_sentences(ctx), style_prose,
+        ]
+        ordered_opening = (beat_prose,)
+        top_continuity = True
     for sentence in ordered_opening:
         if sentence:
             blocks[0].append(sentence)
@@ -1953,7 +2046,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             blocks[0].append(narrator_sentence())
         for line in sorted(spec.dialogue, key=lambda item: item.start_s):
             blocks[block_of(line.start_s)].append(_dialogue_sentence(ctx, line))
-    if not top_last_frame_continuity:
+    if not top_continuity:
         blocks[0].extend(_continuity_sentences(ctx))
     if spec.exit_state.strip():
         blocks[-1].append(f"The shot settles on {_clause(_resolve_character_tokens(spec.exit_state, ctx))}")
@@ -2520,7 +2613,13 @@ def _subject_definitions(ctx: _Context) -> str:
             if item.frame_role:
                 lines.append(f"{item.label} is the {item.frame_role.value} reference for [Shot 1].")
             elif ctx.anchored_v21 and item.role == "continuity_derivative":
-                if last_frame_cont:
+                anchor_ref, _prev_tail_video = _same_scene_cut_refs(ctx)
+                if anchor_ref is not None and item is anchor_ref:
+                    lines.append(
+                        f"{item.label} is the still establishing spatial, lighting, and wardrobe reference "
+                        "from the current scene."
+                    )
+                elif last_frame_cont:
                     lines.append(
                         f"{item.label} is the preceding-shot final-frame anchor for [Shot 1] at 0.0s, "
                         "establishing the exact opening framing, exposure, white balance, color grading "
@@ -2574,13 +2673,19 @@ def _subject_definitions(ctx: _Context) -> str:
                     )
             elif ctx.anchored_v21 and item.asset_role == "scene":
                 role_tag = str(item.role or "")
+                anchor_video, _prev_tail_video = _same_scene_cut_videos(ctx)
                 ensemble_guard = (
                     " Keep any background crowds, formations, or secondary figures described in this shot "
                     "present rather than emptying the frame to match the empty plate."
                     if ctx.narrative_continuity_v28
                     else ""
                 )
-                if ctx.scene_angle_v27 and role_tag.startswith("scene_angle_opening:"):
+                if anchor_video is not None:
+                    lines.append(
+                        f"{item.label} is the visible wall architecture and background detail reference "
+                        f"for this camera angle, lit consistently with {anchor_video.label}.{ensemble_guard}"
+                    )
+                elif ctx.scene_angle_v27 and role_tag.startswith("scene_angle_opening:"):
                     if last_frame_cont:
                         lines.append(
                             f"{item.label} is the opening camera-angle architectural and terrain reference "
@@ -2614,7 +2719,18 @@ def _subject_definitions(ctx: _Context) -> str:
             else:
                 lines.append(f"{item.label} is the composition reference for [Shot 1].")
         elif item.use_as == ReferenceUse.VIDEO:
-            if ctx.thin_shell:
+            anchor_video, prev_tail_video = _same_scene_cut_videos(ctx)
+            if anchor_video is not None and item is anchor_video:
+                lines.append(
+                    f"{item.label} is the establishing spatial, lighting, and staging reference "
+                    "for the current scene."
+                )
+            elif prev_tail_video is not None and item is prev_tail_video:
+                lines.append(
+                    f"{item.label} is the preceding-shot spatial update showing the latest "
+                    "performer positions and held props."
+                )
+            elif ctx.thin_shell:
                 lines.append(f"{item.label} is a reference for motion, framing or continuation.")
             else:
                 lines.append(f"{item.label} is an approved video reference for motion, framing, or continuation.")
@@ -2726,9 +2842,19 @@ def _retention(ctx: _Context) -> str:
             continue
         marker = "reference" if item.use_as == ReferenceUse.AUDIO else "fully_preserved"
         if item.use_as == ReferenceUse.SUBJECT:
+            is_ssc_shot = (
+                ctx.same_scene_cut_v218
+                and _continuity_mode(ctx.spec.continuity)[0] == ContinuityMode.SAME_SCENE_CUT
+            )
             if ctx.thin_shell:
                 if ctx.anchored_v21:
-                    lines.append(f"{item.label}: {marker} - the same person in the same outfit in every frame.")
+                    if is_ssc_shot:
+                        lines.append(
+                            f"{item.label}: {marker} - the same person's face, hair, and outfit in every frame, "
+                            "integrated directly inside the live scene lighting and environment from 0.0s."
+                        )
+                    else:
+                        lines.append(f"{item.label}: {marker} - the same person in the same outfit in every frame.")
                 else:
                     lines.append(f"{item.label}: {marker} - the same person in every frame.")
                 subject_index += 1
@@ -2750,7 +2876,15 @@ def _retention(ctx: _Context) -> str:
                 )
             elif ctx.anchored_v21 and item.role == "continuity_derivative":
                 mode, _ = _continuity_mode(ctx.spec.continuity)
-                if last_frame_cont and mode == ContinuityMode.LAST_FRAME:
+                anchor_ref, _prev_tail_video = _same_scene_cut_refs(ctx)
+                if anchor_ref is not None and item is anchor_ref:
+                    lines.append(
+                        f"{item.label} ([Shot 1] scene spatial memory): partially_preserved - "
+                        "preserves the room architecture, set landmarks, practical lighting temperature, "
+                        "color grade, and wardrobe continuity while rendering this shot's new camera angle "
+                        "and shot scale cleanly from 0.0s."
+                    )
+                elif last_frame_cont and mode == ContinuityMode.LAST_FRAME:
                     lines.append(
                         f"{item.label} ([Shot 1] opening continuity anchor): fully_preserved - "
                         "locks the 0.0s framing, exposure, color temperature, white balance, character posture "
@@ -2775,7 +2909,14 @@ def _retention(ctx: _Context) -> str:
                 )
             elif ctx.anchored_v21 and item.asset_role == "scene":
                 role_tag = str(item.role or "")
-                if ctx.scene_angle_v27 and role_tag.startswith("scene_angle_opening:"):
+                anchor_video, _prev_tail_video = _same_scene_cut_videos(ctx)
+                if anchor_video is not None:
+                    lines.append(
+                        f"{item.label} ([Shot 1] angle background reference): partially_preserved - "
+                        f"guides the visible wall architecture and background detail for this camera direction "
+                        f"in matching lighting and color grade with {anchor_video.label}."
+                    )
+                elif ctx.scene_angle_v27 and role_tag.startswith("scene_angle_opening:"):
                     if last_frame_cont:
                         lines.append(
                             f"{item.label} ([Shot 1] opening camera-angle architectural reference): "
@@ -2818,7 +2959,21 @@ def _retention(ctx: _Context) -> str:
                     )
         elif item.use_as == ReferenceUse.VIDEO:
             visual_track = "" if ctx.legacy_audio else " Use the visual track only."
-            if ctx.legacy_semantics:
+            anchor_video, prev_tail_video = _same_scene_cut_videos(ctx)
+            if anchor_video is not None and item is anchor_video:
+                lines.append(
+                    f"{item.label} (establishing spatial memory): partially_preserved - preserves the room "
+                    "architecture, set landmarks, prop placement, color grading, lighting temperature, "
+                    "and relative spatial layout of the performers while framing the new camera angle."
+                    + visual_track
+                )
+            elif prev_tail_video is not None and item is prev_tail_video:
+                lines.append(
+                    f"{item.label} (preceding-shot spatial update): partially_preserved - carries forward "
+                    "the updated performer positions, posture state, and held props from the preceding "
+                    "shot into this shot's camera framing." + visual_track
+                )
+            elif ctx.legacy_semantics:
                 lines.append(
                     f"{item.label} (continuation structure): {marker} - the approved motion and framing are retained."
                     + visual_track
@@ -2947,6 +3102,7 @@ class H3PromptCompiler:
                 any(item.use_as == ReferenceUse.SUBJECT for item in manifest)
                 or any(not is_narrator_speaker(name) for name in spec.characters if name.strip())
             ),
+            same_scene_cut_v218=compiler_version not in LEGACY_2170_VERSIONS,
         )
         if language_fallback:
             ctx.warnings.append(

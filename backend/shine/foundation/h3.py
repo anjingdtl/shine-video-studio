@@ -8,6 +8,7 @@ continuity extraction, and deterministic technical QC wrapper.
 from __future__ import annotations
 
 import hashlib
+import math
 import shutil
 import subprocess
 import time
@@ -262,6 +263,174 @@ def extract_video_output(history_record: dict[str, Any]) -> tuple[str, str, str]
     if output is None:
         raise H3ExecutionError("COMFY_VIDEO_OUTPUT_MISSING", "ComfyUI 已完成执行但未返回视频输出。")
     return str(output["filename"]), str(output.get("subfolder") or ""), str(output.get("type") or "output")
+
+
+def same_scene_cut_window(
+    duration_s: float,
+    role_slot: str = "scene_anchor",
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> tuple[float, float]:
+    """Compute and validate the bounded H3 video-reference window for ``same_scene_cut``.
+
+    Single window adjudicator shared by ``media.continuity`` and ``manual4.worker``:
+    - ``scene_anchor``: full clip when ``2.0 <= duration_s <= 5.0``, else ``[0.5, 4.5]`` (4.0s).
+    - ``prev_tail``: minimal 2.0s H3 video window at the end of the preceding shot
+      (full clip when ``2.0 <= duration_s <= 2.0``, else final 2.0s) to keep DiT
+      video-reference token weight light while preserving latest posture & held props.
+    H3 video references must strictly stay within ``[2.0, 15.0]`` seconds.
+    """
+    slot = (role_slot or "scene_anchor").strip().lower()
+    if slot not in {"scene_anchor", "prev_tail"}:
+        raise ValueError("CONTINUITY_ROLE_SLOT_UNSUPPORTED")
+    if not math.isfinite(duration_s) or duration_s < 2.0:
+        raise ValueError("CONTINUITY_REFERENCE_WINDOW_INVALID")
+    if start_s is not None or end_s is not None:
+        end = float(duration_s) if end_s is None else float(end_s)
+        start = max(0.0, end - 15.0) if start_s is None else float(start_s)
+    elif slot == "scene_anchor":
+        if duration_s <= 5.0:
+            start, end = 0.0, round(float(duration_s), 3)
+        else:
+            start, end = 0.5, min(round(float(duration_s), 3), 4.5)
+    else:
+        if duration_s <= 2.0:
+            start, end = 0.0, round(float(duration_s), 3)
+        else:
+            end = round(float(duration_s), 3)
+            start = round(max(0.0, end - 2.0), 3)
+    if (
+        not math.isfinite(start)
+        or not math.isfinite(end)
+        or start < 0.0
+        or end > float(duration_s) + 0.001
+        or not 2.0 <= (end - start) <= 15.0
+    ):
+        raise ValueError("CONTINUITY_REFERENCE_WINDOW_INVALID")
+    return start, end
+
+
+def same_scene_cut_anchor_timestamp(duration_s: float, *, timestamp_s: float | None = None) -> float:
+    """Return the settled mid-clip timestamp (seconds) for extracting a still ``scene_anchor`` PNG."""
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError("CONTINUITY_REFERENCE_WINDOW_INVALID")
+    if timestamp_s is not None:
+        t = float(timestamp_s)
+        if not math.isfinite(t) or t < 0.0 or t > float(duration_s) + 0.001:
+            raise ValueError("CONTINUITY_REFERENCE_WINDOW_INVALID")
+        return round(min(t, max(0.0, float(duration_s) - 0.05)), 3)
+    if duration_s <= 1.0:
+        return round(float(duration_s) * 0.5, 3)
+    return round(min(max(float(duration_s) * 0.5, 0.5), float(duration_s) - 0.5), 3)
+
+
+def extract_continuity_still_frame(
+    video_path: Path,
+    out_png_path: Path,
+    *,
+    timestamp_s: float | None = None,
+    ffmpeg_path: str = "ffmpeg",
+    ffprobe_path: str = "ffprobe",
+) -> tuple[Path, float]:
+    """Extract a single crisp PNG keyframe from ``video_path`` for ``same_scene_cut`` ``scene_anchor``.
+
+    Using a single still ``<Picture N>`` (``latent_t = 1``) instead of a 4.0s ``<Video 1>``
+    eliminates H3 DiT shot-type collapse on drastic camera angle / scale cuts while preserving
+    the live rendered set landmarks, practical lighting, color grade, and wardrobe.
+    """
+    from shine.media.probe import probe_file
+
+    ffmpeg = shutil.which(ffmpeg_path)
+    if not ffmpeg or not shutil.which(ffprobe_path):
+        raise ValueError("CONTINUITY_MEDIA_TOOLS_UNAVAILABLE")
+    info = probe_file(video_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
+    if info.tool != "ffprobe" or not info.duration_s or not math.isfinite(info.duration_s):
+        raise ValueError("CONTINUITY_SOURCE_PROBE_FAILED")
+    if not info.has_video:
+        raise ValueError("CONTINUITY_SOURCE_VIDEO_MISSING")
+    sample_t = same_scene_cut_anchor_timestamp(info.duration_s, timestamp_s=timestamp_s)
+    out_png_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-ss",
+        str(sample_t),
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        str(out_png_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("CONTINUITY_EXTRACTION_FAILED") from exc
+    if proc.returncode != 0 or not out_png_path.is_file() or out_png_path.stat().st_size == 0:
+        raise ValueError("CONTINUITY_EXTRACTION_FAILED")
+    return out_png_path, sample_t
+
+
+def extract_continuity_video_segment(
+    video_path: Path,
+    out_mp4_path: Path,
+    *,
+    role_slot: str = "scene_anchor",
+    start_s: float | None = None,
+    end_s: float | None = None,
+    ffmpeg_path: str = "ffmpeg",
+    ffprobe_path: str = "ffprobe",
+) -> tuple[Path, float, float, float]:
+    """Extract a silent H.264/yuv420p continuity MP4 segment for ``same_scene_cut``."""
+    from shine.media.probe import probe_file
+
+    executable = shutil.which(ffmpeg_path)
+    if not executable or not shutil.which(ffprobe_path):
+        raise H3ExecutionError("FFMPEG_MISSING", "未检测到 FFmpeg/FFprobe，无法提取同场景视觉记忆片段。")
+    info = probe_file(video_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
+    if info.tool != "ffprobe" or not info.duration_s or not math.isfinite(info.duration_s) or not info.has_video:
+        raise H3ExecutionError("CONTINUITY_SOURCE_PROBE_FAILED", "无法解析同场景参考视频时长或视频轨。")
+    try:
+        start, end = same_scene_cut_window(
+            info.duration_s,
+            role_slot=role_slot,
+            start_s=start_s,
+            end_s=end_s,
+        )
+    except ValueError as exc:
+        raise H3ExecutionError(str(exc), "同场景参考视频时长不满足 H3 2–15 秒约束。") from exc
+    out_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        executable,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-ss",
+        str(start),
+        "-i",
+        str(video_path),
+        "-t",
+        str(end - start),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(out_mp4_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=180, check=False)
+    if res.returncode != 0 or not out_mp4_path.is_file() or out_mp4_path.stat().st_size == 0:
+        stderr = res.stderr.decode("utf-8", errors="replace").strip()
+        raise H3ExecutionError("CONTINUITY_EXTRACTION_FAILED", f"提取同场景视觉记忆视频失败：{stderr[:200]}")
+    return out_mp4_path, start, end, round(end - start, 3)
 
 
 def extract_last_frame_png(video_path: Path, out_png_path: Path, *, ffmpeg_path: str = "ffmpeg") -> Path:
@@ -686,6 +855,7 @@ __all__ = [
     "extract_comfy_history_error",
     "extract_comfy_lora_names",
     "extract_comfy_prompt_texts",
+    "extract_continuity_video_segment",
     "extract_last_frame_png",
     "extract_video_output",
     "format_comfy_history_error",
@@ -698,6 +868,7 @@ __all__ = [
     "reconcile_submission",
     "resolve_frozen_graph_execution_form",
     "resolve_frozen_graph_form",
+    "same_scene_cut_window",
     "sanitize_h3_dialogue_text",
     "validate_style_lora_trigger_word",
     "verified_variants_catalog",

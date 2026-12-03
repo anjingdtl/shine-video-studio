@@ -25,6 +25,7 @@ from shine.h3.compiler import (
     H3PromptCompiler,
     PromptCompilationError,
 )
+from shine.media.continuity import is_reverse_scene_view, same_scene_cut_source_intents
 from shine.models import (
     Asset,
     AuditEvent,
@@ -1080,6 +1081,15 @@ def _view_file_readable(asset_root: Path | None, storage_path: str) -> bool:
         return False
 
 
+def _is_same_scene_cut(shot_spec: ShotSpec | Mapping[str, Any] | None) -> bool:
+    if isinstance(shot_spec, ShotSpec):
+        return shot_spec.continuity.mode.value == "same_scene_cut"
+    if isinstance(shot_spec, Mapping):
+        raw = shot_spec.get("continuity")
+        return isinstance(raw, Mapping) and str(raw.get("mode") or "").strip().lower() == "same_scene_cut"
+    return False
+
+
 def resolve_scene_angle_views(
     asset: Asset,
     shot_spec: ShotSpec | Mapping[str, Any] | None = None,
@@ -1087,6 +1097,7 @@ def resolve_scene_angle_views(
     extra_image_slots: int = 0,
     extra_total_slots: int = 0,
     asset_root: Path | None = None,
+    same_scene_cut: bool = False,
 ) -> list[dict[str, Any]]:
     """Deterministically expand a 4-view scene master asset into 1 or 2 full-size angle views.
 
@@ -1104,6 +1115,13 @@ def resolve_scene_angle_views(
     raw_angle = str(camera.get("scene_angle") or "").strip().lower()
     if raw_angle in views:
         opening_angle = raw_angle
+    elif same_scene_cut and is_reverse_scene_view(camera):
+        # Prefer the approved reverse plate for reverse/OTS when the shot has
+        # no explicit eligible view.
+        opening_angle = next(
+            (cand for cand in ("reverse", "left", "right", "front") if cand in views),
+            next(iter(views)),
+        )
     else:
         opening_angle = _infer_default_scene_angle(views, motivation=motivation, placements=placements)
 
@@ -1124,7 +1142,8 @@ def resolve_scene_angle_views(
         else bool(_CROSS_ANGLE_PROSE_RE.search(movement_prose))
     )
     wants_dual = (
-        bool(raw_end)
+        not same_scene_cut
+        and bool(raw_end)
         and raw_end != opening_angle
         and raw_end in views
         and is_cross_angle_move
@@ -1266,6 +1285,7 @@ def build_reference_manifest(
     *,
     shot_spec: ShotSpec | Mapping[str, Any] | None = None,
     asset_root: Path | None = None,
+    same_scene_slots: tuple[str, ...] = (),
 ) -> list[ReferenceManifestItem]:
     """Build the deterministic, request-local H3 label manifest.
 
@@ -1283,7 +1303,8 @@ def build_reference_manifest(
     For 4-view scene masters carrying ``provenance["scene_sheet"]["views"]``,
     ``resolve_scene_angle_views()`` expands the binding into 1 or 2 full-size
     single-angle plates while staying strictly within ``MAX_IMAGES`` and
-    ``MAX_TOTAL_REFERENCES``.
+    ``MAX_TOTAL_REFERENCES``. A same-scene cut reserves only the photographed
+    slots selected for that shot, and picks one opening view of the approved scene.
     """
     ordered = sorted(
         bindings,
@@ -1303,8 +1324,22 @@ def build_reference_manifest(
         filtered.append(binding)
     ordered = filtered
     max_images = MAX_REFERENCE_COUNTS["image"]
-    current_images = sum(1 for b in ordered if b.use_as.value in {"subject", "picture"})
-    current_total = len(ordered)
+    bound_cont_images = sum(
+        1 for b in ordered
+        if b.use_as.value == "picture" and b.role == "continuity_derivative"
+    )
+    bound_cont_videos = sum(
+        1 for b in ordered
+        if b.use_as.value == "video" and b.role == "continuity_derivative"
+    )
+    pending_cont_images = max(0, int("scene_anchor" in same_scene_slots) - bound_cont_images)
+    pending_cont_videos = max(0, int("prev_tail" in same_scene_slots) - bound_cont_videos)
+    same_scene_cut = _is_same_scene_cut(shot_spec)
+    has_scene_anchor = same_scene_cut and bool(bound_cont_images or bound_cont_videos or pending_cont_images)
+
+    current_images = sum(1 for b in ordered if b.use_as.value in {"subject", "picture"}) + pending_cont_images
+    current_total = len(ordered) + pending_cont_images + pending_cont_videos
+    scene_plates_emitted = 0
 
     label_counts = {"subject": 0, "video": 0, "audio": 0}
     image_position = 0
@@ -1312,18 +1347,33 @@ def build_reference_manifest(
     for binding in ordered:
         asset = assets[binding.asset_id]
         use_as = binding.use_as.value
-        if (
+        is_scene_plate = (
             use_as == "picture"
             and getattr(asset, "role", None) == "scene"
             and binding.role != "continuity_derivative"
             and binding.frame_role is None
-        ):
+        )
+        if is_scene_plate and has_scene_anchor:
+            # The photographed view can stand in for the empty plate on a tight budget.
+            if scene_plates_emitted >= 1 and current_images > 1:
+                current_images -= 1
+                current_total -= 1
+                continue
+            if (
+                current_images > 1
+                and (current_total >= MAX_TOTAL_REFERENCES - 1 or current_images > max_images)
+            ):
+                current_images -= 1
+                current_total -= 1
+                continue
+        if is_scene_plate:
             expanded = resolve_scene_angle_views(
                 asset,
                 shot_spec,
                 extra_image_slots=max(0, max_images - current_images),
                 extra_total_slots=max(0, MAX_TOTAL_REFERENCES - current_total),
                 asset_root=asset_root,
+                same_scene_cut=same_scene_cut,
             )
             if expanded:
                 if len(expanded) > 1:
@@ -1332,6 +1382,7 @@ def build_reference_manifest(
                     current_total += delta
                 for view_item in expanded:
                     image_position += 1
+                    scene_plates_emitted += 1
                     manifest.append(
                         ReferenceManifestItem(
                             label=f"<Picture {image_position}>",
@@ -1349,6 +1400,7 @@ def build_reference_manifest(
                         )
                     )
                 continue
+            scene_plates_emitted += 1
 
         if use_as in {"subject", "picture"}:
             image_position += 1
@@ -1414,7 +1466,12 @@ def manifest_from_shot_bindings(
             shot_spec = ShotSpec.model_validate(shot.spec)
         except Exception:
             shot_spec = shot.spec
-    return build_reference_manifest(bindings, assets, shot_spec=shot_spec, asset_root=asset_root)
+    slots = ()
+    if isinstance(shot_spec, ShotSpec):
+        slots = tuple(intent.role_slot for intent in same_scene_cut_source_intents(db, shot.project_id, shot_spec))
+    return build_reference_manifest(
+        bindings, assets, shot_spec=shot_spec, asset_root=asset_root, same_scene_slots=slots,
+    )
 
 
 def make_render_request(
@@ -1425,6 +1482,7 @@ def make_render_request(
     *,
     spec: ShotSpec | None = None,
     continuity_artifact_id: str | None = None,
+    continuity_artifact_ids: Mapping[str, str] | None = None,
     offline: bool = False,
     idempotency_key: str | None = None,
     ignore_manual_prompt: bool = False,
@@ -1528,54 +1586,110 @@ def make_render_request(
     # uses; otherwise <Subject 1> can name a different performer than the first
     # person the prompt describes, and the renderer hands one face to another.
     bindings = order_bindings_for_cast(bindings, list(spec.characters), assets)
+    same_scene_intents = same_scene_cut_source_intents(db, project.id, spec)
     if spec.continuity.mode.value != "cut" and body.provider == RenderProvider.COMFYUI and not offline:
         from shine.media.continuity import find_continuity_artifact, load_continuity_reference
 
         mode = spec.continuity.mode.value
-        source_job_id = spec.continuity.previous_job_id
-        if not source_job_id:
-            raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
-        artifact_id = continuity_artifact_id
-        if artifact_id is None:
-            # A repair or a resumed Worker reuses the derivative that already
-            # exists for this source; it never derives a second copy of the
-            # same bytes, and it never renders without a real reference.
-            existing = find_continuity_artifact(
-                db, project.id, source_job_id, mode,
-                start_s=spec.continuity.reference_start_s,
-                end_s=spec.continuity.reference_end_s,
-            )
-            if existing is None:
-                raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
-            artifact_id = existing.id
-        try:
-            ref = load_continuity_reference(db, project.id, artifact_id, source_job_id, mode)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        lineage = ref.provenance
-        for field, key in ((spec.continuity.reference_start_s, "start_s"),
-                           (spec.continuity.reference_end_s, "end_s")):
-            if field is not None and field != lineage.get(key):
-                raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
-        family = {"last_frame": "picture", "hard_frame_anchor": "picture",
-                  "video_reference": "video", "audio_reference": "audio"}.get(mode)
-        if not family:
-            raise HTTPException(409, "CONTINUITY_MODE_UNSUPPORTED")
-        if len(bindings) >= 12:
-            raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
-        assets[ref.id] = ref
-        bindings.append(ShotBindingInput(
-            asset_id=ref.id, use_as=family, role="continuity_derivative",
-            frame_role="first_frame" if mode == "hard_frame_anchor" else None,
-            ordinal=len(bindings),
-        ))
+        if mode == "same_scene_cut":
+            if same_scene_intents:
+                # Pinned loaders use previous_job_id when verifying derivatives.
+                spec = spec.model_copy(update={"continuity": spec.continuity.model_copy(update={
+                    "anchor_job_id": same_scene_intents[0].job_id,
+                    "previous_job_id": same_scene_intents[-1].job_id,
+                })})
+            provided_ids = dict(continuity_artifact_ids or {})
+            if continuity_artifact_id and "scene_anchor" not in provided_ids:
+                provided_ids["scene_anchor"] = continuity_artifact_id
+            for intent in same_scene_intents:
+                role_slot, src_job_id = intent.role_slot, intent.job_id
+                if not src_job_id:
+                    raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
+                art_id = provided_ids.get(role_slot)
+                if art_id is None:
+                    existing = find_continuity_artifact(
+                        db,
+                        project.id,
+                        src_job_id,
+                        mode,
+                        start_s=spec.continuity.reference_start_s if role_slot == "scene_anchor" else None,
+                        end_s=spec.continuity.reference_end_s if role_slot == "scene_anchor" else None,
+                        role_slot=role_slot,
+                    )
+                    if existing is None:
+                        raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
+                    art_id = existing.id
+                try:
+                    ref = load_continuity_reference(
+                        db, project.id, art_id, src_job_id, mode, role_slot=role_slot,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                if role_slot == "scene_anchor":
+                    lineage = ref.provenance
+                    for field, key in ((spec.continuity.reference_start_s, "start_s"),
+                                       (spec.continuity.reference_end_s, "end_s")):
+                        if field is not None and field != lineage.get(key):
+                            raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
+                assets[ref.id] = ref
+                slot_family = "picture" if str(ref.content_type).startswith("image/") else "video"
+                bindings.append(ShotBindingInput(
+                    asset_id=ref.id,
+                    use_as=slot_family,
+                    role="continuity_derivative",
+                    frame_role=None,
+                    ordinal=len(bindings),
+                ))
+        else:
+            source_job_id = spec.continuity.previous_job_id
+            if not source_job_id:
+                raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
+            artifact_id = continuity_artifact_id
+            if artifact_id is None:
+                # A repair or a resumed Worker reuses the derivative that already
+                # exists for this source; it never derives a second copy of the
+                # same bytes, and it never renders without a real reference.
+                existing = find_continuity_artifact(
+                    db, project.id, source_job_id, mode,
+                    start_s=spec.continuity.reference_start_s,
+                    end_s=spec.continuity.reference_end_s,
+                )
+                if existing is None:
+                    raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
+                artifact_id = existing.id
+            try:
+                ref = load_continuity_reference(db, project.id, artifact_id, source_job_id, mode)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            lineage = ref.provenance
+            for field, key in ((spec.continuity.reference_start_s, "start_s"),
+                               (spec.continuity.reference_end_s, "end_s")):
+                if field is not None and field != lineage.get(key):
+                    raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
+            family = {"last_frame": "picture", "hard_frame_anchor": "picture",
+                      "video_reference": "video", "audio_reference": "audio"}.get(mode)
+            if not family:
+                raise HTTPException(409, "CONTINUITY_MODE_UNSUPPORTED")
+            if len(bindings) >= 12:
+                raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
+            assets[ref.id] = ref
+            bindings.append(ShotBindingInput(
+                asset_id=ref.id, use_as=family, role="continuity_derivative",
+                frame_role="first_frame" if mode == "hard_frame_anchor" else None,
+                ordinal=len(bindings),
+            ))
     ordered = sorted(bindings, key=lambda item: (item.ordinal, item.asset_id))
     asset_root = None
     if settings is not None:
         from shine.media.output_layout import output_root
 
         asset_root = output_root(db, settings)
-    manifest = build_reference_manifest(ordered, assets, shot_spec=spec, asset_root=asset_root)
+    manifest = build_reference_manifest(
+        ordered, assets, shot_spec=spec, asset_root=asset_root,
+        same_scene_slots=tuple(intent.role_slot for intent in same_scene_intents),
+    )
+    if len(manifest) > MAX_TOTAL_REFERENCES:
+        raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
     profile = None
     compiled_strategy_graph = None
     if body.workflow_profile_id:
@@ -2020,6 +2134,68 @@ def save_project_terminology(
     return row
 
 
+def _validate_continuity_source_job(
+    db: Session,
+    project_id: str,
+    job_id: str,
+    *,
+    expected_shot_id: str | None,
+    provider: RenderProvider,
+) -> Job:
+    source = db.get(Job, job_id)
+    if not source or source.project_id != project_id:
+        raise HTTPException(status_code=422, detail="Continuity source job must belong to this project")
+    if expected_shot_id and source.shot_id != expected_shot_id:
+        raise HTTPException(status_code=422, detail="Continuity source job does not match the previous shot")
+    if source.status != "PASSED" or source.stale:
+        raise HTTPException(status_code=409, detail="Continuity requires a passed, non-stale source job")
+    source_shot = db.get(Shot, source.shot_id)
+    if not source_shot or source.shot_revision != source_shot.revision:
+        raise HTTPException(status_code=409, detail="Continuity source job is stale after a shot revision")
+    if provider == RenderProvider.COMFYUI and not source.artifact_id:
+        raise HTTPException(
+            status_code=409,
+            detail="ComfyUI continuity requires a real approved artifact from the source job",
+        )
+    return source
+
+
+def resolve_continuity_sources(
+    db: Session,
+    project_id: str,
+    spec: ShotSpec,
+    *,
+    provider: RenderProvider,
+) -> list[tuple[str, str]]:
+    """Resolve all continuity dependency jobs for a shot as ``[(job_id, dep_kind), ...]``."""
+    continuity = spec.continuity
+    mode = continuity.mode.value
+    if mode == "cut":
+        return []
+    if mode == "same_scene_cut":
+        deps = []
+        for intent in same_scene_cut_source_intents(db, project_id, spec):
+            if not intent.job_id:
+                raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
+            source = _validate_continuity_source_job(
+                db, project_id, intent.job_id, expected_shot_id=intent.shot_id, provider=provider,
+            )
+            deps.append((source.id, f"continuity:same_scene_cut:{intent.role_slot}"))
+        return deps
+
+    previous_job_id = continuity.previous_job_id
+    if not previous_job_id:
+        raise HTTPException(status_code=422, detail="Continuity modes require a previous_job_id")
+    previous = _validate_continuity_source_job(
+        db,
+        project_id,
+        previous_job_id,
+        expected_shot_id=continuity.previous_shot_id,
+        provider=provider,
+    )
+    return [(previous.id, f"continuity:{mode}")]
+
+
 def resolve_continuity_source(
     db: Session,
     project_id: str,
@@ -2027,35 +2203,17 @@ def resolve_continuity_source(
     *,
     provider: RenderProvider,
 ) -> tuple[str | None, str]:
-    """Resolve the continuity source job of a shot against the current ledger.
+    """Resolve the primary continuity source job of a shot against the current ledger.
 
     A non-cut shot may only consume a job of the same project that has already
     passed, is not stale, still matches the current shot revision and — for a
     real ComfyUI render — owns a real approved artifact.  Nothing here is
     inferred: an unresolvable source is a hard error, never a silent cut.
     """
-    continuity = spec.continuity
-    if continuity.mode.value == "cut":
+    sources = resolve_continuity_sources(db, project_id, spec, provider=provider)
+    if not sources:
         return None, "cut"
-    previous_job_id = continuity.previous_job_id
-    if not previous_job_id:
-        raise HTTPException(status_code=422, detail="Continuity modes require a previous_job_id")
-    previous = db.get(Job, previous_job_id)
-    if not previous or previous.project_id != project_id:
-        raise HTTPException(status_code=422, detail="Continuity source job must belong to this project")
-    if continuity.previous_shot_id and previous.shot_id != continuity.previous_shot_id:
-        raise HTTPException(status_code=422, detail="Continuity source job does not match the previous shot")
-    if previous.status != "PASSED" or previous.stale:
-        raise HTTPException(status_code=409, detail="Continuity requires a passed, non-stale source job")
-    previous_shot = db.get(Shot, previous.shot_id)
-    if not previous_shot or previous.shot_revision != previous_shot.revision:
-        raise HTTPException(status_code=409, detail="Continuity source job is stale after a shot revision")
-    if provider == RenderProvider.COMFYUI and not previous.artifact_id:
-        raise HTTPException(
-            status_code=409,
-            detail="ComfyUI continuity requires a real approved artifact from the source job",
-        )
-    return previous_job_id, f"continuity:{continuity.mode.value}"
+    return sources[0]
 
 
 UNKNOWN_SUBMISSION_CODES = frozenset({
@@ -2168,6 +2326,7 @@ def create_render_job(
     spec: ShotSpec | None = None,
     depends_on: list[str] | None = None,
     continuity_artifact_id: str | None = None,
+    continuity_artifact_ids: Mapping[str, str] | None = None,
     series_item_id: str | None = None,
 ) -> tuple[Job, dict[str, Any]]:
     """Create one render job for a shot, with every production gate applied.
@@ -2278,16 +2437,18 @@ def create_render_job(
 
     dependency_ids = list(depends_on if depends_on is not None else body.depends_on)
     dependency_kinds = {dependency_id: "explicit" for dependency_id in dependency_ids}
-    previous_job_id, continuity_kind = resolve_continuity_source(
+    for source_job_id, continuity_kind in resolve_continuity_sources(
         db, project.id, spec, provider=body.provider,
-    )
-    if previous_job_id:
-        if previous_job_id not in dependency_ids:
-            dependency_ids.append(previous_job_id)
-        dependency_kinds[previous_job_id] = continuity_kind
+    ):
+        if source_job_id not in dependency_ids:
+            dependency_ids.append(source_job_id)
+        dependency_kinds[source_job_id] = continuity_kind
 
     request_data, _assets, compiler_meta = make_render_request(
-        db, project, shot, body, spec=spec, continuity_artifact_id=continuity_artifact_id, offline=offline,
+        db, project, shot, body, spec=spec,
+        continuity_artifact_id=continuity_artifact_id,
+        continuity_artifact_ids=continuity_artifact_ids,
+        offline=offline,
         idempotency_key=idempotency_key, settings=settings,
     )
     if body.provider == RenderProvider.COMFYUI:

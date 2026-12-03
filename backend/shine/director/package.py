@@ -582,13 +582,25 @@ def _compiled_shot_blockers(
             except Exception:
                 continue
             if spec.continuity.mode.value != "cut":
-                problems.append(_blocker(
-                    "CONTINUITY_DEPENDENCY_WAITING",
-                    f"镜头「{shot.name}」等待前序成片，属于依赖等待，不是静态缺口",
-                    shot_id=shot.id,
-                    dependency_only=True,
-                ))
-                continue
+                from shine.director.contracts import shot_continuity_dependency_ids
+
+                ep_shot_ids = [
+                    str(item.get("shot_id") or "")
+                    for item in (episode.manifest or {}).get("shots", [])
+                    if item.get("shot_id")
+                ]
+                dep_ids = shot_continuity_dependency_ids(shot, ep_shot_ids, db=db)
+                if dep_ids or spec.continuity.mode.value != "same_scene_cut":
+                    known_ids = [dep_id for dep_id in dep_ids if dep_id]
+                    problems.append(_blocker(
+                        "CONTINUITY_DEPENDENCY_WAITING",
+                        f"镜头「{shot.name}」等待前序成片，属于依赖等待，不是静态缺口",
+                        shot_id=shot.id,
+                        dependency_only=True,
+                        continuity_mode=spec.continuity.mode.value,
+                        **({"depends_on_shot_ids": known_ids} if known_ids else {}),
+                    ))
+                    continue
             assets: dict[str, Any] = {}
             bindings = []
             for link in entry.get("bindings", []):
@@ -608,7 +620,7 @@ def _compiled_shot_blockers(
             from shine.director.prompt_revisions import resolve_manual_prompt
 
             ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
-            reference_manifest = build_reference_manifest(ordered, assets, shot_spec=spec)
+            reference_manifest = build_reference_manifest(ordered, assets, shot_spec=spec, same_scene_slots=())
             try:
                 compiled = compiler.compile(
                     spec=spec, style=bible, manifest=reference_manifest,

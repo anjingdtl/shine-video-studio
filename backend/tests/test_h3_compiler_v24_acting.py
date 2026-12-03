@@ -238,7 +238,7 @@ def test_v25_interleaves_environment_pre_speech_delivery_and_continuation():
     )
     # The current version sentinel: a version bump is deliberate, and every
     # released version keeps its bytes (see test_h3_compiler_v29_immersion).
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.17.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.18.0"
     desc = compiled.sections["detailed_description"]
 
     # 1. Static environment and background story facts are fronted BEFORE timeline & dialogue.

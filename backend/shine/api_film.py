@@ -785,6 +785,7 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                 _record_cast((earlier.spec or {}).get("characters"))
             for row in rows:
                 _record_cast(row["cast"])
+            created_by_board_id: dict[str, str] = {}
             for row in rows:
                 ordered_cast = [n for n in canonical_cast_order if n in row["cast"]]
                 ordered_cast.extend(n for n in row["cast"] if n not in ordered_cast)
@@ -795,6 +796,26 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                     note = str(row.get("note") or "").strip()
                     if note:
                         continuity["notes"] = note[:500]
+                elif row["mode"] == "same_scene_cut":
+                    anchor_board_id = str(row.get("anchor_shot_id") or "").strip()
+                    anchor_shot_id = (
+                        created_by_board_id.get(anchor_board_id)
+                        or (created[0] if created else predecessor)
+                    )
+                    if anchor_shot_id:
+                        continuity = {
+                            "mode": "same_scene_cut",
+                            "anchor_shot_id": anchor_shot_id,
+                            "previous_shot_id": source or anchor_shot_id,
+                        }
+                        if row.get("carry_prev_tail"):
+                            continuity["carry_prev_tail"] = True
+                        blocking_anchor = str(row.get("blocking_anchor") or "").strip()
+                        if blocking_anchor:
+                            continuity["blocking_anchor"] = blocking_anchor[:240]
+                        note = str(row.get("note") or "").strip()
+                        if note:
+                            continuity["notes"] = note[:500]
                 sound_fields: dict[str, str] = {}
                 ambience = str(row.get("ambience") or "").strip()
                 if ambience and not row["dialogue"]:
@@ -862,6 +883,7 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                     style_warnings=style_warnings,
                 )
                 created.append(shot_id)
+                created_by_board_id[row["id"]] = shot_id
         else:
             if not body.continuity_artifact_id:
                 raise ValueError("CONTINUITY_REVIEW_REQUIRED")
@@ -939,6 +961,13 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                 shot_continuity = None
                 if declared and declared.get("mode") not in (None, "cut") and source:
                     shot_continuity = {"mode": declared["mode"], "previous_shot_id": source}
+                    if declared.get("mode") == "same_scene_cut":
+                        shot_continuity["anchor_shot_id"] = created[0] if created else source
+                        if declared.get("carry_prev_tail"):
+                            shot_continuity["carry_prev_tail"] = True
+                        b_anchor = str(declared.get("blocking_anchor") or "").strip()
+                        if b_anchor:
+                            shot_continuity["blocking_anchor"] = b_anchor[:240]
                     note = str(declared.get("note") or "").strip()
                     if note:
                         shot_continuity["notes"] = note[:500]

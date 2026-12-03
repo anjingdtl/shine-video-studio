@@ -112,7 +112,7 @@ def _compile_and_verify(
     compiled = H3PromptCompiler().compile(
         spec=spec, style=_en_style(), manifest=manifest, project_language="Chinese", mode_hint=GenerationMode.REF2VA
     )
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.17.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.18.0"
     findings = review_h3_prompt(
         compiled.prompt,
         compiled.sections,
@@ -670,7 +670,9 @@ def test_genre_b_epic_battle_camera_first_end_to_end():
 
     rows, verdict = landing_rows(polished, scene, ctx)
     assert verdict.accepted, verdict.refusals
-    assert not verdict.warnings
+    # All 4 post-establishing shots in this fixture default to "cut", so only the new soft
+    # SAME_SCENE_ALL_CUT_WARNING should fire (no other continuity warnings).
+    assert [w["code"] for w in verdict.warnings] == ["SAME_SCENE_ALL_CUT_WARNING"]
 
     for row in rows:
         compiled, _spec = _compile_and_verify(row, tokens, "香积寺外旷野", prop_names=("Tang modao",))

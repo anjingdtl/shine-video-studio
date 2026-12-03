@@ -27,6 +27,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from shine.agents import continuity_engine as engine
+from shine.agents.film_contracts import SceneSpatialLayout
 from shine.foundation.h3_audio import sanitize_foley_sfx_text
 from shine.h3.rulebook import digest
 from shine.literary.drama import speech_pacing_guidance, spoken_seconds
@@ -71,6 +72,21 @@ class SceneStage(APIModel):
         default="",
         max_length=500,
         description="English summary of where background crowds, formations, mounts, or weather live in this world.",
+    )
+    landmarks: list[str] = Field(
+        default_factory=list,
+        max_length=6,
+        description="2-3 fixed set landmarks establishing spatial geography across same-scene cuts.",
+    )
+    initial_positions: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Initial left/right performer positions relative to the fixed landmarks.",
+    )
+    establishing_anchor_shot_id: str | None = Field(
+        default=None,
+        max_length=40,
+        description="Shot id of the medium/wide establishing shot serving as <Video 1> spatial memory.",
     )
 
 
@@ -183,6 +199,21 @@ class DirectedShot(APIModel):
         min_length=1, max_length=600,
         description="English: the picture the segment settles on, where the next segment picks up.")
     transition_motivation: TransitionMotivation
+    continuity_mode: Literal["cut", "same_scene_cut", "last_frame"] | None = Field(
+        default=None,
+        description="Optional explicit continuity tier: cut (new space/time), same_scene_cut (same-scene angle "
+                    "change carrying establishing <Video 1>), or last_frame (seamless continuous take).",
+    )
+    carry_prev_tail: bool = Field(
+        default=False,
+        description="True only when the immediately preceding shot changed blocking, seated/standing state, "
+                    "or handed off a prop so this same_scene_cut needs <Video 2> spatial update.",
+    )
+    blocking_anchor: str = Field(
+        default="",
+        max_length=240,
+        description="Short English 180-degree axis and landmark lock for this shot.",
+    )
     handoff_cue: str = Field(
         default="", max_length=300,
         description="One phrase on how the boundary joins: the action or gaze that is matched, or the break.")
@@ -197,6 +228,16 @@ class SceneShotBoard(APIModel):
         default=None,
         description="One lightweight physical world ledger for the whole scene: fixed spatial zones, actor world "
                     "orientations toward counterparts (never the camera), and background crowd/ecology.",
+    )
+    spatial_layout: SceneSpatialLayout | None = Field(
+        default=None,
+        description="Optional lightweight scene spatial topology (fixed landmarks, initial positions, "
+                    "establishing_anchor_shot_id).",
+    )
+    establishing_anchor_shot_id: str | None = Field(
+        default=None,
+        max_length=40,
+        description="Optional shot id of the medium/wide establishing shot for same_scene_cut memory.",
     )
     shots: list[DirectedShot] = Field(min_length=1, max_length=60)
     prompt_style: StyleBible | None = Field(
@@ -216,7 +257,8 @@ class SceneShotBoard(APIModel):
 CODE_OWNED_FIELDS = frozenset({"dialogue", "music", "location", "prompt_style", "prompt_story_facts"})
 STAGE_A_OWNED_FIELDS = frozenset({
     "id", "beat_ids", "duration_s", "location", "camera_setup", "focus_subject",
-    "scene_angle", "scene_angle_end", "transition_motivation", "handoff_cue",
+    "scene_angle", "scene_angle_end", "transition_motivation", "continuity_mode",
+    "carry_prev_tail", "blocking_anchor", "handoff_cue",
     "asset_ids", "internal_cuts", "framed_characters",
 })
 B1_OWNED_FIELDS = frozenset({"camera", "blocking", "environment", "entry_state", "exit_state", "cut_camera"})
@@ -281,6 +323,9 @@ class SkeletonShot(APIModel):
     scene_angle: _SCENE_ANGLE_LITERAL
     scene_angle_end: _SCENE_ANGLE_LITERAL | None = None
     transition_motivation: TransitionMotivation
+    continuity_mode: Literal["cut", "same_scene_cut", "last_frame"] | None = None
+    carry_prev_tail: bool = False
+    blocking_anchor: str = Field(default="", max_length=240)
     handoff_cue: str = Field(default="", max_length=300)
     framed_characters: list[str] = Field(default_factory=list, max_length=12)
     asset_ids: list[str] = Field(default_factory=list, max_length=12)
@@ -292,6 +337,8 @@ class SceneSkeleton(APIModel):
     """Stage A in-memory output: global scene_stage + light shot skeletons."""
 
     scene_stage: SceneStage
+    spatial_layout: SceneSpatialLayout | None = None
+    establishing_anchor_shot_id: str | None = None
     shots: list[SkeletonShot] = Field(min_length=1, max_length=60)
 
 
@@ -1054,8 +1101,16 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "'off-frame') and prop_state ('held' | 'drawn' | 'planted_or_placed' | 'concealed'). "
         "Boundaries: for every shot state transition_motivation, the dramatic reason it joins the shot before "
         "it: continuous_action or emotional_hold (the take continues via seamless last_frame handoff), "
-        "match_on_action, shot_reverse_shot or eyeline_match (a cut that keeps the axis), establishing_reset "
-        "or time_or_space_jump (a cut that starts something new). Build a clear unified story arc instead of "
+        "match_on_action, shot_reverse_shot or eyeline_match (a same-scene angle cut that keeps the 180-degree "
+        "axis — use continuity_mode='same_scene_cut' anchored to establishing_anchor_shot_id), establishing_reset "
+        "or time_or_space_jump (a fresh cut that starts a new space or time). "
+        "SAME-SCENE VISUAL MEMORY: place a medium or wide establishing shot within the first 1-2 shots of the "
+        "scene and set establishing_anchor_shot_id to it (NEVER pick an extreme close-up or detail insert as the "
+        "establishing anchor); optionally populate spatial_layout (landmarks, initial_positions). For angle/scale "
+        "cuts inside the same physical location, default to continuity_mode='same_scene_cut' with a concise "
+        "English blocking_anchor locking left/right positions against landmarks, and set carry_prev_tail=true "
+        "ONLY when the immediately preceding shot changed standing/seated blocking or handed off a prop. "
+        "Build a clear unified story arc instead of "
         "chopping every beat into disconnected hard cuts: actively use continuous_action or emotional_hold "
         "when two consecutive shots continue the same subject's escalating physical gesture or emotional hold "
         "at matching scale/angle (typically 25–45% of joins in a continuous dramatic sequence), while NEVER "
@@ -1841,6 +1896,9 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
             "ambience": str(shot.get("ambience") or ""), "music": str(shot.get("music") or ""),
             "mode": view.mode, "note": str(shot.get("handoff_cue") or ""),
             "motivation": view.motivation,
+            **({"anchor_shot_id": view.anchor_shot_id} if view.anchor_shot_id else {}),
+            **({"carry_prev_tail": True} if view.carry_prev_tail else {}),
+            **({"blocking_anchor": view.blocking_anchor} if view.blocking_anchor else {}),
             "blocking": shot.get("blocking"), "environment": shot.get("environment"),
             "timeline": list(shot.get("timeline") or []),
             "entry_state": str(shot.get("entry_state") or ""), "exit_state": str(shot.get("exit_state") or ""),

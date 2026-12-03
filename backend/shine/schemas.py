@@ -192,6 +192,7 @@ class DialogueLine(APIModel):
 
 class ContinuityMode(StrEnum):
     CUT = "cut"
+    SAME_SCENE_CUT = "same_scene_cut"
     LAST_FRAME = "last_frame"
     HARD_FRAME_ANCHOR = "hard_frame_anchor"
     VIDEO_REFERENCE = "video_reference"
@@ -202,10 +203,15 @@ class ContinuitySettings(APIModel):
     mode: ContinuityMode = Field(
         default=ContinuityMode.CUT,
         description="Relation to the preceding shot. CUT starts an independent shot, not an internal edit. "
+                    "same_scene_cut carries establishing spatial memory without locking frame 0. "
                     "last_frame is SOFT_REFERENCE_CONTINUITY, never a guaranteed first-frame anchor",
     )
     previous_shot_id: str | None = None
     previous_job_id: str | None = None
+    anchor_shot_id: str | None = None
+    anchor_job_id: str | None = None
+    carry_prev_tail: bool = False
+    blocking_anchor: str = Field(default="", max_length=240)
     reference_start_s: float | None = Field(default=None, ge=0)
     reference_end_s: float | None = Field(default=None, gt=0)
     notes: str = Field(default="", max_length=500)
@@ -216,10 +222,26 @@ class ContinuitySettings(APIModel):
         if not isinstance(value, str):
             return value
         return {
+            "SAME_SCENE_CUT_CONTINUITY": "same_scene_cut",
             "SOFT_REFERENCE_CONTINUITY": "last_frame",
             "HARD_FRAME_ANCHOR_CONTINUITY": "hard_frame_anchor",
             "VIDEO_REFERENCE_CONTINUITY": "video_reference",
         }.get(value, value)
+
+    @model_serializer(mode="wrap")
+    def _omit_default_same_scene_fields(self, handler):
+        # Preserve byte-identical historical ShotSpec hashes when new fields stay at defaults.
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.anchor_shot_id is None:
+                data.pop("anchor_shot_id", None)
+            if self.anchor_job_id is None:
+                data.pop("anchor_job_id", None)
+            if not self.carry_prev_tail:
+                data.pop("carry_prev_tail", None)
+            if not (self.blocking_anchor or "").strip():
+                data.pop("blocking_anchor", None)
+        return data
 
     @model_validator(mode="after")
     def ordered_reference(self) -> ContinuitySettings:

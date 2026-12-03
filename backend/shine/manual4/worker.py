@@ -47,6 +47,8 @@ from shine.foundation.h3 import (
     evaluate_style_lora_selection,
     extract_comfy_history_error,
     extract_comfy_prompt_texts,
+    extract_continuity_still_frame,
+    extract_continuity_video_segment,
     extract_last_frame_png,
     extract_video_output,
     format_comfy_history_error,
@@ -535,6 +537,8 @@ def _execute_single_job(
     # 1. Verify frozen prompt + reference integrity + continuity dependency BEFORE I/O or renderer
     prev_video_rel: str | None = None
     prev_output_sha: str | None = None
+    same_scene_sources: list[tuple[str, str, str]] = []
+    job_continuity_mode = "cut"
     exec_gen = int(run_info.get("execution_generation", 2) or 2)
     with m4_factory.begin() as db:
         run = db.get(M4ProductionRun, run_info["id"])
@@ -578,6 +582,7 @@ def _execute_single_job(
             job.updated_at = m4_utcnow()
             return "FAILED"
 
+        job_continuity_mode = job.continuity_mode
         if job.continuity_mode == "last_frame" and job.previous_job_id:
             prev_job = db.get(M4Job, job.previous_job_id)
             if (
@@ -594,6 +599,46 @@ def _execute_single_job(
                 return "BLOCKED"
             prev_video_rel = prev_job.output_storage_path
             prev_output_sha = prev_job.output_sha256
+        elif job.continuity_mode == "same_scene_cut":
+            eff_anchor_id = getattr(job, "anchor_job_id", None) or job.previous_job_id
+            if eff_anchor_id:
+                anchor_job = db.get(M4Job, eff_anchor_id)
+                if (
+                    anchor_job is None
+                    or anchor_job.status != "PASSED"
+                    or not anchor_job.output_storage_path
+                    or not anchor_job.output_sha256
+                ):
+                    job.status = "BLOCKED"
+                    job.failure_code = "M4_CONTINUITY_SOURCE_NOT_PASSED"
+                    job.failure_detail = "同场景定场镜未通过质检，禁止退化为无参考切镜。"
+                    job.state_version += 1
+                    job.updated_at = m4_utcnow()
+                    return "BLOCKED"
+                same_scene_sources.append(
+                    ("scene_anchor", anchor_job.output_storage_path, anchor_job.output_sha256)
+                )
+            if (
+                bool(snap_item.get("carry_prev_tail"))
+                and job.previous_job_id
+                and job.previous_job_id != eff_anchor_id
+            ):
+                prev_tail_job = db.get(M4Job, job.previous_job_id)
+                if (
+                    prev_tail_job is None
+                    or prev_tail_job.status != "PASSED"
+                    or not prev_tail_job.output_storage_path
+                    or not prev_tail_job.output_sha256
+                ):
+                    job.status = "BLOCKED"
+                    job.failure_code = "M4_CONTINUITY_SOURCE_NOT_PASSED"
+                    job.failure_detail = "上一镜未通过质检，无法提取 carry_prev_tail 空间更新片段。"
+                    job.state_version += 1
+                    job.updated_at = m4_utcnow()
+                    return "BLOCKED"
+                same_scene_sources.append(
+                    ("prev_tail", prev_tail_job.output_storage_path, prev_tail_job.output_sha256)
+                )
 
         cfg = run_info["config"]
         sp_cfg = cfg.get("second_pass")
@@ -607,9 +652,9 @@ def _execute_single_job(
             else None
         )
         ref_items = list(snap_item.get("reference_manifest") or [])
-        img_items = [r for r in ref_items if r["use_as"] == "image"]
+        img_items = [r for r in ref_items if r["use_as"] == "image" and not r.get("is_continuity_slot")]
         aud_items = [r for r in ref_items if r["use_as"] == "audio"]
-        vid_items = [r for r in ref_items if r["use_as"] == "video"]
+        vid_items = [r for r in ref_items if r["use_as"] == "video" and not r.get("is_continuity_slot")]
         attempt_no_base = int(job.attempt_count)
         idempotency_key = _attempt_idempotency_key(job.idempotency_key, attempt_no_base + 1)
         target_seconds = float(snap_item["target_seconds"])
@@ -620,10 +665,12 @@ def _execute_single_job(
         accelerator_id = str(cfg.get("accelerator_id", "pdd8"))
         raw_style_loras = list(cfg.get("style_loras") or [])
 
-    # 2. Disk I/O, SHA checks & FFmpeg tail frame extraction OUTSIDE any SQLite transaction
+    # 2. Disk I/O, SHA checks & FFmpeg continuity extraction OUTSIDE any SQLite transaction
     h3_refs: list[H3ReferenceInput] = []
     ref_files_to_upload: list[tuple[str, str, bytes, str]] = []
     continuity_ref_item: dict[str, Any] | None = None
+    continuity_image_items: list[dict[str, Any]] = []
+    continuity_video_items: list[dict[str, Any]] = []
     try:
         for idx, item in enumerate(img_items):
             p = _resolve_manifest_ref_path(m4_root, item, platform_factory=platform_factory, settings=settings)
@@ -775,6 +822,104 @@ def _execute_single_job(
                 (f"reference_video_{idx + 1}", vid_upload_name, raw_vid, item["content_type"])
             )
 
+        if same_scene_sources:
+            ffmpeg_bin = (getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg"
+            ffprobe_bin = (getattr(settings, "ffprobe_path", "ffprobe") if settings else None) or "ffprobe"
+            img_offset = 1 if continuity_ref_item is not None else 0
+            vid_offset = 0
+            for role_slot, src_rel, src_sha in same_scene_sources:
+                src_video_path = safe_m4_path(m4_root, src_rel)
+                if not src_video_path.is_file() or sha256_bytes(src_video_path.read_bytes()) != src_sha:
+                    return _fail_job_precheck(
+                        m4_factory,
+                        job_id,
+                        expected_state_ver=expected_state_ver,
+                        status="FAILED",
+                        code="M4_CONTINUITY_SOURCE_SHA_MISMATCH",
+                        detail="同场景参考成片缺失或校验和变化，拒绝切镜派生。",
+                    )
+                if role_slot == "scene_anchor":
+                    still_png = safe_m4_path(
+                        m4_root, f"projects/{run_info['project_id']}/continuity/c_{job_id}_{role_slot}.png"
+                    )
+                    _, _sample_t = extract_continuity_still_frame(
+                        src_video_path,
+                        still_png,
+                        ffmpeg_path=ffmpeg_bin,
+                        ffprobe_path=ffprobe_bin,
+                    )
+                    raw_still = still_png.read_bytes()
+                    still_sha = sha256_bytes(raw_still)
+                    img_offset += 1
+                    img_slot = len(img_items) + img_offset
+                    h3_refs.append(
+                        H3ReferenceInput(
+                            family="image",
+                            path=still_png,
+                            filename=still_png.name,
+                            content_type="image/png",
+                            sha256=still_sha,
+                            role_label=f"same_scene_cut_{role_slot}",
+                        )
+                    )
+                    ref_files_to_upload.append(
+                        (f"reference_image_{img_slot}", still_png.name, raw_still, "image/png")
+                    )
+                    continuity_image_items.append(
+                        {
+                            "use_as": "image",
+                            "family": "continuity",
+                            "role_label": f"same_scene_cut_{role_slot}",
+                            "role_slot": role_slot,
+                            "entity_name": f"same_scene_cut_{role_slot}",
+                            "h3_label": f"<Picture {img_slot}>",
+                            "image_slot": img_slot,
+                            "sha256": still_sha,
+                        }
+                    )
+                else:
+                    seg_mp4 = safe_m4_path(
+                        m4_root, f"projects/{run_info['project_id']}/continuity/c_{job_id}_{role_slot}.mp4"
+                    )
+                    _, _start_s, _end_s, seg_dur = extract_continuity_video_segment(
+                        src_video_path,
+                        seg_mp4,
+                        role_slot=role_slot,
+                        ffmpeg_path=ffmpeg_bin,
+                        ffprobe_path=ffprobe_bin,
+                    )
+                    raw_seg = seg_mp4.read_bytes()
+                    seg_sha = sha256_bytes(raw_seg)
+                    vid_offset += 1
+                    vid_slot = len(vid_items) + vid_offset
+                    h3_refs.append(
+                        H3ReferenceInput(
+                            family="video",
+                            path=seg_mp4,
+                            filename=seg_mp4.name,
+                            content_type="video/mp4",
+                            sha256=seg_sha,
+                            role_label=f"same_scene_cut_{role_slot}",
+                            duration_s=seg_dur,
+                        )
+                    )
+                    ref_files_to_upload.append(
+                        (f"reference_video_{vid_slot}", seg_mp4.name, raw_seg, "video/mp4")
+                    )
+                    continuity_video_items.append(
+                        {
+                            "use_as": "video",
+                            "family": "continuity",
+                            "role_label": f"same_scene_cut_{role_slot}",
+                            "role_slot": role_slot,
+                            "entity_name": f"same_scene_cut_{role_slot}",
+                            "h3_label": f"<Video {vid_slot}>",
+                            "image_slot": None,
+                            "sha256": seg_sha,
+                            "duration_s": seg_dur,
+                        }
+                    )
+
         low_vram_threshold = (
             int(settings.h3_low_vram_attention_token_threshold)
             if settings is not None and hasattr(settings, "h3_low_vram_attention_token_threshold")
@@ -811,16 +956,21 @@ def _execute_single_job(
                     for item in raw_style_loras
                 )
 
-        guide_slot = (len(img_items) + 1) if prev_video_rel is not None else None
+        guide_slot = (
+            (len(img_items) + 1)
+            if (job_continuity_mode == "last_frame" and prev_video_rel is not None)
+            else None
+        )
+        total_vid_count = len(vid_items) + len(continuity_video_items)
         if video_stub is not None:
-            stub_img_count = len(img_items) + (1 if prev_video_rel is not None else 0)
+            stub_img_count = len(img_items) + len(continuity_image_items) + (1 if guide_slot is not None else 0)
             stub_decision = decide_low_vram_attention(
                 width=width,
                 height=height,
                 duration_s=target_seconds,
                 image_count=stub_img_count,
                 audio_count=len(aud_items),
-                video_count=len(vid_items),
+                video_count=total_vid_count,
                 guide_frame_count=1 if guide_slot is not None else 0,
                 threshold=low_vram_threshold,
             )
@@ -830,7 +980,7 @@ def _execute_single_job(
                 second_pass=sp_spec,
                 image_count=stub_img_count,
                 audio_count=len(aud_items),
-                video_count=len(vid_items),
+                video_count=total_vid_count,
                 first_frame_guide_slot=guide_slot,
                 object_info=object_info,
                 low_vram_attention=stub_decision.enabled,
@@ -961,7 +1111,12 @@ def _execute_single_job(
                 recipe_sha256=snap_item.get("recipe_sha256"),
                 extra_data={"shine_line": "manual4", "job_id": job_id, "run_id": run_info["id"]},
                 dialogue=list(snap_item.get("dialogue") or []),
-                reference_manifest=[*ref_items, *([continuity_ref_item] if continuity_ref_item else [])],
+                reference_manifest=[
+                    *[r for r in ref_items if not r.get("is_continuity_slot")],
+                    *([continuity_ref_item] if continuity_ref_item else []),
+                    *continuity_image_items,
+                    *continuity_video_items,
+                ],
                 normalize_audio_prompt=True,
                 ffmpeg_path=(getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg",
                 low_vram_attention_token_threshold=low_vram_threshold,

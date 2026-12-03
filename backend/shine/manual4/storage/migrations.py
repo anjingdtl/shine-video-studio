@@ -11,12 +11,15 @@ from sqlalchemy.orm import Session
 from shine.manual4.storage.db import M4Base, make_m4_session_factory
 from shine.manual4.storage.models import M4SchemaMeta, m4_utcnow
 
-MANUAL4_SCHEMA_VERSION = "4"
+MANUAL4_SCHEMA_VERSION = "5"
 MANUAL4_RUNTIME_VERSION = "manual4-runtime/2.0"
 
 _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("m4_projects", "director_style_binding", "JSON"),
     ("m4_shots", "content_sha256", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("m4_shots", "anchor_shot_id", "VARCHAR(36)"),
+    ("m4_shots", "carry_prev_tail", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("m4_shots", "blocking_anchor", "VARCHAR(240) NOT NULL DEFAULT ''"),
     ("m4_material_requirements", "pending_task_id", "VARCHAR(36)"),
     ("m4_material_requirements", "source_choice", "VARCHAR(24) NOT NULL DEFAULT ''"),
     ("m4_asset_versions", "library_asset_id", "VARCHAR(36)"),
@@ -27,6 +30,7 @@ _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("m4_production_runs", "storyboard_revision_id", "VARCHAR(36)"),
     ("m4_production_runs", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
     ("m4_jobs", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
+    ("m4_jobs", "anchor_job_id", "VARCHAR(36)"),
     ("m4_job_attempts", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
 )
 

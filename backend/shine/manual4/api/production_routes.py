@@ -48,6 +48,9 @@ class M4ShotOptionsBody(BaseModel):
 
     aspect_ratio: str | None = None
     continuity_mode: str | None = None
+    anchor_shot_id: str | None = None
+    carry_prev_tail: bool | None = None
+    blocking_anchor: str | None = None
 
 
 class M4PromptDraftBody(BaseModel):
@@ -154,6 +157,9 @@ def m4_update_shot_options(
         actor=actor,
         aspect_ratio=body.aspect_ratio,
         continuity_mode=body.continuity_mode,
+        anchor_shot_id=body.anchor_shot_id,
+        carry_prev_tail=body.carry_prev_tail,
+        blocking_anchor=body.blocking_anchor,
     )
     m4_db.commit()
     settings = getattr(request.app.state, "settings", None)

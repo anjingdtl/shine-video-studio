@@ -23,8 +23,12 @@ from shine.foundation.h3 import (
     apply_style_lora_triggers,
     compile_h3_ref2va_graph,
     evaluate_style_lora_selection,
+    extract_continuity_still_frame,
+    extract_continuity_video_segment,
     extract_last_frame_png,
     extract_video_output,
+    same_scene_cut_anchor_timestamp,
+    same_scene_cut_window,
     verified_variants_catalog,
 )
 
@@ -101,7 +105,11 @@ __all__ = [
     "apply_style_lora_triggers",
     "compile_m4_ref2va_workflow",
     "evaluate_style_lora_selection",
+    "extract_continuity_still_frame",
+    "extract_continuity_video_segment",
     "extract_last_frame_png",
     "extract_video_output",
+    "same_scene_cut_anchor_timestamp",
+    "same_scene_cut_window",
     "verified_variants_catalog",
 ]
