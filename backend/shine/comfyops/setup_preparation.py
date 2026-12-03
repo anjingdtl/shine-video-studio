@@ -57,6 +57,8 @@ STEP_LABELS = {
     "IMAGE_VERIFY": "核对出图节点",
     "IMAGE_SAMPLES": "生成三类真实出图小样",
     "IMAGE_EDIT_SAMPLES": "验证图生图与局部改图",
+    "MOSS_VERIFY": "核对 MOSS + Krea 2 原生节点",
+    "MOSS_SAMPLES": "生成 MOSS + Krea 2 验证小样",
     "RELAYVSR": "整备 RelayVSR 并核对核心节点",
 }
 
@@ -77,9 +79,9 @@ def _steps_for(capabilities: list[str], *, verify_runtime: bool,
     if not (capabilities and set(capabilities).issubset(IMAGE_LORA_PACK_CAPS)):
         steps.append("TOOL_REPAIR")
     steps.extend(["RECONCILE", "DOWNLOAD"])
-    if "h3" in capabilities or "image" in capabilities:
+    if "h3" in capabilities or "image" in capabilities or "moss_krea2" in capabilities:
         steps.extend(["INSTANCE", "TARGET", "RECIPE"])
-        if "image" in capabilities:
+        if "image" in capabilities or "moss_krea2" in capabilities:
             steps.append("IMAGE_BIND")
         if "h3" in capabilities and verify_runtime:
             steps.append("VALIDATE")
@@ -88,6 +90,10 @@ def _steps_for(capabilities: list[str], *, verify_runtime: bool,
             if verify_runtime:
                 steps.append("IMAGE_SAMPLES")
                 steps.append("IMAGE_EDIT_SAMPLES")
+        if "moss_krea2" in capabilities:
+            steps.append("MOSS_VERIFY")
+            if verify_runtime:
+                steps.append("MOSS_SAMPLES")
     if "relayvsr" in capabilities:
         steps.append("RELAYVSR")
     return steps
@@ -137,7 +143,9 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
                 and cur_req.get("adopt", True) == adopt
                 and cur_reconcile_mode == reconcile_mode
                 and ("relayvsr" not in capabilities or reconcile_mode
-                     or any(step.get("id") == "RELAYVSR" for step in current.get("steps") or []))):
+                     or any(step.get("id") == "RELAYVSR" for step in current.get("steps") or []))
+                and ("moss_krea2" not in capabilities or reconcile_mode
+                     or any(step.get("id") == "MOSS_VERIFY" for step in current.get("steps") or []))):
             if current.get("status") in {"QUEUED", "RUNNING"}:
                 return current
             return _resume_stopped_task(db, existing, current, actor=actor)
@@ -552,6 +560,8 @@ def _run_step(factory, settings, task: dict[str, Any], step_id: str) -> dict[str
         "IMAGE_VERIFY": _step_image_verify,
         "IMAGE_SAMPLES": _step_image_samples,
         "IMAGE_EDIT_SAMPLES": _step_image_edit_samples,
+        "MOSS_VERIFY": _step_moss_verify,
+        "MOSS_SAMPLES": _step_moss_samples,
         "RELAYVSR": _step_relayvsr,
     }[step_id]
     return handler(factory, settings, task)
@@ -657,7 +667,7 @@ def _step_reconcile(factory, settings, task) -> dict[str, Any]:
 
     request = task.get("request") or {}
     capabilities = [row for row in request.get("capabilities") or []
-                    if row in {"h3", "image", "relayvsr", "image_loras", "character_sheet"}]
+                    if row in {"h3", "image", "moss_krea2", "relayvsr", "image_loras", "character_sheet"}]
     if not capabilities:
         from shine.comfyops.local import reconcile_stopped_isolated_attempts
 
@@ -813,6 +823,8 @@ def plan_prepare_downloads(
                 closure = sorted(set(gap.get("missing_components") or []))
             elif capability == "image" and "h3" not in capabilities:
                 closure = sorted(set(gap.get("missing_components") or []))
+            elif capability == "moss_krea2" and "h3" not in capabilities and "image" not in capabilities:
+                closure = sorted(set(gap.get("missing_components") or []))
         catalog_file = _catalog_file_for(capability, variant_id, report)
         catalog = deployment.load_deployment_catalog(catalog_file)
         core_files = []
@@ -854,7 +866,7 @@ def plan_prepare_downloads(
             "components": components,
             "files": len(missing) + len(core_files) + sum(len(cmap.get(cid, {}).get("files", [])) for cid in closure),
             "needs_download": bool(missing or closure or core_files),
-            "needs_recipe": capability in {"h3", "image"},
+            "needs_recipe": capability in {"h3", "image", "moss_krea2"},
             "starts_services": (bool(verify_runtime) and capability == "h3") or relay_probe,
             "changes_external_installation": False,
         })
@@ -889,7 +901,7 @@ def _step_download(factory, settings, task) -> dict[str, Any]:
     request = task.get("request") or {}
     capabilities = request.get("capabilities") or []
     review_caps = {key.lower() for key in REVIEW_COMPONENTS}
-    has_base_caps = bool({"h3", "image"}.intersection(capabilities))
+    has_base_caps = bool({"h3", "image", "moss_krea2"}.intersection(capabilities))
     # Combined preparation can advance the base image/H3 capability while an
     # optional image LoRA pack downloads over the network; when its bytes are
     # already verified on disk (needs_download=False), wait for local placement
@@ -973,9 +985,9 @@ def _step_download(factory, settings, task) -> dict[str, Any]:
         if capability == "h3":
             if plan_row["components"]:
                 plans_needed.append(("h3", plan_row["components"], catalog_file, False))
-        elif capability == "image":
+        elif capability in {"image", "moss_krea2"}:
             if plan_row["_capability_components"]:
-                plans_needed.append(("image", plan_row["_capability_components"], catalog_file, False))
+                plans_needed.append((capability, plan_row["_capability_components"], catalog_file, False))
             closure_cids = plan_row["_closure_components"]
             if closure_cids and not downloads.get("runtime", {}).get("done"):
                 from shine.comfyops import deployment as _dep
@@ -1234,7 +1246,7 @@ def _step_instance(factory, settings, task) -> dict[str, Any]:
 
         extra = {"claim_guard": guard} if _accepts_kwarg(reconcile_installation, "claim_guard") else {}
         for capability in request.get("capabilities") or []:
-            if capability not in {"h3", "image"}:
+            if capability not in {"h3", "image", "moss_krea2"}:
                 continue
             with factory() as db:
                 _assert_claim_in_tx(db, task)
@@ -1253,9 +1265,11 @@ def _step_instance(factory, settings, task) -> dict[str, Any]:
     with factory() as db:
         _assert_claim_in_tx(db, task)
         instance_catalog = deployment.load_default_catalog()
-        if "image" in capabilities and "h3" not in capabilities:
+        if ("image" in capabilities or "moss_krea2" in capabilities) and "h3" not in capabilities:
             default_cat = deployment.load_default_catalog()
-            img_cat = deployment.load_deployment_catalog(deployment.IMAGE_CAPABILITY_CATALOG)
+            cat_name = (deployment.IMAGE_CAPABILITY_CATALOG if "image" in capabilities
+                        else deployment.MOSS_KREA2_CATALOG)
+            img_cat = deployment.load_deployment_catalog(cat_name)
             runtime_only = [
                 row for row in (default_cat.get("components") or [])
                 if row.get("kind") in {"source", "wheel"}
@@ -1263,6 +1277,8 @@ def _step_instance(factory, settings, task) -> dict[str, Any]:
             img_models = [
                 row for row in (img_cat.get("components") or [])
                 if row.get("kind") == "model"
+                and (cat_name != deployment.MOSS_KREA2_CATALOG
+                     or row.get("component_id") in deployment.MOSS_KREA2_COMPONENTS)
             ]
             instance_catalog = {
                 "catalog_id": img_cat["catalog_id"],
@@ -1644,3 +1660,129 @@ def _step_image_verify(factory, settings, task) -> dict[str, Any]:
                 "detail": "出图节点已核验，但渲染器没有确认停止；GPU 会在下次释放时处理。"}
     return {"status": "DONE",
             "detail": f"出图节点已核对（端口 {started.get('port')}），渲染器已释放显存。"}
+
+
+def _step_moss_verify(factory, settings, task) -> dict[str, Any]:
+    """Place verified MOSS + Krea 2 weights if newly downloaded, then probe live native nodes."""
+    from shine.comfy.client import ComfyUIClient
+    from shine.comfyops import deployment
+    from shine.comfyops.image_renderer import (
+        image_renderer_state,
+        start_image_renderer,
+        stop_image_renderer,
+    )
+    from shine.comfyops.setup_reconcile import _place_moss_served, reconcile_installation
+    from shine.materialprep import runtime as image_runtime
+    from shine.materialprep.engines import moss_krea2
+
+    target = task.get("target") or {}
+    instance_id = str(target.get("instance_id") or "")
+    root = str(target.get("root") or "")
+    if not instance_id:
+        return {"status": "SKIPPED", "detail": "没有可用的实例。"}
+    if root:
+        catalog = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
+        with factory() as db:
+            _assert_claim_in_tx(db, task)
+            placed = _place_moss_served(db, settings, catalog, Path(root) / "models", actor="worker:setup")
+        if placed:
+            with factory() as db:
+                _assert_claim_in_tx(db, task)
+                reconcile_installation(
+                    db, settings, path=root, project_id=task.get("project_id"),
+                    capability="moss_krea2", adopt=False, actor="worker:setup",
+                    claim_guard=_claim_guard_for(task),
+                )
+    with factory() as db:
+        state = image_renderer_state(db, settings, instance_id)
+    already_running = state.get("state") == "RUNNING"
+    if already_running:
+        started = {"base_url": f"http://127.0.0.1:{state.get('port')}",
+                   "port": state.get("port"), "reused": True}
+    else:
+        try:
+            started = start_image_renderer(factory, settings, instance_id=instance_id, actor="worker:setup")
+        except Exception as exc:  # noqa: BLE001 - the named code is the answer
+            code = _code_of(exc)
+            if code in {"IMAGE_RENDERER_GPU_LEASE_ACTIVE", "IMAGE_RENDERER_INSTALLATION_BUSY_H3",
+                        "IMAGE_RENDERER_INSTALLATION_UNCERTAIN", "IMAGE_RENDERER_START_IN_PROGRESS"}:
+                return {"status": "PENDING", "code": code,
+                        "detail": "等待本机 GPU 空闲后自动继续核对 MOSS + Krea 2 原生节点。"}
+            return {"status": "FAILED", "code": code,
+                    "detail": "出图渲染器没能启动：" + _message_of(exc)}
+    try:
+        object_info = ComfyUIClient(started["base_url"], max_retries=0, trust_env=False).object_info()
+    except Exception as exc:  # noqa: BLE001 - an unreadable renderer is named
+        if not already_running and not started.get("adopted_live"):
+            try:
+                stop_image_renderer(factory, settings, instance_id=instance_id, actor="worker:setup")
+            except Exception:  # noqa: BLE001
+                pass
+        return {"status": "FAILED", "code": _code_of(exc),
+                "detail": "读不到渲染器的节点声明：" + _message_of(exc)}
+
+    with factory() as db:
+        config = image_runtime.load_config(settings)
+        reports = image_runtime.moss_runtime_evidence(
+            db, settings, config, params=moss_krea2.DEFAULT_PARAMS, object_info=object_info,
+        )
+        db.commit()
+    t2i, i2i = reports["T2I"], reports["I2I"]
+    verified = (t2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED
+                and i2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED)
+    if not already_running and not started.get("adopted_live"):
+        try:
+            stop_image_renderer(factory, settings, instance_id=instance_id, actor="worker:setup")
+        except Exception:  # noqa: BLE001 - an unstopped renderer keeps its lease for reconciliation
+            if verified:
+                return {"status": "FAILED", "code": "IMAGE_RENDERER_STOP_UNCONFIRMED",
+                        "detail": "MOSS + Krea 2 节点已核验，但渲染器没有确认停止；GPU 会在下次释放时处理。"}
+    if not verified:
+        blockers = [*(t2i.get("blockers") or []), *(i2i.get("blockers") or [])]
+        first_code = (blockers[0] or {}).get("code") if blockers else None
+        code = str(first_code or "IMAGE_GRAPH_NOT_VERIFIED")
+        missing = [str(row.get("filename") or row.get("code") or "") for row in blockers if isinstance(row, dict)]
+        return {"status": "FAILED", "code": code,
+                "detail": "MOSS + Krea 2 权重或原生节点未通过核对：" + ("、".join(missing) or code)}
+    if started.get("adopted_live"):
+        return {"status": "DONE",
+                "detail": f"MOSS + Krea 2 原生节点已在你自己的 ComfyUI 上核对（端口 {started.get('port')}）。"}
+    if already_running:
+        return {"status": "DONE", "detail": "出图渲染器已在运行，MOSS + Krea 2 原生节点已核对。"}
+    return {"status": "DONE",
+            "detail": f"MOSS + Krea 2 原生节点已核对（端口 {started.get('port')}），渲染器已释放显存。"}
+
+
+def _step_moss_samples(factory, settings, task) -> dict[str, Any]:
+    """Queue and wait for MOSS + Krea 2 T2I family samples and Krea 2 I2I refine sample."""
+    from shine.comfyops.image_edit_validation import moss_validation_state, queue_moss_validation
+
+    result = task.get("result") or {}
+    sample_tasks = result.get("moss_sample_tasks")
+    if sample_tasks is None:
+        _assert_claim(factory, task)
+        try:
+            sample_tasks = queue_moss_validation(
+                factory, settings, task_id=str(task.get("task_id") or ""),
+            )
+        except ClaimLostError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a named refusal is the answer
+            return {"status": "FAILED", "code": _code_of(exc),
+                    "detail": "MOSS + Krea 2 验证小样未能排队：" + _message_of(exc)}
+        if not sample_tasks:
+            return {"status": "DONE", "detail": "MOSS + Krea 2 文生图（人物/场景/道具）与质感精修均已验证通过。"}
+        result["moss_sample_tasks"] = sample_tasks
+        task["result"] = result
+        return {"status": "PENDING", "detail": f"MOSS + Krea 2 验证小样已排队（{'、'.join(sample_tasks.keys())}）。"}
+    with factory() as db:
+        state = moss_validation_state(db, settings, sample_tasks)
+    failed = [k for k, v in state.items() if v == "FAILED"]
+    running = [k for k, v in state.items() if v not in {"READY", "FAILED"}]
+    if running:
+        return {"status": "PENDING",
+                "detail": "MOSS + Krea 2 验证小样进行中：" + "、".join(f"{k}:{v}" for k, v in state.items())}
+    if failed:
+        return {"status": "FAILED", "code": "MOSS_SAMPLES_FAILED",
+                "detail": f"MOSS + Krea 2 验证小样未通过（{'、'.join(failed)}），请在基础配置核对渲染器与权重。"}
+    return {"status": "DONE", "detail": "MOSS + Krea 2 文生图（人物/场景/道具）与质感精修均已验证通过。"}

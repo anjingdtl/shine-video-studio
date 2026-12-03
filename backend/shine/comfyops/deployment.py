@@ -747,9 +747,19 @@ CHARACTER_SHEET_CATALOG = "qwen-character-sheet-windows-x64"
 CHARACTER_SHEET_COMPONENTS = (
     "qwen-image-2.1-lora-multiple-angles",
 )
+MOSS_KREA2_CATALOG = "moss-krea2-windows-x64"
+MOSS_KREA2_COMPONENTS = (
+    "moss-sft",
+    "moss-clip",
+    "moss-vae",
+    "krea-unet",
+    "krea-clip",
+    "krea-vae",
+)
 ALL_IMAGE_LORA_COMPONENTS = (*IMAGE_LORA_COMPONENTS, *CHARACTER_SHEET_COMPONENTS)
 OPTIONAL_INSTALL_COMPONENTS = frozenset({
     *REVIEW_COMPONENTS.values(), *RELAYVSR_COMPONENTS, RELAYVSR_CORE, *ALL_IMAGE_LORA_COMPONENTS,
+    *MOSS_KREA2_COMPONENTS,
     "relayvsr-comfy-kitchen", "relayvsr-comfy-aimdo",
 })
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -51,6 +51,8 @@ class M4SelectOrGenerateBody(BaseModel):
     steps: int = Field(default=25, ge=1, le=60)
     character_sheet_mode: bool = False
     scene_sheet_mode: bool = False
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
+    engine_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class M4DeclineBody(BaseModel):
@@ -98,6 +100,8 @@ class M4BatchRequirementsBody(BaseModel):
     reason: str = ""
     character_sheet_mode: bool = False
     scene_sheet_mode: bool = False
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
+    engine_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class M4DirectorStyleBody(BaseModel):
@@ -219,6 +223,8 @@ def m4_select_or_generate(
         steps=body.steps,
         character_sheet_mode=body.character_sheet_mode,
         scene_sheet_mode=body.scene_sheet_mode,
+        image_engine=body.image_engine,
+        engine_params=body.engine_params,
         image_provider=provider,
         platform_db=platform_db,
     )
@@ -274,6 +280,8 @@ def m4_batch_requirements(
         reason=body.reason,
         character_sheet_mode=body.character_sheet_mode,
         scene_sheet_mode=body.scene_sheet_mode,
+        image_engine=body.image_engine,
+        engine_params=body.engine_params,
         image_provider=provider,
         platform_db=platform_db,
     )

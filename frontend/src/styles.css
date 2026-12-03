@@ -2856,3 +2856,9 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .character-sheet-toggle[data-ready="true"]{border-color:var(--ok-line)}
 .character-sheet-toggle-label{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--ink);cursor:pointer}
 .character-sheet-toggle-label input:disabled{cursor:not-allowed}
+.image-engine-selector-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.image-engine-selector-title{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--ink);margin-right:4px}
+.image-engine-moss-params{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding-top:4px}
+.image-engine-param-group{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--muted)}
+.image-engine-param-field{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--ink)}
+.image-engine-param-field select{padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--ink)}

@@ -519,6 +519,8 @@ class MaterialCommitBody(ImageStyleRequest):
     queue_generation: bool = True
     character_sheet_mode: bool = False
     scene_sheet_mode: bool = False
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
+    engine_params: dict[str, Any] = Field(default_factory=dict)
     notes: str = Field(default="", max_length=600)
 
 
@@ -542,7 +544,8 @@ def commit_director_materials(project_id: str, body: MaterialCommitBody, actor: 
     from shine.services import add_audit
 
     image_style = (resolve_image_style_request(db, settings, body)
-                   if body.queue_generation and any(row.strategy == "generate" for row in body.decisions) else {})
+                   if body.queue_generation and body.image_engine != "moss_krea2"
+                   and any(row.strategy == "generate" for row in body.decisions) else {})
     require_project(db, project_id)
     decision_rows = sorted(
         ({"requirement_id": row.requirement_id, "strategy": row.strategy,
@@ -556,6 +559,8 @@ def commit_director_materials(project_id: str, body: MaterialCommitBody, actor: 
         "decisions": decision_rows,
         **({"character_sheet_mode": True} if body.queue_generation and body.character_sheet_mode else {}),
         **({"scene_sheet_mode": True} if body.queue_generation and body.scene_sheet_mode else {}),
+        **({"image_engine": body.image_engine, "engine_params": body.engine_params}
+           if body.queue_generation and body.image_engine != "qwen_image_2_1" else {}),
         **image_style,
     })
     receipt = _material_receipt(db, project_id, request_key)
@@ -603,6 +608,8 @@ def commit_director_materials(project_id: str, body: MaterialCommitBody, actor: 
                 image_style=image_style,
                 character_sheet_mode=body.character_sheet_mode,
                 scene_sheet_mode=body.scene_sheet_mode,
+                image_engine=body.image_engine,
+                engine_params=body.engine_params,
                 settings=settings,
             )
         result = {

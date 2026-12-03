@@ -35,11 +35,13 @@ CAPABILITY_REVIEW = "review"
 CAPABILITY_RELAYVSR = "relayvsr"
 CAPABILITY_IMAGE_LORAS = "image_loras"
 CAPABILITY_CHARACTER_SHEET = "character_sheet"
+CAPABILITY_MOSS_KREA2 = "moss_krea2"
 
 #: Every capability a plan may carry.  A capability outside this set is
 #: refused by name instead of silently falling back to a default.
 CAPABILITIES = (CAPABILITY_BASE_TOOLS, CAPABILITY_H3, CAPABILITY_IMAGE, CAPABILITY_REVIEW,
-                CAPABILITY_RELAYVSR, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET)
+                CAPABILITY_RELAYVSR, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
+                CAPABILITY_MOSS_KREA2)
 
 #: Catalog file name -> (capability, expected catalog id).
 #:
@@ -55,6 +57,7 @@ CATALOG_CAPABILITIES: dict[str, tuple[str, str]] = {
     "relayvsr-x2-windows-x64": (CAPABILITY_RELAYVSR, "shine-relayvsr-x2-windows-x64"),
     "qwen-image-loras-windows-x64": (CAPABILITY_IMAGE_LORAS, "shine-qwen-image-loras-windows-x64"),
     "qwen-character-sheet-windows-x64": (CAPABILITY_CHARACTER_SHEET, "shine-qwen-character-sheet-windows-x64"),
+    "moss-krea2-windows-x64": (CAPABILITY_MOSS_KREA2, "shine-moss-krea2-windows-x64"),
 }
 
 #: The review models live in the H3 catalog but are their own capability: a
@@ -316,7 +319,7 @@ def runtime_requirements(capability: str, catalog: dict, component_ids: list[str
     on a machine that cannot run it yet; what must not happen is that the
     machine is told the capability is ready.
     """
-    if capability in (CAPABILITY_IMAGE, CAPABILITY_RELAYVSR):
+    if capability in (CAPABILITY_IMAGE, CAPABILITY_RELAYVSR, CAPABILITY_MOSS_KREA2):
         platform = catalog.get("platform") or {}
         return {
             "min_vram_mb": platform.get("min_vram_mb"),

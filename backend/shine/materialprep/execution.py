@@ -50,7 +50,7 @@ from shine.comfyops.models import PLAN_PURPOSE_ASSET_PREPARATION, AssetRequireme
 from shine.comfyops.scheduler import resource_slot
 from shine.materialprep import brief, image_prompts, qwen_workflow, runtime
 from shine.materialprep.contracts import MaterialImageBrief, MaterialVisualDirection
-from shine.materialprep.engines import qwen21
+from shine.materialprep.engines import moss_krea2, qwen21
 from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
 from shine.materialprep.ledger import touch_item
 from shine.materialprep.models import MaterialImageAttempt, MaterialItem, MaterialRun
@@ -726,17 +726,61 @@ def execute_item(factory, settings, item_id: str, worker_id: str) -> dict[str, A
         ) as lease_id:
             renderer = _ensure_renderer(factory, settings, family)
             context["renderer"] = renderer
-            resolved = resolve_runtime(factory, settings, family, kind=kind)
-            config = resolved["config"]
-            fingerprint = resolved["fingerprint"]
             payload = context["item_payload"]
+            engine_id = str(payload.get("image_engine") or ENGINE_QWEN_2_1)
+            is_moss = engine_id == ENGINE_MOSS_KREA2
+            use_character_sheet = (
+                family == "character" and kind == "production" and bool(payload.get("character_sheet_mode"))
+            )
             use_scene_sheet = family == "scene" and kind == "production" and bool(payload.get("scene_sheet_mode"))
+            config_preview = runtime.load_config(settings)
             if use_scene_sheet:
                 from shine.asset_center.scene_sheet import SCENE_VIEW_HEIGHT, SCENE_VIEW_WIDTH
 
                 width = int(payload.get("width") or SCENE_VIEW_WIDTH)
                 height = int(payload.get("height") or SCENE_VIEW_HEIGHT)
             else:
+                width = int(payload.get("width") or config_preview.width)
+                height = int(payload.get("height") or config_preview.height)
+            if is_moss:
+                engine_params = {**moss_krea2.DEFAULT_PARAMS, **(payload.get("engine_params") or {})}
+                engine_payload = {
+                    "mode": "T2I",
+                    "category": family,
+                    "output": {"width": width, "height": height},
+                    "engine_params": engine_params,
+                    "character_sheet_mode": use_character_sheet,
+                    "scene_sheet_mode": use_scene_sheet,
+                    "validation_only": kind == "validation",
+                }
+                resolved = resolve_runtime(
+                    factory, settings, family, kind=kind,
+                    engine_id=ENGINE_MOSS_KREA2, engine_payload=engine_payload,
+                    renderer_owned=bool(renderer.get("renderer_owned")),
+                )
+                fingerprint = resolved["fingerprint"]
+                client = ComfyUIClient(resolved["base_url"], max_retries=0)
+                clients["client"] = client
+                if use_character_sheet:
+                    return _render_character_sheet_inside_lease(
+                        factory, settings, context, version, client, lease_id, None, "",
+                        fingerprint, family, prompt, renderer, object_info=resolved.get("object_info"),
+                        moss_resolved=resolved, moss_dims=(width, height),
+                    )
+                if use_scene_sheet:
+                    return _render_scene_sheet_inside_lease(
+                        factory, settings, context, version, client, lease_id, None, "",
+                        fingerprint, family, prompt, renderer, object_info=resolved.get("object_info"),
+                        moss_resolved=resolved, moss_dims=(width, height),
+                    )
+                return _render_moss_inside_lease(
+                    factory, settings, context, version, client, lease_id, resolved,
+                    fingerprint, family, prompt, renderer, width=width, height=height, seed=seed,
+                )
+            resolved = resolve_runtime(factory, settings, family, kind=kind)
+            config = resolved["config"]
+            fingerprint = resolved["fingerprint"]
+            if not use_scene_sheet:
                 width = int(payload.get("width") or config.width)
                 height = int(payload.get("height") or config.height)
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
@@ -749,7 +793,7 @@ def execute_item(factory, settings, item_id: str, worker_id: str) -> dict[str, A
             graph = _build_graph(config, prompt, seed=seed, width=width, height=height,
                                  style_loras=style_loras, style_sampling=payload.get("style_sampling"))
             graph_sha = graph_hash(graph)
-            if family == "character" and kind == "production" and bool(payload.get("character_sheet_mode")):
+            if use_character_sheet:
                 return _render_character_sheet_inside_lease(
                     factory, settings, context, version, client, lease_id, graph, graph_sha,
                     fingerprint, family, prompt, renderer, object_info=resolved.get("object_info"),
@@ -914,6 +958,161 @@ def _render_inside_lease(factory, settings, context, version, client, lease_id, 
     }
 
 
+def _run_moss_t2i_seed_inside_lease(
+    factory,
+    settings,
+    context: dict[str, Any],
+    *,
+    version: int,
+    client: ComfyUIClient,
+    lease_id: str,
+    resolved: dict[str, Any],
+    fingerprint: str,
+    family: str,
+    prompt: image_prompts.ImagePrompt,
+    renderer: dict[str, Any],
+    width: int,
+    height: int,
+    seed: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Run MOSS stage 1 -> free_models -> Krea 2 stage 2 inside the single active GPU lease."""
+    import hashlib
+
+    params = {**moss_krea2.DEFAULT_PARAMS, **(context["item_payload"].get("engine_params") or {})}
+    object_info = resolved["object_info"]
+    common = dict(names=resolved["names"], params=params, width=width, height=height, seed=seed)
+
+    stage1_prompt = moss_krea2.adapt_prompt(prompt.prompt, family, refine=False)
+    stage1_graph = moss_krea2.moss_stage1_graph(
+        **common, prompt=stage1_prompt, negative_prompt=prompt.negative_prompt,
+    )
+    if not moss_krea2.verify_graph(moss_krea2.STAGE1, stage1_graph, object_info)["complete"]:
+        raise ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=moss_krea2.STAGE1.key)
+    stage1_sha = graph_hash(stage1_graph)
+    ok, s1 = _execute_step_attempt(
+        factory, settings, context,
+        version=version, client=client, lease_id=lease_id,
+        graph=stage1_graph, graph_sha=stage1_sha, fingerprint=fingerprint,
+        family=family, prompt=None, prompt_text=stage1_prompt,
+        negative_prompt_text=prompt.negative_prompt, seed=seed,
+        width=width, height=height, renderer=renderer,
+        stage_key=moss_krea2.STAGE1.key,
+        extra_attempt_payload={"image_engine": ENGINE_MOSS_KREA2, "stage": moss_krea2.STAGE1.key},
+        template_version=moss_krea2.ADAPTER_REVISION,
+        output_node=moss_krea2.STAGE1.output_node,
+    )
+    if not ok:
+        return False, s1
+
+    version = s1["version"]
+    stage1_bytes = s1["content"]
+    stage1_digest = hashlib.sha256(stage1_bytes).hexdigest()
+    _close_attempt(
+        factory, s1["attempt_id"],
+        status=ATTEMPT_SUCCEEDED, outcome=OUTCOME_SUCCEEDED,
+        content_sha256=stage1_digest, harvest=s1["harvest"],
+        details={"image_engine": ENGINE_MOSS_KREA2, "stage": moss_krea2.STAGE1.key},
+        release_intent=True,
+    )
+    client.free_models()
+
+    upload = client.upload_image(f"moss_{stage1_digest[:16]}.png", stage1_bytes, subfolder="", content_type="image/png")
+    uploaded_name = str(upload.get("name") or "")
+    if not uploaded_name or "/" in uploaded_name or "\\" in uploaded_name or upload.get("subfolder"):
+        raise ImageExecutionError("COMFY_INPUT_UPLOAD_RESPONSE_INVALID", stage=moss_krea2.STAGE2.key)
+
+    stage2_prompt = moss_krea2.adapt_prompt(prompt.prompt, family, refine=True)
+    stage2_graph = moss_krea2.krea2_refine_graph(
+        **common, prompt=stage2_prompt, negative_prompt=prompt.negative_prompt, uploaded_name=uploaded_name,
+    )
+    if not moss_krea2.verify_graph(moss_krea2.STAGE2, stage2_graph, object_info)["complete"]:
+        raise ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=moss_krea2.STAGE2.key)
+    stage2_sha = graph_hash(stage2_graph)
+    ok, s2 = _execute_step_attempt(
+        factory, settings, context,
+        version=version, client=client, lease_id=lease_id,
+        graph=stage2_graph, graph_sha=stage2_sha, fingerprint=fingerprint,
+        family=family, prompt=None, prompt_text=stage2_prompt,
+        negative_prompt_text=prompt.negative_prompt, seed=seed,
+        width=width, height=height, renderer=renderer,
+        stage_key=moss_krea2.STAGE2.key,
+        extra_attempt_payload={"image_engine": ENGINE_MOSS_KREA2, "stage": moss_krea2.STAGE2.key},
+        template_version=moss_krea2.ADAPTER_REVISION,
+        output_node=moss_krea2.STAGE2.output_node,
+    )
+    if not ok:
+        return False, s2
+    return True, {
+        **s2,
+        "graph_sha": stage2_sha,
+        "stage1_graph_sha": stage1_sha,
+        "stage1_sha256": stage1_digest,
+        "engine_params": params,
+    }
+
+
+def _render_moss_inside_lease(
+    factory, settings, context: dict[str, Any], version: int, client: ComfyUIClient,
+    lease_id: str, resolved: dict[str, Any], fingerprint: str, family: str,
+    prompt: image_prompts.ImagePrompt, renderer: dict[str, Any], *, width: int, height: int, seed: int,
+) -> dict[str, Any]:
+    """Single-image MOSS + Krea 2 material generation inside one GPU lease."""
+    item_id = context["item_id"]
+    ok, res = _run_moss_t2i_seed_inside_lease(
+        factory, settings, context,
+        version=version, client=client, lease_id=lease_id, resolved=resolved,
+        fingerprint=fingerprint, family=family, prompt=prompt, renderer=renderer,
+        width=width, height=height, seed=seed,
+    )
+    if not ok:
+        return res
+    version = res["version"]
+    attempt_id = res["attempt_id"]
+    prompt_id = res["prompt_id"]
+    graph_sha = res["graph_sha"]
+    candidate_id, content_sha = _register_candidate(
+        factory, settings, context, attempt_id, res["content"], family,
+        extra_provenance={
+            "image_engine": ENGINE_MOSS_KREA2,
+            "engine_params": res["engine_params"],
+            "generator": "MOSS-Image + Krea-2",
+            "adapter_revision": moss_krea2.ADAPTER_REVISION,
+            "stage1_graph_sha256": res["stage1_graph_sha"],
+            "stage2_graph_sha256": graph_sha,
+            "stage1_sha256": res["stage1_sha256"],
+            "license": "Apache-2.0 (MOSS-Image) + Krea-2 Community License",
+        },
+    )
+    _close_attempt(factory, attempt_id, status=ATTEMPT_QC_PENDING, outcome=OUTCOME_SUCCEEDED,
+                   content_sha256=content_sha, keep_intent=True, harvest=res["harvest"])
+    next_version = touch_item(factory, item_id, version, status="OUTPUT_STORED")
+    version = next_version if next_version is not None else version
+
+    qc = _technical_qc(factory, settings, candidate_id)
+    passed = qc["candidate_status"] == "READY_FOR_REVIEW"
+    _close_attempt(factory, attempt_id, status=ATTEMPT_SUCCEEDED if passed else ATTEMPT_FAILED,
+                   outcome=OUTCOME_SUCCEEDED if passed else OUTCOME_FAILED,
+                   error_code=None if passed else "IMAGE_TECHNICAL_QC_FAILED", qc=qc["qc"], release_intent=True)
+    touch_item(factory, item_id, version,
+               status=ITEM_CANDIDATE_READY if passed else ITEM_FAILED,
+               error_code=None if passed else "IMAGE_TECHNICAL_QC_FAILED")
+    _audit(factory, context,
+           "MATERIAL_IMAGE_CANDIDATE_READY" if passed else "MATERIAL_IMAGE_QC_FAILED",
+           {"attempt_id": attempt_id, "candidate_id": candidate_id, "content_sha256": content_sha,
+            "prompt_id": prompt_id, "graph_sha256": graph_sha, "image_engine": ENGINE_MOSS_KREA2,
+            "technical": qc["qc"].get("technical"), "semantic": qc["qc"].get("semantic")})
+    return {
+        "item_id": item_id,
+        "status": ITEM_CANDIDATE_READY if passed else ITEM_FAILED,
+        "attempt_id": attempt_id,
+        "candidate_id": candidate_id,
+        "content_sha256": content_sha,
+        "prompt_id": prompt_id,
+        "graph_sha256": graph_sha,
+        "runtime_fingerprint": fingerprint,
+    }
+
+
 def _set_character_sheet_progress(factory, item_id: str, version: int, progress: dict[str, Any],
                                   *, character_sheet_lora: dict[str, Any] | None = None) -> int:
     with factory.begin() as db:
@@ -974,6 +1173,7 @@ def _execute_step_attempt(
     stage_key: str,
     extra_attempt_payload: dict[str, Any] | None = None,
     template_version: str = "character-sheet-v2",
+    output_node: str = qwen_workflow.OUTPUT_NODE,
 ) -> tuple[bool, dict[str, Any]]:
     """Run one ComfyUI graph inside the active lease with durable SUBMIT_INTENT / non-replay rules."""
     item_id = context["item_id"]
@@ -1039,7 +1239,7 @@ def _execute_step_attempt(
 
     try:
         history_entry = _poll(client, prompt_id)
-        content, source = _harvest(client, history_entry)
+        content, source = _harvest(client, history_entry, output_node=output_node)
     except ImageExecutionError as exc:
         uncertain = exc.code == "IMAGE_OUTCOME_RECONCILIATION_REQUIRED"
         _close_attempt(factory, attempt_id,
@@ -1088,7 +1288,7 @@ def _render_character_sheet_inside_lease(
     version: int,
     client: ComfyUIClient,
     lease_id: str,
-    t2i_graph: dict[str, Any],
+    t2i_graph: dict[str, Any] | None,
     t2i_graph_sha: str,
     fingerprint: str,
     family: str,
@@ -1096,6 +1296,8 @@ def _render_character_sheet_inside_lease(
     renderer: dict[str, Any],
     *,
     object_info: dict[str, Any] | None = None,
+    moss_resolved: dict[str, Any] | None = None,
+    moss_dims: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Generate a production character as T2I seed portrait -> 5-view 16:9 Character Sheet in 1 lease."""
     import hashlib
@@ -1167,33 +1369,47 @@ def _render_character_sheet_inside_lease(
     )
 
     base_seed = int(context["item_payload"].get("seed") or 0)
-    t2i_latent = t2i_graph[qwen_workflow.EMPTY_LATENT_NODE]["inputs"]
-    t2i_w, t2i_h = int(t2i_latent["width"]), int(t2i_latent["height"])
+    if moss_resolved is not None:
+        t2i_w, t2i_h = moss_dims or (1024, 1024)
+        ok, res = _run_moss_t2i_seed_inside_lease(
+            factory, settings, context,
+            version=version, client=client, lease_id=lease_id, resolved=moss_resolved,
+            fingerprint=fingerprint, family=family, prompt=prompt, renderer=renderer,
+            width=t2i_w, height=t2i_h, seed=base_seed,
+        )
+        if not ok:
+            return res
+        t2i_graph_sha = res["graph_sha"]
+        client.free_models()
+    else:
+        assert t2i_graph is not None
+        t2i_latent = t2i_graph[qwen_workflow.EMPTY_LATENT_NODE]["inputs"]
+        t2i_w, t2i_h = int(t2i_latent["width"]), int(t2i_latent["height"])
 
-    # Stage 0: T2I base character portrait (retains project style & T2I appearance brief).
-    ok, res = _execute_step_attempt(
-        factory,
-        settings,
-        context,
-        version=version,
-        client=client,
-        lease_id=lease_id,
-        graph=t2i_graph,
-        graph_sha=t2i_graph_sha,
-        fingerprint=fingerprint,
-        family=family,
-        prompt=prompt,
-        prompt_text=prompt.prompt,
-        negative_prompt_text=prompt.negative_prompt,
-        seed=base_seed,
-        width=t2i_w,
-        height=t2i_h,
-        renderer=renderer,
-        stage_key="t2i_seed_portrait",
-        extra_attempt_payload={"character_sheet_stage": "t2i_seed_portrait", "step_index": 0},
-    )
-    if not ok:
-        return res
+        # Stage 0: T2I base character portrait (retains project style & T2I appearance brief).
+        ok, res = _execute_step_attempt(
+            factory,
+            settings,
+            context,
+            version=version,
+            client=client,
+            lease_id=lease_id,
+            graph=t2i_graph,
+            graph_sha=t2i_graph_sha,
+            fingerprint=fingerprint,
+            family=family,
+            prompt=prompt,
+            prompt_text=prompt.prompt,
+            negative_prompt_text=prompt.negative_prompt,
+            seed=base_seed,
+            width=t2i_w,
+            height=t2i_h,
+            renderer=renderer,
+            stage_key="t2i_seed_portrait",
+            extra_attempt_payload={"character_sheet_stage": "t2i_seed_portrait", "step_index": 0},
+        )
+        if not ok:
+            return res
 
     version = res["version"]
     t2i_bytes = res["content"]
@@ -1496,7 +1712,7 @@ def _render_scene_sheet_inside_lease(
     version: int,
     client: ComfyUIClient,
     lease_id: str,
-    t2i_graph: dict[str, Any],
+    t2i_graph: dict[str, Any] | None,
     t2i_graph_sha: str,
     fingerprint: str,
     family: str,
@@ -1504,6 +1720,8 @@ def _render_scene_sheet_inside_lease(
     renderer: dict[str, Any],
     *,
     object_info: dict[str, Any] | None = None,
+    moss_resolved: dict[str, Any] | None = None,
+    moss_dims: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Generate a production scene as 4 full-size 16:9 single-angle views + 4-in-1 master sheet in 1 lease."""
     import hashlib
@@ -1577,34 +1795,48 @@ def _render_scene_sheet_inside_lease(
     )
 
     base_seed = int(context["item_payload"].get("seed") or 0)
-    t2i_latent = t2i_graph[qwen_workflow.EMPTY_LATENT_NODE]["inputs"]
-    front_w, front_h = int(t2i_latent["width"]), int(t2i_latent["height"])
+    if moss_resolved is not None:
+        front_w, front_h = moss_dims or (1344, 768)
+        ok, res = _run_moss_t2i_seed_inside_lease(
+            factory, settings, context,
+            version=version, client=client, lease_id=lease_id, resolved=moss_resolved,
+            fingerprint=fingerprint, family=family, prompt=prompt, renderer=renderer,
+            width=front_w, height=front_h, seed=base_seed,
+        )
+        if not ok:
+            return res
+        t2i_graph_sha = res["graph_sha"]
+        client.free_models()
+    else:
+        assert t2i_graph is not None
+        t2i_latent = t2i_graph[qwen_workflow.EMPTY_LATENT_NODE]["inputs"]
+        front_w, front_h = int(t2i_latent["width"]), int(t2i_latent["height"])
 
-    # Step 0: front_wide via T2I (1344x768)
-    ok, res = _execute_step_attempt(
-        factory,
-        settings,
-        context,
-        version=version,
-        client=client,
-        lease_id=lease_id,
-        graph=t2i_graph,
-        graph_sha=t2i_graph_sha,
-        fingerprint=fingerprint,
-        family=family,
-        prompt=prompt,
-        prompt_text=prompt.prompt,
-        negative_prompt_text=prompt.negative_prompt,
-        seed=base_seed,
-        width=front_w,
-        height=front_h,
-        renderer=renderer,
-        stage_key=FRONT_STEP_SPEC.key,
-        extra_attempt_payload={"scene_sheet_stage": FRONT_STEP_SPEC.key, "step_index": 0},
-        template_version="scene-sheet-v1",
-    )
-    if not ok:
-        return res
+        # Step 0: front_wide via T2I (1344x768)
+        ok, res = _execute_step_attempt(
+            factory,
+            settings,
+            context,
+            version=version,
+            client=client,
+            lease_id=lease_id,
+            graph=t2i_graph,
+            graph_sha=t2i_graph_sha,
+            fingerprint=fingerprint,
+            family=family,
+            prompt=prompt,
+            prompt_text=prompt.prompt,
+            negative_prompt_text=prompt.negative_prompt,
+            seed=base_seed,
+            width=front_w,
+            height=front_h,
+            renderer=renderer,
+            stage_key=FRONT_STEP_SPEC.key,
+            extra_attempt_payload={"scene_sheet_stage": FRONT_STEP_SPEC.key, "step_index": 0},
+            template_version="scene-sheet-v1",
+        )
+        if not ok:
+            return res
 
     version = res["version"]
     front_bytes = res["content"]

@@ -267,3 +267,144 @@ def _task_pending(db, ids: list) -> bool:
         if row is not None and row.status in {"QUEUED", "RUNNING", "SUBMITTED", "PENDING"}:
             return True
     return False
+
+
+def queue_moss_validation(
+    factory,
+    settings,
+    *,
+    families: tuple[str, ...] = ("character", "scene", "prop"),
+    task_id: str = "",
+    actor: str = "worker:setup",
+    size: int = 512,
+) -> dict[str, list[str]]:
+    """Queue missing MOSS + Krea 2 T2I family samples and Krea 2 I2I refine sample."""
+    from fastapi import HTTPException
+
+    from shine.api_asset_center import ImageJobRequest, ImageReference, _capabilities, create_image_jobs
+    from shine.asset_center import service
+    from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
+    from shine.materialprep.service import VALIDATION_BRIEFS
+
+    with factory() as db:
+        caps = _capabilities(db, settings)["image_capabilities"]
+    t2i_cap = caps.get("MOSS_KREA2_T2I") or {}
+    i2i_cap = caps.get("MOSS_KREA2_I2I_REFINE") or {}
+    verified_families = set(t2i_cap.get("verified_families") or [])
+    pending_families = [family for family in families if family not in verified_families]
+    need_refine = not bool(i2i_cap.get("can_generate"))
+    if not pending_families and not need_refine:
+        return {}
+    if pending_families and not t2i_cap.get("can_validate"):
+        raise HTTPException(
+            409,
+            {
+                "code": "MOSS_KREA2_NOT_VALIDATABLE",
+                "message": "MOSS + Krea 2 权重或原生节点尚未就绪，无法排队文生图验证小样。",
+            },
+        )
+    if need_refine and not i2i_cap.get("can_validate"):
+        raise HTTPException(
+            409,
+            {
+                "code": "MOSS_KREA2_NOT_VALIDATABLE",
+                "message": "Krea 2 质感精修权重或原生节点尚未就绪，无法排队精修验证小样。",
+            },
+        )
+
+    tasks: dict[str, list[str]] = {}
+    suffix = task_id or uuid4().hex[:12]
+    for family in pending_families:
+        brief = VALIDATION_BRIEFS[family]
+        body = ImageJobRequest(
+            idempotency_key=f"setup-moss-t2i-{family}-{suffix}",
+            title=f"基础配置 MOSS + Krea 2 {family} 验证小样",
+            mode="T2I",
+            prompt=str(brief["appearance"]),
+            negative_prompt=", ".join(brief.get("avoid") or []),
+            category=family,
+            output={"width": size, "height": size},
+            candidate_count=1,
+            validation_only=True,
+            image_engine=ENGINE_MOSS_KREA2,
+        )
+        with factory() as db:
+            result = create_image_jobs(body=body, settings=settings, db=db)
+            items = result.get("items", [])
+            if any(item.get("status") == "BLOCKED_CAPABILITY" for item in items):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "MOSS_KREA2_NOT_VALIDATABLE",
+                        "message": "MOSS + Krea 2 运行时或节点合同尚未就绪，无法排队验证小样。",
+                    },
+                )
+            tasks[family] = [item["id"] for item in items]
+
+    if need_refine:
+        base_bytes = _solid_png(size, size, (118, 138, 158))
+        with factory() as db:
+            base_media = service.create_media(
+                db,
+                settings,
+                content=base_bytes,
+                filename="shine-moss-refine-validation-base.png",
+                kind="image",
+                purpose="reference",
+                actor=actor,
+                source_type="generated",
+                license_kind="test",
+                scope="local",
+                statement="基础配置 MOSS + Krea 2 精修能力验证用的隔离测试图，非用户素材。",
+                subject="moss-krea2-capability-validation",
+                allowed_project_ids=["*"],
+                permitted_uses=["local"],
+                commercial_allowed=False,
+                expires_at=None,
+            )
+            db.commit()
+            base_id = base_media.id
+        body = ImageJobRequest(
+            idempotency_key=f"setup-moss-i2i-{suffix}",
+            title="基础配置 Krea 2 质感精修验证小样",
+            mode="I2I",
+            prompt="a calm portrait in soft window light, refined natural texture",
+            category="other",
+            references=[ImageReference(media_id=base_id, order=0, role="canvas")],
+            output={"width": size, "height": size},
+            candidate_count=1,
+            validation_only=True,
+            image_engine=ENGINE_MOSS_KREA2,
+        )
+        with factory() as db:
+            result = create_image_jobs(body=body, settings=settings, db=db)
+            items = result.get("items", [])
+            if any(item.get("status") == "BLOCKED_CAPABILITY" for item in items):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "MOSS_KREA2_NOT_VALIDATABLE",
+                        "message": "Krea 2 精修运行时或节点合同尚未就绪，无法排队验证小样。",
+                    },
+                )
+            tasks["I2I_REFINE"] = [item["id"] for item in items]
+    return tasks
+
+
+def moss_validation_state(db, settings, task_ids: dict[str, Any]) -> dict[str, str]:
+    """Read authoritative MOSS + Krea 2 sample validation status from _capabilities."""
+    from shine.api_asset_center import _capabilities
+
+    caps = _capabilities(db, settings)["image_capabilities"]
+    verified_families = set((caps.get("MOSS_KREA2_T2I") or {}).get("verified_families") or [])
+    refine_ready = bool((caps.get("MOSS_KREA2_I2I_REFINE") or {}).get("can_generate"))
+    state: dict[str, str] = {}
+    for key in (task_ids or {}):
+        done = refine_ready if key == "I2I_REFINE" else (key in verified_families)
+        if done:
+            state[key] = "READY"
+        elif _task_pending(db, task_ids[key]):
+            state[key] = "RUNNING"
+        else:
+            state[key] = "FAILED"
+    return state

@@ -443,8 +443,13 @@ def enqueue_library_image_generation(
     pending_task_id: str | None = None,
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
+    image_engine: str = "qwen_image_2_1",
+    engine_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Queue ONE authoritative LibraryRenderTask executed by asset_center.execution."""
+    from shine.asset_center.contracts import normalize_engine_params
+    from shine.asset_center.evidence import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1, check_moss_request_readiness
+
     pending = platform_db.get(LibraryRenderTask, pending_task_id) if pending_task_id else None
     if pending is not None:
         # The requirement's task pointer survives changes to the prompt-derived idempotency key.
@@ -464,25 +469,10 @@ def enqueue_library_image_generation(
                 "message": "未启用本地 ComfyUI 执行（SHINE_ENABLE_LOCAL_EXECUTION=0），请直接上传参考图。",
             },
         )
-    cap = check_capability(
-        platform_db,
-        settings,
-        recipe={"capability": "image"},
-        source_line="manual4",
-        project_id=project_id,
-    )
-    if cap["status"] != "ready":
-        raise HTTPException(
-            409,
-            {
-                "code": "M4_QWEN_IMAGE_NOT_READY",
-                "message": (
-                    "本机 Qwen 出图能力尚未准备就绪；你仍可直接上传图片完成 H3 制作，"
-                    "或在「基础配置」补齐出图能力。"
-                ),
-                "capability": cap,
-            },
-        )
+    if image_engine not in {ENGINE_QWEN_2_1, ENGINE_MOSS_KREA2}:
+        raise HTTPException(422, {"code": "IMAGE_ENGINE_UNSUPPORTED", "message": f"不支持的生图引擎：{image_engine}"})
+    is_moss = image_engine == ENGINE_MOSS_KREA2
+    norm_params = normalize_engine_params(image_engine, dict(engine_params or {}))
 
     category = FAMILY_TO_CATEGORY.get(family, "character")
     if category not in {"character", "costume", "scene", "prop"}:
@@ -496,6 +486,56 @@ def enqueue_library_image_generation(
     sheet_extra: dict[str, Any] = {}
     eff_width = int(width)
     eff_height = int(height)
+    capability_snap: dict[str, Any] = {"can_generate": True}
+
+    if is_moss:
+        moss_cap, can_queue = check_moss_request_readiness(
+            platform_db,
+            settings,
+            mode="T2I",
+            category=category,
+            width=eff_width,
+            height=eff_height,
+            engine_params=norm_params,
+            character_sheet_mode=use_char_sheet,
+            scene_sheet_mode=use_scene_sheet,
+            validation_only=False,
+        )
+        if not can_queue:
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_MOSS_KREA2_NOT_READY",
+                    "message": moss_cap.get("reason")
+                    or "MOSS + Krea 2 尚未完成本机整备，请前往「设置 → 制作环境」完成整备，或切回 Qwen-Image 2.1。",
+                    "capability": moss_cap,
+                },
+            )
+        capability_snap = {
+            "can_generate": True,
+            "runtime_fingerprint": moss_cap.get("runtime_fingerprint"),
+        }
+    else:
+        cap = check_capability(
+            platform_db,
+            settings,
+            recipe={"capability": "image"},
+            source_line="manual4",
+            project_id=project_id,
+        )
+        if cap["status"] != "ready":
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_QWEN_IMAGE_NOT_READY",
+                    "message": (
+                        "本机 Qwen 出图能力尚未准备就绪；你仍可直接上传图片完成 H3 制作，"
+                        "或在「基础配置」补齐出图能力。"
+                    ),
+                    "capability": cap,
+                },
+            )
+
     if use_char_sheet:
         from shine.asset_center.character_sheet import freeze_character_sheet_lora
         from shine.comfyops.loras import StyleLoraError
@@ -538,7 +578,8 @@ def enqueue_library_image_generation(
         "requesting_line": "manual4",
         "requesting_project_id": project_id,
         "requested_by": actor,
-        "capability": {"can_generate": True},
+        "capability": capability_snap,
+        **({"image_engine": ENGINE_MOSS_KREA2, "engine_params": norm_params} if is_moss else {}),
         **({"director_style": director_style} if director_style else {}),
         **sheet_extra,
     }
@@ -633,6 +674,8 @@ def get_library_task_status(platform_db: Session, settings: Any, task_id: str) -
         "character_sheet_progress": task_payload.get("character_sheet_progress"),
         "scene_sheet_mode": bool(task_payload.get("scene_sheet_mode")),
         "scene_sheet_progress": task_payload.get("scene_sheet_progress"),
+        "image_engine": str(task_payload.get("image_engine") or "qwen_image_2_1"),
+        "image_engine_progress": task_payload.get("image_engine_progress"),
         "updated_at": task.updated_at.isoformat() + "Z",
     }
 

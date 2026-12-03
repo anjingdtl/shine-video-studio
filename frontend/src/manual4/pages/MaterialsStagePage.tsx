@@ -12,6 +12,12 @@ import {
 } from 'lucide-react';
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
 import { CharacterSheetToggle } from '../../shared/CharacterSheetToggle';
+import {
+  DEFAULT_MOSS_ENGINE_PARAMS,
+  ImageEngineSelector,
+  type ImageEngine,
+  type MossEngineParams,
+} from '../../shared/ImageEngineSelector';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
 import {
@@ -225,7 +231,7 @@ function describeGenProgress(
   isSubmitting: boolean,
 ): { working: boolean; tone: 'busy' | 'warn'; label: string } | null {
   if (isSubmitting) {
-    return { working: true, tone: 'busy', label: '正在提交 Qwen 生图任务…' };
+    return { working: true, tone: 'busy', label: '正在提交生图任务…' };
   }
   if (!req.pending_task_id) return null;
   const st = generationTaskStatus(req.pending_task);
@@ -238,6 +244,7 @@ function describeGenProgress(
   if (st === 'RUNNING') {
     const cs = req.pending_task?.character_sheet_progress;
     const ss = req.pending_task?.scene_sheet_progress;
+    const ep = req.pending_task?.image_engine_progress;
     if (req.pending_task?.character_sheet_mode && cs?.current_step_label) {
       const done = cs.completed_steps?.length ?? 0;
       const total = cs.total_steps ?? 6;
@@ -256,7 +263,15 @@ function describeGenProgress(
         label: `场景四视图 ${Math.min(done + 1, total)}/${total} · ${ss.current_step_label}`,
       };
     }
-    const label = req.pending_task?.external_prompt_id ? 'Qwen 正在出图…' : '正在准备 Qwen 出图…';
+    if (ep?.current_step_label) {
+      return {
+        working: true,
+        tone: 'busy',
+        label: ep.current_step_label,
+      };
+    }
+    const engineLabel = req.pending_task?.image_engine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen';
+    const label = req.pending_task?.external_prompt_id ? `${engineLabel} 正在出图…` : `正在准备 ${engineLabel} 出图…`;
     return { working: true, tone: 'busy', label };
   }
   return {
@@ -279,6 +294,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [filmType, setFilmType] = useState<'' | 'live_action' | 'animation'>('');
   const [characterSheetMode, setCharacterSheetMode] = useState(false);
   const [sceneSheetMode, setSceneSheetMode] = useState(false);
+  const [imageEngine, setImageEngine] = useState<ImageEngine>('qwen_image_2_1');
+  const [mossParams, setMossParams] = useState<MossEngineParams>(DEFAULT_MOSS_ENGINE_PARAMS);
   const [specExpandedOverride, setSpecExpandedOverride] = useState<boolean | null>(null);
 
   // Step 2: filters, selection, card progressive disclosure & modals
@@ -428,6 +445,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         prompt: promptsByReq[reqId] ?? '',
         character_sheet_mode: req.family === 'character' && characterSheetMode,
         scene_sheet_mode: req.family === 'scene' && sceneSheetMode,
+        ...(imageEngine === 'moss_krea2' ? { image_engine: imageEngine, engine_params: mossParams } : {}),
       });
       await applyNewState(res.state);
       if (res.asset) {
@@ -436,7 +454,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
           : '';
         onMessage?.(`已生成候选参考图${elapsedText}，请核对后点击「确认采用」。`, 'success');
       } else if (res.task_id) {
-        onMessage?.(`已提交「${req.entity_name}」Qwen 生图任务，完成后自动刷新候选图。`, 'success');
+        const engineName = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen';
+        onMessage?.(`已提交「${req.entity_name}」${engineName} 生图任务，完成后自动刷新候选图。`, 'success');
       }
     } catch (err) {
       onMessage?.(`生成失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -664,6 +683,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         prompts_by_req: action === 'generate' ? promptsByReq : undefined,
         character_sheet_mode: action === 'generate' ? characterSheetMode : undefined,
         scene_sheet_mode: action === 'generate' ? sceneSheetMode : undefined,
+        ...(action === 'generate' && imageEngine === 'moss_krea2'
+          ? { image_engine: imageEngine, engine_params: mossParams }
+          : {}),
       });
       await applyNewState(res.state);
       const parts: string[] = [];
@@ -1294,6 +1316,16 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                   {state?.director_style?.summary_zh && (
                     <div className="m4-footer-note">{state.director_style.summary_zh}</div>
                   )}
+                </div>
+
+                <div role="region" aria-label="素材生图工作流选择" className="m4-step1-row">
+                  <ImageEngineSelector
+                    engine={imageEngine}
+                    onEngineChange={setImageEngine}
+                    params={mossParams}
+                    onParamsChange={setMossParams}
+                    disabled={busyKey !== null}
+                  />
                 </div>
 
                 <div role="region" aria-label="多视图定妆照与场景四视图选项" className="m4-step1-row">

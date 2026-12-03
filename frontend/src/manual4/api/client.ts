@@ -305,6 +305,8 @@ export type M4MaterialTask = {
   character_sheet_progress?: M4SheetStepProgress | null;
   scene_sheet_mode?: boolean;
   scene_sheet_progress?: M4SheetStepProgress | null;
+  image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+  image_engine_progress?: M4SheetStepProgress | null;
   updated_at?: string | null;
 };
 
@@ -496,6 +498,8 @@ export function selectOrGenerateM4Material(
     steps?: number;
     character_sheet_mode?: boolean;
     scene_sheet_mode?: boolean;
+    image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+    engine_params?: Record<string, unknown>;
   },
 ): Promise<{
   mode: string;
@@ -535,6 +539,8 @@ export function batchM4Requirements(
     reason?: string;
     character_sheet_mode?: boolean;
     scene_sheet_mode?: boolean;
+    image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+    engine_params?: Record<string, unknown>;
   },
 ): Promise<{
   action: M4MaterialBatchAction;

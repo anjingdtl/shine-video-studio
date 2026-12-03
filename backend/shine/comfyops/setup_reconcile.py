@@ -48,6 +48,8 @@ IMAGE_CAPABILITY_CATALOG = deployment.IMAGE_CAPABILITY_CATALOG
 def _capability_catalog(capability: str) -> dict:
     if capability == "image":
         return deployment.load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
+    if capability == "moss_krea2":
+        return deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
     if capability == "relayvsr":
         return deployment.load_deployment_catalog(deployment.RELAYVSR_CATALOG)
     if capability == "image_loras":
@@ -63,7 +65,7 @@ def _required_keys(catalog: dict, capability: str) -> set[tuple[str, str, str, i
     ``kind`` is the only filter: a review model is not a video weight, but both
     are real files of the same catalog and both may be imported by hand.
     """
-    if capability in {"h3", "image"}:
+    if capability in {"h3", "image", "moss_krea2"}:
         from shine.comfyops.adoption import _required_capability_files
 
         return _required_capability_files(catalog, capability)
@@ -219,6 +221,10 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
             if claim_guard is not None:
                 claim_guard(db)
             served_placed = _place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor)
+        elif capability == "moss_krea2" and path:
+            if claim_guard is not None:
+                claim_guard(db)
+            served_placed = _place_moss_served(db, settings, catalog, Path(path) / "models", actor=actor)
         if path:
             report = inspect(path, catalog)
         else:
@@ -291,6 +297,8 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         if capability == "relayvsr" and path:
             # Manual intake may have filled the cache during this reconciliation.
             served_placed.extend(_place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor))
+        elif capability == "moss_krea2" and path:
+            served_placed.extend(_place_moss_served(db, settings, catalog, Path(path) / "models", actor=actor))
         candidate_paths = {row["path"] for row in candidates}
         candidate_dirs = [cache_root, *(Path(row["path"]).parent for row in candidates)]
         registered = register_verified_packages(db, verified, catalog, root=report["root"],
@@ -304,7 +312,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         complete = bool(required) and required <= verified_keys
         adoption = None
         managed_own_instance = _is_managed_non_adopted_instance(db, settings, path)
-        if adopt and path and not managed_own_instance and capability in {"h3", "image"}:
+        if adopt and path and not managed_own_instance and capability in {"h3", "image", "moss_krea2"}:
             if complete:
                 try:
                     adoption = adopt_existing_installation(
@@ -530,6 +538,58 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
     if placed or refused:
         add_audit(db, actor, "SETUP_RELAYVSR_SERVED_ROOT_PLACED", "deployment",
                   catalog.get("catalog_id") or "relayvsr",
+                  {"served_root": str(served_root), "placed": placed, "refused": refused})
+        db.commit()
+    return placed
+
+
+def _place_moss_served(db, settings, catalog: dict, served_root: Path, *, actor: str) -> list[str]:
+    """Additively place verified MOSS + Krea 2 bytes into the active ComfyUI models tree."""
+    from shine.services import add_audit
+
+    cache = Path(settings.comfyops_dir) / "isolated-packages" / ".cache"
+    placed: list[str] = []
+    refused: list[dict] = []
+    for component in catalog.get("components") or []:
+        if (component.get("kind") != "model"
+                or component.get("component_id") not in deployment.MOSS_KREA2_COMPONENTS):
+            continue
+        family = str(component.get("destination_family") or "")
+        if not family:
+            continue
+        for item in component.get("files") or []:
+            sha = str(item.get("sha256") or "")
+            source = cache / sha
+            if not source.is_file():
+                continue
+            rel = str(item["relative_path"])
+            # Reuse shared Qwen VAE in models/vae/Qwen/ without creating a duplicate copy.
+            if component.get("role") == "krea_vae":
+                qwen_alt = served_root / family / "Qwen" / rel
+                if qwen_alt.is_file() and verification_receipts.file_digest(
+                    qwen_alt, sha, int(item["size"]), cache_dir=cache,
+                )["verified"]:
+                    continue
+            target = served_root / family / rel
+            if target.is_file():
+                same = verification_receipts.file_digest(
+                    target, sha, int(item["size"]), cache_dir=cache,
+                )["verified"]
+                if not same:
+                    refused.append({"path": str(target), "code": "SERVED_TARGET_BYTES_DIFFER"})
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(target.name + ".shine-partial")
+            shutil.copyfile(source, partial)
+            if _hash_file(partial) != sha:
+                partial.unlink(missing_ok=True)
+                refused.append({"path": str(target), "code": "SERVED_COPY_HASH_MISMATCH"})
+                continue
+            partial.replace(target)
+            placed.append(f"{family}/{rel}")
+    if placed or refused:
+        add_audit(db, actor, "SETUP_MOSS_SERVED_ROOT_PLACED", "deployment",
+                  catalog.get("catalog_id") or "moss_krea2",
                   {"served_root": str(served_root), "placed": placed, "refused": refused})
         db.commit()
     return placed

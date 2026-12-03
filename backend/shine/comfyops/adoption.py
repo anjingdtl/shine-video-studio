@@ -167,6 +167,15 @@ def _required_capability_files(catalog: dict, capability: str) -> set[tuple[str,
             if component.get("kind") == "model"
             for item in component.get("files", [])
         }
+    if capability == "moss_krea2":
+        from shine.comfyops.deployment import MOSS_KREA2_COMPONENTS
+
+        return {
+            (component["component_id"], item["relative_path"], item["sha256"], item["size"])
+            for component in catalog.get("components", [])
+            if component.get("kind") == "model" and component.get("component_id") in MOSS_KREA2_COMPONENTS
+            for item in component.get("files", [])
+        }
     raise HTTPException(409, "ADOPTION_CAPABILITY_UNKNOWN")
 
 
@@ -282,18 +291,24 @@ def adopt_existing_installation(
     """
     from shine.comfyops.deployment import (
         IMAGE_CAPABILITY_CATALOG,
+        MOSS_KREA2_CATALOG,
         load_default_catalog,
         load_deployment_catalog,
     )
     from shine.comfyops.existing_installation import model_sources
     from shine.comfyops.verification_receipts import installed_directory
 
-    if capability not in {"h3", "image"}:
+    if capability not in {"h3", "image", "moss_krea2"}:
         raise HTTPException(409, "ADOPTION_CAPABILITY_UNKNOWN")
     if project_id is not None:
         require_project(db, project_id)
-    catalog = catalog or (load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
-                          if capability == "image" else load_default_catalog())
+    catalog = catalog or (
+        load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
+        if capability == "image"
+        else load_deployment_catalog(MOSS_KREA2_CATALOG)
+        if capability == "moss_krea2"
+        else load_default_catalog()
+    )
     selected = local_path(path)
     report = inspected if inspected is not None else inspect(str(selected), catalog)
     if report["snapshot"] != snapshot:

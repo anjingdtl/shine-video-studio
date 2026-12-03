@@ -564,6 +564,8 @@ def create_batch(
     image_style: dict[str, Any] | None = None,
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
+    image_engine: str = "qwen_image_2_1",
+    engine_params: dict[str, Any] | None = None,
     settings: Any | None = None,
 ) -> dict[str, Any]:
     """Create the durable batch and its items, then return.  Never renders.
@@ -576,10 +578,19 @@ def create_batch(
     ``commit=False`` joins the caller's transaction (the director commit folds
     confirmation + batch + receipt into one atomic submit).
     """
+    from shine.asset_center.contracts import normalize_engine_params
+    from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
+
     require_project(db, project_id)
     plan = _plan_for_confirmation(db, project_id, confirmation_id)
     if not trust_current_list and plan.payload["confirmation"]["confirmation_hash"] != confirmation_hash:
         raise HTTPException(409, "MATERIAL_PLAN_STALE")
+
+    if image_engine not in {ENGINE_QWEN_2_1, ENGINE_MOSS_KREA2}:
+        raise HTTPException(422, {"code": "IMAGE_ENGINE_UNSUPPORTED", "message": f"不支持的生图引擎：{image_engine}"})
+    is_moss = image_engine == ENGINE_MOSS_KREA2
+    norm_params = normalize_engine_params(image_engine, dict(engine_params or {}))
+    engine_extra = {"image_engine": ENGINE_MOSS_KREA2, "engine_params": norm_params} if is_moss else {}
 
     use_character_sheet = bool(character_sheet_mode) and kind == "production"
     use_scene_sheet = bool(scene_sheet_mode) and kind == "production"
@@ -596,6 +607,7 @@ def create_batch(
         "new_revision": new_revision,
         **({"character_sheet_mode": True} if use_character_sheet else {}),
         **({"scene_sheet_mode": True} if use_scene_sheet else {}),
+        **engine_extra,
         **(image_style or {}),
     }
     request_hash = graph_hash(request_payload)
@@ -620,6 +632,34 @@ def create_batch(
         require_rights(db, project_id, rights_id)
 
     generate_ids = _select_generable(db, plan, requirement_ids)
+    # Single pre-queue adjudicator for MOSS + Krea 2: verify the selected engine
+    # and its weights/samples are ready before queuing a production batch.
+    if is_moss and kind == "production" and settings is not None:
+        from shine.api_asset_center import _capabilities, _moss_request_capability
+
+        cap_report = _capabilities(db, settings, engine_params=norm_params)
+        for rid in generate_ids:
+            req_row = db.get(AssetRequirement, rid)
+            fam = str((req_row.payload or {}).get("family") or "character") if req_row else "character"
+            probe_payload = {
+                "mode": "T2I",
+                "category": fam,
+                "output": {"width": 1024, "height": 1024},
+                "character_sheet_mode": use_character_sheet and fam == "character",
+                "scene_sheet_mode": use_scene_sheet and fam == "scene",
+                "validation_only": False,
+            }
+            moss_cap, can_queue = _moss_request_capability(cap_report, probe_payload)
+            if not can_queue:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "MOSS_KREA2_NOT_READY",
+                        "message": moss_cap.get("reason")
+                        or "MOSS + Krea 2 尚未完成本机整备，请前往「设置 → 制作环境」完成整备，或切回 Qwen-Image 2.1。",
+                        "capability": moss_cap,
+                    },
+                )
     # Single pre-queue adjudicator for character-sheet mode: when the operator
     # explicitly opted into 16:9 5-view character sheets and this batch has at
     # least one character requirement, validate and freeze multiple-angles LoRA
@@ -690,6 +730,7 @@ def create_batch(
                  "confirmation_snapshot": confirmation_hash,
                  **({"character_sheet_mode": True} if use_character_sheet else {}),
                  **({"scene_sheet_mode": True} if use_scene_sheet else {}),
+                 **engine_extra,
                  **(image_style or {})},
         sha256=graph_hash(request_payload),
     )
@@ -741,6 +782,7 @@ def create_batch(
                 "visual_direction": plan.payload.get("visual_direction") or {},
                 "seed": seed,
                 "kind": kind,
+                **engine_extra,
                 **(image_style or {}),
                 **extra_character_sheet,
                 **extra_scene_sheet,
@@ -750,7 +792,7 @@ def create_batch(
                 **({"brief": brief} if brief else {}),
             },
             sha256=graph_hash({"requirement_id": requirement_id, "revision": revision, "seed": seed,
-                               **(image_style or {})}),
+                               **engine_extra, **(image_style or {})}),
         )
         try:
             with db.begin_nested():
@@ -1904,6 +1946,10 @@ def get_material_preferences(db, project_id: str, settings: Any | None = None) -
     raw_value = dict(row.value or {}) if row is not None and isinstance(row.value, dict) else {}
     saved_mode = bool(raw_value.get("character_sheet_mode", False))
     saved_scene_mode = bool(raw_value.get("scene_sheet_mode", False))
+    saved_engine = str(raw_value.get("image_engine") or "qwen_image_2_1")
+    if saved_engine not in {"qwen_image_2_1", "moss_krea2"}:
+        saved_engine = "qwen_image_2_1"
+    saved_engine_params = dict(raw_value.get("engine_params") or {}) if saved_engine == "moss_krea2" else {}
     lora_ready = False
     try:
         lora_info = project_character_sheet_lora(db, settings, probe_comfy=False)
@@ -1917,6 +1963,8 @@ def get_material_preferences(db, project_id: str, settings: Any | None = None) -
         "scene_sheet_mode": saved_scene_mode,
         "effective_scene_sheet_mode": bool(saved_scene_mode and lora_ready),
         "scene_sheet_lora_ready": lora_ready,
+        "image_engine": saved_engine,
+        "engine_params": saved_engine_params,
     }
 
 
@@ -1926,10 +1974,13 @@ def set_material_preferences(
     *,
     character_sheet_mode: bool | None = None,
     scene_sheet_mode: bool | None = None,
+    image_engine: str | None = None,
+    engine_params: dict[str, Any] | None = None,
     actor: str,
     settings: Any | None = None,
 ) -> dict[str, Any]:
     """Persist per-project material preferences in AppSetting (authoritative ledger)."""
+    from shine.asset_center.contracts import normalize_engine_params
     from shine.models import AppSetting
 
     require_project(db, project_id)
@@ -1943,6 +1994,25 @@ def set_material_preferences(
     if scene_sheet_mode is not None:
         value["scene_sheet_mode"] = bool(scene_sheet_mode)
         audit_delta["scene_sheet_mode"] = bool(scene_sheet_mode)
+    if image_engine is not None:
+        if image_engine not in {"qwen_image_2_1", "moss_krea2"}:
+            raise HTTPException(
+                422,
+                {"code": "IMAGE_ENGINE_UNSUPPORTED", "message": f"不支持的生图引擎：{image_engine}"},
+            )
+        value["image_engine"] = image_engine
+        audit_delta["image_engine"] = image_engine
+        if image_engine == "qwen_image_2_1":
+            value["engine_params"] = {}
+        elif engine_params is not None:
+            norm = normalize_engine_params(image_engine, dict(engine_params))
+            value["engine_params"] = norm
+            audit_delta["engine_params"] = norm
+    elif engine_params is not None:
+        cur_engine = str(value.get("image_engine") or "qwen_image_2_1")
+        norm = normalize_engine_params(cur_engine, dict(engine_params))
+        value["engine_params"] = norm
+        audit_delta["engine_params"] = norm
     if row is None:
         db.add(AppSetting(key=key, value=value))
     else:

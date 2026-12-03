@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -373,7 +374,16 @@ def sync_m4_material_tasks(
                     family=req.family,
                     entity_name=req.entity_name,
                     variant_name=req.variant_name,
-                    source_kind="mock_t2i" if vref.get("is_mock") else "qwen_t2i",
+                    source_kind=(
+                        "mock_t2i"
+                        if vref.get("is_mock")
+                        else (
+                            "moss_krea2_t2i"
+                            if (task_info.get("image_engine") == "moss_krea2"
+                                or (vref.get("provenance") or {}).get("image_engine") == "moss_krea2")
+                            else "qwen_t2i"
+                        )
+                    ),
                     filename=vref["filename"],
                     content_type=vref["content_type"],
                     sha256=vref["content_sha256"],
@@ -1192,6 +1202,8 @@ def select_or_generate_material(
     steps: int = DEFAULT_STEPS,
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
+    image_engine: str = "qwen_image_2_1",
+    engine_params: dict[str, Any] | None = None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1359,10 +1371,14 @@ def select_or_generate_material(
     else:
         style_sig = (director_style_meta or {}).get("resolution_sha256", "")
         sheet_sig = "cs" if use_char_sheet else ("ss" if use_scene_sheet else "single")
+        engine_sig = ""
+        if image_engine != "qwen_image_2_1":
+            engine_sig = f"|{image_engine}|{json.dumps(engine_params or {}, sort_keys=True, separators=(',', ':'))}"
         req_hash = hashlib.sha256(
             (
                 f"{project.id}|{req.id}|{template_version}|{effective_prompt}|"
                 f"{effective_negative_prompt}|{style_sig}|{sheet_sig}|{int(width)}|{int(height)}|{int(seed)}"
+                f"{engine_sig}"
             ).encode()
         ).hexdigest()[:24]
         idem_key = f"m4-mat-{req.id[:12]}-{req_hash}"
@@ -1387,6 +1403,8 @@ def select_or_generate_material(
                 pending_task_id=req.pending_task_id,
                 character_sheet_mode=use_char_sheet,
                 scene_sheet_mode=use_scene_sheet,
+                image_engine=image_engine,
+                engine_params=engine_params,
             )
             req.pending_task_id = t["task_id"]
             req.updated_at = m4_utcnow()
@@ -1637,6 +1655,8 @@ def batch_operate_m4_requirements(
     reason: str = "",
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
+    image_engine: str = "qwen_image_2_1",
+    engine_params: dict[str, Any] | None = None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1717,6 +1737,8 @@ def batch_operate_m4_requirements(
                         prompt=(prompts_by_req or {}).get(req.id, ""),
                         character_sheet_mode=character_sheet_mode,
                         scene_sheet_mode=scene_sheet_mode,
+                        image_engine=image_engine,
+                        engine_params=engine_params,
                         image_provider=image_provider,
                         platform_db=platform_db,
                     )

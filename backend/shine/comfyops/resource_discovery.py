@@ -48,8 +48,10 @@ MAX_WORKFLOW_CANDIDATES = 400
 
 IMAGE_CATALOG_ID = "qwen-image-2.1-windows-x64"
 RELAYVSR_CATALOG_ID = "relayvsr-x2-windows-x64"
+MOSS_KREA2_CATALOG_ID = deployment.MOSS_KREA2_CATALOG
 _IMAGE_CATALOG_IDS = {IMAGE_CATALOG_ID, f"shine-{IMAGE_CATALOG_ID}", "test-image"}
 _RELAYVSR_CATALOG_IDS = {RELAYVSR_CATALOG_ID, f"shine-{RELAYVSR_CATALOG_ID}"}
+_MOSS_KREA2_CATALOG_IDS = {MOSS_KREA2_CATALOG_ID, f"shine-{MOSS_KREA2_CATALOG_ID}"}
 
 
 def _catalogues() -> list[dict]:
@@ -61,6 +63,7 @@ def _catalogues() -> list[dict]:
         lambda: deployment.load_deployment_catalog(RELAYVSR_CATALOG_ID),
         lambda: deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.CHARACTER_SHEET_CATALOG),
+        lambda: deployment.load_deployment_catalog(MOSS_KREA2_CATALOG_ID),
     ):
         try:
             catalog = loader()
@@ -484,6 +487,9 @@ def report(db) -> dict:
         elif catalog_id == f"shine-{deployment.CHARACTER_SHEET_CATALOG}":
             default_cap = "character_sheet"
             required_h3_ids = None
+        elif catalog_id in _MOSS_KREA2_CATALOG_IDS:
+            default_cap = "moss_krea2"
+            required_h3_ids = set(deployment.MOSS_KREA2_COMPONENTS)
         else:
             default_cap = "h3"
             from shine.comfyops.setup_summary import REVIEW_COMPONENTS
@@ -507,6 +513,8 @@ def report(db) -> dict:
                     capability = "pdd" if "pdd" in cid else "h3"
                 else:
                     capability = "h3"
+            elif default_cap == "moss_krea2" and required_h3_ids is not None and cid not in required_h3_ids:
+                continue
             else:
                 capability = default_cap
             bucket = per_capability.setdefault(capability, {

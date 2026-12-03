@@ -44,6 +44,7 @@ RELAYVSR_COMPONENTS = deployment.RELAYVSR_COMPONENTS
 #: The catalog's own ``catalog_id`` (shine-…) is an identity, not a file name.
 CATALOG_FILE_BY_CAPABILITY = {
     "image": IMAGE_CATALOG,
+    "moss_krea2": deployment.MOSS_KREA2_CATALOG,
     "relayvsr": RELAYVSR_CATALOG,
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
@@ -52,7 +53,8 @@ H3_CATALOG = "h3-ref2va-windows-x64"
 
 CAPABILITY_LABELS = {
     "h3": "H3 视频生成",
-    "image": "素材出图",
+    "image": "素材出图（Qwen-Image 2.1）",
+    "moss_krea2": "MOSS + Krea 2 电影质感出图",
     "vlm": "画面审片",
     "asr": "语音核对",
     "relayvsr": "RelayVSR 2X 精修",
@@ -61,7 +63,7 @@ CAPABILITY_LABELS = {
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
-OPTIONAL_CAPABILITIES = frozenset({"vlm", "asr", "relayvsr", "image_loras", "character_sheet"})
+OPTIONAL_CAPABILITIES = frozenset({"moss_krea2", "vlm", "asr", "relayvsr", "image_loras", "character_sheet"})
 IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
 
 
@@ -177,7 +179,15 @@ def model_file_presence(models_root: str | Path | None, catalog: dict, component
                 if candidate.is_file():
                     target = candidate
             elif base is not None and family and not relative.is_absolute():
-                target = next(iter(model_sources(base, family, relative, declared or {})), None)
+                rel_candidates = (
+                    [relative, Path("Qwen") / relative]
+                    if component.get("role") == "krea_vae"
+                    else [relative]
+                )
+                for rel_cand in rel_candidates:
+                    target = next(iter(model_sources(base, family, rel_cand, declared or {})), None)
+                    if target is not None:
+                        break
             ok = False
             if target is not None:
                 try:
@@ -481,6 +491,8 @@ def _catalog_for(capability: str) -> dict | None:
 def _component_ids_for(capability: str, catalog: dict) -> set[str]:
     if capability == "image":
         return set(IMAGE_COMPONENTS)
+    if capability == "moss_krea2":
+        return set(_catalog_components(catalog)).intersection(deployment.MOSS_KREA2_COMPONENTS)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
     if capability == "image_loras":
@@ -518,7 +530,7 @@ def _effective_models_root(settings, capability: str, installation: dict | None)
     runtime must not be told they are missing just because no external
     installation was scanned.
     """
-    if capability == "image" and not installation:
+    if capability in {"image", "moss_krea2"} and not installation:
         from shine.materialprep import runtime
 
         config = runtime.load_config(settings)
@@ -657,7 +669,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     extra = (runtime_root(settings, Path(installation["root"]), installation["instance_id"])
              / "shine-node-paths.yaml" if installation and installation.get("adopted") else None)
     declared = (declared_model_family_roots(Path(installation["root"]), extra_config=extra)
-                if installation and installation.get("root") and capability in {"h3", "image"} else {})
+                if installation and installation.get("root") and capability in {"h3", "image", "moss_krea2"} else {})
     presence = model_file_presence(served_root, catalog, component_ids, package_root=package_root,
                                    declared=declared)
     served_roots = [root for root in (served_root,) if root]
@@ -674,7 +686,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     # as owned bytes, and unfound files under an incomplete/truncated/depth-limited
     # scan stay UNKNOWN instead of claiming MISSING.
     unknown_keys: set[tuple[str, str]] = set()
-    if db is not None and capability in {"h3", "image"}:
+    if db is not None and capability in {"h3", "image", "moss_krea2"}:
         from shine.comfyops import resource_discovery
 
         discovery = resource_discovery.report(db)
@@ -782,6 +794,48 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
                                              and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"])
             advisories.extend(report.get("blockers") or [])
+        elif capability == "moss_krea2":
+            from shine.asset_center.evidence import validated_library_task
+            from shine.materialprep import runtime
+            from shine.materialprep.engines import moss_krea2
+            from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
+
+            binding = _image_binding_state(settings)
+            config = runtime.load_config(settings)
+            facts["BINDING_STATE"] = binding["binding_state"]
+            facts["RECIPE_READY"] = binding["recipe"]["state"] == "READY"
+            facts["INSTANCE_BOUND"] = binding["binding_state"] == "READY"
+            reports = runtime.moss_runtime_evidence(
+                db, settings, config, params=moss_krea2.DEFAULT_PARAMS, object_info=None,
+            )
+            t2i = reports["T2I"]
+            i2i = reports["I2I"]
+            t2i_fp = t2i["fingerprint"] if t2i["layer"] == runtime.LAYER_GRAPH_VERIFIED else None
+            i2i_fp = i2i["fingerprint"] if i2i["layer"] == runtime.LAYER_GRAPH_VERIFIED else None
+            moss_families = {
+                family: task.id for family in runtime.FAMILIES
+                if (task := validated_library_task(
+                    db, "T2I", t2i_fp, category_family=family, settings=settings, engine_id=ENGINE_MOSS_KREA2,
+                ))
+            }
+            refine_sample = validated_library_task(
+                db, "I2I", i2i_fp, settings=settings, engine_id=ENGINE_MOSS_KREA2,
+            )
+            all_families_verified = len(moss_families) == len(runtime.FAMILIES)
+            facts["WORKFLOW_VALIDATED"] = bool(
+                t2i["layer"] == runtime.LAYER_GRAPH_VERIFIED and i2i["layer"] == runtime.LAYER_GRAPH_VERIFIED
+            )
+            facts["RENDER_VERIFIED"] = bool(all_families_verified and refine_sample is not None)
+            facts["PRODUCTION_READY"] = bool(
+                facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
+                and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"]
+            )
+            seen_codes: set[str] = set()
+            for row in [*(t2i.get("blockers") or []), *(i2i.get("blockers") or [])]:
+                code = str(row.get("code") or "")
+                if code and code not in seen_codes:
+                    seen_codes.add(code)
+                    advisories.append(row)
         elif capability == "relayvsr":
             report = relayvsr_machine_readiness(db, settings, installation=installation, file_evidence=evidence)
             available = bool(report.get("available", False))
@@ -917,7 +971,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
                         unknown_files: list | None = None,
                         relay_runtime_gap: dict | None = None) -> tuple[str, str, dict | None]:
     """The one sentence a person reads, and the single action behind it."""
-    if capability == "image" and facts.get("BINDING_STATE") == "PENDING_RECIPE":
+    if capability in {"image", "moss_krea2"} and facts.get("BINDING_STATE") == "PENDING_RECIPE":
         # The dominant fact is not "a file is missing": the person already
         # chose this renderer, the binding is saved and the weights may be
         # verified.  What is absent is the startable recipe, so that is the one
@@ -966,7 +1020,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if not (facts.get("INSTANCE_BOUND") or facts.get("RUNTIME_SERVICES_VERIFIED")):
-        if capability == "image":
+        if capability in {"image", "moss_krea2"}:
             return "VERIFIED", "已经找到出图资源，尚需完善本机运行配置。", {
                 "code": "PENDING_RECIPE", "label": "完善本机运行配置",
                 "reason": "文件已核验，本机还缺一份可启动的运行配置。", "action": "PREPARE_ENVIRONMENT",
@@ -989,6 +1043,11 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "READY", "出图环境已准备好，尚需生成一次验证样片。", {
                 "code": "TRIAL_NOT_RUN", "label": "生成一次验证样片",
                 "reason": "真实小样会占用显存和几分钟时间。", "action": "TRIAL",
+            }
+        if capability == "moss_krea2":
+            return "READY", "MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。", {
+                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS + Krea 2 验证样片",
+                "reason": "真实小样会占用显存并验证 MOSS + Krea 2 文生图与精修。", "action": "TRIAL",
             }
         return "READY", "视频制作环境已就绪，可在作品「⑥ 视频生产」正式出片。", {
             "code": "TRIAL_NOT_RUN", "label": "去作品正式出片",

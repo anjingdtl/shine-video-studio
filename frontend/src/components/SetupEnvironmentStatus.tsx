@@ -18,7 +18,7 @@ import { describeBlocker } from '../errorActions';
  * - `PENDING_RECIPE` 不是「已就绪」，页面不能给它绿灯。
  */
 
-export type CapabilityKey = 'h3' | 'image' | 'vlm' | 'asr' | 'relayvsr' | 'image_loras' | 'character_sheet';
+export type CapabilityKey = 'h3' | 'image' | 'moss_krea2' | 'vlm' | 'asr' | 'relayvsr' | 'image_loras' | 'character_sheet';
 
 export type CapabilityFacts = {
   FILES_FOUND?: boolean;
@@ -129,7 +129,7 @@ export type MachineProgress = {
 };
 
 export const CAPABILITY_ORDER: CapabilityKey[] = [
-  'h3', 'image', 'vlm', 'asr', 'relayvsr', 'image_loras', 'character_sheet',
+  'h3', 'image', 'moss_krea2', 'vlm', 'asr', 'relayvsr', 'image_loras', 'character_sheet',
 ];
 
 function gib(bytes?: number | null): string {
@@ -224,7 +224,7 @@ export function SetupEnvironmentStatus({
     }
     if (action.action === 'PREPARE_ENVIRONMENT' || action.action === 'RECONCILE'
         || action.action === 'SCAN'
-        || (action.action === 'TRIAL' && action.capability === 'image')) {
+        || (action.action === 'TRIAL' && (action.capability === 'image' || action.capability === 'moss_krea2'))) {
       // 只有一个执行入口：核验、登记、下载、绑定、运行核验都是同一个「一键准备」
       // 后台任务的步骤。H3 真实出片属于作品「⑥ 视频生产」，不在基础配置伪造试镜按钮。
       if (onPrepare && action.capability) await onPrepare(action.capability, summary as SetupSummary);
@@ -357,6 +357,14 @@ export function SetupEnvironmentStatus({
                   title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
                   <Download size={12} /> 整备角色五视图定妆照
+                </button>;
+              }
+              if (key === 'moss_krea2') {
+                if (!action || action.action === 'SCAN') return null;
+                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
+                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
+                  <Check size={12} /> 一键整备 MOSS + Krea 2（核对节点并验证小样）
                 </button>;
               }
               // 文件已齐但运行未核验：交给同一个「一键准备」后台任务核对运行

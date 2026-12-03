@@ -1801,8 +1801,10 @@ class InstallationChoiceRequest(BaseModel):
 class PrepareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_id: str | None = None
-    capabilities: list[Literal["h3", "image", "vlm", "asr", "relayvsr", "image_loras", "character_sheet"]] = Field(
-        min_length=1, max_length=7,
+    capabilities: list[Literal[
+        "h3", "image", "moss_krea2", "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
+    ]] = Field(
+        min_length=1, max_length=8,
     )
     installation_path: str | None = Field(default=None, max_length=1024)
     port: int | None = Field(default=None, ge=1024, le=65535)

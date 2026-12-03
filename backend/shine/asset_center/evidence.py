@@ -162,6 +162,34 @@ def validated_families(db, fingerprint: str | None) -> dict[str, str]:
     return families
 
 
+def check_moss_request_readiness(
+    db,
+    settings,
+    *,
+    mode: str,
+    category: str,
+    width: int,
+    height: int,
+    engine_params: dict[str, Any],
+    character_sheet_mode: bool = False,
+    scene_sheet_mode: bool = False,
+    validation_only: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Single MOSS + Krea 2 readiness gate shared by Asset Center, Manual4, and MaterialPrep."""
+    from shine.api_asset_center import _capabilities, _moss_request_capability
+
+    report = _capabilities(db, settings, engine_params=engine_params)
+    probe_payload = {
+        "mode": mode,
+        "category": category,
+        "output": {"width": width, "height": height},
+        "character_sheet_mode": character_sheet_mode,
+        "scene_sheet_mode": scene_sheet_mode,
+        "validation_only": validation_only,
+    }
+    return _moss_request_capability(report, probe_payload)
+
+
 def version_is_clean(version: LibraryVersion | None, payload: dict[str, Any] | None = None) -> bool:
     """Convenience predicate used by callers that already hold the version."""
     if version is None or version.is_mock:

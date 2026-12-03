@@ -2264,6 +2264,12 @@ export type MaterialPreferences = {
   scene_sheet_mode?: boolean;
   effective_scene_sheet_mode?: boolean;
   scene_sheet_lora_ready?: boolean;
+  image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+  engine_params?: {
+    refiner_denoise?: number;
+    moss_variant?: 'sft' | 'base';
+    use_moss_fast_lora?: boolean;
+  };
 };
 
 export type AdoptionReport = {
@@ -2322,7 +2328,12 @@ export const fetchDirectorRequirements = (projectId: string, episodeIds?: string
 
 export const updateMaterialPreferences = (
   projectId: string,
-  input: boolean | { character_sheet_mode?: boolean; scene_sheet_mode?: boolean },
+  input: boolean | {
+    character_sheet_mode?: boolean;
+    scene_sheet_mode?: boolean;
+    image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+    engine_params?: Record<string, unknown>;
+  },
 ) => {
   const payload = typeof input === 'boolean' ? { character_sheet_mode: input } : input;
   return api<MaterialPreferences>(
@@ -2353,6 +2364,8 @@ export const commitDirectorMaterials = (
     queue_generation?: boolean;
     character_sheet_mode?: boolean;
     scene_sheet_mode?: boolean;
+    image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+    engine_params?: Record<string, unknown>;
     notes?: string;
   },
 ) => api<DirectorMaterialCommitResult>(`/projects/${projectId}/director/materials/commit`, json('POST', body));

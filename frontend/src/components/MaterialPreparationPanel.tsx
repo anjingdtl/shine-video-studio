@@ -15,6 +15,12 @@ import type { RailAction } from './ActionRail';
 import type { LibraryAsset, LibraryVersion } from '../asset-center/api';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
 import { CharacterSheetToggle } from '../shared/CharacterSheetToggle';
+import {
+  DEFAULT_MOSS_ENGINE_PARAMS,
+  ImageEngineSelector,
+  normalizeClientMossParams,
+} from '../shared/ImageEngineSelector';
+import type { ImageEngine, MossEngineParams } from '../asset-center/api';
 import { MaterialPromptModal } from './ShotEditors';
 
 /** Plan and batch states in the words of the page, not the words of the ledger. */
@@ -242,7 +248,15 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
   const [stylePreset, setStylePreset] = useState<string | null>(null);
   const [characterSheetMode, setCharacterSheetMode] = useState(false);
   const [sceneSheetMode, setSceneSheetMode] = useState(false);
+  const [imageEngine, setImageEngine] = useState<ImageEngine>('qwen_image_2_1');
+  const [mossParams, setMossParams] = useState<MossEngineParams>(DEFAULT_MOSS_ENGINE_PARAMS);
   const imageStyle = useMemo(() => imageStyleInput(styleLoras, stylePreset), [styleLoras, stylePreset]);
+  const engineRequest = useMemo(
+    () => (imageEngine === 'moss_krea2'
+      ? { image_engine: imageEngine, engine_params: mossParams }
+      : imageStyle),
+    [imageEngine, mossParams, imageStyle],
+  );
   const [promptTarget, setPromptTarget] = useState<MaterialRequirement | null>(null);
   /** The stage the person has open; null means "follow the server". */
   // Which stage fold the page opens with. A person's own toggles are native and
@@ -407,6 +421,11 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
     if (material.preferences) {
       setCharacterSheetMode(Boolean(material.preferences.effective_character_sheet_mode));
       setSceneSheetMode(Boolean(material.preferences.effective_scene_sheet_mode));
+      const nextEngine = material.preferences.image_engine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1';
+      setImageEngine(nextEngine);
+      if (nextEngine === 'moss_krea2') {
+        setMossParams(normalizeClientMossParams(material.preferences.engine_params));
+      }
     }
     setDirection((current) => directionDirty.current ? current : material.visual_direction ?? current);
     setDocumentId((current) => current || material.document_id || docs[0]?.id || '');
@@ -433,6 +452,22 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
       })
       .catch(() => undefined);
   }, [projectId]);
+
+  const handleEngineChange = useCallback((next: ImageEngine) => {
+    setImageEngine(next);
+    void updateMaterialPreferences(projectId, {
+      image_engine: next,
+      ...(next === 'moss_krea2' ? { engine_params: mossParams } : {}),
+    }).catch(() => undefined);
+  }, [projectId, mossParams]);
+
+  const handleMossParamsChange = useCallback((next: MossEngineParams) => {
+    setMossParams(next);
+    if (imageEngine === 'moss_krea2') {
+      void updateMaterialPreferences(projectId, { image_engine: 'moss_krea2', engine_params: next })
+        .catch(() => undefined);
+    }
+  }, [projectId, imageEngine]);
 
   // The scene analysis is one long synchronous request on the server. Its
   // per-scene state lives in the ledger, so the page reads it live and after
@@ -652,7 +687,7 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
       confirmation_hash: confirmed.confirmation_hash,
       requirement_ids: generatable,
       idempotency_key: `material-generate-${confirmed.confirmation_id.slice(0, 12)}`,
-      ...imageStyle,
+      ...engineRequest,
       character_sheet_mode: characterSheetMode,
       scene_sheet_mode: sceneSheetMode,
       mode: 'real',
@@ -763,7 +798,7 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
       {
         idempotency_key: `material-regen-${Date.now()}`,
         requirement_ids: requirementIds,
-        ...imageStyle,
+        ...engineRequest,
         character_sheet_mode: characterSheetMode,
         scene_sheet_mode: sceneSheetMode,
       },
@@ -788,7 +823,7 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
     if (action === 'regenerate') {
       if (!state?.confirmation || !item.requirement_id || !item.brief) throw new Error('尚无可修改的外观描述，请先恢复出品人步骤。');
       const appearance = briefEdits[item.item_id] ?? item.brief.appearance;
-      const requestBytes = new TextEncoder().encode(JSON.stringify([item.item_id, item.generation_revision, appearance, imageStyle, characterSheetMode, sceneSheetMode]));
+      const requestBytes = new TextEncoder().encode(JSON.stringify([item.item_id, item.generation_revision, appearance, engineRequest, characterSheetMode, sceneSheetMode]));
       const requestHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', requestBytes)))
         .map((byte) => byte.toString(16).padStart(2, '0')).join('');
       await jsonPost(`/projects/${projectId}/material-preparation/regenerate`, {
@@ -797,7 +832,7 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
         // The edited description IS the answer to the producer's questions;
         // re-sending them would only re-trigger the clarification refusal.
         brief: { ...item.brief, appearance, questions: [] }, seed: item.generation_revision + 1,
-        ...imageStyle,
+        ...engineRequest,
         character_sheet_mode: characterSheetMode,
         scene_sheet_mode: sceneSheetMode,
       });
@@ -1278,6 +1313,13 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
               </label>
             ))}
           </fieldset>
+          <ImageEngineSelector
+            engine={imageEngine}
+            onEngineChange={handleEngineChange}
+            params={mossParams}
+            onParamsChange={handleMossParamsChange}
+            disabled={busy}
+          />
           <CharacterSheetToggle
             checked={characterSheetMode}
             onChange={handleCharacterSheetToggle}
@@ -1285,11 +1327,11 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
             onSceneChange={handleSceneSheetToggle}
             disabled={busy}
           />
-          <details className="advanced-fold">
+          {imageEngine !== 'moss_krea2' && <details className="advanced-fold">
             <summary>生图风格 LoRA{styleLoras.length ? ` · 已选 ${styleLoras.length} 枚` : ''}</summary>
             <StyleLoraAssemblyPanel baseModel="qwen_image_21" value={styleLoras} onChange={setStyleLoras}
               loraSupported disabled={busy} stylePreset={stylePreset} onPresetChange={setStylePreset} />
-          </details>
+          </details>}
           {stepReport.confirm && <p className="material-step-report">{stepReport.confirm}</p>}
           {stepReport.generate && <p className="material-step-report">{stepReport.generate}</p>}
           {hasContracts && <button type="button" className="btn-text" disabled={busy || !storyboardReady} onClick={deriveFromAnalysis}>

@@ -14,6 +14,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
 import { CharacterSheetToggle } from '../shared/CharacterSheetToggle';
+import {
+  DEFAULT_MOSS_ENGINE_PARAMS,
+  ImageEngineSelector,
+  normalizeClientMossParams,
+} from '../shared/ImageEngineSelector';
+import type { ImageEngine, MossEngineParams } from '../asset-center/api';
 import { Check, Film, History, ListChecks, Play, RefreshCw, ShieldCheck, Sparkles, TriangleAlert, Upload } from 'lucide-react';
 import { RequiredActionNotice } from './RequiredActionNotice';
 import type { ErrorActionTarget } from '../errorActions';
@@ -1338,7 +1344,15 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
   const [stylePreset, setStylePreset] = useState<string | null>(null);
   const [characterSheetMode, setCharacterSheetMode] = useState(false);
   const [sceneSheetMode, setSceneSheetMode] = useState(false);
+  const [imageEngine, setImageEngine] = useState<ImageEngine>('qwen_image_2_1');
+  const [mossParams, setMossParams] = useState<MossEngineParams>(DEFAULT_MOSS_ENGINE_PARAMS);
   const imageStyle = useMemo(() => imageStyleInput(styleLoras, stylePreset), [styleLoras, stylePreset]);
+  const engineRequest = useMemo(
+    () => (imageEngine === 'moss_krea2'
+      ? { image_engine: imageEngine, engine_params: mossParams }
+      : imageStyle),
+    [imageEngine, mossParams, imageStyle],
+  );
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [batchTarget, setBatchTarget] = useState<Decision>('generate');
   const [progressKey, setProgressKey] = useState(0);
@@ -1364,6 +1378,11 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
     if (body.preferences) {
       setCharacterSheetMode(Boolean(body.preferences.effective_character_sheet_mode));
       setSceneSheetMode(Boolean(body.preferences.effective_scene_sheet_mode));
+      const nextEngine = body.preferences.image_engine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1';
+      setImageEngine(nextEngine);
+      if (nextEngine === 'moss_krea2') {
+        setMossParams(normalizeClientMossParams(body.preferences.engine_params));
+      }
     }
     const prevMasters = knownMasters.current;
     const nextMasters: Record<string, string | null> = {};
@@ -1407,6 +1426,8 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
   useEffect(() => {
     setCharacterSheetMode(false);
     setSceneSheetMode(false);
+    setImageEngine('qwen_image_2_1');
+    setMossParams(DEFAULT_MOSS_ENGINE_PARAMS);
     setSwapTarget(null);
     void load();
   }, [load, projectId]);
@@ -1432,6 +1453,22 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
       })
       .catch(() => undefined);
   }, [projectId]);
+
+  const handleEngineChange = useCallback((next: ImageEngine) => {
+    setImageEngine(next);
+    void updateMaterialPreferences(projectId, {
+      image_engine: next,
+      ...(next === 'moss_krea2' ? { engine_params: mossParams } : {}),
+    }).catch(() => undefined);
+  }, [projectId, mossParams]);
+
+  const handleMossParamsChange = useCallback((next: MossEngineParams) => {
+    setMossParams(next);
+    if (imageEngine === 'moss_krea2') {
+      void updateMaterialPreferences(projectId, { image_engine: 'moss_krea2', engine_params: next })
+        .catch(() => undefined);
+    }
+  }, [projectId, imageEngine]);
 
   async function openSwapDialog(row: DirectorMaterialRequirement) {
     const masterId = row.matched_master?.asset_id;
@@ -1537,7 +1574,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
         expected_snapshot: view.expected_snapshot,
         decisions: rows,
         queue_generation: queueGeneration,
-        ...(queueGeneration ? { ...imageStyle, character_sheet_mode: characterSheetMode, scene_sheet_mode: sceneSheetMode } : {}),
+        ...(queueGeneration ? { ...engineRequest, character_sheet_mode: characterSheetMode, scene_sheet_mode: sceneSheetMode } : {}),
       });
       const queued = outcome.batch?.item_count ?? outcome.generate_count;
       const parts = [
@@ -1588,7 +1625,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
           body: JSON.stringify({
             idempotency_key: `director-regen-all-${Date.now()}`,
             requirement_ids: ids,
-            ...imageStyle,
+            ...engineRequest,
             character_sheet_mode: characterSheetMode,
             scene_sheet_mode: sceneSheetMode,
           }) });
@@ -1616,7 +1653,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
           body: JSON.stringify({
             idempotency_key: `director-regen-one-${Date.now()}`,
             requirement_ids: [row.requirement_id],
-            ...imageStyle,
+            ...engineRequest,
             character_sheet_mode: characterSheetMode,
             scene_sheet_mode: sceneSheetMode,
           }),
@@ -1741,7 +1778,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
           body: JSON.stringify({
             idempotency_key: `director-regen-${Date.now()}`,
             requirement_ids: selectedIds,
-            ...imageStyle,
+            ...engineRequest,
             character_sheet_mode: characterSheetMode,
             scene_sheet_mode: sceneSheetMode,
           }) });
@@ -1779,7 +1816,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
         loading: busy === 'commit', disabled: busy !== '', icon: <RefreshCw size={14} /> }]
     : [];
   useStageRail('shot-materials', { priority: 1, primary, secondary },
-    [view, decisions, busy, assetsDone, onAdvance, generating, characterSheetMode, sceneSheetMode, imageStyle]);
+    [view, decisions, busy, assetsDone, onAdvance, generating, characterSheetMode, sceneSheetMode, engineRequest]);
 
   return <section className="card section-card" id="shot-materials">
     <div className="section-heading">
@@ -1878,6 +1915,17 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
         <button type="button" className="btn-text" disabled={busy !== '' || selectedIds.length === 0}
           onClick={() => setSelected({})}>清空选择</button>
       </div>
+      <ImageEngineSelector
+        engine={imageEngine}
+        onEngineChange={handleEngineChange}
+        params={mossParams}
+        onParamsChange={handleMossParamsChange}
+        disabled={busy !== ''}
+        onGoSetup={() => {
+          if (onGoStage) onGoStage('setup-env');
+          else window.location.hash = '#d/setup';
+        }}
+      />
       <CharacterSheetToggle
         checked={characterSheetMode}
         onChange={handleCharacterSheetToggle}
@@ -1889,11 +1937,11 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
           else window.location.hash = '#d/setup';
         }}
       />
-      <details className="advanced-fold">
+      {imageEngine !== 'moss_krea2' && <details className="advanced-fold">
         <summary>生图风格 LoRA{styleLoras.length ? ` · 已选 ${styleLoras.length} 枚` : ''}</summary>
         <StyleLoraAssemblyPanel baseModel="qwen_image_21" value={styleLoras} onChange={setStyleLoras}
           loraSupported disabled={busy !== ''} stylePreset={stylePreset} onPresetChange={setStylePreset} />
-      </details>
+      </details>}
       <table className="shot-table material-table">
         <thead><tr>
           <th className="material-select-cell">选</th><th>预览</th><th>条目</th><th>说明</th><th>用于</th><th>当前主素材</th><th>你的决定</th><th>单项操作</th>

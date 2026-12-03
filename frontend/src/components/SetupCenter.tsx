@@ -100,6 +100,7 @@ type ImageReadiness = {
 };
 
 const IMAGE_BYTES = 17.3 * 1024 ** 3;
+const MOSS_KREA2_BYTES = 31995772096;
 const REVIEW_BYTES = { vlm: 10.6 * 1024 ** 3, asr: 1.9 * 1024 ** 3 };
 const RELAYVSR_BYTES = 5291054712;
 
@@ -108,7 +109,8 @@ const TIER_LABELS: Record<string, string> = {
 };
 
 const CAP_LABELS: Record<CapabilityKey, string> = {
-  h3: 'H3 视频生成', image: '素材出图', vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
+  h3: 'H3 视频生成', image: '素材出图（Qwen-Image 2.1）', moss_krea2: 'MOSS + Krea 2 电影质感出图',
+  vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
   image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照',
 };
 
@@ -152,7 +154,8 @@ type DetectionSnapshot = {
 };
 
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
-  h3: false, image: false, vlm: false, asr: false, relayvsr: false, image_loras: false, character_sheet: false,
+  h3: false, image: false, moss_krea2: false, vlm: false, asr: false, relayvsr: false,
+  image_loras: false, character_sheet: false,
 };
 
 function readSnapshot(): DetectionSnapshot | null {
@@ -352,8 +355,10 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const imageBytes = image?.upstream?.required_bytes || IMAGE_BYTES;
   // 出图权重是否已有，读后端能力结论与受管运行时 readiness，不再自查第二套扫描。
   const imagePresent = !!capFacts('image')?.FILES_FOUND;
+  const mossPresent = !!capFacts('moss_krea2')?.FILES_FOUND;
   const h3Want = caps.h3 && !h3Complete;
   const imageWant = caps.image && !imagePresent;
+  const mossWant = caps.moss_krea2 && !mossPresent;
   const vlmWant = caps.vlm && !vlmReady;
   const asrWant = caps.asr && !asrReady;
   const relayvsrPresent = !!summary?.capabilities?.relayvsr?.facts?.FILES_FOUND;
@@ -373,6 +378,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   };
   const downloadBytes = (h3Want ? capDownloadBytes('h3', h3Bytes) ?? 0 : 0)
     + (imageWant ? capDownloadBytes('image', imageBytes) ?? 0 : 0)
+    + (mossWant ? capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES) ?? 0 : 0)
     + (vlmWant ? capDownloadBytes('vlm', REVIEW_BYTES.vlm) ?? 0 : 0)
     + (asrWant ? capDownloadBytes('asr', REVIEW_BYTES.asr) ?? 0 : 0)
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
@@ -383,14 +389,15 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const capabilityRows = useMemo(() => {
     const rows: Array<{ key: CapabilityKey; label: string; bytes: number | null }> = [];
     if (h3Want) rows.push({ key: 'h3', label: selectedVariant && !selectedVariant.auto_download_allowed ? 'H3 候选模型' : 'H3 视频权重', bytes: capDownloadBytes('h3', h3Bytes) });
-    if (imageWant) rows.push({ key: 'image', label: '素材出图权重', bytes: capDownloadBytes('image', imageBytes) });
+    if (imageWant) rows.push({ key: 'image', label: '素材出图权重（Qwen）', bytes: capDownloadBytes('image', imageBytes) });
+    if (mossWant) rows.push({ key: 'moss_krea2', label: 'MOSS + Krea 2 权重', bytes: capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES) });
     if (vlmWant) rows.push({ key: 'vlm', label: '画面审片权重', bytes: capDownloadBytes('vlm', REVIEW_BYTES.vlm) });
     if (asrWant) rows.push({ key: 'asr', label: '语音核对权重', bytes: capDownloadBytes('asr', REVIEW_BYTES.asr) });
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 精修权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
     return rows;
-  }, [h3Want, imageWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -416,6 +423,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (capabilityRows.length > 1) return '确认整备所选能力';
     const row = capabilityRows[0];
     if (row.key === 'image') return `确认下载素材出图权重（约 ${gib(row.bytes)}）`;
+    if (row.key === 'moss_krea2') return `确认准备 MOSS + Krea 2 权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'vlm') return `确认下载画面审片权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'asr') return `确认下载语音核对权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 精修权重（约 ${gib(row.bytes)}）`;
@@ -603,7 +611,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
         <label className="setup-cap">
           <input type="checkbox" checked={caps.image} disabled={!!running}
             onChange={(event) => toggleCap('image', event.target.checked)} />
-          <ImageIcon size={14} /><span><b>素材出图（人物 / 场景 / 道具）</b>
+          <ImageIcon size={14} /><span><b>素材出图（Qwen-Image 2.1 · 人物 / 场景 / 道具）</b>
             <em className={imagePresent ? 'cap-found-warn' : undefined}>
               {capFacts('image')?.FILES_VERIFIED
                 ? (capFacts('image')?.INSTANCE_BOUND
@@ -614,6 +622,25 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                   : summary?.capabilities?.image?.state === 'UNKNOWN'
                     ? '扫描未完成，待核验'
                     : summary ? `需要下载 ${gib(imageBytes)}` : '正在读取本机文件状态'}</em></span>
+        </label>
+        <label className="setup-cap">
+          <input type="checkbox" checked={caps.moss_krea2} disabled={!!running}
+            onChange={(event) => toggleCap('moss_krea2', event.target.checked)} />
+          <Sparkles size={14} /><span><b>MOSS + Krea 2 电影质感出图（可选引擎 · SFT 50步 + Krea 2 精修）</b>
+            <em className={mossPresent ? 'cap-found-warn' : undefined}>
+              {capFacts('moss_krea2')?.RENDER_VERIFIED
+                ? '权重、原生节点与验证小样均已通过'
+                : capFacts('moss_krea2')?.FILES_VERIFIED
+                  ? (capFacts('moss_krea2')?.WORKFLOW_VALIDATED
+                    ? '权重与原生节点已核验，待验证小样'
+                    : '权重已逐字节核验，待核对原生节点与小样')
+                  : mossPresent
+                    ? '本机已找到 6 项默认权重，待核验与节点核对'
+                    : summary?.capabilities?.moss_krea2?.state === 'UNKNOWN'
+                      ? '扫描未完成，待核验'
+                      : summary?.capabilities?.moss_krea2
+                        ? `需要下载 ${gib(capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES))}`
+                        : '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.vlm} disabled={!!running}
