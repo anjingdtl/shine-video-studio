@@ -26,6 +26,7 @@ from shine.h3.compiler import (
     COMPILER_VERSION,
     KNOWN_COMPILER_VERSIONS,
     LEGACY_2170_VERSIONS,
+    LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
     H3PromptCompiler,
 )
@@ -236,7 +237,8 @@ def test_continuity_contract_backcompat_and_capability_mapping():
 
 def test_compiler_217_frozen_and_218_same_scene_cut_compilation():
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION == "shine-h3-compiler/2.17.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.18.0"
+    assert LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION == "shine-h3-compiler/2.18.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.19.0"
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION in LEGACY_2170_VERSIONS
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
     assert COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
@@ -289,10 +291,35 @@ def test_compiler_217_frozen_and_218_same_scene_cut_compilation():
         manifest=cut_manifest,
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
+        compiler_version=LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     )
     assert c217.compiler_version == "shine-h3-compiler/2.17.0"
     assert c218_cut.compiler_version == "shine-h3-compiler/2.18.0"
     assert c217.prompt == c218_cut.prompt  # Non-same_scene_cut shot stays identical across 2.17 -> 2.18.
+
+    polluted_style = style.model_copy(update={
+        "shot_blocking": "Li Wei and Shen Qing face each other beside a tall pagoda.",
+        "editing_rhythm": "Use the tall pagoda as the visual anchor for every cut.",
+    })
+    original = polluted_style.model_dump(mode="json")
+    for shot_spec, bible in (
+        (cut_spec, polluted_style),
+        (cut_spec.model_copy(update={"prompt_style": polluted_style}), style),
+    ):
+        new_render = compiler.compile(
+            spec=shot_spec, style=bible, manifest=cut_manifest, mode_hint=GenerationMode.REF2VA,
+        )
+        assert "tall pagoda" not in new_render.prompt
+        assert "Shen Qing" not in new_render.prompt
+        assert "oak desk" in new_render.prompt
+        assert style.lighting_tone.rstrip(".") in new_render.prompt
+        assert new_render.sections["non_diegetic_music"] == "N/A"
+        historical_render = compiler.compile(
+            spec=shot_spec, style=bible, manifest=cut_manifest, mode_hint=GenerationMode.REF2VA,
+            compiler_version=LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
+        )
+        assert "tall pagoda" in historical_render.prompt
+    assert polluted_style.model_dump(mode="json") == original
 
     frozen_req = SimpleNamespace(
         compiler_version=LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
@@ -391,6 +418,7 @@ def test_compiler_217_frozen_and_218_same_scene_cut_compilation():
         manifest=ssc_manifest,
         project_language="Chinese",
         mode_hint=GenerationMode.REF2VA,
+        compiler_version=LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     )
     defs = c218.sections["subject_definitions"]
     ret = c218.sections["retention_analysis"]
@@ -1443,10 +1471,10 @@ def test_same_scene_cut_missing_or_unreadable_reverse_plate_never_falls_back_to_
     from fastapi import HTTPException
 
     from shine.director.models import DirectorEpisodePlan
-    from shine.director.package import build_package, package_readiness
+    from shine.director.package import build_package, confirm_package, package_readiness
     from shine.models import Asset, ShotAssetBinding, WorkflowProfile
     from shine.schemas import CreateJob, RenderProvider
-    from shine.services import SceneAnglePlateError, make_render_request
+    from shine.services import SceneAnglePlateError, make_render_request, shot_static_blockers
 
     # 1) Direct resolver/manifest: missing 'reverse' view key must NOT pick 'front'/'left'/'right' or master.
     partial_views = {
@@ -1481,6 +1509,15 @@ def test_same_scene_cut_missing_or_unreadable_reverse_plate_never_falls_back_to_
     with pytest.raises(SceneAnglePlateError) as exc_implied:
         resolve_scene_angle_views(scene_no_reverse, implied_rev_spec, same_scene_cut=True)
     assert exc_implied.value.code == "SCENE_ANGLE_VIEW_MISSING"
+
+    empty_sheet = _make_asset(
+        "empty-sheet", role="scene", entity_id="Study Room",
+        provenance={"scene_sheet": {"version": 1, "views": {}}},
+    )
+    with pytest.raises(SceneAnglePlateError) as exc_empty:
+        resolve_scene_angle_views(empty_sheet, implied_rev_spec)
+    assert exc_empty.value.code == "SCENE_ANGLE_VIEW_MISSING"
+    assert exc_empty.value.details["angle"] == "reverse"
 
     # 2) Unreadable reverse file on disk: package_readiness and make_render_request must both fail closed.
     db_path = tmp_path / "r4_plates.db"
@@ -1603,14 +1640,18 @@ def test_same_scene_cut_missing_or_unreadable_reverse_plate_never_falls_back_to_
                 b.get("shot_id") == s2.id for b in readiness_missing["pending_dependencies"]
             )
 
+            body = CreateJob(shot_id=s2.id, provider=RenderProvider.COMFYUI, workflow_profile_id=profile.id)
             with pytest.raises(HTTPException) as job_exc:
                 make_render_request(
-                    db, proj, s2,
-                    CreateJob(shot_id=s2.id, provider=RenderProvider.COMFYUI, workflow_profile_id=profile.id),
+                    db, proj, s2, body,
                     offline=True, settings=settings,
                 )
             assert job_exc.value.status_code == 409
             assert job_exc.value.detail["code"] == "SCENE_ANGLE_VIEW_UNREADABLE"
+            with pytest.raises(HTTPException) as series_exc:
+                shot_static_blockers(db, proj, s2, body=body, asset_root=tmp_path)
+            assert series_exc.value.status_code == 409
+            assert series_exc.value.detail == job_exc.value.detail
 
             # Restoring the reverse plate unblocks both package_readiness and make_render_request consistently.
             (tmp_path / "assets" / "scene_reverse.png").write_bytes(reverse_png)
@@ -1626,5 +1667,14 @@ def test_same_scene_cut_missing_or_unreadable_reverse_plate_never_falls_back_to_
             assert scene_refs[0].role == "scene_angle:reverse"
             assert scene_refs[0].storage_key == "assets/scene_reverse.png"
             assert scene_refs[0].sha256 == reverse_sha
+
+            confirm_package(db, pkg, actor="local-user", asset_root=tmp_path)
+            frozen_hash = pkg.manifest_sha256
+            (tmp_path / "assets" / "scene_reverse.png").write_bytes(b"")
+            with pytest.raises(HTTPException) as reconfirm:
+                confirm_package(db, pkg, actor="local-user", asset_root=tmp_path)
+            assert reconfirm.value.status_code == 409
+            assert any(row["code"] == "SCENE_ANGLE_VIEW_UNREADABLE" for row in reconfirm.value.detail["blockers"])
+            assert pkg.status == "CONFIRMED" and pkg.manifest_sha256 == frozen_hash
     finally:
         eng.dispose()

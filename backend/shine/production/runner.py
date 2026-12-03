@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -156,6 +157,7 @@ def create_run(
     episode_ids: list[str] | None = None,
     idempotency_key: str,
     actor: str = "user",
+    asset_root: Path | None = None,
 ) -> tuple[ProductionRun, bool]:
     """Persist one whole-film run for a confirmed package, idempotently."""
     if package.status != "CONFIRMED":
@@ -207,7 +209,7 @@ def create_run(
             "status": active.status,
         })
 
-    readiness = package_readiness(db, package)
+    readiness = package_readiness(db, package, asset_root=asset_root)
     if not readiness["startable"]:
         raise HTTPException(409, {"code": "DIRECTOR_PACKAGE_NOT_STARTABLE",
                                  "blockers": readiness["blockers"]})

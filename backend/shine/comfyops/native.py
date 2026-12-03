@@ -72,7 +72,9 @@ class NativeProviderBinding(BaseModel):
         if len(set(self.runtime_files)) != len(self.runtime_files):
             raise ValueError("DUPLICATE_RUNTIME_FILE")
         files = set(self.runtime_files)
-        if not {"config.json", "tokenizer.json"} <= files or not (
+        fast_tokenizer = "tokenizer.json" in files
+        slow_tokenizer = {"tokenizer_config.json", "vocab.json", "merges.txt"} <= files
+        if not {"config.json"} <= files or not (fast_tokenizer or slow_tokenizer) or not (
             "model.safetensors" in files or "model.safetensors.index.json" in files
         ):
             raise ValueError("INCOMPLETE_MODEL_HASH_MANIFEST")

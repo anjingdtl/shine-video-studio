@@ -1119,7 +1119,7 @@ def generate_configuration(db, settings: Settings, project_id: str | None, *,
                         "files": [{"path": f["relative_path"], "sha256": f["sha256"], "bytes": f["size"]}
                                   for f in components[REVIEW_COMPONENTS["VLM"]]["files"]],
                         "asr": {**manifest, "executor": "qwen3-asr",
-                                "runtime_packages": str(root / ".venv" / "Lib" / "site-packages")}}
+                                "runtime_packages": str(setup_dir / "review-runtime")}}
         manifest["sha256"] = graph_hash(manifest)
         manifest_path = setup_dir / "manifests" / (role.lower() + ".json")
         from shine.comfyops.installer import durable_json

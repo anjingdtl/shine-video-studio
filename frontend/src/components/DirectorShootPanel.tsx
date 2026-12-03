@@ -31,11 +31,23 @@ import { StyleLoraAssemblyPanel } from '../shared/StyleLoraAssemblyPanel';
 import { frameSize, ORIENTATION_LABELS, RESOLUTION_SCALES, scaleLabel, type Orientation } from '../outputFrame';
 import { useRailPresent, useStageRail } from './StageRail';
 import type { RailAction } from './ActionRail';
+import { describeBlocker, type ErrorActionTarget } from '../errorActions';
 import { GuideTip } from './GuideTip';
 import { ArmedButton } from './ArmedButton';
+import { RequiredAction } from './RequiredAction';
 import { rememberShootStrategy, storedShootStrategy } from '../productionProfile';
 
+function packageBlockers(error: unknown) {
+  if (!(error instanceof ApiError)
+      || (error.code !== 'DIRECTOR_PACKAGE_NOT_READY' && error.code !== 'DIRECTOR_PACKAGE_NOT_STARTABLE')) return [];
+  return (error.detail as { blockers?: Array<{ code?: string; message?: string }> })?.blockers ?? [];
+}
+
 function describeError(error: unknown): string {
+  const blockers = packageBlockers(error);
+  if (blockers.length) {
+    return blockers.map(({ code, message }) => describeBlocker(code, message ?? '').reason).join('。');
+  }
   if (error instanceof ApiError) return error.message;
   return String(error);
 }
@@ -197,7 +209,7 @@ function sanitizeStoredLoras(raw: unknown): StyleLoraConfig[] {
     }));
 }
 
-export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpoch, activeJob, attentionJobs, onMessage, onRefresh, onNavigate, onGoSetup, onAbandon }: {
+export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpoch, activeJob, attentionJobs, onMessage, onRefresh, onNavigate, onGoSetup, onGoStage, onAbandon }: {
   projectId: string;
   overview: DirectorOverview | null;
   demo: boolean;
@@ -214,6 +226,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   onNavigate?: (page: 'package' | 'run' | 'deliver') => void;
   /** 模型下载统一在基础配置完成；本页只把未就绪的变体导航过去，不另设下载入口。 */
   onGoSetup?: () => void;
+  onGoStage?: (target: ErrorActionTarget) => void;
   /** 既有唯一放弃执行者（与任务明细同一入口），不另起执行链。 */
   onAbandon?: (jobId: string) => void;
 }) {
@@ -241,8 +254,9 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     return variantId === 'h3-ref2va-int8-convrot';
   }, [options.model_variants, variantId]);
   const [busy, setBusy] = useState('');
-  const [problem, setProblem] = useState('');
+  const [problem, setProblem] = useState<string | ApiError>('');
   const [styleGap, setStyleGap] = useState(false);
+  const blockers = packageBlockers(problem);
   const [run, setRun] = useState<ProductionRun | null>(null);
   /** 导演包版本台账（服务端 director_package_versions 唯一事实）：每次生成/重拍
    *  递增一版，这里只读展示每一版的配置，供人核对与管理。 */
@@ -434,14 +448,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
       onRefresh?.();
       onNavigate?.('run');
     } catch (error) {
-      // 预检报镜头执行旧冻结风格时，就地给出既有执行者的恢复动作，
-      // 而不是只留一墙错误码让人自己找入口。
-      const blockers = error instanceof ApiError
-        ? (error.detail as { blockers?: Array<{ code?: string }> } | undefined)?.blockers ?? []
-        : [];
-      setStyleGap(error instanceof ApiError && error.code === 'DIRECTOR_PACKAGE_NOT_READY'
-        && blockers.some((row) => row.code === 'SHOT_STYLE_MISMATCH'));
-      setProblem(describeError(error));
+      setStyleGap(packageBlockers(error).some((row) => row.code === 'SHOT_STYLE_MISMATCH'));
+      setProblem(error instanceof ApiError ? error : describeError(error));
       onMessage?.(describeError(error), 'error');
     } finally {
       submitting.current = false;
@@ -742,7 +750,14 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           />
         </div>
 
-        {problem && <p role="alert" className="form-error">{problem}</p>}
+        {problem && !blockers.length && <p role="alert" className="form-error">{describeError(problem)}</p>}
+        {blockers.filter(({ code }) => code !== 'SHOT_STYLE_MISMATCH').map(({ code, message }, index) => {
+          const { reason, why, action } = describeBlocker(code, message ?? '');
+          return action && onGoStage
+            ? <RequiredAction key={index} what={reason} why={why}
+                action={{ label: action.label, go: () => onGoStage(action.target) }} />
+            : <p key={index} role="alert" className="form-error">{reason}</p>;
+        })}
         {!railPresent && <div className="setup-actions">
           <button type="button" className="btn-primary"
             disabled={!!startBlockedReason || busy !== ''}
@@ -877,7 +892,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
             <RefreshCw size={13} /> 刷新进度
           </button>
         </div>
-        {problem && <p role="alert" className="form-error">{problem}</p>}
+        {problem && <p role="alert" className="form-error">{describeError(problem)}</p>}
       </>}
     </section>
 

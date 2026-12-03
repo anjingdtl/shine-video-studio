@@ -45,15 +45,14 @@ def test_duration_target_verdict_is_one_window_check():
     assert high and high["deviation_seconds"] == 37.4
 
 
-def test_the_director_prompt_states_the_ceiling_and_prefers_continuity():
+def test_the_director_prompt_states_the_ceiling_and_distinguishes_cut_from_continuation():
     prompt = crew_prompt("director", tool="storyboard", max_shot_seconds=10)
     assert "4-10 second render segment" in prompt  # the per-shot ceiling is stated
     # The episode goal is not the director's number: a scene arrives already
     # written to its share of it, and the director shoots that scene whole.
     assert "total screen time" not in prompt
-    # Continuity follows narrative flow: a continuing action prefers last_frame,
-    # cut is reserved for a genuine narrative break — not every angle change.
-    assert "prefer" in prompt and "last_frame" in prompt
+    assert "continuity.mode=last_frame for an uninterrupted take" in prompt
+    assert "continuity.mode=same_scene_cut for an editorial cut" in prompt
     assert "genuine narrative break" in prompt
 
 

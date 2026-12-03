@@ -3112,9 +3112,11 @@ def build_volume_handoff(db, project_id: str, volume_id: str, workflow_profile_i
     from shine.director.contracts import EpisodePlanPayload
     from shine.director.models import DirectorEpisodePlan, DirectorPackageVersion
     from shine.director.package import build_package, confirm_package, package_readiness
+    from shine.media.output_layout import output_root
     from shine.models import Project, Shot, WorkflowProfile
     from shine.services import apply_missing_character_bindings
 
+    asset_root = output_root(db, settings) if settings is not None else None
     plan = current_volume_plan(db, project_id)
     if plan is None:
         raise ValueError("PIPELINE_VOLUME_PLAN_NOT_CONFIRMED")
@@ -3261,7 +3263,7 @@ def build_volume_handoff(db, project_id: str, volume_id: str, workflow_profile_i
             "plan_version": existing.payload_json.get("episode_plan_version"),
             "package_revision": existing.payload_json.get("package_revision"),
             "package_id": existing.payload_json.get("package_id"),
-            "readiness": package_readiness(db, package) if package else {"startable": False},
+            "readiness": package_readiness(db, package, asset_root=asset_root) if package else {"startable": False},
             "episodes": existing.payload_json.get("episode_count"),
             "shots": existing.payload_json.get("shot_count"),
             "episode_basis": existing.payload_json.get("episode_basis"),
@@ -3285,7 +3287,7 @@ def build_volume_handoff(db, project_id: str, volume_id: str, workflow_profile_i
     package = build_package(db, project, settings=settings, workflow_profile_id=workflow_profile_id,
                             plan=plan_row, scope_shot_ids=shot_ids,
                             creative_lineage=lineage)
-    confirm_package(db, package, actor="local-user")
+    confirm_package(db, package, actor="local-user", asset_root=asset_root)
     handoff_payload = {
         "schema_version": "1.0",
         "volume_id": volume_id, "volume_order": volume["order"],
@@ -3319,7 +3321,7 @@ def build_volume_handoff(db, project_id: str, volume_id: str, workflow_profile_i
     add_audit(db, "local-user", "PIPELINE_VOLUME_HANDOFF", "agent_artifact", artifact.id,
               {"volume_id": volume_id, "package": package.revision,
                "episode_basis": episode_basis}, project_id=project_id)
-    readiness = package_readiness(db, package)
+    readiness = package_readiness(db, package, asset_root=asset_root)
     return {"handoff_id": artifact.id, "reused": False,
             "plan_version": plan_row.version, "package_revision": package.revision,
             "package_id": package.id, "readiness": readiness, "episodes": len(episodes),

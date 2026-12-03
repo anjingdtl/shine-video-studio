@@ -2567,9 +2567,11 @@ def start_director_production(
         confirm_package,
         package_episodes,
     )
+    from shine.media.output_layout import output_root
     from shine.production import runner as run_engine
 
     project_id = project.id
+    asset_root = output_root(db, settings)
     requested = list(dict.fromkeys(str(item) for item in (episode_ids or []) if str(item).strip()))
     if not requested:
         raise HTTPException(422, {"code": "EPISODE_SCOPE_REQUIRED",
@@ -2666,7 +2668,8 @@ def start_director_production(
                 settings=settings,
             )
         built = True
-        confirm_package(db, package, actor=actor)
+    if built or confirm_only:
+        confirm_package(db, package, actor=actor, asset_root=asset_root)
 
     receipt = {
         "package_id": package.id,
@@ -2710,7 +2713,7 @@ def start_director_production(
         else (base_key if not prior_runs else f"{base_key}:a{len(prior_runs) + 1}")
     )
     run, created = run_engine.create_run(
-        db, package, episode_ids=requested, idempotency_key=request_key, actor=actor)
+        db, package, episode_ids=requested, idempotency_key=request_key, actor=actor, asset_root=asset_root)
     add_audit(db, actor, "DIRECTOR_PRODUCTION_STARTED", "production_run", run.id,
               {"package_id": package.id, "revision": package.revision,
                "episode_ids": requested, "created": created,

@@ -995,7 +995,7 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
     compile_problems = _compiled_shot_blockers(
         db, project, manifest, episodes, policy_warnings, asset_root=asset_root)
     blockers.extend(compile_problems)
-    if policy_warnings:
+    if policy_warnings and package.status != "CONFIRMED":
         # A person's frozen prompt that no longer describes this shot is a fact
         # the person must see, not a silent fallback.
         package.manifest = {**(package.manifest or {}), "prompt_policy_warnings": policy_warnings}
@@ -1163,8 +1163,6 @@ def confirm_package(
 ) -> DirectorPackageVersion:
     from shine.services import add_audit
 
-    if package.status == "CONFIRMED":
-        return package
     if package.stale:
         raise HTTPException(409, "DIRECTOR_PACKAGE_STALE")
     readiness = package_readiness(db, package, asset_root=asset_root)
@@ -1174,6 +1172,8 @@ def confirm_package(
             "message": "这份导演包还没有通过预检，请先处理缺项",
             "blockers": readiness["blockers"],
         })
+    if package.status == "CONFIRMED":
+        return package
     package.status = "CONFIRMED"
     package.confirmed_by = actor
     package.confirmed_at = utcnow()

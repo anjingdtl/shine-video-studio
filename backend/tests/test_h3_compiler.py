@@ -972,6 +972,7 @@ def test_compiler_140_sanitizes_dialogue_quotes_and_silent_style_priming():
         style=english_style,
         manifest=[item("<Subject 1>", ReferenceUse.SUBJECT, entity_id="林风", role="character")],
         project_language="Chinese",
+        compiler_version=LEGACY_TIMELINE_COMPILER_VERSION,
     )
     desc = silent.sections["detailed_description"].lower()
     assert "dialogue" not in desc.replace("performed without dialogue", "")
@@ -1153,7 +1154,7 @@ def test_the_released_140_compiler_keeps_its_exact_prompt_bytes():
     compiler = H3PromptCompiler()
     # 当前版本的哨兵：提升版本号必须是有意为之，并同时保证每个已发布版本的字节不变
     # （见 test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay）。
-    assert COMPILER_VERSION == "shine-h3-compiler/2.18.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.19.0"
     for name, (shot, manifest, style) in _v14_hash_fixtures().items():
         compiled = compiler.compile(
             spec=shot, style=style, manifest=manifest,
@@ -1206,8 +1207,11 @@ def test_pre_sanitize_replay_restores_the_unsanitized_wording():
     desc = original_silent.sections["detailed_description"]
     assert "Natural dialogue breaths between cuts." in desc
     assert "desert wind beneath the original dialogue" in desc
-    # The current compiler still sanitizes both, as 1.4.0 has since 40042d2.
-    current = compile_prompt(manifest, shot=shot, style=_ENGLISH_STYLE).sections["detailed_description"]
+    canonical = compiler.compile(
+        spec=shot, style=_ENGLISH_STYLE, manifest=manifest, project_language="Chinese",
+        compiler_version=LEGACY_TIMELINE_COMPILER_VERSION,
+    )
+    current = canonical.sections["detailed_description"]
     assert "Natural silent reaction beats between cuts." in current
     assert "beneath the original dialogue" not in current
 
@@ -1781,7 +1785,7 @@ def test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay():
     current_260 = compile_prompt(manifest, shot=shot, style=en_style)
 
     # Current version is 2.14.0; earlier versions keep their exact released bytes.
-    assert COMPILER_VERSION == "shine-h3-compiler/2.18.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.19.0"
     assert current_260.compiler_version == COMPILER_VERSION
     assert acting_250.compiler_version == LEGACY_ACTING_V25_COMPILER_VERSION
     assert continuity_240.compiler_version == LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION

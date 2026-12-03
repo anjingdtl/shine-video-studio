@@ -88,12 +88,13 @@ def _json_get(url: str, *, timeout: float = 30.0, headers: dict | None = None) -
 
 
 def _wait_json(url: str, *, timeout_s: float, predicate, headers: dict | None = None,
-               owned_group=None) -> dict:
+               owned_group=None, request_timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout_s
     last_error = None
     while time.monotonic() < deadline:
+        remaining = max(1.0, deadline - time.monotonic())
         try:
-            body = _json_get(url, timeout=10.0, headers=headers)
+            body = _json_get(url, timeout=min(request_timeout, remaining), headers=headers)
             if predicate(body):
                 return body
             last_error = "SERVICE_VALIDATION_UNEXPECTED_HEALTH"
@@ -306,7 +307,8 @@ def _probe_review(role: str, spec: dict) -> dict:
         # executor must not be reported as READY and must not enter the handoff.
         _wait_json(
             f"http://127.0.0.1:{port}/ready",
-            timeout_s=300,  # importing torch/transformers can take tens of seconds
+            timeout_s=300,  # importing torch/transformers/qwen_asr can take tens of seconds
+            request_timeout=240.0,
             predicate=lambda body: body.get("status") == "ok",
             owned_group=group,
         )

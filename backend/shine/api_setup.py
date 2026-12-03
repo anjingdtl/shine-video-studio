@@ -7,6 +7,7 @@ through the existing grant/approve/execute machinery - nothing here executes.
 
 from __future__ import annotations
 
+import inspect
 import threading
 from collections import Counter
 from typing import Annotated, Literal
@@ -1165,6 +1166,7 @@ def next_instance_plan(body: InstanceChainRequest, settings: SettingsDep, db: DB
 
 @router.post("/configuration")
 def configuration(body: ConfigurationRequest, actor: Operator, settings: SettingsDep, db: DBSession):
+    from shine.comfyops.models import ComfyInstance
     from shine.comfyops.review_runtime import prepare_review_runtime
     from shine.comfyops.runtime_configuration import require_idle_configuration
     from shine.services import require_project
@@ -1175,8 +1177,18 @@ def configuration(body: ConfigurationRequest, actor: Operator, settings: Setting
     port, instance_name, target = _runtime_target(
         db, settings, port=body.port, instance_name=body.instance_name)
     port, port_state = _resolve_service_port(db, port)
-    runtime = prepare_review_runtime(settings, deployment.load_default_catalog())
     target_id = (target or {}).get("instance_id") if int((target or {}).get("port") or 0) == port else None
+    target_instance = db.get(ComfyInstance, target_id) if target_id else None
+    target_python = (
+        target_instance.payload.get("python")
+        if target_instance is not None and isinstance(target_instance.payload, dict)
+        else None
+    )
+    catalog = deployment.load_default_catalog()
+    if target_python and "python_executable" in inspect.signature(prepare_review_runtime).parameters:
+        runtime = prepare_review_runtime(settings, catalog, python_executable=target_python)
+    else:
+        runtime = prepare_review_runtime(settings, catalog)
     result = deployment.generate_configuration(
         db, settings, body.project_id, instance_name=instance_name, port=port,
         variant_id=body.variant_id, capability=body.capability,

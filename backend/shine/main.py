@@ -1543,8 +1543,9 @@ def create_app(
             # The refusal keeps the shots that can run, so the person can
             # start those directly instead of losing the whole project.
             blocked: list[dict[str, Any]] = []
+            asset_root = _asset_root(db)
             for shot in shots:
-                blocked.extend(shot_static_blockers(db, project, shot, body=job_body))
+                blocked.extend(shot_static_blockers(db, project, shot, body=job_body, asset_root=asset_root))
             if blocked:
                 blocked_ids = {str(row.get("shot_id")) for row in blocked}
                 raise HTTPException(422, {

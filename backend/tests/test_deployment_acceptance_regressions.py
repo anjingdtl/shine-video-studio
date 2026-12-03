@@ -122,6 +122,7 @@ def test_generated_asr_manifest_matches_existing_executor_contract(prep, monkeyp
     assert manifest.get("asr", {}).get("executor") == "qwen3-asr", (
         "local_review_server reads the ASR model only from manifest['asr']; generated manifest has none"
     )
+    assert manifest.get("asr", {}).get("runtime_packages") == str(settings.comfyops_dir / "setup" / "review-runtime")
     assert isinstance(manifest.get("sha256"), str), "executor /health reads manifest['sha256']"
 
 

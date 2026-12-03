@@ -106,6 +106,29 @@ describe('导演包预检风格缺口：就地恢复，不另起执行链', () =
     expect(await screen.findByText(/已让 2 个镜头执行当前冻结风格/)).toBeInTheDocument();
   });
 
+  it.each([
+    ['SCENE_ANGLE_VIEW_MISSING', '镜头「反打」缺少 reverse 方向空景板'],
+    ['SCENE_ANGLE_VIEW_UNREADABLE', '镜头「反打」的 reverse 方向空景板无法读取'],
+  ])('将 %s 显示为可处理的素材缺口', async (code, message) => {
+    stubPackagePage();
+    stub.add({ method: 'POST', pattern: /\/api\/v1\/projects\/proj-1\/director\/production\/start$/,
+      respond: () => jsonResponse({ detail: {
+        code: 'DIRECTOR_PACKAGE_NOT_READY',
+        blockers: [{ code, message }],
+      } }, 409) });
+    const user = userEvent.setup();
+    render(<App />);
+    await gotoDirectorPage(user, /第 5 阶段：导演包/);
+    const [start] = await screen.findAllByRole('button', { name: /确认拍摄方案并开始真实制作/ });
+    await waitFor(() => expect(start).toBeEnabled());
+    await user.click(start);
+    const recover = await screen.findByRole('button', { name: '去素材准备' });
+    expect(recover.closest('.required-action')).toHaveTextContent(message);
+    expect(document.body).not.toHaveTextContent(code);
+    await user.click(recover);
+    expect(document.getElementById('materials')).toBeVisible();
+  });
+
   it('⑤ 是画幅/分辨率唯一控制节点：竖屏 0.5 档随开拍唯一赋值 output', async () => {
     stubPackagePage();
     let posted: { output?: { width: number; height: number; fps: number } } | null = null;

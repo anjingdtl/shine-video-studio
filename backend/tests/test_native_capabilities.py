@@ -236,6 +236,34 @@ def adopt(native, **extra):
     )
 
 
+def test_native_provider_binding_accepts_slow_bpe_tokenizer_manifest():
+    from shine.comfyops.native import NativeProviderBinding
+
+    binding = NativeProviderBinding.model_validate({
+        "profile_id": "asr-profile",
+        "kind": "openai_compatible",
+        "model": "qwen3-asr-0.6b",
+        "base_url_sha256": "a" * 64,
+        "executor_identity": {
+            "schema_version": "1",
+            "model_id": "qwen3-asr-0.6b",
+            "runtime_sha256": "b" * 64,
+            "files_sha256": "c" * 64,
+            "file_count": 5,
+            "bytes": 100,
+        },
+        "model_package_id": "qwen3-asr-0.6b",
+        "runtime_files": [
+            "config.json",
+            "merges.txt",
+            "model.safetensors",
+            "tokenizer_config.json",
+            "vocab.json",
+        ],
+    })
+    assert binding.model == "qwen3-asr-0.6b"
+
+
 def test_guided_call_cannot_qualify_an_unguarded_production_binding(native):
     from shine.comfyops.native import NativeProviderBinding, valid_call
 

@@ -43,6 +43,12 @@ H3_ALIGNMENT = (
     "context; an unlisted reference is a blocker, never an invented asset."
 )
 
+SHOT_STAGING_SCOPE = (
+    "Use the frozen Style Bible for film-wide camera language, lighting, spatial discipline and rhythm. "
+    "Apply its general blocking and editing principles to the actual shot. Ground visible cast, actor count, "
+    "placements, props and landmarks in the current beat and its approved references. "
+)
+
 _NO_TOOLS = (
     "Only propose within this role. Never approve assets, freeze style, write files, call tools, "
     "change locked facts or dialogue, generate master assets, submit renders or self-approve QC."
@@ -624,8 +630,10 @@ def crew_prompt(
     if tool == "style_proposal":
         parts.append(
             "For style_proposal, write every user-facing style field and the rationale "
-            "in Simplified Chinese; this is a draft for a Chinese-speaking user, not the "
-            "final H3 prompt."
+            "in Simplified Chinese. Keep every field reusable across all scenes. In shot_blocking "
+            "describe general spatial clarity, motivated movement and eyeline discipline. In editing_rhythm "
+            "describe pacing and transition principles. Leave specific cast names, head counts, poses, "
+            "positions, props and landmarks to the shot plan and its approved references."
         )
     else:
         parts.append(
@@ -672,6 +680,8 @@ def crew_prompt(
             ),
         }.get(narration_level, ""))
     parts.append(_ASSET_SCOPE)
+    if role in {"director", "cinematographer"} and tool != "style_proposal":
+        parts.append(SHOT_STAGING_SCOPE)
 
     if role == "scriptwriter":
         parts.append(
@@ -708,10 +718,10 @@ def crew_prompt(
             "of framing alone. When production_context.continuity_predecessor is false, no earlier shot "
             "of this episode exists: the first segment is continuity.mode=cut. When it is true, the first "
             "segment follows the same rule as every later one and may continue the last shot the previous "
-            "part of this episode landed. For a segment that continues "
-            "the same visible action, time and place — even from a new angle or shot scale — prefer "
-            "continuity.mode=last_frame so the renderer carries the predecessor's closing frame forward and "
-            "the sequence stays coherent rather than fragmenting into independent shots. Reserve "
+            "part of this episode landed. Use continuity.mode=last_frame for an uninterrupted take "
+            "whose first frame matches the predecessor's closing camera, framing and pose. Use "
+            "continuity.mode=same_scene_cut for an editorial cut that stays in the same time and space, "
+            "including a new angle, shot scale or subset of the cast. Reserve "
             "continuity.mode=cut for a genuine narrative break: a new location, a time jump, a memory or "
             "insert, or a deliberately independent reaction shot. "
             "Preserve character identity, screen direction and action matching across every boundary. "

@@ -588,6 +588,8 @@ def create_run_endpoint(project_id: str, body: RunBody, request: Request, actor:
     Repeating the same request — a double click, a refresh, a retried POST —
     returns the same run instead of starting a second production.
     """
+    from shine.media.output_layout import output_root_for_request
+
     require_project(db, project_id)
     package = db.get(DirectorPackageVersion, body.package_id)
     if package is None or package.project_id != project_id:
@@ -597,7 +599,8 @@ def create_run_endpoint(project_id: str, body: RunBody, request: Request, actor:
                              "episodes": body.episode_ids or "all"})
     )
     run, created = run_engine.create_run(
-        db, package, episode_ids=body.episode_ids, idempotency_key=idempotency_key, actor=actor
+        db, package, episode_ids=body.episode_ids, idempotency_key=idempotency_key, actor=actor,
+        asset_root=output_root_for_request(request, db),
     )
     db.commit()
     db.refresh(run)

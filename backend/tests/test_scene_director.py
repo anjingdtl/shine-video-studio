@@ -82,8 +82,8 @@ def test_the_prompt_states_what_the_engine_checks_and_lets_the_server_decide_the
     assert "erupt/pressure at 4.6 chars/s" in prompt
     assert "calm/aftermath/turn_pause at 3.5 chars/s" in prompt
     assert "other beats at 4.2 chars/s" in prompt
-    # What the director states and what the server decides.
-    assert "you never set a mode" in prompt
+    assert "continuity_mode='same_scene_cut'" in prompt
+    assert "Ground visible cast, actor count" in prompt
     assert "No earlier shot of this episode exists" in prompt and "establishing_reset" in prompt
     assert "Narration is switched off" in prompt
     assert "provide prompt_style" in prompt

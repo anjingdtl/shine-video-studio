@@ -169,8 +169,7 @@
 
 ### 5.4 第 2 轮清理状态
 - 已执行 `scripts/clean_test_workspace.py --work-root F:\ShineTest --apply --prune-links`，清理 `acceptance/20261203_h3_same_scene_cut_r2/data` 共 **`551.0 MiB`（0 错误）**，保留两轮 `evidence/`；`F:\ShineTest` 总占盘 **`1,196.5 MiB`（`1.17 GiB < 2 GiB`）**；仓库 `.env` SHA-256 维持 `931B8BBAAE2E803225ACD56A00E512329509EB00F5F99025B9A98F355C25D5C8`，GPU 显存回落至 `1,650 MiB`（0%）。
-
-
+\n
 ---
 
 ## 6. R3 路线 1 收敛与 RTX 5080 复验
@@ -224,8 +223,7 @@
 - 与 BASE 对照，轴线和主要布景关系达到本样片验收口径。S4 坐姿、S5 开镜及 S6→S7 持物连续性更符合分镜。本结论限于本场景与本机配方，最终八镜的产品验收字段均为 `pending_review`。四阶在本轮以离线隔离与闭环回归为准。
 
 本机拼图包括 `r3-closeout-opening-S2-S7.jpg`、`r3-closeout-continuity-edges.jpg`、`r3-closeout-four-round-overview.jpg`、`r3-closeout-S8-visibility.jpg` 和 `r3-closeout-S8-crossing-frames.jpg`。最终技术回执为 `r3-closeout-technical-audit.json`。
-
-
+\n
 ### 6.4 Gate 1 最终源码终验
 
 | 检查 | 结果 |
@@ -368,3 +366,144 @@
   - 四镜全程未见越轴、景别锁死、构图冻结或中途/末尾跳切。
   - 如实记录剩余轻度画面瑕疵（艺术验收保留给用户）：右侧铁盔将军在 `B1` 与 `B6` 间存在轻度头盔几何漂移；`B6` 右侧盔顶上缘留白偏紧；`B5` 景别略松（接近膝上中全景）；`B1/B2/B6` 正面视角透视较接近且主体肢体动作克制。
 - **R4b 停栈与清理**：经 `/api/v1/setup/managed-processes/release` 与 `scripts/stop_shine.py` 停栈后，端口 `8155/5205/8253/8790` 无监听，显存回落至 `1,368 MiB`（0%）。清理演练后正式执行，移除 R4b 隔离 `data\` 共 **`473.9 MiB`（0 错误）**，复查待清 `0.0 MiB`；`<测试根>` 总实占 **`1,253.1 MiB`（`1.224 GiB < 2 GiB`）**，R1/R2/R3/R4/R4b 五轮证据目录均完整保留。仓库 `.env` 与双锁文件 SHA-256 保持不变。
+
+## 8. R5 逐镜风格范围、实拍对照与 Web 验收
+
+2026-12-03 在主仓 `main` 原地执行。开工时本地 HEAD 与远端 `main` 同为 `2dd27868cd82f88e58aa2efd6c03f7f6a7353574`，父提交为 `c1d571dd0de300fd470d7ee9544019a64efad046`，工作区干净。隔离证据位于 `<测试根>\acceptance\20261203-h3-same-scene-cut-r5\evidence\`。
+
+### 8.1 P0 审片运行时与校准
+
+**未校准。** 用户已授权隔离下载与运行时修复，随后下达本轮终止指令。本轮未启动下载或修改受管运行时。 `review_client_identity()` 为 `7e103d3532a23eadc5d851e5c4879e048f75775af69a3a1e14198d95e7cb7a9d`。`client_review_identity._FILES` 的 27 个文件与 `literary/drama.py` 相对开工提交零改动。旧 VLM revision 的客户端身份校验及冻结制片计划的 revision 约束继续生效。
+
+| 组件 | 本轮隔离实查 | 预检下载量 |
+| --- | --- | ---: |
+| `qwen3-vl-8b-fp8` | `0/13` 个目录包文件，decoder overlay 缺件 | 10,605,572,552 字节 |
+| `qwen3-asr-0.6b` | `0/10` 个目录包文件，缺 `qwen_asr` | 1,880,619,678 字节 |
+
+模型落点由安装器解析为 `<隔离 DataDir>\comfyops\isolated-packages\<component_id>\`，审片 overlay 为 `<隔离 DataDir>\comfyops\setup\review-runtime\`。受管 recipe 选用已采用 ComfyUI 的嵌入式 CPython 3.13.11。该安装的 ASR manifest 仍指向不存在的 `ComfyUI\.venv\Lib\site-packages`，需要由配置生成器绑定可用的隔离 SDK 路径。仓库目录当前钉住的是 `nagisa 0.2.11` 的 CPython 3.12 wheel。上游已有同版本 CPython 3.13 Windows x64 wheel，SHA-256 为 `4ae21df165b31145353c011d78b20658fa8d0e5571ac77da5fbc005c58e0318f`。仓库 ASR 执行器调用 `Qwen3ASRModel.from_pretrained`，上游将 vLLM 列为可选依赖。隔离 overlay 仍需通过实际 import 与冷启动核验。 [nagisa 发行文件](https://pypi.org/project/nagisa/0.2.11/) · [Qwen3-ASR 依赖声明](https://github.com/QwenLM/Qwen3-ASR/blob/main/pyproject.toml)
+
+整备预检合计 `12,486,192,230` 字节（11.63 GiB），另需兼容的隔离 overlay。证据为 `review-prepare-plan.json` 和 `review-prerequisites.json`。本轮真实 VLM/ASR 正负调用、新 revision 发布与制片计划重冻结均未运行。
+
+### 8.2 P1 Style Bible 与分镜输入
+
+- `crew_prompts.py` 要求风格提案的七个维度可跨场复用，具体演员、人数、站位、道具与地标由本镜的剧本和已批准素材约束。导演及摄影提示词复用该分工。衔接提示明确区分承接上一镜尾帧的连续镜头和同场景切镜。
+- `shine-h3-compiler/2.19.0` 在七阶 Ref2VA 的直接编译中，将全局 `shot_blocking` 和 `editing_rhythm` 用于分镜规划，H3 送注使用逐镜站位、动作、环境和内部切点。冻结 Style Bible 的版本及哈希随请求保存，摄影、色彩、光线、质感、影片类型和按场景使用的声音风格仍由冻结事实约束。已发布版本继续按原编译器和原字节校验。
+- 香积寺隔离夹具特意在冻结风格的两段文字写入“双将对峙”和“唐塔”。该夹具用同一批原画、四视图和 Ref2VA 真机检验单人镜。量化回放与画面结果见本节后续记录。
+
+### 8.3 P3 导演包预检与 Web 实拍
+
+浏览器复现了两个入口缺口。首镜延后建单时，直接 `ProductionSeries` 会先排队，缺板检查推迟到 Worker。该反例序列在领到 GPU 租约前已取消。⑤ 一键确认没有把真实文件根传给 `package_readiness`，因此曾确认反打板为零字节的包。两项均复用已有裁决修复。排队前静态检查使用当前绑定生成参考清单，导演包确认与 Run 建单读取同一输出根，已确认包复查当前文件时保留冻结身份。
+
+最终源码上，隔离浏览器实点「确认导演包」和直接序列排队实测均返回 HTTP 409。移除 `reverse` 视角条目得到 `SCENE_ANGLE_VIEW_MISSING`，恢复条目并置零该文件得到 `SCENE_ANGLE_VIEW_UNREADABLE`。页面显示镜头、方向、处理办法及「去素材准备」按钮，已实测跳转到④。恢复原始反打 PNG 后 SHA-256 与归档一致。响应及截图见 `api-angle-*.json`、`web-final-angle-*.png`、`web-start-final.har`。
+
+从⑤点击开拍生成 Run `06429916-47ca-4002-b11a-3bced627d214`，常驻 Worker 派发 Series `c1b0be46-9a32-4eeb-bafa-81c43c5fa98f`。⑥页面跟读到六镜通过，Series 到达 `COMPLETED / RELEASED`。⑦ 成片页播放 31.021 秒的交付片，浏览器取到 `readyState=4`、`currentTime=0.56047s`，无媒体错误。交付片 744 帧，H.264 + AAC，672×384，完整解码通过。证据见 `web-production-active-lease.png`、`web-production-completed.png`、`web-post-playback.png`、`web-episode-audit.json` 与 `videos/r5-xiangji-web-episode-seed77.mp4`。浏览器前置使用隔离夹具生成镜头、素材和四视图元数据，确认、开拍、进度与播放使用真实 Web 工作台。
+
+### 8.4 Gate 1
+
+| 检查 | 结果 |
+| --- | --- |
+| 后端 8 分片 | **PASS**。352 模块，4,315 passed、3 skipped，8 个退出码为 0，失败标记为 0。最终归档 `<测试根>\shards-20261203-180240-612\`，874.5 秒。首轮唯一失败是旧测试仍要求对跨机位镜头优先 `last_frame`，已更新断言以验证两个明确的连续性合同，完整重跑 8 分片。 |
+| 编译器历史回放 | **PASS**。对比两份开工基线源码得到 26 版 × 7 组 = **182/182**，另重建 R4/R4b 的 **17/17** 存档编译输入，逐字节核对 prompt、章节和 SHA-256。包括同场景空景板、无声尾段、`last_frame` 与旧字典形态。 |
+| 独立四阶与工作区卫生 | **PASS**。静态隔离与工作区卫生 3/3 和 10/10，含于全量分片。R5 真机范围为七阶，四阶既有真机证据见 §7.3。 |
+| Ruff、Copilot、Alembic | **PASS**。Ruff 与 Git 格式检查干净，两份 Copilot 契约通过，Alembic 隔离库升至 `f180f0010010`，无迁移漂移。 |
+| 前端 tsc、build、Vitest | **PASS**。104/104 文件、560/560 项，包含缺视角与文件不可读的动作测试。 |
+
+### 8.5 中止交接
+
+用户已要求终止本轮并交接。浏览器会话与跟跑脚本已退出。停前禁用本轮跟跑脚本的自动排产。停止过程中两条排队补拍取消，香积寺 seed 137 双人对照在安全停止边界前落盘。下表为停止后的实际台账。
+
+| 序列 | 最终状态 | 后续 |
+| --- | --- | --- |
+| `d780a11a-ad61-4ecd-a275-bb451e9795ab`，香积寺 seed 137 四个单人对照 | 4/4 `PASSED`，`COMPLETED / RELEASED` | 已归档，待逐帧评估左右 3/4 板和构图。 |
+| `ff7cf1e2-6d98-4fc2-b23d-0333d4ccac3c`，香积寺 seed 137 的 B1/B6 | 2/2 `PASSED`，`PAUSED / RELEASED` | 暂停时子镜均已落盘，直接使用现有媒体和台账。 |
+| `89f36ac2-c5b3-4857-83f7-a434aed24026`，书房 A4 短路径补光 seed 137 | `CANCELLED`，0/1，无建单 | 留待新一轮单变量对照。 |
+| `d7b126eb-0ca9-4ffd-a6db-15ee57b98cb3`，B5 腰上构图与持姿动作 seed 77 | `CANCELLED`，0/1，无建单 | seed 137 对应版本也待补拍，尚未排队。 |
+
+上述六个 seed 137 成片的提交 ACK、视频 SHA-256、实际图 SHA-256 和噪声种子已核对，最后一道质量门为 `needs_review`，工作台验收状态对应 `pending_review`。归档见 `interrupt-ledger-and-seed137.json`、`r5-xiangji-seed137-dense.jpg` 和 `videos/`。加上中止前已完成完整技术审计的书房 8 镜与香积寺 seed 77 6 镜，共归档 20 个独立镜头和 1 个 Web 交付集。seed 137 的六镜已密采，构图及跨镜服化对照待续。
+
+书房 A4 原构图与仅补光两种条件，在 seed 77 与 137 的 4.70s 仍偏暗。短路径补光 seed 77 在 3.75s 人物更清楚，4.70s 仍有侧影，尚待另一种子对照。A4 各 `last_frame` 条件的实际源任务及 2.0s Guide 核对见 `study-technical-audit.json`、`study-seed-comparison.json` 和 `r5-study-A4-dense.jpg`。香积寺 seed 77 单人镜抽样未见第二将军或唐塔。B6 持续使用目标空景板，3 个 `LoadImage`、0 个上游成片依赖。右盔留白的密采对照可见改善，尚待控制其他构图差异后复验。B5 构图偏松与 B1→B6 头盔几何仍待双种子评估。见 `r5-xiangji-seed77-dense.jpg` 与 `r5-B6-headroom-comparison.jpg`。Qwen 派生空景板保持待评估、待用户确认，未执行切换。艺术验收交给用户。
+
+受管释放接口回执为 `RELEASED`，拒绝项 0。随后 `stop_shine.py` 退出码 0。隔离端口 `8157/5207/8255/8790` 均无监听，资源租约 **24/24 `RELEASED`**，RTX 5080 停后显存 `1,756 MiB`、利用率 `0%`。清理演练后仅清除 R5 独立可丢弃测试目录中的 225.0 MiB，错误 0，测试根按仓库清理器统计约 **1.871 GiB**。保留本轮隔离 `data` 及全部证据以便核对冻结任务。R1–R4b 原证据 **678/678** 文件 SHA-256 比对一致。运行回执见 `interrupt-managed-release.json`、`interrupt-stop-shine.log`、`interrupt-host-verification.json`、`interrupt-cleanup-after.log` 与 `interrupt-protected-verification.json`。
+
+收尾复核 `.env` 及双锁 SHA-256 与开工记录一致，`client_review_identity._FILES` 和 `literary/drama.py` 零改动，Git 仍为 `main` 基线 `2dd27868cd82f88e58aa2efd6c03f7f6a7353574` 的未提交变更。交接 prompt 及完整 diff 见证据目录的 `HANDOFF_R5_20261203.md` 和 `same-scene-cut-r5-interrupt.diff`。
+
+### 8.6 R5 续验收口（P0 真实审片校准与重冻结、P1 补拍对照、P2 空景板评估与终验清理）
+
+2026-12-03 原地接手 `main`（`HEAD=2dd27868cd82f88e58aa2efd6c03f7f6a7353574`），续验新增证据统一归档于 `<测试根>\acceptance\20261203-h3-same-scene-cut-r5\evidence\r5-cont\`，原有 R5 证据文件零覆写。
+
+#### P0：真实审片运行时修复、VLM/ASR 校准、新 revision 发布与制片计划重冻结
+
+- **审片运行时与清单修复**（4 项真实真机缺陷）：
+  1. `backend/shine/comfyops/review_runtime.py` + `backend/shine/api_setup.py`：补齐 `dynet38` 依赖并按受管目标 Python ABI（CPython 3.13）钉住 `nagisa-0.2.11-cp313-cp313-win_amd64.whl`（SHA-256 `4ae21df165b3...`）与 `dynet38-2.2-cp313-cp313-win_amd64.whl`（SHA-256 `96109717ee60...`），经既有 `ControlledDownloader` 下载核验并生成 `<隔离 DataDir>\comfyops\setup\review-runtime`（10/10 wheel，受管嵌入式 CPython 3.13.11 实测 `transformers 4.57.6`、`Qwen3VLForConditionalGeneration`、`decoder_runtime_identity()` 与 `qwen_asr.Qwen3ASRModel` 均导入成功，回执 `review-runtime-overlay-receipt.json`）。
+  2. `backend/shine/comfyops/deployment.py`：将 `asr.json` 的 `asr.runtime_packages` 从不存在的 `<受管 ComfyUI>\.venv\Lib\site-packages` 收敛为 `<隔离 DataDir>\comfyops\setup\review-runtime`，与 `reviews["ASR"]["runtime_packages"]` 保持同一事实。
+  3. `backend/shine/comfyops/service_validation.py`：`_wait_json` 新增 `request_timeout` 参数并在 `/ready` 探针传入 `240.0s`，避免冷启动 `import qwen_asr` 触发 10 秒 `ReadTimeout` 循环。
+  4. `backend/shine/comfyops/native.py`：对齐 `scripts/local_review_server.py`，允许无快速 `tokenizer.json` 但完整具备 `tokenizer_config.json + vocab.json + merges.txt` 的慢速 BPE 分词器目录（`qwen3-asr-0.6b` 所需）。**说明**：`native.py` 位于 `client_review_identity._FILES`，修改后 `review_client_identity()` 由 `7e103d3532a23eadc5d851e5c4879e048f75775af69a3a1e14198d95e7cb7a9d` 变为 `1e5bb88a74123bea985e146039cf99b8b002a2947cb04318f4f1faee7e3bb549`，并已随即完成完整真机重校准。
+- **官方整备与服务验证**：经 `/api/v1/setup/prepare/execute` 下载并逐文件核验 `qwen3-asr-0.6b`（10/10，1,880,619,678 字节，`files_sha256=704fb6db2856...`）与 `qwen3-vl-8b-fp8`（13/13，10,605,572,552 字节，`files_sha256=98719aa0ba86...`）；`/api/v1/setup/configuration`、`/api/v1/setup/services/validate`（H3 `8255` + VLM `8116` + ASR `8117` 全部 `READY`，`runtime_sha256=bba065139d3e...`、`decoder_sha256=c9d604c754df...`）与 `/api/v1/setup/runtime/activate` 全部通过（回执 `p0-configuration.json`、`p0-validate-services.json`、`p0-activate.json`、`p0-routes-and-verdict.json`）。
+- **独立校准项目实测与发布**（项目 `943984eb-480c-4fa7-866e-d18484a8278f`，不触碰任何 R5 艺术验收镜头，详见 `p0-calibration-vlm-asr.json` 与 `p0-preproduction-refreeze.json`）：
+
+| 类别 | 模型 / 路由 | 新 `PRODUCTION_APPROVED` revision | 正反真机校准证据 |
+| --- | --- | --- | --- |
+| `VLM_REVIEW` | `qwen3-vl-8b-fp8` / `vlm_reviewer → local-vlm-hash-verified`（`127.0.0.1:8116/v1`） | `3f636e66-1f43-4452-91df-bec8e49e1308`（hash `9bba628fa2f6...`） | 正样本（香积寺 B1 实拍帧，87.0s）：`verdict=passed`、`confidence=0.98`、`findings=0`；负样本（书房 A0 实拍帧 vs 北极极地错配镜头，148.7s）：`verdict=failed`、`confidence=1.0`、8 条 `hard` 问题；租约即时 `RELEASED`，显存回落至 `1,753 MiB`。 |
+| `ASR` | `qwen3-asr-0.6b` / `asr_reviewer → local-asr-hash-verified`（`127.0.0.1:8117/v1`） | `8cd96c36-1ab8-49c3-957f-e1991d60ad8b`（hash `c00aa9150341...`） | `B3_reverse_plate`（22.84s）逐字命中「那便看你的刀快不快。」（`exact=True`）；`B2_left_plate`（26.23s）转写「今日相机四前，绝不后退半步。」（如实记录同音字偏差）；无对白风声对照 `B1`（22.12s）转写「嗯。」并被 `/native-execution-evidence` 以 `409 NATIVE_CALIBRATION_RESULT_INVALID` 正确拒收。 |
+| `H3_REF2VA` | 本地 ComfyUI `8255`（校准专用镜 `P0_cal_h3_shot`，Job `328bf574`） | `d625cb24-adb4-4e3d-ba79-f271b815c034`（hash `eadec269dc85...`） | 经实时 `object_info`（1,299 节点）校验并绑定真机执行证据，发布为 `PRODUCTION_APPROVED`。 |
+
+- **旧版本拒收与制片计划重冻结（`offline=False`）**：
+  - 旧 VLM revision `15ff7f17-b31b-4884-9819-46feee34c4ff`（钉住旧 `7e103d3532a2...`）实时校验返回 `['NATIVE_REVIEW_CLIENT_CHANGED']`；钉住该旧 revision 的旧冻结制片计划 `da292524-9c85-4833-ad6e-489f65565b1e` 在 `offline=False` 下返回 `status=BLOCKED`（`NATIVE_REVIEW_CLIENT_CHANGED`）。
+  - 经 `/preproduction/analyze`（`create_revision=True`）生成新计划 `34608427-d7cf-4087-94c1-bdf4b6218791`，并由 `manifest_freeze` 冻结（`status=FROZEN`，`sha256=7c51d277975e...`，钉住上述 3 个新 revision），冻结前后在 `offline=False` 下均为 `SHOOT_READY`、`blockers=[]`。
+
+#### P1：seed 137 复用审计与 3 个未执行样本补拍对照
+
+- **已落盘 6 镜香积寺 seed 137 完整审计**（`918a53c0`、`fe0174f8`、`bb1a4606`、`470099e8`、`2807b04d`、`c116039e`，详见 `xiangji-seed137-full-audit.json`）：6/6 通过 FFmpeg 全片解码（672×384 / 124 帧）、磁盘与台账 SHA-256、MP4 内嵌 canonical graph SHA-256 与 `2.19.0` 逐字节重放；均保持原始未裁切 Subject、`non_diegetic_music=N/A`、0 上游依赖，`B6` 保持 3 个 `LoadImage`。
+- **3 个未执行样本补拍**（均 `PASSED`、`COMPLETED / RELEASED`、`acceptance_status="pending_review"`，技术审计全部通过，详见 `r5c-new-samples-audit.json`）：
+
+| 样本 | Seed | Series / Job | 实际挂载槽与依赖 | 成片 SHA-256 前缀 | 逐帧视觉核验结论（艺术验收保留给用户） |
+| --- | ---: | --- | --- | --- | --- |
+| `A4_short_lit_path` | 137 | `fa797ba7` / `0106e832` | 4 `LoadImage` + 1 `AddGuide`，钉住 `2b5671a2` 及尾帧 `5dd9de4fdf88`（与 seed 77 槽位完全一致） | `b7c04ff9095f` | **部分通过**：`0.00s` 衔接干净、消除长路径绕桌，且 `4.70s` 面部照度优于 `control/lit`；但 `2.50s–3.75s` 人物仍略向左侧暗柱区偏出，末尾发丝/背影局部并入暗柱，不如 seed 77 干净（拼图 `r5c-study-A4-short-path-77-vs-137.jpg`）。 |
+| `B5_waist_up_held_action` | 77 | `f338b7e9` / `fdc1e52c` | 2 `LoadImage`（李嗣业 + `front`），0 dep | `ca5046009eae` | **通过**：移除画外踏步描述后，景别由膝上/大腿上稳定收紧到腰带以上，护腕收腰动作自然不僵死，头顶留白约 8%–15%，轴线与视线一致，零克隆/唐塔。 |
+| `B5_waist_up_held_action` | 137 | `ba298f00` / `ee6540f5` | 2 `LoadImage`（李嗣业 + `front`），0 dep | `ad2e96ca5854` | **通过**：双种子稳定复现上述改善，腰上中景与动作幅度均自然稳定，零克隆/唐塔（拼图 `r5c-xiangji-B5-held-action-77-vs-137.jpg`）。 |
+
+- **双种子逐帧复核的关键实事结论**：
+  - Style Bible 污染消除在双种子所有单人镜（合计 49 + 14 帧）均稳定成立：0 克隆第二将军、0 唐塔。
+  - `B5_waist_up_held_action` 验证了「去掉画外肢体动词 + 明确腰上构图与画内动作」对构图与动作控制的双种子有效性。
+  - 左右 3/4 空景板存在明显跨镜短板：`seed 77` 下 `B2_left_plate` 未切到土坡砖楼仍回退旷野小亭；`seed 137` 下 `B2_left_plate` 与 `B5_right_plate` 虽反映了土坡砖楼板，但该 4-view `scene_sheet` 自身 `front/left/right` 存在视角退化（砖楼均偏画面右侧）与天色/尘霾漂移，导致组接时在“旷野土路小亭”与“土坡砖楼”两个世界间跳切。
+  - `B6_headroom` 在 `seed 77` 留白由 1%–2% 改善至 5%–6%，但 `seed 137` 仍顶边（0%–1%）且 `B1→B6` 右将头盔几何出现宽檐冠饰漂移，未实现跨种子泛化。
+
+#### P2：空景板 / Qwen 派生空景板评估（待用户确认，未实施）
+
+基于上述可复现画面证据——（1）香积寺现有 4-view `scene_sheet` 存在视角退化与天色漂移，造成 `B2/B5` 左右 3/4 板与正反板跨镜跳世界；（2）雨夜书房单张场景主图将 `A4` 固定在宽幅书桌视角，缺少窗侧/反打空景板，导致 `seed 137` 下人物仍被挤入暗柱阴影——已触发空景板备选评估。本轮严格遵守授权边界，**未修改或切换生产链路**，仅整理最小化方案与成本对照供用户拍板：
+
+| 维度 | 现状：既有 4-view `scene_sheet` 目标板 | 备选：Qwen 派生空景板（最小增量设计） |
+| --- | --- | --- |
+| 执行器与路由 | 直接消费 `backend/shine/asset_center/scene_sheet.py` 现有 4 视角派生图，路由与预检已收口 | 复用既有 `scene_sheet.py` 与 `qwen-image-2.1` + `qwen-image-2.1-lora-multiple-angles` 生成器，按镜头视角/光位需求在素材准备阶段按需派生并经用户批准后落盘为受管场景视角衍生图，渲染侧继续只读同一 `scene_angle:*` 绑定，不另开渲染分支 |
+| 新增模型包体量 | 0（复用已有成品资产） | `qwen-image-2.1-windows-x64.json` 约 `17.28 GB` + `qwen-image-2.1-lora-multiple-angles` 约 `318.8 MB`（合计约 `17.6 GB`） |
+| 显存与串行租约成本 | 0 额外 GPU 阶段 | RTX 5080 实测 `IMAGE_VRAM_MEASUREMENT` 峰值 `15,473 MiB`（模型占 `14,580 MiB`），必须走 `ResourceScheduler.admit` 全局唯一 `ACTIVE` 租约与 H3 串行互斥，不能并行 |
+| 溯源、缓存与回退 | 既有 `asset_id + view + sha256` 冻结 | 按 `master_scene_sha256 + camera_angle + prompt_hash + model_sha256` 缓存并记录 `provenance`（遵循 AI 候选须经用户评审批准，不得静默改写主素材）；未安装或未启用 Qwen 时按既有缺失门禁明确提示用户手动补板，不静默降级 |
+
+#### P3：最终 Gate 1、停栈清理与交付边界
+
+| 检查项 | 最终源码实测结果 |
+| --- | --- |
+| 后端 8 分片全量 | **PASS**。`.\run_backend_shards.ps1 -WorkRoot <测试根> -Shards 8 -KeepRuns 1` → **352 模块，4,318 passed / 3 skipped / 0 failed / 0 errors（4,321 selected）**，8/8 退出码 0，失败标记 0，墙钟 `797.1s`，归档 `<测试根>\shards-20261203-215327-702\`（`gate1-backend-shards-r5c.log`、`gate1-shard-counts-r5c.json`）。 |
+| 定向回归（6 模块） | **PASS**。`44/44 passed`（含 `test_review_runtime_preparation.py`、`test_deployment_acceptance_regressions.py`、`test_same_scene_cut_v218.py`、`test_scene_sheet_and_angle_routing.py`、`manual4/test_isolation_static.py`、`test_workspace_hygiene.py`）。 |
+| 编译器历史回放 | **PASS**。26 个历史版本 × 7 组输入 = **182/182** 逐字节一致，R4/R4b 存档 **17/17** 逐字节一致（`gate1-compiler-replay.json`）。 |
+| 前端检查 | **PASS**。`tsc --noEmit` 通过，`npm run build` 通过（1.59s），`vitest run --no-file-parallelism` **104/104 文件 / 560/560 项通过**（`gate1-frontend-vitest-r5c.log`）。 |
+| Ruff、Git、Copilot、Alembic | **PASS**。`ruff check` 0 错误、`git diff --check` 0 告警；Copilot 双契约 `--check` 通过（`app=2.2.0 actions=40 knowledge=22 discovered=471`）；Alembic 隔离库升至 `f180f0010010 (head)`。 |
+| 保护文件与台账核查 | **PASS**。`.env`（`931B8BBAAE2E...`）、`backend/uv.lock`（`395DB8197E9B...`）、`frontend/package-lock.json`（`FF4DBD809D73...`）SHA-256 零变化；`literary/drama.py` 0 改动；`native.py` 改动已完成真机重校准；`<日常数据目录>` 与受管嵌入式 Python 未改动。 |
+
+- **停栈与释放**：已调用 `/api/v1/setup/managed-processes/release` 并执行 `scripts/stop_shine.py --data-dir <R5 隔离 data>`（退出码 0）；VLM `8116` 与 ASR `8117` 已退出；端口 `8157 / 5207 / 8255 / 8790 / 8116 / 8117` 全部空闲；归档终态库 `r5-cont-final-shine.db` 中 **36/36 条 `resource_leases` 全部 `RELEASED`**；RTX 5080 空闲待机。
+- **演练与清理量化**：先备份终态 SQLite 至 `r5-cont\r5-cont-final-shine.db`，演练并移除本轮隔离可丢弃权重/运行时目录（`data\comfyops\isolated-packages` `32,117.93 MiB`、`data\comfyops\setup\review-runtime` `466.62 MiB`、`tmp-r5-cont` `2.20 MiB`，回执 `cleanup-isolated-weights-dry.log`），再执行 `scripts/clean_test_workspace.py --work-root <测试根> --apply --prune-links` 清理 **`684.2 MiB`（0 错误）**（`cleanup-apply-r5c.log`）；复查待清 `0.0 MiB`（`cleanup-after-r5c.log`）。清理后 `<测试根>` 实占 **`1,296.69 MiB`（`1.266 GiB < 2 GiB`）**，R1–R4b 原证据 **678/678** 文件 SHA-256 100% 一致，R5 原证据与 `r5-cont` 续验证据/终态台账完整保留。
+- **交付与审批边界**：最终未提交完整 diff 归档于 `r5-cont\same-scene-cut-r5-cont-final.diff`；艺术验收、P2 方向与主分支提交均已获用户确认如下。
+
+#### 用户裁定与当前已知未决问题（2026-12-03 确认入库）
+
+- **用户裁定**：
+  1. **艺术验收**：**暂时接受**本轮 R5 / R5 续验 P1 对照成片（`A4_short_lit_path` 双种子、`B5_waist_up_held_action` 双种子及既有香积寺/书房对照样本）；台账原始 `pending_review` 记录保持原样不改写历史。
+  2. **P2 Qwen 派生空景板**：**不批准**。不切换或实施 Qwen 派生空景板，维持人工补板与修复既有 4-view 场景资产的路线。
+  3. **主分支提交与推送**：用户已确认授权在如实记录下述已知问题后，于 `main` 分支完成 `commit` 与 `git push`。
+- **当前已知未决问题（如实记录，待后续轮次跟进）**：
+  1. **4-view `scene_sheet` 资产视角退化与天色漂移**：香积寺归档 4-view 资产的 `front/left/right` 存在砖楼同侧视角退化与天色/尘霾漂移，`seed 77` 下 `B2_left_plate` 回退旷野小亭，`seed 137` 下 `B2_left_plate`/`B5_right_plate` 出现“旷野土路小亭 ↔ 土坡砖楼”跨镜跳世界；后续需通过素材侧修复或人工补板解决。
+  2. **书房单场景图视角锁死与暗柱阴影偏出**：雨夜书房仅单张宽幅场景主图，`A4_short_lit_path` 在 `seed 137` 下虽较 `control/lit` 明显改善 `4.70s` 面部照度，但 `2.50s–3.75s` 沈晴仍向左侧暗柱区偏出、末尾发丝/背影局部并入暗柱，不如 `seed 77` 干净。
+  3. **`B6_headroom` 留白与 `B1→B6` 跨镜服化几何未跨种子泛化**：`B6_headroom` 留白在 `seed 77` 由 1%–2% 改善至 5%–6%，但在 `seed 137` 仍顶边（0%–1%），且 `B1→B6` 右侧铁盔将军在 `seed 137` 出现头盔宽檐冠饰几何漂移。
+  4. **日常环境合入后的 `VLM_REVIEW` 重校准要求**：因修复 `qwen3-asr-0.6b` 慢速 BPE 分词器清单改动了 `backend/shine/comfyops/native.py`，`review_client_identity()` 变更为 `1e5bb88a74123bea985e146039cf99b8b002a2947cb04318f4f1faee7e3bb549`；合入日常环境后，旧版 `VLM_REVIEW` revision 将按红线被 `NATIVE_REVIEW_CLIENT_CHANGED` 拒收，需在日常库重跑一次真实 VLM 校准与 `PreProductionPlan` 重冻结后方可放行 `offline=False` 生产。
+  5. **ASR 专有名词同音偏差**：`qwen3-asr-0.6b` 对古装专有名词存在同音字误差（如「香积寺」转写为「相机四」），按基线作为 advisory 证据留档，不阻塞生产。
+  6. **R5 续验增量未重跑浏览器 UI 实点**：本次续验代码改动限于后端审片运行时与清单，未改动前端页面或导演包链路，未重启浏览器复点 ⑤/⑥/⑦（沿用 R5 §8.3 实测证据）。

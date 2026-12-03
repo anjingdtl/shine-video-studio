@@ -30,6 +30,18 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
     why: '场景四视图不会静默降级为无 LoRA 生图；请先下载并纳管该权重，或关闭「场景生成 16:9 四视图母版」开关。',
     action: { label: '去制作环境下载', target: 'setup-env' },
   },
+  SCENE_ANGLE_VIEW_MISSING: {
+    reason: '场景四视图缺少镜头所需方向的空景板',
+    serverMessage: true,
+    why: '补齐对应方向的空景板并确认采用，再回导演包确认拍摄方案。',
+    action: { label: '去素材准备', target: 'assets-stage' },
+  },
+  SCENE_ANGLE_VIEW_UNREADABLE: {
+    reason: '镜头所需的方向空景板文件无法读取',
+    serverMessage: true,
+    why: '恢复该方向的原文件，或在素材准备重新采用可读取的四视图，再回导演包确认。',
+    action: { label: '去素材准备', target: 'assets-stage' },
+  },
   WORKFLOW_SIZE_NOT_MAPPED: { reason: '生成方案没有接入画幅设置', action: { label: '去基础配置登记', target: 'setup-models' } },
   PROFILE_NOT_VALIDATED: { reason: '生成方案还没在本机验证节点', action: { label: '去验证本机节点', target: 'setup-models' } },
   H3_CHARACTER_REFERENCE_MISSING: { reason: '有出场人物没有主素材', action: { label: '去准备素材', target: 'assets-stage' } },

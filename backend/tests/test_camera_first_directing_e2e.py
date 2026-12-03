@@ -112,7 +112,7 @@ def _compile_and_verify(
     compiled = H3PromptCompiler().compile(
         spec=spec, style=_en_style(), manifest=manifest, project_language="Chinese", mode_hint=GenerationMode.REF2VA
     )
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.18.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.19.0"
     findings = review_h3_prompt(
         compiled.prompt,
         compiled.sections,

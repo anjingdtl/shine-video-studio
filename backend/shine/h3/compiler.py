@@ -177,8 +177,9 @@ LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION = "shine-h3-compiler/2.16.0"
 # 2.17.0: use one subject identity per bound performer and close lips during off-screen speech.
 LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION = "shine-h3-compiler/2.17.0"
 # 2.18.0: same-scene cut with a compatible photographed anchor or the opening set plate.
-# All <=2.17.0 historical versions stay byte-identical for provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.18.0"
+LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION = "shine-h3-compiler/2.18.0"
+# 2.19.0: stage and edit Ref2VA shots from ShotSpec rather than global style prose.
+COMPILER_VERSION = "shine-h3-compiler/2.19.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -205,6 +206,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_HELD_SHAFT_V215_COMPILER_VERSION,
     LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
+    LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -312,6 +314,10 @@ LEGACY_2160_VERSIONS = (
 LEGACY_2170_VERSIONS = (
     *LEGACY_2160_VERSIONS,
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
+)
+LEGACY_2180_VERSIONS = (
+    *LEGACY_2170_VERSIONS,
+    LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
 )
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
@@ -422,6 +428,7 @@ class _Context:
     subject_aliases: dict[str, str] = field(default_factory=dict)
     voiceover_lips_v217: bool = False
     same_scene_cut_v218: bool = False
+    shot_scoped_staging_v219: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -449,6 +456,7 @@ def _style_sentences(
     pre_sanitize: bool = False,
     thin_shell: bool = False,
     immersion_foley: bool = False,
+    shot_scoped_staging: bool = False,
 ) -> str:
     if include_sound:
         sound_clause = f"Performance and sound: {style.sound_performance}."
@@ -473,21 +481,22 @@ def _style_sentences(
     film_clause = film_type_sentence(style.film_type)
     film_prefix = f"{film_clause} " if film_clause else ""
     if thin_shell:
-        # The seven dimensions are the creative content and stay.  The header
-        # that named the Style Bible version is a meta instruction: the request
-        # already pins ``style_version_id`` and the shot already carries it, so
-        # the UUID only spent the text encoder's attention.
+        # The request pins the full frozen style. Starting with 2.19, blocking
+        # and pacing guide the storyboard, whose shot-level choices carry the
+        # actual cast, landmarks, placements and cut times into Ref2VA.
         if include_sound:
             sound_clause = f"Performance and sound: {_clause(style.sound_performance)}"
         elif immersion_foley:
             # 2.9.0: a dialogue-free shot states its sound once, in
             # ``overall_soundscape``, instead of repeating here that it is non-vocal.
             sound_clause = ""
+        blocking_clause = "" if shot_scoped_staging else f"Blocking: {_clause(blocking)} "
+        rhythm_clause = "" if shot_scoped_staging else f"Editing rhythm: {_clause(rhythm)} "
         return (
             f"{film_prefix}Photography language: {_clause(style.photography_language)} "
-            f"Blocking: {_clause(blocking)} Color palette: {_clause(style.color_palette)} "
+            f"{blocking_clause}Color palette: {_clause(style.color_palette)} "
             f"Lighting and tone: {_clause(style.lighting_tone)} Lens and texture: {_clause(style.lens_texture)} "
-            f"Editing rhythm: {_clause(rhythm)} {sound_clause}"
+            f"{rhythm_clause}{sound_clause}"
         )
     return (
         "Visual style constraints from the frozen Style Bible "
@@ -1917,6 +1926,7 @@ def _shot_text_thin(ctx: _Context) -> str:
         include_sound=bool(spec.dialogue), legacy_sound=ctx.legacy_sound,
         legacy_semantics=ctx.legacy_semantics, pre_sanitize=ctx.pre_sanitize, thin_shell=True,
         immersion_foley=ctx.immersion_foley_v29,
+        shot_scoped_staging=ctx.shot_scoped_staging_v219,
     )
     blocks[0].append("[Shot 1] " + style_prose)
     cast = _cast_order(ctx)
@@ -3103,6 +3113,9 @@ class H3PromptCompiler:
                 or any(not is_narrator_speaker(name) for name in spec.characters if name.strip())
             ),
             same_scene_cut_v218=compiler_version not in LEGACY_2170_VERSIONS,
+            shot_scoped_staging_v219=(
+                mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2180_VERSIONS
+            ),
         )
         if language_fallback:
             ctx.warnings.append(

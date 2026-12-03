@@ -1145,6 +1145,7 @@ function App() {
                 onRefresh={() => refreshAll().catch(() => undefined)}
                 onNavigate={(page) => goToDirectorPage(page)}
                 onGoSetup={() => goToDirectorSetup('models')}
+                onGoStage={(target) => { resolveBlockerTarget(target)(); }}
               />}
               {directorPage === 'package' && <StageDock id="preproduction" title="制片准备与语义审片校准(高级)">
                 <PreproductionPanel key={`prep-${projectId}`} projectId={projectId} onRefresh={refreshAll} />

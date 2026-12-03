@@ -1076,8 +1076,9 @@ def _view_file_readable(asset_root: Path | None, storage_path: str) -> bool:
 
     try:
         path = safe_asset_path(asset_root, storage_path)
-        return path.is_file() and path.stat().st_size > 0
-    except Exception:
+        with path.open("rb") as stream:
+            return bool(stream.read(1))
+    except (OSError, ValueError, HTTPException):
         return False
 
 
@@ -1098,6 +1099,12 @@ class SceneAnglePlateError(ValueError):
         self.code = code
         self.message = message
         self.details = details or {}
+
+    def for_shot(self, shot_id: str) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={"code": self.code, "message": self.message, "shot_id": shot_id, **self.details},
+        )
 
 
 def resolve_scene_angle_views(
@@ -1122,20 +1129,21 @@ def resolve_scene_angle_views(
 
     provenance = getattr(asset, "provenance", None)
     has_scene_sheet = isinstance(provenance, Mapping) and isinstance(provenance.get("scene_sheet"), Mapping)
-    views = scene_sheet_views_from_provenance(provenance)
-    if not views:
-        if has_scene_sheet and same_scene_cut:
-            raise SceneAnglePlateError(
-                "SCENE_ANGLE_VIEW_MISSING",
-                "场景四视图缺少可用的方向空景板，拒绝回退到场景主图",
-                details={"asset_id": getattr(asset, "id", None), "angle": None, "available_angles": []},
-            )
-        return []
-
     camera, motivation, placements = _extract_shot_camera_and_context(shot_spec)
     reverse_shot = is_reverse_scene_view(camera)
     strict_plate = same_scene_cut or reverse_shot
     raw_angle = str(camera.get("scene_angle") or "").strip().lower()
+    views = scene_sheet_views_from_provenance(provenance)
+    if not views:
+        if has_scene_sheet and strict_plate:
+            raise SceneAnglePlateError(
+                "SCENE_ANGLE_VIEW_MISSING",
+                "场景四视图缺少可用的方向空景板",
+                details={"asset_id": getattr(asset, "id", None),
+                         "angle": raw_angle or ("reverse" if reverse_shot else None), "available_angles": []},
+            )
+        return []
+
     if raw_angle:
         if raw_angle in views:
             opening_angle = raw_angle
@@ -1743,10 +1751,7 @@ def make_render_request(
             same_scene_slots=tuple(intent.role_slot for intent in same_scene_intents),
         )
     except SceneAnglePlateError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": exc.code, "message": exc.message, "shot_id": shot.id, **exc.details},
-        ) from exc
+        raise exc.for_shot(shot.id) from exc
     if len(manifest) > MAX_TOTAL_REFERENCES:
         raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
     profile = None
@@ -2332,6 +2337,7 @@ def shot_static_blockers(
     *,
     body: CreateJob,
     spec: ShotSpec | None = None,
+    asset_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """The static verdict on one shot: can this shot be rendered at all?
 
@@ -2346,6 +2352,13 @@ def shot_static_blockers(
     waits for the real predecessor, and the Worker resolves it.
     """
     spec = spec or ShotSpec.model_validate(shot.spec)
+    if spec.continuity.mode.value == "same_scene_cut" or is_reverse_scene_view(spec.camera):
+        # The plate already belongs to the shot; a deferred continuity job
+        # can wait for its predecessor, but cannot defer this static verdict.
+        try:
+            manifest_from_shot_bindings(db, shot, asset_root=asset_root)
+        except SceneAnglePlateError as exc:
+            raise exc.for_shot(shot.id) from exc
     if spec.continuity.mode.value != "cut":
         return []
     try:
