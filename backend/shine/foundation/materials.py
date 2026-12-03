@@ -49,6 +49,21 @@ FAMILY_TO_CATEGORY = {
 LIBRARY_IMAGE_RETRYABLE_STATUSES = frozenset({"FAILED", "QC_FAILED", "BLOCKED_CAPABILITY", "CANCELLED", "EXPIRED"})
 
 
+def normalize_image_engine_prefs(
+    image_engine: str | None = None,
+    engine_params: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Single canonical normalization for Manual4/platform image engine preferences."""
+    from shine.asset_center.contracts import normalize_engine_params
+    from shine.asset_center.evidence import ENGINE_MOSS_KREA2, ENGINE_QWEN_2_1
+
+    eng = str(image_engine or ENGINE_QWEN_2_1).strip() or ENGINE_QWEN_2_1
+    if eng not in {ENGINE_QWEN_2_1, ENGINE_MOSS_KREA2}:
+        raise HTTPException(422, {"code": "IMAGE_ENGINE_UNSUPPORTED", "message": f"不支持的生图引擎：{eng}"})
+    params = normalize_engine_params(eng, dict(engine_params or {}))
+    return eng, params
+
+
 @dataclass(frozen=True)
 class AssetVersionRef:
     library_asset_id: str

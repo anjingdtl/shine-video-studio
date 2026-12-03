@@ -288,11 +288,20 @@ export function SetupEnvironmentStatus({
           const cap = summary.capabilities[key];
           if (!cap) return null;
           const chips = factChips(cap);
-          return <article key={key} className={`setup-cap-card setup-cap-${cap.state.toLowerCase()}`}>
+          const preparingCard = cap.two_step?.run.state === 'PREPARING';
+          const pendingTrialCard = (key === 'moss_krea2' || key === 'image')
+            && cap.next_step?.code === 'TRIAL_NOT_RUN' && !preparingCard;
+          const cardStateClass = (preparingCard || pendingTrialCard) ? 'bound' : cap.state.toLowerCase();
+          const stateBadgeLabel = preparingCard
+            ? '整备中'
+            : pendingTrialCard
+              ? '待验证小样'
+              : (SETUP_CAPABILITY_LABEL[cap.state] ?? cap.state);
+          return <article key={key} className={`setup-cap-card setup-cap-${cardStateClass}`}>
             <header>
               <b>{cap.label}</b>
               {cap.optional && <span className="setup-cap-optional">可选增强</span>}
-              <span className="setup-cap-state">{SETUP_CAPABILITY_LABEL[cap.state] ?? cap.state}</span>
+              <span className="setup-cap-state">{stateBadgeLabel}</span>
             </header>
             <p>{cap.summary}</p>
             {(cap.advisories ?? []).filter((row) => row.message).length > 0 && <ul className="setup-cap-advisories">

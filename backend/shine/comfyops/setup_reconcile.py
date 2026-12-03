@@ -196,6 +196,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
     from shine.comfyops import resource_discovery
     from shine.comfyops.adoption import _verified_key, adopt_existing_installation
     from shine.comfyops.existing_installation import (
+        component_model_sources,
         import_models,
         inspect,
         register_verified_packages,
@@ -331,15 +332,30 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         if claim_guard is not None:
             claim_guard(db)
         db.commit()
-        # Stage verified bytes for the existing installer when they are outside
-        # the installation or the installation cannot be adopted.
+        # Stage verified bytes into the cache only when they sit outside the
+        # target installation's served model paths (never duplicate weights
+        # already served inside ComfyUI/models into .cache/).
         adopted = bool((adoption or {}).get("instance_id"))
-        relay_models_root = Path(path) / "models" if capability == "relayvsr" and path else None
-        to_cache = [row for row in verified if Path(row["source"]).parent != cache_root
-                    and (relay_models_root is None
-                         or Path(row["source"]) != (relay_models_root / row["relative_path"]).resolve())
-                    and ((not adopted and row["source"] in candidate_paths)
-                         or (adoption is not None and not adopted and _verified_key(row) in required))]
+        catalog_components = {
+            c.get("component_id"): c for c in (catalog.get("components") or []) if isinstance(c, dict)
+        }
+        served_declared = report.get("declared_model_family_roots") or {}
+        served_path_set: set[Path] = set()
+        if path:
+            models_root = Path(path) / "models"
+            for row in verified:
+                comp = catalog_components.get(row.get("component_id")) or {}
+                for hit in component_model_sources(models_root, comp, Path(row["relative_path"]), served_declared):
+                    served_path_set.add(hit.resolve())
+                if capability == "relayvsr":
+                    served_path_set.add((models_root / row["relative_path"]).resolve())
+        to_cache = [
+            row for row in verified
+            if Path(row["source"]).parent != cache_root
+            and Path(row["source"]).resolve() not in served_path_set
+            and ((not adopted and row["source"] in candidate_paths)
+                 or (adoption is not None and not adopted and _verified_key(row) in required))
+        ]
         imported = import_models(settings, {"matches": to_cache, "snapshot": report["snapshot"]},
                                  report["snapshot"]).get("imported", []) if to_cache else []
         add_audit(db, actor, "SETUP_FACTS_RECONCILED", "deployment", report["catalog_id"], {
@@ -545,6 +561,7 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
 
 def _place_moss_served(db, settings, catalog: dict, served_root: Path, *, actor: str) -> list[str]:
     """Additively place verified MOSS + Krea 2 bytes into the active ComfyUI models tree."""
+    from shine.comfyops.existing_installation import component_model_sources
     from shine.services import add_audit
 
     cache = Path(settings.comfyops_dir) / "isolated-packages" / ".cache"
@@ -563,13 +580,11 @@ def _place_moss_served(db, settings, catalog: dict, served_root: Path, *, actor:
             if not source.is_file():
                 continue
             rel = str(item["relative_path"])
-            # Reuse shared Qwen VAE in models/vae/Qwen/ without creating a duplicate copy.
-            if component.get("role") == "krea_vae":
-                qwen_alt = served_root / family / "Qwen" / rel
-                if qwen_alt.is_file() and verification_receipts.file_digest(
-                    qwen_alt, sha, int(item["size"]), cache_dir=cache,
-                )["verified"]:
-                    continue
+            # Reuse already-served bytes (including Qwen/qwen_image_vae.safetensors) without duplication.
+            existing_served = component_model_sources(served_root, component, Path(rel), {})
+            if any(verification_receipts.file_digest(p, sha, int(item["size"]), cache_dir=cache)["verified"]
+                   for p in existing_served):
+                continue
             target = served_root / family / rel
             if target.is_file():
                 same = verification_receipts.file_digest(

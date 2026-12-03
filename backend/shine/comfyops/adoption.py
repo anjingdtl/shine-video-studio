@@ -295,7 +295,7 @@ def adopt_existing_installation(
         load_default_catalog,
         load_deployment_catalog,
     )
-    from shine.comfyops.existing_installation import model_sources
+    from shine.comfyops.existing_installation import component_model_sources
     from shine.comfyops.verification_receipts import installed_directory
 
     if capability not in {"h3", "image", "moss_krea2"}:
@@ -376,10 +376,13 @@ def adopt_existing_installation(
     for key in required:
         item = matches.get(key)
         component = components.get(key[0]) or {}
-        family = component.get("destination_family")
         candidates = item.get("sources", []) if item else []
-        served = model_sources(root / "models", family, Path(key[1]),
-                               report.get("declared_model_family_roots") or {}) if family else []
+        served = component_model_sources(
+            root / "models",
+            component,
+            Path(key[1]),
+            report.get("declared_model_family_roots") or {},
+        )
         # Legacy audit rows did not keep the verified path. That path can only
         # be recovered when the original inspection offered one candidate.
         verified_source = verified_by_key[key].get("source")

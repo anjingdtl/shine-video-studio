@@ -9300,7 +9300,7 @@
   ],
   "digests": {
     "api_contract": "0f3252ab42c5c50b997541c3b948d254130e0444c00555c6aa008658170a91ad",
-    "api_schema": "941931c2308c85b3d98b289be309aa5988008b1e12bf04265a419391e6cf9de4",
+    "api_schema": "c1d2924419fa5738074ed6047d5f2ee0d7607b6f8eadb2f15f537a5ce165f1b9",
     "contracts": "4ca01eba6b9408a5559a8dd76c5740b555858a5f4f324f4890d39d9c6eec45c4"
   },
   "discovered": [
@@ -12032,6 +12032,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "PUT /api/v1/manual4/projects/{}/director-style",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "PUT /api/v1/manual4/projects/{}/image-engine",
       "status": "DISCOVERED"
     },
     {

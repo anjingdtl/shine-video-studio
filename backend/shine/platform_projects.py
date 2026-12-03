@@ -173,6 +173,19 @@ def resolve_platform_llm_connection(
     }
 
 
+def resolve_default_local_llm_connection(db: Session, settings: Settings) -> dict[str, Any] | None:
+    """Resolve the first enabled loopback LLM profile without touching any remote host."""
+    rows = db.scalars(
+        select(ProviderProfile)
+        .where(ProviderProfile.enabled.is_(True))
+        .order_by(ProviderProfile.created_at)
+    ).all()
+    for row in rows:
+        if is_loopback_url(row.base_url):
+            return resolve_platform_llm_connection(db, settings, row.id, remote_consent=False)
+    return None
+
+
 def complete_platform_llm_json(connection: dict[str, Any], system_prompt: str, source_text: str) -> dict[str, Any]:
     """Use the configured Chat Completions connection and the shared provider transport."""
     provider = OpenAICompatibleProvider(ProviderConfig(

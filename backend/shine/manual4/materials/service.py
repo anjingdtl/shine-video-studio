@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from shine.foundation.director_styles import (
@@ -26,6 +26,7 @@ from shine.foundation.materials import (
     backfill_m4_asset_to_library,
     enqueue_library_image_generation,
     get_library_task_status,
+    normalize_image_engine_prefs,
     promote_library_version,
     register_uploaded_media_to_library,
     resolve_library_version_file,
@@ -37,6 +38,7 @@ from shine.manual4.comfy.image_workflow import (
     MODEL_FAMILY,
 )
 from shine.manual4.materials.probe import probe_file
+from shine.manual4.materials.prompt_compiler import compile_m4_material_visual_prompt
 from shine.manual4.prompts.service import (
     build_shot_reference_manifest,
     label_ordered_m4_bindings,
@@ -58,6 +60,7 @@ from shine.manual4.storage.models import (
     M4ManualPromptRevision,
     M4MaterialRequirement,
     M4Project,
+    M4SchemaMeta,
     M4Shot,
     M4ShotAssetBinding,
     M4StoryboardRevision,
@@ -94,17 +97,80 @@ def _effective_source_choice(
             return "import_center"
         if sk == "upload":
             return "upload"
-        if sk in {"qwen_t2i", "mock_t2i"}:
+        if sk in {"qwen_t2i", "moss_krea2_t2i", "mock_t2i"}:
             return "generate"
     if candidates:
         sk = str(candidates[0].get("source_kind") or "")
-        if sk in {"qwen_t2i", "mock_t2i"}:
+        if sk in {"qwen_t2i", "moss_krea2_t2i", "mock_t2i"}:
             return "generate"
         if sk == "upload":
             return "upload"
         if sk == "library_adopt":
             return "import_center"
     return ""
+
+
+def _image_engine_meta_key(project_id: str) -> str:
+    return f"project_image_engine:{project_id}"
+
+
+def get_m4_project_image_engine_prefs(m4_db: Session, project_id: str) -> dict[str, Any]:
+    """Single authoritative reader for a Manual4 project's selected image generation engine."""
+    row = m4_db.get(M4SchemaMeta, _image_engine_meta_key(project_id))
+    val = dict(row.value or {}) if row is not None and isinstance(row.value, dict) else {}
+    engine, params = normalize_image_engine_prefs(
+        val.get("image_engine"),
+        val.get("engine_params") if isinstance(val.get("engine_params"), dict) else None,
+    )
+    return {"image_engine": engine, "engine_params": params}
+
+
+def set_m4_project_image_engine_prefs(
+    m4_db: Session,
+    project: M4Project,
+    *,
+    actor: str,
+    image_engine: str,
+    engine_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist a Manual4 project's image workflow choice + parameters."""
+    begin_m4_write(m4_db)
+    engine, params = normalize_image_engine_prefs(image_engine, engine_params)
+    key = _image_engine_meta_key(project.id)
+    row = m4_db.get(M4SchemaMeta, key)
+    payload = {"image_engine": engine, "engine_params": params}
+    if row is None:
+        row = M4SchemaMeta(key=key, value=payload)
+        m4_db.add(row)
+    else:
+        row.value = payload
+        row.updated_at = m4_utcnow()
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="materials",
+            event_type="M4_IMAGE_ENGINE_PREFS_UPDATED",
+            entity_type="m4_project",
+            entity_id=project.id,
+            payload=payload,
+        )
+    )
+    return payload
+
+
+def _derive_unique_seed(m4_db: Session, project_id: str, req_id: str) -> int:
+    attempt_idx = int(
+        m4_db.scalar(
+            select(func.count(M4AssetVersion.id)).where(
+                M4AssetVersion.project_id == project_id,
+                M4AssetVersion.requirement_id == req_id,
+            )
+        )
+        or 0
+    ) + 1
+    digest = hashlib.sha256(f"{project_id}:{req_id}:attempt:{attempt_idx}".encode()).digest()
+    return (int.from_bytes(digest[:4], "big") % 2_000_000_000) + 1
 
 
 def _canonical_key(entity_name: str, variant_name: str = "") -> str:
@@ -843,6 +909,7 @@ def get_materials_state(
             )
 
     verdict = evaluate_m4_readiness(m4_db, project)
+    engine_prefs = get_m4_project_image_engine_prefs(m4_db, project.id)
     return {
         "confirmed_revision": {
             "id": confirmed.id,
@@ -852,6 +919,8 @@ def get_materials_state(
         else None,
         "director_style": summarize_director_style(project.director_style_binding),
         "available_director_styles": list_director_styles(),
+        "image_engine": engine_prefs["image_engine"],
+        "engine_params": engine_prefs["engine_params"],
         "slot_limits": {
             "image": MAX_IMAGE_SLOTS,
             "audio": MAX_AUDIO_SLOTS,
@@ -1198,12 +1267,15 @@ def select_or_generate_material(
     prompt: str = "",
     width: int = DEFAULT_RESOLUTION,
     height: int = DEFAULT_RESOLUTION,
-    seed: int = 1,
+    seed: int | None = None,
     steps: int = DEFAULT_STEPS,
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
-    image_engine: str = "qwen_image_2_1",
+    image_engine: str | None = None,
     engine_params: dict[str, Any] | None = None,
+    use_llm_prompt: bool = True,
+    llm_connection: dict[str, Any] | None = None,
+    llm_mock_responder: Any = None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1225,7 +1297,7 @@ def select_or_generate_material(
                 422,
                 {
                     "code": "M4_GENERATE_ONLY_SUPPORTS_IMAGE",
-                    "message": "音频/视频参考素材暂不支持 Qwen 图像生成，请直接上传或复用。",
+                    "message": "音频/视频参考素材暂不支持图像生成，请直接上传或复用。",
                 },
             )
         req.source_choice = choice
@@ -1308,9 +1380,16 @@ def select_or_generate_material(
             422,
             {
                 "code": "M4_GENERATE_ONLY_SUPPORTS_IMAGE",
-                "message": "音频/视频参考素材暂不支持 Qwen 图像生成，请直接上传或复用。",
+                "message": "音频/视频参考素材暂不支持图像生成，请直接上传或复用。",
             },
         )
+
+    persisted_prefs = get_m4_project_image_engine_prefs(m4_db, project.id)
+    resolved_engine, resolved_params = normalize_image_engine_prefs(
+        image_engine if image_engine is not None else persisted_prefs["image_engine"],
+        engine_params if engine_params is not None else persisted_prefs["engine_params"],
+    )
+    resolved_seed = _derive_unique_seed(m4_db, project.id, req.id) if seed is None else int(seed)
 
     req.source_choice = "generate"
     if req.user_declined or req.status == "declined":
@@ -1318,13 +1397,24 @@ def select_or_generate_material(
         req.status = "missing"
         req.updated_at = m4_utcnow()
 
+    compiled = compile_m4_material_visual_prompt(
+        m4_db,
+        project,
+        req,
+        user_prompt=prompt or "",
+        use_llm=use_llm_prompt,
+        llm_connection=llm_connection,
+        llm_mock_responder=llm_mock_responder,
+    )
     composed = compose_material_image_prompt(
         req.family,
         subject=req.entity_name,
         variant=req.variant_name,
         description=req.description,
-        user_prompt=prompt or "",
+        user_prompt=compiled["appearance"],
         binding=project.director_style_binding,
+        negative_prompt=", ".join(compiled["avoid"]),
+        subject_mode=compiled["subject_mode"],
     )
     effective_prompt = composed["prompt"]
     effective_negative_prompt = composed["negative_prompt"]
@@ -1335,18 +1425,25 @@ def select_or_generate_material(
     use_scene_sheet = bool(scene_sheet_mode and req.family == "scene")
     provenance: dict[str, Any] = {
         "model_family": MODEL_FAMILY,
+        "image_engine": resolved_engine,
+        **({"engine_params": resolved_params} if resolved_engine == "moss_krea2" else {}),
         "prompt": effective_prompt,
         "negative_prompt": effective_negative_prompt,
         "prompt_template_version": template_version,
+        "prompt_compiler": compiled["compiler_mode"],
+        "compiled_appearance": compiled["appearance"],
+        **({"prompt_compiler_model": compiled["compiler_model"]} if compiled.get("compiler_model") else {}),
+        **({"prompt_compiler_warning": compiled["compiler_warning"]} if compiled.get("compiler_warning") else {}),
+        **({"subject_mode": composed.get("subject_mode")} if composed.get("subject_mode") else {}),
         "width": width,
         "height": height,
-        "seed": seed,
+        "seed": resolved_seed,
         "steps": steps,
         **({"character_sheet_mode": True} if use_char_sheet else {}),
         **({"scene_sheet_mode": True} if use_scene_sheet else {}),
         **({"director_style": director_style_meta} if director_style_meta else {}),
     }
-    filename = f"{req.family}_{req.id[:8]}_s{seed}{DEFAULT_IMAGE_EXT}"
+    filename = f"{req.family}_{req.id[:8]}_s{resolved_seed}{DEFAULT_IMAGE_EXT}"
 
     if image_provider is not None:
         started_mono = time.monotonic()
@@ -1354,7 +1451,7 @@ def select_or_generate_material(
             prompt=effective_prompt,
             width=width,
             height=height,
-            seed=seed,
+            seed=resolved_seed,
             steps=steps,
             requirement=req,
         )
@@ -1372,12 +1469,13 @@ def select_or_generate_material(
         style_sig = (director_style_meta or {}).get("resolution_sha256", "")
         sheet_sig = "cs" if use_char_sheet else ("ss" if use_scene_sheet else "single")
         engine_sig = ""
-        if image_engine != "qwen_image_2_1":
-            engine_sig = f"|{image_engine}|{json.dumps(engine_params or {}, sort_keys=True, separators=(',', ':'))}"
+        if resolved_engine != "qwen_image_2_1":
+            params_json = json.dumps(resolved_params or {}, sort_keys=True, separators=(",", ":"))
+            engine_sig = f"|{resolved_engine}|{params_json}"
         req_hash = hashlib.sha256(
             (
                 f"{project.id}|{req.id}|{template_version}|{effective_prompt}|"
-                f"{effective_negative_prompt}|{style_sig}|{sheet_sig}|{int(width)}|{int(height)}|{int(seed)}"
+                f"{effective_negative_prompt}|{style_sig}|{sheet_sig}|{int(width)}|{int(height)}|{int(resolved_seed)}"
                 f"{engine_sig}"
             ).encode()
         ).hexdigest()[:24]
@@ -1397,14 +1495,14 @@ def select_or_generate_material(
                 prompt_template_version=template_version,
                 width=width,
                 height=height,
-                seed=seed,
+                seed=resolved_seed,
                 idempotency_key=idem_key,
                 director_style=director_style_meta,
                 pending_task_id=req.pending_task_id,
                 character_sheet_mode=use_char_sheet,
                 scene_sheet_mode=use_scene_sheet,
-                image_engine=image_engine,
-                engine_params=engine_params,
+                image_engine=resolved_engine,
+                engine_params=resolved_params,
             )
             req.pending_task_id = t["task_id"]
             req.updated_at = m4_utcnow()
@@ -1421,14 +1519,15 @@ def select_or_generate_material(
 
         if task.get("status") in LIBRARY_IMAGE_RETRYABLE_STATUSES:
             err_code = str(task.get("error_code") or task.get("status") or "M4_MATERIAL_TASK_FAILED")
+            engine_display = "MOSS + Krea 2" if resolved_engine == "moss_krea2" else "Qwen-Image 2.1"
             raise HTTPException(
                 409,
                 {
                     "code": err_code,
                     "message": (
-                        "本机 Qwen 出图尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），"
-                        "请先完成小样验证。"
-                        if err_code == "IMAGE_FAMILY_NOT_RENDER_VERIFIED"
+                        f"本机 {engine_display} 出图尚未完成该分类本地小样验证（{err_code}），"
+                        "请先在「设置 → 制作环境」完成小样验证。"
+                        if err_code in {"IMAGE_FAMILY_NOT_RENDER_VERIFIED", "M4_MOSS_KREA2_NOT_READY"}
                         else f"素材生图任务未能启动或已失败（{err_code}）。"
                     ),
                 },
@@ -1452,7 +1551,13 @@ def select_or_generate_material(
                 event_type="M4_ASSET_GENERATION_QUEUED",
                 entity_type="m4_material_requirement",
                 entity_id=req.id,
-                payload={"task_id": task["task_id"], "status": task["status"], "seed": seed},
+                payload={
+                    "task_id": task["task_id"],
+                    "status": task["status"],
+                    "seed": resolved_seed,
+                    "image_engine": resolved_engine,
+                    "prompt_compiler": compiled["compiler_mode"],
+                },
             )
         )
         return {
@@ -1460,6 +1565,8 @@ def select_or_generate_material(
             "status": task["status"],
             "task_id": task["task_id"],
             "requirement_id": req.id,
+            "prompt_compiler": compiled["compiler_mode"],
+            "prompt_compiler_warning": compiled.get("compiler_warning"),
             "asset": _serialize_asset(synced_asset) if synced_asset else None,
             "task": task,
         }
@@ -1474,7 +1581,7 @@ def select_or_generate_material(
         family=req.family,
         entity_name=req.entity_name,
         variant_name=req.variant_name,
-        source_kind="mock_t2i" if is_mock else "qwen_t2i",
+        source_kind="mock_t2i" if is_mock else ("moss_krea2_t2i" if resolved_engine == "moss_krea2" else "qwen_t2i"),
         filename=filename,
         content_type=content_type,
         sha256=digest,
@@ -1655,8 +1762,11 @@ def batch_operate_m4_requirements(
     reason: str = "",
     character_sheet_mode: bool = False,
     scene_sheet_mode: bool = False,
-    image_engine: str = "qwen_image_2_1",
+    image_engine: str | None = None,
     engine_params: dict[str, Any] | None = None,
+    use_llm_prompt: bool = True,
+    llm_connection: dict[str, Any] | None = None,
+    llm_mock_responder: Any = None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1717,7 +1827,7 @@ def batch_operate_m4_requirements(
                     {
                         "requirement_id": req.id,
                         "entity_name": req.entity_name,
-                        "reason": "音频/视频参考不支持 Qwen 生图",
+                        "reason": "音频/视频参考不支持图像生图",
                     }
                 )
                 continue
@@ -1739,6 +1849,9 @@ def batch_operate_m4_requirements(
                         scene_sheet_mode=scene_sheet_mode,
                         image_engine=image_engine,
                         engine_params=engine_params,
+                        use_llm_prompt=use_llm_prompt,
+                        llm_connection=llm_connection,
+                        llm_mock_responder=llm_mock_responder,
                         image_provider=image_provider,
                         platform_db=platform_db,
                     )

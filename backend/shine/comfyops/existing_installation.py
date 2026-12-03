@@ -515,6 +515,20 @@ def model_sources(models_root: Path, family: str, relative: Path, declared: dict
     return [file for file in candidates if file.is_file() and file.resolve() == file]
 
 
+def component_model_sources(models_root: Path, component: dict, relative: Path, declared: dict) -> list[Path]:
+    """Resolve one catalog component's served paths inside ComfyUI models/, including Qwen VAE."""
+    family = str(component.get('destination_family') or '')
+    if not family:
+        return []
+    direct = model_sources(models_root, family, relative, declared)
+    if direct:
+        return direct
+    is_krea_vae = component.get('role') == 'krea_vae' or component.get('component_id') == 'krea-vae'
+    if is_krea_vae and (not relative.parts or relative.parts[0].casefold() != 'qwen'):
+        return model_sources(models_root, family, Path('Qwen') / relative, declared)
+    return []
+
+
 def inspect(root_value: str, catalog: dict) -> dict:
     selected = local_path(root_value)
     root = comfy_root(selected)
@@ -576,7 +590,7 @@ def inspect(root_value: str, catalog: dict) -> dict:
             candidates = sizes.get(spec['size'], [])
             family = component.get('destination_family')
             if family and candidates:
-                preferred = model_sources(root / 'models', family, Path(spec['relative_path']), families)
+                preferred = component_model_sources(root / 'models', component, Path(spec['relative_path']), families)
                 candidates = sorted(candidates, key=lambda row: row[0] not in preferred)
             entry = {'component_id': component['component_id'], 'relative_path': spec['relative_path'],
                      'sha256': spec['sha256'], 'size': spec['size']}

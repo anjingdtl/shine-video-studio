@@ -380,6 +380,8 @@ export type M4MaterialsState = {
   confirmed_revision: { id: string; revision: number } | null;
   director_style?: M4DirectorStyleBindingSummary | null;
   available_director_styles?: M4DirectorStyleOption[];
+  image_engine?: 'qwen_image_2_1' | 'moss_krea2';
+  engine_params?: { refiner_denoise?: number; moss_variant?: 'sft' | 'base'; use_moss_fast_lora?: boolean };
   slot_limits?: { image: number; audio: number; video: number; total?: number };
   requirements: M4MaterialRequirement[];
   assets: M4AssetVersion[];
@@ -484,6 +486,17 @@ export function setM4DirectorStyle(
   });
 }
 
+export function updateM4ProjectImageEngine(
+  projectId: string,
+  body: { image_engine: 'qwen_image_2_1' | 'moss_krea2'; engine_params?: Record<string, unknown> },
+): Promise<{ image_engine: 'qwen_image_2_1' | 'moss_krea2'; engine_params: Record<string, unknown>; state: M4MaterialsState }> {
+  return m4Request(`/manual4/projects/${projectId}/image-engine`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export function selectOrGenerateM4Material(
   projectId: string,
   reqId: string,
@@ -500,12 +513,17 @@ export function selectOrGenerateM4Material(
     scene_sheet_mode?: boolean;
     image_engine?: 'qwen_image_2_1' | 'moss_krea2';
     engine_params?: Record<string, unknown>;
+    use_llm_prompt?: boolean;
+    llm_profile_id?: string;
+    remote_consent?: boolean;
   },
 ): Promise<{
   mode: string;
   status?: string;
   source_choice?: M4MaterialSourceChoice;
   task_id?: string | null;
+  prompt_compiler?: string;
+  prompt_compiler_warning?: string | null;
   asset: M4AssetVersion | null;
   state: M4MaterialsState;
 }> {
@@ -541,6 +559,9 @@ export function batchM4Requirements(
     scene_sheet_mode?: boolean;
     image_engine?: 'qwen_image_2_1' | 'moss_krea2';
     engine_params?: Record<string, unknown>;
+    use_llm_prompt?: boolean;
+    llm_profile_id?: string;
+    remote_consent?: boolean;
   },
 ): Promise<{
   action: M4MaterialBatchAction;

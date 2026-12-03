@@ -272,3 +272,228 @@ def test_seven_stage_preferences_batch_and_moss_execution(api, monkeypatch):
     )
     assert out["status"] == "CANDIDATE_READY"
     assert events == ["submit:561", "free", "upload", "submit:661"]
+
+
+def test_moss_krea2_reconcile_reuses_qwen_vae_with_zero_cache_copy_and_bound_verdict(api, tmp_path, monkeypatch):
+    """Reconciling ComfyUI with Qwen/qwen_image_vae adopts cleanly with zero 30GiB cache copies and returns BOUND."""
+    import hashlib
+
+    from shine.comfyops import existing_installation, host_env, setup_reconcile
+
+    _client, factory, settings = api
+    base_cat = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
+    sample_bytes = b"tiny-test-weight"
+    sample_sha = hashlib.sha256(sample_bytes).hexdigest()
+    tiny_catalog = {
+        **base_cat,
+        "components": [
+            {
+                **comp,
+                "files": [
+                    {**f, "size": len(sample_bytes), "sha256": sample_sha}
+                    for f in (comp.get("files") or [])
+                ],
+            }
+            for comp in base_cat["components"]
+            if comp.get("component_id") in deployment.MOSS_KREA2_COMPONENTS
+        ],
+    }
+
+    comfy_root = tmp_path / "ComfyUI"
+    (comfy_root / "main.py").parent.mkdir(parents=True, exist_ok=True)
+    (comfy_root / "main.py").write_text("# stub\n", encoding="utf-8")
+    (comfy_root / "comfy").mkdir(exist_ok=True)
+    (comfy_root / "pyproject.toml").write_text('[project]\nname = "ComfyUI"\nversion = "0.42.1"\n', encoding="utf-8")
+    py_exe = tmp_path / "python_embeded" / "python.exe"
+    py_exe.parent.mkdir(parents=True, exist_ok=True)
+    py_exe.write_bytes(b"MZ")
+
+    models = comfy_root / "models"
+    for comp in tiny_catalog["components"]:
+        family = comp["destination_family"]
+        for f in comp["files"]:
+            rel = Path("Qwen") / f["relative_path"] if comp["role"] == "krea_vae" else Path(f["relative_path"])
+            target = models / family / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(sample_bytes)
+
+    monkeypatch.setattr(
+        setup_reconcile,
+        "_capability_catalog",
+        lambda cap: tiny_catalog if cap == "moss_krea2" else base_cat,
+    )
+    monkeypatch.setattr(setup_summary, "_catalog_for", lambda cap: tiny_catalog if cap == "moss_krea2" else None)
+    monkeypatch.setattr(host_env, "probe_port", lambda port: {"port": port, "identity": host_env.PORT_FREE})
+    monkeypatch.setattr(
+        "shine.comfyops.adoption.probe_comfy_service",
+        lambda port: {"is_comfyui": False, "version": None},
+    )
+    monkeypatch.setattr(
+        deployment,
+        "load_default_catalog",
+        lambda: {"components": [], "catalog_id": "test", "catalog_version": "1"},
+    )
+    monkeypatch.setattr(existing_installation, "load_default_catalog", lambda: {"components": []}, raising=False)
+
+    with factory() as db:
+        rec = setup_reconcile.reconcile_installation(
+            db, settings, path=str(comfy_root), project_id=None,
+            capability="moss_krea2", adopt=True, port=8188, actor="test",
+        )
+        assert rec["status"] == "RECONCILED"
+        assert rec["complete"] is True
+        assert rec["copied_bytes"] == 0
+        assert rec["cached_from_scan"] == []
+        assert (rec.get("adoption") or {}).get("instance_id")
+
+        cache_dir = Path(settings.comfyops_dir) / "isolated-packages" / ".cache"
+        cached_blobs = [p for p in cache_dir.iterdir() if p.name != ".receipts"] if cache_dir.exists() else []
+        assert cached_blobs == []
+
+        rep = setup_summary.capability_report(
+            db, settings, "moss_krea2",
+            installation={"root": str(comfy_root), "instance_id": rec["adoption"]["instance_id"], "port": 8188},
+            project_id=None,
+        )
+        # Before MOSS_VERIFY/MOSS_SAMPLES, state must never claim READY.
+        assert rep["state"] != "READY"
+        assert rep["facts"]["FILES_VERIFIED"] is True
+
+
+def test_m4_prompt_compiler_unique_seeds_group_framing_and_engine_persistence(tmp_path):
+    """M4 persists image engine, compiles group/male English prompts via LLM, and derives unique seeds."""
+    from fastapi.testclient import TestClient
+
+    from shine.config import Settings
+    from shine.db import Base, make_engine, make_session_factory
+    from shine.main import create_app
+    from tests.manual4.test_p3_materials import LOCAL_ACTION_HEADERS, _minimal_png
+
+    db_path = tmp_path / "shine.db"
+    database_url = f"sqlite:///{db_path.as_posix()}"
+    engine = make_engine(database_url)
+    Base.metadata.create_all(engine)
+    factory = make_session_factory(engine)
+    settings = Settings(data_dir=tmp_path, database_url=database_url, node_pack_gate="diagnose")
+    app = create_app(settings=settings, database_url=database_url, asset_root=tmp_path)
+    app.state.engine.dispose()
+    app.state.engine = engine
+    app.state.session_factory = factory
+
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/v1/platform/manual4-projects",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"title": "尧山大战测试", "max_shot_seconds": 10.0},
+        ).json()["id"]
+
+        wuzhu_anchor = (
+            "a 42-year-old male Jurchen prince-general, broad face and braided hair, "
+            "gold-trimmed black heavy armor"
+        )
+        doc_text = (
+            "## 全局设定\n"
+            "**画风锚点：**\n"
+            "> Photorealistic live-action historical war epic, Northern Song dynasty China in 1131 AD.\n\n"
+            "**人物锚点：**\n"
+            f"- 完颜兀术 Wanyan Wuzhu: `{wuzhu_anchor}`\n\n"
+            "## 第1镜（8s）\n"
+            "完颜兀术指挥金军铁浮屠列阵。\n"
+            "人物：完颜兀术、金军铁浮屠\n"
+            "场景：尧山北原\n"
+            "## 第2镜（8s）\n"
+            "岳飞率领背嵬军骑兵突击。\n"
+            "人物：背嵬军骑兵\n"
+        )
+        imp = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": doc_text, "filename": "yaoshan.md", "import_mode": "storyboard"},
+        )
+        assert imp.status_code == 201
+        conf = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/confirm",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"acknowledge_duration_mismatch": False},
+        )
+        assert conf.status_code == 200
+
+        pref_resp = client.put(
+            f"/api/v1/manual4/projects/{pid}/image-engine",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"image_engine": "moss_krea2", "engine_params": {"refiner_denoise": 0.48}},
+        )
+        assert pref_resp.status_code == 200
+        assert pref_resp.json()["image_engine"] == "moss_krea2"
+
+        state = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
+        assert state["image_engine"] == "moss_krea2"
+        assert state["engine_params"]["refiner_denoise"] == 0.48
+        by_name = {r["entity_name"]: r for r in state["requirements"]}
+
+        llm_calls: list[dict] = []
+        provider_calls: list[dict] = []
+
+        def fake_llm(_system: str, user_msg: str) -> dict:
+            import json as _json
+            body = _json.loads(user_msg)
+            llm_calls.append(body)
+            if "骑兵" in body["entity_name"] or "骑兵" in body.get("user_custom_prompt", ""):
+                return {
+                    "appearance_en": (
+                        "a formation of mounted male Song dynasty Beiwei elite heavy cavalrymen "
+                        "charging on armored warhorses"
+                    ),
+                    "subject_kind": "group",
+                    "avoid_en": ["modern objects", "female warrior"],
+                }
+            return {
+                "appearance_en": wuzhu_anchor,
+                "subject_kind": "single",
+                "avoid_en": ["modern objects"],
+            }
+
+        def fake_provider(**kwargs):
+            provider_calls.append(kwargs)
+            return {"bytes": _minimal_png(64, 64), "is_mock": False, "provider": "stub-moss"}
+
+        app.state.m4_llm_responder = fake_llm
+        app.state.m4_image_provider = fake_provider
+
+        cavalry_id = by_name["背嵬军骑兵"]["id"]
+        wuzhu_id = by_name["完颜兀术"]["id"]
+
+        g1 = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{cavalry_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate", "prompt": "宋朝背嵬军骑兵", "use_llm_prompt": True},
+        )
+        assert g1.status_code == 200
+        asset1 = g1.json()["asset"]
+        assert asset1["source_kind"] == "moss_krea2_t2i"
+        assert asset1["provenance"]["image_engine"] == "moss_krea2"
+        assert asset1["provenance"]["prompt_compiler"] == "llm"
+        assert asset1["provenance"]["subject_mode"] == "group"
+        assert "A cohesive group study showing multiple figures" in provider_calls[0]["prompt"]
+        assert "One person framed from the waist up" not in provider_calls[0]["prompt"]
+
+        # Regenerating without explicit seed must advance seed automatically
+        g2 = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{cavalry_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate", "prompt": "宋朝背嵬军骑兵", "use_llm_prompt": True},
+        )
+        assert g2.status_code == 200
+        assert provider_calls[1]["seed"] != provider_calls[0]["seed"]
+
+        # Distinct entity gets distinct seed, solo portrait framing, and source anchor fallback when LLM is off
+        g3 = client.post(
+            f"/api/v1/manual4/projects/{pid}/materials/{wuzhu_id}/select-or-generate",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"mode": "generate", "use_llm_prompt": False},
+        )
+        assert g3.status_code == 200
+        assert g3.json()["asset"]["provenance"]["prompt_compiler"] == "source_anchor"
+        assert provider_calls[2]["seed"] != provider_calls[0]["seed"]
+        assert "One person framed from the waist up" in provider_calls[2]["prompt"]
+        assert "male Jurchen prince-general" in provider_calls[2]["prompt"]

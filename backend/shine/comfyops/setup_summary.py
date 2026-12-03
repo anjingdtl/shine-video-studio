@@ -157,7 +157,7 @@ def model_file_presence(models_root: str | Path | None, catalog: dict, component
     FILES_FOUND for that reason.  Only
     :mod:`shine.comfyops.verification_receipts` may say verified.
     """
-    from shine.comfyops.existing_installation import model_sources
+    from shine.comfyops.existing_installation import component_model_sources
 
     present, missing, found_bytes = [], [], 0
     base = Path(models_root) if models_root else None
@@ -179,15 +179,7 @@ def model_file_presence(models_root: str | Path | None, catalog: dict, component
                 if candidate.is_file():
                     target = candidate
             elif base is not None and family and not relative.is_absolute():
-                rel_candidates = (
-                    [relative, Path("Qwen") / relative]
-                    if component.get("role") == "krea_vae"
-                    else [relative]
-                )
-                for rel_cand in rel_candidates:
-                    target = next(iter(model_sources(base, family, rel_cand, declared or {})), None)
-                    if target is not None:
-                        break
+                target = next(iter(component_model_sources(base, component, relative, declared or {})), None)
             ok = False
             if target is not None:
                 try:
@@ -1045,7 +1037,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
                 "reason": "真实小样会占用显存和几分钟时间。", "action": "TRIAL",
             }
         if capability == "moss_krea2":
-            return "READY", "MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。", {
+            return "BOUND", "MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。", {
                 "code": "TRIAL_NOT_RUN", "label": "生成 MOSS + Krea 2 验证样片",
                 "reason": "真实小样会占用显存并验证 MOSS + Krea 2 文生图与精修。", "action": "TRIAL",
             }

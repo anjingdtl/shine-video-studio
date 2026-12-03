@@ -8,7 +8,7 @@ One source of truth:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 
@@ -20,9 +20,22 @@ from shine.director_styles.service import (
 )
 from shine.h3.film_type import material_film_type_sentence
 from shine.materialprep.contracts import MaterialImageBrief, MaterialVisualDirection
-from shine.materialprep.image_prompts import COMPOSITION_RULES
+from shine.materialprep.image_prompts import (
+    COMPOSITION_RULES,
+    detect_character_subject_mode,
+)
 from shine.materialprep.image_prompts import compose as compose_image_prompt
 from shine.schemas import FilmType
+
+__all__ = [
+    "VALID_DIRECTOR_STYLE_STRENGTHS",
+    "build_director_style_binding",
+    "build_neutral_film_type_binding",
+    "compose_material_image_prompt",
+    "detect_character_subject_mode",
+    "list_director_styles",
+    "summarize_director_style",
+]
 
 VALID_DIRECTOR_STYLE_STRENGTHS = ("subtle", "balanced", "strong")
 
@@ -147,6 +160,7 @@ def compose_material_image_prompt(
     user_prompt: str = "",
     binding: dict[str, Any] | None = None,
     negative_prompt: str = "",
+    subject_mode: Literal["single", "group"] | None = None,
 ) -> dict[str, Any]:
     """Compose a family-safe Qwen-Image-2.1 prompt + negative pair through the single composer.
 
@@ -210,6 +224,15 @@ def compose_material_image_prompt(
         avoid=avoid,
         questions=[],
     )
+    resolved_subject_mode: Literal["single", "group"] | None = None
+    if norm_family == "character":
+        if subject_mode in {"single", "group"}:
+            resolved_subject_mode = subject_mode
+        else:
+            resolved_subject_mode = detect_character_subject_mode(
+                " ".join([clean_user, subject, variant, description])
+            )
+
     composed = compose_image_prompt(
         norm_family,  # type: ignore[arg-type]
         brief,
@@ -217,6 +240,7 @@ def compose_material_image_prompt(
         requirement_name="",
         film_style=film_style,
         user_text=True,
+        subject_mode=resolved_subject_mode,
     )
     return {
         "prompt": composed.prompt,
@@ -224,4 +248,5 @@ def compose_material_image_prompt(
         "template_version": composed.template_version,
         "prompt_sha256": composed.sha256,
         "director_style": director_meta,
+        "subject_mode": resolved_subject_mode,
     }

@@ -116,4 +116,134 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
     fireEvent.click(screen.getByRole('button', { name: /前往「设置 → 制作环境」整备 MOSS \+ Krea 2/ }));
     expect(onGoSetup).toHaveBeenCalledTimes(1);
   });
+
+  it('shows 整备中 or 待验证小样 badge instead of 已就绪 before MOSS sample verification completes', async () => {
+    const summary = {
+      snapshot_version: 2,
+      computed_at: '2026-12-03T12:00:00Z',
+      project_id: null,
+      installation: {
+        selected: { root: 'F:/ComfyUI', instance_id: 'inst-1', port: 8188, source: 'adopted', reason: 'ok' },
+        candidates: [],
+        choice_required: false,
+      },
+      capabilities: {
+        moss_krea2: {
+          key: 'moss_krea2',
+          label: 'MOSS + Krea 2 电影质感出图',
+          state: 'BOUND',
+          optional: true,
+          facts: { FILES_FOUND: true, FILES_VERIFIED: true, WORKFLOW_VALIDATED: true, RENDER_VERIFIED: false },
+          summary: 'MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。',
+          next_step: { code: 'TRIAL_NOT_RUN', label: '生成 MOSS + Krea 2 验证样片', reason: '待验证小样', action: 'TRIAL' },
+          missing_files: [],
+          two_step: {
+            files: { state: 'READY', label: '文件已就绪并核验' },
+            run: { state: 'PREPARING', label: '后台整备中，完成后自动可用' },
+          },
+        },
+      },
+      progress: [],
+      primary_capability: 'moss_krea2',
+      action_required: null,
+      blockers: [],
+      preparation: { status: 'RUNNING', task_id: 't1', current: 'MOSS_SAMPLES', steps: [] },
+      manual_download_root: 'D:/Shine/data/comfyops/manual-downloads',
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(summary), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    render(<SetupEnvironmentStatus projectId="" />);
+    expect(await screen.findByText('整备中')).toBeInTheDocument();
+    expect(screen.queryByText('已就绪')).not.toBeInTheDocument();
+  });
+
+  it('persists image engine and forwards engine + consented LLM on custom-prompt regeneration in M4', async () => {
+    const { MaterialsStagePage } = await import('../manual4/pages/MaterialsStagePage');
+    const { StudioStub, jsonResponse } = await import('./studioStub');
+
+    const req = {
+      id: 'req-bw',
+      project_id: 'p-m4',
+      storyboard_revision_id: 'sb-1',
+      family: 'character',
+      entity_name: '背嵬军骑兵',
+      variant_name: '',
+      canonical_key: '背嵬军骑兵',
+      description: '随岳飞全速冲锋的精锐骑兵队列',
+      shot_ids: ['shot-1'],
+      status: 'pending',
+      bound_asset_version_id: null,
+      user_declined: false,
+      bound_asset: null,
+      candidates: [],
+      reusable_assets: [],
+    };
+    const m4State = {
+      confirmed_revision: { id: 'sb-1', revision: 1 },
+      image_engine: 'moss_krea2',
+      engine_params: { refiner_denoise: 0.48, moss_variant: 'sft', use_moss_fast_lora: false },
+      requirements: [req],
+      assets: [],
+      shots: [],
+      readiness: { blockers: [], summary: '', ready: false },
+    };
+
+    const stub = new StudioStub([
+      { method: 'GET', pattern: /manual4\/projects\/p-m4\/materials\/requirements$/, respond: () => jsonResponse(m4State) },
+      {
+        method: 'GET',
+        pattern: /manual4\/projects\/p-m4\/llm-options$/,
+        respond: () => jsonResponse([
+          { id: 'llm-1', name: 'Deepseek', provider: 'openai_compatible', model: 'deepseek-chat', base_url: 'https://api.deepseek.com', is_local: false },
+        ]),
+      },
+      {
+        method: 'GET',
+        pattern: /asset-center\/capabilities/,
+        respond: () => jsonResponse({
+          image_capabilities: {
+            QWEN_IMAGE_T2I: { state: 'READY', can_generate: true, can_validate: true, reason: 'ok' },
+            MOSS_KREA2_T2I: { state: 'READY', can_generate: true, can_validate: true, reason: 'ok' },
+          },
+          voice_capabilities: {},
+        }),
+      },
+      {
+        method: 'POST',
+        pattern: /manual4\/projects\/p-m4\/materials\/req-bw\/select-or-generate$/,
+        respond: () => jsonResponse({ mode: 'generate', requirement_id: 'req-bw', asset: null, state: m4State }),
+      },
+    ]);
+
+    try {
+      render(
+        <MaterialsStagePage
+          overview={{ project: { id: 'p-m4', title: '尧山大战' } } as any}
+          onRefresh={async () => {}}
+          onNextStage={() => {}}
+        />,
+      );
+
+      expect(await screen.findByRole('button', { name: /MOSS \+ Krea 2 生成/ })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '自定义提示词' }));
+      expect(await screen.findByPlaceholderText(/沿用当前选定的 MOSS \+ Krea 2 工作流生产/)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText('背嵬军骑兵 自定义生图提示词'), { target: { value: '宋朝背嵬军骑兵' } });
+      fireEvent.click(screen.getByLabelText('授权发送素材描述至该远端模型编译英文视觉提示词'));
+      fireEvent.click(screen.getByRole('button', { name: /MOSS \+ Krea 2 生成/ }));
+
+      const calls = stub.callsOf('POST', /req-bw\/select-or-generate$/);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].body).toMatchObject({
+        mode: 'generate',
+        prompt: '宋朝背嵬军骑兵',
+        image_engine: 'moss_krea2',
+        use_llm_prompt: true,
+        llm_profile_id: 'llm-1',
+        remote_consent: true,
+      });
+    } finally {
+      stub.restore();
+    }
+  });
 });

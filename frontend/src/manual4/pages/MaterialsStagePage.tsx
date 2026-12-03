@@ -15,6 +15,7 @@ import { CharacterSheetToggle } from '../../shared/CharacterSheetToggle';
 import {
   DEFAULT_MOSS_ENGINE_PARAMS,
   ImageEngineSelector,
+  normalizeClientMossParams,
   type ImageEngine,
   type MossEngineParams,
 } from '../../shared/ImageEngineSelector';
@@ -25,6 +26,7 @@ import {
   batchM4Requirements,
   createM4MaterialRequirement,
   declineM4Material,
+  fetchM4LlmOptions,
   fetchM4Materials,
   fetchM4MaterialTask,
   promoteM4Asset,
@@ -32,9 +34,11 @@ import {
   searchM4Library,
   selectOrGenerateM4Material,
   setM4DirectorStyle,
+  updateM4ProjectImageEngine,
   uploadM4Asset,
   type M4AssetVersion,
   type M4LibraryItem,
+  type M4LlmOption,
   type M4MaterialBatchAction,
   type M4MaterialRequirement,
   type M4MaterialShot,
@@ -296,6 +300,10 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [sceneSheetMode, setSceneSheetMode] = useState(false);
   const [imageEngine, setImageEngine] = useState<ImageEngine>('qwen_image_2_1');
   const [mossParams, setMossParams] = useState<MossEngineParams>(DEFAULT_MOSS_ENGINE_PARAMS);
+  const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
+  const [useLlmPrompt, setUseLlmPrompt] = useState(true);
+  const [llmProfileId, setLlmProfileId] = useState('');
+  const [remoteConsent, setRemoteConsent] = useState(false);
   const [specExpandedOverride, setSpecExpandedOverride] = useState<boolean | null>(null);
 
   // Step 2: filters, selection, card progressive disclosure & modals
@@ -324,6 +332,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [centerPickerReq, setCenterPickerReq] = useState<M4MaterialRequirement | null>(null);
   const uploadInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
+  const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
+  const needsRemoteConsent = Boolean(useLlmPrompt && selectedLlm && !selectedLlm.is_local);
+
   const syncStyleControlsFromState = useCallback((data: M4MaterialsState) => {
     setStyleProfileId(data.director_style?.profile_id ?? '');
     setStyleStrength(
@@ -334,14 +345,36 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         ? data.director_style.film_type
         : '',
     );
+    if (data.image_engine === 'moss_krea2' || data.image_engine === 'qwen_image_2_1') {
+      setImageEngine(data.image_engine);
+    }
+    if (data.engine_params) {
+      setMossParams(normalizeClientMossParams(data.engine_params));
+    }
   }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await fetchM4Materials(projectId);
+      const [data, llms] = await Promise.all([
+        fetchM4Materials(projectId),
+        fetchM4LlmOptions(projectId).catch(() => [] as M4LlmOption[]),
+      ]);
       setState(data);
       syncStyleControlsFromState(data);
+      setLlmOptions(llms);
+      if (llms.length > 0) {
+        setLlmProfileId((prev) => {
+          const chosen = prev && llms.some((item) => item.id === prev) ? prev : llms[0].id;
+          try {
+            const remembered = window.sessionStorage.getItem(`m4-mat-llm-consent:${projectId}:${chosen}`);
+            setRemoteConsent(remembered === 'true');
+          } catch {
+            setRemoteConsent(false);
+          }
+          return chosen;
+        });
+      }
     } catch (err) {
       onMessage?.(`读取四阶素材状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -360,6 +393,58 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       await onRefresh();
     },
     [onRefresh, syncStyleControlsFromState],
+  );
+
+  const handleEngineChange = useCallback((nextEngine: ImageEngine) => {
+    setImageEngine(nextEngine);
+    void updateM4ProjectImageEngine(projectId, {
+      image_engine: nextEngine,
+      engine_params: mossParams,
+    })
+      .then((res) => {
+        setState(res.state);
+      })
+      .catch((err) => {
+        onMessage?.(`保存生图工作流偏好失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      });
+  }, [projectId, mossParams, onMessage]);
+
+  const handleMossParamsChange = useCallback((nextParams: MossEngineParams) => {
+    setMossParams(nextParams);
+    if (imageEngine === 'moss_krea2') {
+      void updateM4ProjectImageEngine(projectId, {
+        image_engine: 'moss_krea2',
+        engine_params: nextParams,
+      })
+        .then((res) => {
+          setState(res.state);
+        })
+        .catch(() => {
+          /* next explicit submit also carries engine_params */
+        });
+    }
+  }, [projectId, imageEngine]);
+
+  const engineDisplay = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen-Image 2.1';
+  const engineShort = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen';
+
+  const ensureLlmReady = useCallback(() => {
+    if (needsRemoteConsent && !remoteConsent) {
+      onMessage?.(
+        '当前文本模型为远端服务，请先在「步骤 1 · LLM 视觉提示词编译」勾选授权发送描述，或取消勾选 LLM 编译后直接生图。',
+        'error',
+      );
+      return false;
+    }
+    return true;
+  }, [needsRemoteConsent, remoteConsent, onMessage]);
+
+  const llmRequestFields = useMemo(
+    () => ({
+      use_llm_prompt: useLlmPrompt,
+      ...(useLlmPrompt && llmProfileId ? { llm_profile_id: llmProfileId, remote_consent: remoteConsent } : {}),
+    }),
+    [useLlmPrompt, llmProfileId, remoteConsent],
   );
 
   const pendingTaskIds = (state?.requirements ?? [])
@@ -389,7 +474,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             if (failedCode) {
               const readable =
                 failedCode === 'IMAGE_FAMILY_NOT_RENDER_VERIFIED'
-                  ? '本机 Qwen 出图尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），请先完成本地小样验证'
+                  ? '本机出图工作流尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），请先在「设置 → 制作环境」完成小样验证'
                   : failedCode;
               onMessage?.(`部分素材生成未通过（${readable}），请检查并重试。`, 'error');
             } else if (!(latest.requirements ?? []).some((r) => r.pending_task_id)) {
@@ -420,13 +505,13 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
       if (res.director_style?.profile_id) {
         onMessage?.(
           `已应用导演风格「${res.director_style.name_zh ?? res.director_style.profile_id}」`
-          + `${savedFilmLabel ? `（${savedFilmLabel}）` : ''}，后续 Qwen 生图将自动注入画风约束。`,
+          + `${savedFilmLabel ? `（${savedFilmLabel}）` : ''}，后续素材生图将自动注入画风约束。`,
           'success',
         );
       } else if (savedFilmLabel) {
-        onMessage?.(`已应用影片类型「${savedFilmLabel}」（中性基线），后续 Qwen 生图将按该影片类型生成。`, 'success');
+        onMessage?.(`已应用影片类型「${savedFilmLabel}」（中性基线），后续素材生图将按该影片类型生成。`, 'success');
       } else {
-        onMessage?.('已清除项目导演风格与影片类型，后续 Qwen 生图将使用中性基线。', 'success');
+        onMessage?.('已清除项目导演风格与影片类型，后续素材生图将使用中性基线。', 'success');
       }
     } catch (err) {
       onMessage?.(`保存导演风格失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -436,6 +521,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   };
 
   const handleGenerate = async (req: M4MaterialRequirement) => {
+    if (!ensureLlmReady()) return;
     const reqId = req.id;
     setBusyKey(`gen:${reqId}`);
     setSubmittingGenIds([reqId]);
@@ -445,17 +531,19 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         prompt: promptsByReq[reqId] ?? '',
         character_sheet_mode: req.family === 'character' && characterSheetMode,
         scene_sheet_mode: req.family === 'scene' && sceneSheetMode,
-        ...(imageEngine === 'moss_krea2' ? { image_engine: imageEngine, engine_params: mossParams } : {}),
+        image_engine: imageEngine,
+        engine_params: mossParams,
+        ...llmRequestFields,
       });
       await applyNewState(res.state);
+      const warnSuffix = res.prompt_compiler_warning ? `（注意：${res.prompt_compiler_warning}）` : '';
       if (res.asset) {
         const elapsedText = typeof res.asset.elapsed_seconds === 'number'
           ? `（耗时 ${formatElapsedSeconds(res.asset.elapsed_seconds)}）`
           : '';
-        onMessage?.(`已生成候选参考图${elapsedText}，请核对后点击「确认采用」。`, 'success');
+        onMessage?.(`已通过 ${engineDisplay} 生成候选参考图${elapsedText}，请核对后点击「确认采用」。${warnSuffix}`, 'success');
       } else if (res.task_id) {
-        const engineName = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen';
-        onMessage?.(`已提交「${req.entity_name}」${engineName} 生图任务，完成后自动刷新候选图。`, 'success');
+        onMessage?.(`已提交「${req.entity_name}」${engineShort} 生图任务，完成后自动刷新候选图。${warnSuffix}`, 'success');
       }
     } catch (err) {
       onMessage?.(`生成失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -672,6 +760,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     opts?: { clearSelection?: boolean; label?: string },
   ) => {
     if (targetIds.length === 0) return;
+    if (action === 'generate' && !ensureLlmReady()) return;
     setBusyKey(`batch:${action}`);
     if (action === 'generate') {
       setSubmittingGenIds(targetIds);
@@ -683,8 +772,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         prompts_by_req: action === 'generate' ? promptsByReq : undefined,
         character_sheet_mode: action === 'generate' ? characterSheetMode : undefined,
         scene_sheet_mode: action === 'generate' ? sceneSheetMode : undefined,
-        ...(action === 'generate' && imageEngine === 'moss_krea2'
-          ? { image_engine: imageEngine, engine_params: mossParams }
+        ...(action === 'generate'
+          ? {
+            image_engine: imageEngine,
+            engine_params: mossParams,
+            ...llmRequestFields,
+          }
           : {}),
       });
       await applyNewState(res.state);
@@ -868,8 +961,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         : phase === 'generating'
           ? '生成中…'
           : phase === 'pending'
-            ? `Qwen 生成${sheetSuffix}`
-            : `重新生成${sheetSuffix}`;
+            ? `${engineShort} 生成${sheetSuffix}`
+            : `${engineShort} 重新生成${sheetSuffix}`;
 
     const shotLabels = req.shot_ids.map((id) => shotCodeMap.get(id) ?? id.slice(0, 6));
     const shownShots = shotLabels.slice(0, 4);
@@ -992,7 +1085,22 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                     />
                   )}
                   <div className="m4-cand-tile-meta">
-                    <span className="m4-footer-note">
+                    <span
+                      className="m4-footer-note"
+                      title={typeof cand.provenance?.compiled_appearance === 'string'
+                        ? `英文生图描述：${cand.provenance.compiled_appearance}`
+                        : undefined}
+                    >
+                      {cand.source_kind === 'moss_krea2_t2i' || cand.provenance?.image_engine === 'moss_krea2'
+                        ? 'MOSS + Krea 2 · '
+                        : cand.source_kind === 'qwen_t2i'
+                          ? 'Qwen · '
+                          : ''}
+                      {cand.provenance?.prompt_compiler === 'llm'
+                        ? 'LLM 英文编译 · '
+                        : cand.provenance?.prompt_compiler === 'source_anchor'
+                          ? '源文档锚点 · '
+                          : ''}
                       {cand.sheet_mode && SHEET_MODE_LABELS[cand.sheet_mode]
                         ? `${SHEET_MODE_LABELS[cand.sheet_mode]} · `
                         : ''}
@@ -1036,7 +1144,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             <input
               className="m4-input"
               aria-label={`${req.entity_name} 自定义生图提示词`}
-              placeholder="可选：补充或覆盖 Qwen-Image-2.1 生图描述"
+              placeholder={`可选：补充或覆盖 ${engineDisplay} 生图描述（将沿用当前选定的 ${engineDisplay} 工作流生产）`}
               value={promptVal}
               onChange={(e) => setPromptsByReq((prev) => ({ ...prev, [req.id]: e.target.value }))}
             />
@@ -1321,11 +1429,72 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                 <div role="region" aria-label="素材生图工作流选择" className="m4-step1-row">
                   <ImageEngineSelector
                     engine={imageEngine}
-                    onEngineChange={setImageEngine}
+                    onEngineChange={handleEngineChange}
                     params={mossParams}
-                    onParamsChange={setMossParams}
+                    onParamsChange={handleMossParamsChange}
                     disabled={busyKey !== null}
                   />
+                  {llmOptions.length > 0 && (
+                    <div className="m4-toolbar" style={{ marginTop: 8, flexWrap: 'wrap', gap: 10 }}>
+                      <label className="m4-req-check">
+                        <input
+                          type="checkbox"
+                          checked={useLlmPrompt}
+                          disabled={busyKey !== null}
+                          onChange={(e) => setUseLlmPrompt(e.target.checked)}
+                        />
+                        <span>LLM 视觉提示词编译（自动理解描述/自定义提示词并区分单人/群像）</span>
+                      </label>
+                      {useLlmPrompt && (
+                        <select
+                          className="m4-input"
+                          aria-label="选择素材提示词编译模型"
+                          style={{ maxWidth: 260 }}
+                          value={llmProfileId}
+                          disabled={busyKey !== null}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setLlmProfileId(nextId);
+                            let nextConsent = false;
+                            try {
+                              nextConsent = window.sessionStorage.getItem(`m4-mat-llm-consent:${projectId}:${nextId}`) === 'true';
+                            } catch {
+                              nextConsent = false;
+                            }
+                            setRemoteConsent(nextConsent);
+                          }}
+                        >
+                          {llmOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.name} · {opt.model}{opt.is_local ? '（本机）' : '（远端）'}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      {needsRemoteConsent && (
+                        <label className="m4-req-check">
+                          <input
+                            type="checkbox"
+                            checked={remoteConsent}
+                            disabled={busyKey !== null}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setRemoteConsent(checked);
+                              try {
+                                window.sessionStorage.setItem(
+                                  `m4-mat-llm-consent:${projectId}:${llmProfileId}`,
+                                  checked ? 'true' : 'false',
+                                );
+                              } catch {
+                                /* ignore */
+                              }
+                            }}
+                          />
+                          <span>授权发送素材描述至该远端模型编译英文视觉提示词</span>
+                        </label>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div role="region" aria-label="多视图定妆照与场景四视图选项" className="m4-step1-row">

@@ -31,9 +31,11 @@ from shine.manual4.materials.service import (
     search_m4_library_assets,
     select_or_generate_material,
     set_m4_project_director_style,
+    set_m4_project_image_engine_prefs,
     sync_m4_material_tasks,
     upload_m4_asset,
 )
+from shine.platform_projects import resolve_default_local_llm_connection, resolve_platform_llm_connection
 
 materials_router = APIRouter()
 
@@ -47,10 +49,20 @@ class M4SelectOrGenerateBody(BaseModel):
     prompt: str = ""
     width: int = Field(default=1024, ge=256, le=2048)
     height: int = Field(default=1024, ge=256, le=2048)
-    seed: int = Field(default=1, ge=0)
+    seed: int | None = Field(default=None, ge=0)
     steps: int = Field(default=25, ge=1, le=60)
     character_sheet_mode: bool = False
     scene_sheet_mode: bool = False
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] | None = None
+    engine_params: dict[str, Any] | None = None
+    use_llm_prompt: bool = True
+    llm_profile_id: str | None = None
+    remote_consent: bool = False
+
+
+class M4ImageEnginePrefsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
     engine_params: dict[str, Any] = Field(default_factory=dict)
 
@@ -100,8 +112,11 @@ class M4BatchRequirementsBody(BaseModel):
     reason: str = ""
     character_sheet_mode: bool = False
     scene_sheet_mode: bool = False
-    image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
-    engine_params: dict[str, Any] = Field(default_factory=dict)
+    image_engine: Literal["qwen_image_2_1", "moss_krea2"] | None = None
+    engine_params: dict[str, Any] | None = None
+    use_llm_prompt: bool = True
+    llm_profile_id: str | None = None
+    remote_consent: bool = False
 
 
 class M4DirectorStyleBody(BaseModel):
@@ -152,6 +167,30 @@ def m4_set_director_style(
     }
 
 
+@materials_router.put("/projects/{project_id}/image-engine")
+def m4_set_image_engine_prefs(
+    project_id: str,
+    body: M4ImageEnginePrefsBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = set_m4_project_image_engine_prefs(
+        m4_db,
+        project,
+        actor=actor,
+        image_engine=body.image_engine,
+        engine_params=body.engine_params,
+    )
+    m4_db.commit()
+    return {
+        **result,
+        "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings),
+    }
+
+
 @materials_router.get("/projects/{project_id}/materials/requirements")
 def m4_materials_requirements(
     project_id: str,
@@ -192,6 +231,26 @@ def m4_create_material_requirement(
     }
 
 
+def _resolve_m4_prompt_llm(
+    *,
+    platform_db: PlatformDB,
+    request: Request,
+    use_llm_prompt: bool,
+    llm_profile_id: str | None,
+    remote_consent: bool,
+) -> tuple[dict[str, Any] | None, Any]:
+    mock_responder = getattr(request.app.state, "m4_llm_responder", None)
+    if not use_llm_prompt:
+        return None, None
+    settings = request.app.state.settings
+    if llm_profile_id:
+        conn = resolve_platform_llm_connection(
+            platform_db, settings, llm_profile_id, remote_consent=remote_consent,
+        )
+        return conn, mock_responder
+    return resolve_default_local_llm_connection(platform_db, settings), mock_responder
+
+
 @materials_router.post("/projects/{project_id}/materials/{req_id}/select-or-generate")
 def m4_select_or_generate(
     project_id: str,
@@ -204,6 +263,15 @@ def m4_select_or_generate(
 ) -> dict[str, Any]:
     project = _project(project_id, platform_db, m4_db)
     provider = getattr(request.app.state, "m4_image_provider", None)
+    llm_conn, llm_mock = (None, None)
+    if (body.mode or "generate").strip().lower() == "generate" and not body.asset_version_id:
+        llm_conn, llm_mock = _resolve_m4_prompt_llm(
+            platform_db=platform_db,
+            request=request,
+            use_llm_prompt=body.use_llm_prompt,
+            llm_profile_id=body.llm_profile_id,
+            remote_consent=body.remote_consent,
+        )
     result = select_or_generate_material(
         m4_db,
         request.app.state.session_factory,
@@ -225,6 +293,9 @@ def m4_select_or_generate(
         scene_sheet_mode=body.scene_sheet_mode,
         image_engine=body.image_engine,
         engine_params=body.engine_params,
+        use_llm_prompt=body.use_llm_prompt,
+        llm_connection=llm_conn,
+        llm_mock_responder=llm_mock,
         image_provider=provider,
         platform_db=platform_db,
     )
@@ -266,6 +337,15 @@ def m4_batch_requirements(
 ) -> dict[str, Any]:
     project = _project(project_id, platform_db, m4_db)
     provider = getattr(request.app.state, "m4_image_provider", None)
+    llm_conn, llm_mock = (None, None)
+    if (body.action or "").strip().lower() == "generate":
+        llm_conn, llm_mock = _resolve_m4_prompt_llm(
+            platform_db=platform_db,
+            request=request,
+            use_llm_prompt=body.use_llm_prompt,
+            llm_profile_id=body.llm_profile_id,
+            remote_consent=body.remote_consent,
+        )
     result = batch_operate_m4_requirements(
         m4_db,
         request.app.state.session_factory,
@@ -282,6 +362,9 @@ def m4_batch_requirements(
         scene_sheet_mode=body.scene_sheet_mode,
         image_engine=body.image_engine,
         engine_params=body.engine_params,
+        use_llm_prompt=body.use_llm_prompt,
+        llm_connection=llm_conn,
+        llm_mock_responder=llm_mock,
         image_provider=provider,
         platform_db=platform_db,
     )
