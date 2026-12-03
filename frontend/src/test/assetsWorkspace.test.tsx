@@ -25,6 +25,17 @@ const apiMock = vi.hoisted(() => ({
     project_id: 'p1', project_title: '雾港', film_style: 'cel-shaded', film_type: 'animation',
     world: '中世纪欧洲，人物着长袍皮甲。', style_version: 1,
   })),
+  getCapabilities: vi.fn(async (): Promise<Record<string, unknown>> => ({
+    workspaces: ['director', 'assets'],
+    image_capabilities: {
+      ...Object.fromEntries(['T2I', 'I2I', 'INPAINT', 'MULTIREF', 'WARDROBE', 'RGBA'].map((mode) => [
+        `QWEN_IMAGE_${mode}`, { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: mode === 'T2I', reason: '本机验证尚未完成。' },
+      ])),
+      MOSS_KREA2_T2I: { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: true, reason: '需要三类小样。' },
+    },
+    voice_capabilities: { TTS_MANDARIN: { state: 'PENDING_LOCAL_VALIDATION', reason: '本机验证尚未完成。' } },
+    t2i_runtime: {},
+  })),
 }));
 
 vi.mock('../asset-center/api', () => ({
@@ -38,17 +49,7 @@ vi.mock('../asset-center/api', () => ({
   promoteLibraryVersion: apiMock.promoteLibraryVersion,
   assignLibraryVersion: apiMock.assignLibraryVersion,
   getVisualFacts: apiMock.getVisualFacts,
-  getCapabilities: vi.fn(async () => ({
-    workspaces: ['director', 'assets'],
-    image_capabilities: {
-      ...Object.fromEntries(['T2I', 'I2I', 'INPAINT', 'MULTIREF', 'WARDROBE', 'RGBA'].map((mode) => [
-        `QWEN_IMAGE_${mode}`, { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: mode === 'T2I', reason: '本机验证尚未完成。' },
-      ])),
-      MOSS_KREA2_T2I: { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: true, reason: '需要三类小样。' },
-    },
-    voice_capabilities: { TTS_MANDARIN: { state: 'PENDING_LOCAL_VALIDATION', reason: '本机验证尚未完成。' } },
-    t2i_runtime: {},
-  })),
+  getCapabilities: apiMock.getCapabilities,
   listAssignments: vi.fn(async () => ({ items: [] })),
   getLibraryTask: vi.fn(async () => { throw new Error('task not found'); }),
 }));
@@ -80,6 +81,48 @@ it('切换到 MOSS 后限制创作模式，并提交独立验证参数', async (
   }));
   await user.click(qwen);
   expect(screen.getByRole('button', { name: '多图合成' })).toBeEnabled();
+});
+
+it('MOSS 节点枚举缺口展示 invalid_options，且 2K 角色五视图受 MOSS_KREA2_2K 门禁约束', async () => {
+  apiMock.getCapabilities.mockResolvedValueOnce({
+    workspaces: ['director', 'assets'],
+    image_capabilities: {
+      MOSS_KREA2_T2I: {
+        state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: false, reason: '缺少原生节点枚举。',
+        blockers: [{
+          code: 'IMAGE_GRAPH_NOT_VERIFIED',
+          stages: { moss_stage1: { invalid_options: [{ node_id: '552', input: 'type', value: 'moss_image' }] } },
+        }],
+      },
+      MOSS_KREA2_2K: { state: 'PENDING_LOCAL_VALIDATION', can_generate: false, can_validate: true, reason: '2K 尚未验证。' },
+    },
+    image_engines: {
+      default_engine: 'qwen_image_2_1',
+      engines: {
+        qwen_image_2_1: { label: 'Qwen-Image 2.1 标准', supported_modes: ['T2I', 'I2I'], runtime: {} },
+        moss_krea2: {
+          label: 'MOSS + Krea 2 电影质感', supported_modes: ['T2I', 'I2I'], runtime: {},
+          sheet_capabilities: {
+            character: { state: 'READY', can_generate: true, can_validate: false, reason: '已就绪。' },
+            scene: { state: 'READY', can_generate: true, can_validate: false, reason: '已就绪。' },
+          },
+        },
+      },
+    },
+    voice_capabilities: {},
+    t2i_runtime: {},
+  });
+  const user = userEvent.setup();
+  render(<AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
+    projects={[]} projectId="" projectAssets={[]} />);
+  await user.click(screen.getByRole('button', { name: 'MOSS + Krea 2 电影质感' }));
+  expect(await screen.findByText(/type=moss_image/)).toBeInTheDocument();
+  await user.click(screen.getByRole('checkbox', { name: '生成角色五视图定妆照' }));
+  const widthInput = screen.getByRole('spinbutton', { name: '宽度（像素）' });
+  await user.clear(widthInput);
+  await user.type(widthInput, '2048');
+  expect(screen.getByText('2K 尚未验证。')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '等待本机能力验证' })).toBeDisabled();
 });
 
 afterEach(() => {

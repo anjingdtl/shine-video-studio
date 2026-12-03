@@ -863,11 +863,27 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
                     width=width, height=height, seed=int(seed), expected_state=expected_state,
                 )
                 if candidate:
-                    _save_candidate(
+                    version_id, digest, task_status = _save_candidate(
                         factory, settings, task_id, payload, candidate["content"], candidate["graph_sha"],
                         resolved["fingerprint"], candidate["prompt_id"], renderer, candidate["attempt_id"],
                         elapsed_seconds=max(0, round(time.monotonic() - started_mono)),
                     )
+                    with factory.begin() as db:
+                        add_audit(
+                            db,
+                            "shine-worker",
+                            "LIBRARY_IMAGE_TASK_FINISHED",
+                            "library_render_task",
+                            task_id,
+                            {
+                                "status": task_status,
+                                "image_engine": ENGINE_MOSS_KREA2,
+                                "prompt_id": candidate["prompt_id"],
+                                "version_id": version_id,
+                                "sha256": digest,
+                                "lease_id": lease_id,
+                            },
+                        )
                 return
             object_info = resolved.get("object_info")
             style_loras = resolve_live_image_loras(
@@ -2172,7 +2188,6 @@ def _execute_t2i_character_sheet(
                     total_steps=total_steps,
                     completed_steps=step_records,
                     expected_state=expected_state,
-                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
                 )
                 if not ok:
                     return
@@ -2428,7 +2443,6 @@ def _execute_t2i_scene_sheet(
                     total_steps=total_steps,
                     completed_steps=step_records,
                     expected_state=expected_state,
-                    **({"attempt_offset": 1, "task_fingerprint": resolved["fingerprint"]} if is_moss else {}),
                 )
                 if not ok:
                     return

@@ -57,7 +57,8 @@ export type LibraryTask = {
 export type ImageGraphReport = {
   complete?: boolean;
   missing_nodes?: string[];
-  missing_inputs?: string[];
+  missing_inputs?: Array<string | { node_id?: string; class_type?: string; input?: string }>;
+  invalid_options?: Array<{ node_id?: string; input?: string; value?: unknown }>;
   error_code?: string;
 };
 

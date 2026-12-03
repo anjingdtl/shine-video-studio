@@ -145,7 +145,9 @@ def verify_graph(stage: GraphStage, graph: dict, object_info: dict) -> dict[str,
             # Upload names are validated by LoadImage at submit time.
             elif key != "image" and schema:
                 values = schema[0] if isinstance(schema[0], list) else (
-                    schema[1].get("options") if schema[0] == "COMBO" and len(schema) > 1 else None
+                    schema[1].get("options")
+                    if schema[0] == "COMBO" and len(schema) > 1 and isinstance(schema[1], dict)
+                    else None
                 )
                 if values is not None and value not in values:
                     invalid_options.append({"node_id": node_id, "input": key, "value": value})

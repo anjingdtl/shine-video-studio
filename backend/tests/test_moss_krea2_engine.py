@@ -18,6 +18,7 @@ from shine.comfyops.models import ComfyInstance, ResourceLease
 from shine.materialprep import execution as image_execution
 from shine.materialprep import qwen_workflow, runtime
 from shine.materialprep.engines import moss_krea2, qwen21
+from shine.models import AppSetting, AuditEvent
 from tests.test_asset_center import _rights_upload
 
 pytestmark = pytest.mark.integration
@@ -299,3 +300,106 @@ def test_unconfirmed_release_cannot_start_stage2_or_release_the_gpu_lease(engine
         lease = db.get(ResourceLease, next(iter(engine.fake.leases)))
         assert lease.status == "RECONCILE_REQUIRED"
         assert db.scalar(select(LibraryVersion)) is None
+
+
+def test_moss_resolve_runtime_survives_inner_qwen_graph_commit(engine, monkeypatch):
+    def readiness_with_commit(db, settings, *, object_info=None):
+        if object_info is not None:
+            runtime.record_graph_verification(
+                db, settings, engine.config, {"complete": True}, source="live_probe",
+            )
+        return {
+            "layer": runtime.LAYER_GRAPH_VERIFIED,
+            "fingerprint": runtime.current_fingerprint(engine.config),
+            "families": {},
+            "renderer": {"state": "RUNNING"},
+            "scene_sheet_lora": {"lora_ready": False},
+        }
+
+    monkeypatch.setattr(runtime, "readiness", readiness_with_commit)
+    row = _run(engine, _enqueue(engine.client, validation_only=True))
+    with engine.factory() as db:
+        assert db.get(AppSetting, runtime.GRAPH_EVIDENCE_KEY) is not None
+        task = db.get(LibraryRenderTask, row["id"])
+        assert db.get(AppSetting, f"image-graph:{task.runtime_fingerprint}") is not None
+
+
+def test_moss_2k_gate_blocks_character_sheet_bypass_and_i2i_2k_validation(engine):
+    client = engine.client
+    engine.lora_ready["ready"] = True
+    for category in ("character", "scene", "prop"):
+        _run(engine, _enqueue(client, category=category, validation_only=True))
+    source = _rights_upload(client, _solid_png(256, 256, (10, 100, 220))).json()
+    refs = [{"media_id": source["id"], "order": 0, "role": "canvas"}]
+    blocked_i2i_2k = _enqueue(
+        client, mode="I2I", references=refs, validation_only=True, output={"width": 2048, "height": 1152},
+    ).json()["items"][0]
+    assert blocked_i2i_2k["status"] == "BLOCKED_CAPABILITY"
+    with engine.factory() as db:
+        assert db.get(LibraryRenderTask, blocked_i2i_2k["id"]).workflow_revision_hash is None
+    blocked_sheet_2k = _enqueue(
+        client, category="character", character_sheet_mode=True, output={"width": 2048, "height": 2048},
+    ).json()["items"][0]
+    assert blocked_sheet_2k["status"] == "BLOCKED_CAPABILITY"
+    _run(engine, _enqueue(client, validation_only=True, output={"width": 2048, "height": 1152}))
+    assert _cap(client, "MOSS_KREA2_2K")["state"] == "READY"
+    queued_sheet_2k = _enqueue(
+        client, category="character", character_sheet_mode=True, output={"width": 2048, "height": 2048},
+    ).json()["items"][0]
+    assert queued_sheet_2k["status"] == "QUEUED"
+
+
+def test_moss_single_image_audit_new_attempt_and_reconcile(engine, monkeypatch):
+    client, factory = engine.client, engine.factory
+    row = _run(engine, _enqueue(client, validation_only=True))
+    with factory() as db:
+        finished = db.scalars(select(AuditEvent).where(
+            AuditEvent.entity_id == row["id"], AuditEvent.event_type == "LIBRARY_IMAGE_TASK_FINISHED",
+        )).all()
+        assert len(finished) == 1
+        assert finished[0].payload["image_engine"] == moss_krea2.SPEC.engine_id
+
+    # Pre-submit failure can create a new attempt preserving MOSS engine fields.
+    resp = _enqueue(client, validation_only=True, engine_params={"refiner_denoise": 0.42})
+    failed_id = resp.json()["items"][0]["id"]
+    with factory.begin() as db:
+        task = db.get(LibraryRenderTask, failed_id)
+        task.status = "FAILED"
+        task.error_code = "IMAGE_GRAPH_NOT_VERIFIED"
+    cloned = client.post(f"{ROOT}/image-jobs/{failed_id}/new-attempt", json={
+        "confirmed": True, "idempotency_key": uuid4().hex,
+    })
+    assert cloned.status_code == 202, cloned.text
+    cloned_body = cloned.json()
+    assert cloned_body["image_engine"] == moss_krea2.SPEC.engine_id
+    assert cloned_body["engine_params"]["refiner_denoise"] == 0.42
+
+    # Stage 2 UNKNOWN reconciles cleanly using node 661 while Stage 1 stays UNKNOWN.
+    from shine.comfy import client as comfy_client
+
+    monkeypatch.setattr(comfy_client, "ComfyUIClient", lambda *_args, **_kwargs: engine.fake)
+    orig_poll = execution._poll_with_heartbeat
+
+    def interrupt_stage2(_client, _factory, _task_id, _worker_id, _state, prompt_id):
+        if len(engine.fake.submissions) == 2:
+            raise image_execution.ImageExecutionError("IMAGE_OUTCOME_RECONCILIATION_REQUIRED", prompt_id=prompt_id)
+        return orig_poll(_client, _factory, _task_id, _worker_id, _state, prompt_id)
+
+    engine.fake.submissions.clear()
+    monkeypatch.setattr(execution, "_poll_with_heartbeat", interrupt_stage2)
+    unknown_row = _run(engine, _enqueue(client, validation_only=True), expected="UNKNOWN")
+    reconciled = client.post(f"{ROOT}/image-jobs/{unknown_row['id']}/reconcile", json={"evidence": "stage2 check"})
+    assert reconciled.status_code == 200, reconciled.text
+    assert reconciled.json()["status"] == "CANDIDATE_READY"
+    assert reconciled.json()["reconciliation"] == "CANDIDATE_ADOPTED"
+
+    # Stage 1 UNKNOWN stays UNKNOWN on reconcile (never adopts intermediate image as final).
+    def interrupt_stage1(_client, _factory, _task_id, _worker_id, _state, prompt_id):
+        raise image_execution.ImageExecutionError("IMAGE_OUTCOME_RECONCILIATION_REQUIRED", prompt_id=prompt_id)
+
+    monkeypatch.setattr(execution, "_poll_with_heartbeat", interrupt_stage1)
+    stage1_unknown = _run(engine, _enqueue(client, validation_only=True), expected="UNKNOWN")
+    stage1_rec = client.post(f"{ROOT}/image-jobs/{stage1_unknown['id']}/reconcile", json={"evidence": "stage1 check"})
+    assert stage1_rec.status_code == 200, stage1_rec.text
+    assert stage1_rec.json()["status"] == "UNKNOWN"
+    assert stage1_rec.json()["reconciliation"] == "MOSS_KREA2_STEP_RECONCILED_INCOMPLETE"

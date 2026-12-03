@@ -287,10 +287,11 @@ def resolve_runtime(
         require_loopback_url(base_url, allow_remote=False)
         if object_info is None:
             object_info = ComfyUIClient(base_url, max_retries=0).object_info()
-        with factory.begin() as db:
+        with factory() as db:
             report = _capabilities(db, settings, engine_params=engine_payload["engine_params"],
                                    object_info=object_info, renderer_owned=True)
             capability, can_queue = _moss_request_capability(report, engine_payload)
+            db.commit()
         engine = report["image_engines"]["engines"][engine_id]
         evidence = engine["mode_runtimes"][engine_payload["mode"]]
         if not can_queue or evidence["layer"] != runtime.LAYER_GRAPH_VERIFIED:

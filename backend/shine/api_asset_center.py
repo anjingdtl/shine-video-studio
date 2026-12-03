@@ -563,8 +563,9 @@ def _moss_request_capability(report: dict, payload: dict) -> tuple[dict, bool]:
     can_queue = bool(capability[key])
     if mode == "T2I" and payload["category"] not in {"character", "costume", "scene", "prop"}:
         return {**capability, key: False, "reason": "请选择人物、服装、场景或道具分类。"}, False
-    if (not (payload.get("character_sheet_mode") or payload.get("scene_sheet_mode"))
-            and max(payload["output"].values()) >= 2048):
+    if not payload.get("scene_sheet_mode") and max(payload["output"].values()) >= 2048:
+        if payload.get("validation_only") and mode != "T2I":
+            return {**capability, key: False, "reason": "2K 验证小样请使用 MOSS + Krea 2 文生图。"}, False
         upscale = report["image_capabilities"][moss_krea2.CAPABILITY_2K]
         if not upscale[key]:
             return {**capability, key: False, "reason": upscale["reason"]}, False
@@ -1580,7 +1581,9 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             mode=body.mode,
             payload=item_payload,
             workflow_revision_hash=(
-                "MASK_CUTOUT_V1" if manual_cutout else QWEN_EDIT_TEMPLATE_SHA256 if body.mode != "T2I" else None
+                "MASK_CUTOUT_V1" if manual_cutout
+                else None if is_moss or body.mode == "T2I"
+                else QWEN_EDIT_TEMPLATE_SHA256
             ),
             runtime_fingerprint=None,
             status="QUEUED" if can_queue else "BLOCKED_CAPABILITY",

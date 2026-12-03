@@ -388,7 +388,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   }, [variantKey, mossVariant, mossFast, readyTaskIds]);
   const mossReport = variantKey ? variantReport?.key === variantKey ? variantReport.report : null : capabilities;
   const mossProjection = mossReport?.image_engines?.engines.moss_krea2;
-  const moss2k = !hybridFamily && Math.max(width, height) >= 2048 ? mossReport?.image_capabilities.MOSS_KREA2_2K : undefined;
+  const moss2k = hybridFamily !== 'scene' && Math.max(width, height) >= 2048 ? mossReport?.image_capabilities.MOSS_KREA2_2K : undefined;
   const selectedCapability = isMoss
     ? hybridFamily ? mossProjection?.sheet_capabilities?.[hybridFamily]
       : mossReport?.image_capabilities[isMossRefine ? 'MOSS_KREA2_I2I_REFINE' : 'MOSS_KREA2_T2I']
@@ -777,6 +777,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file, 'reference'); event.target.value = ''; }} />
         </div>
         {isCharacterSheet && references.length > 1 && <div className="asset-inline-error" role="alert">角色定妆照仅支持 1 张角色参考图，请先移除多余参考图。</div>}
+        {isMossRefine && references.length > 1 && <div className="asset-inline-error" role="alert">质感精修仅支持 1 张底图，请先移除多余参考图。</div>}
         {references.length > 0 && <div className="asset-reference-list">{references.map((row, index) => <div key={row.id} className="asset-reference-row">
           <img src={row.media_url} alt="" /><div className="asset-reference-name"><b>第 {index + 1} 张 · {row.filename}</b><small>{row.width} × {row.height} px · {row.sha256.slice(0, 10)}</small></div>
           <select aria-label={`第 ${index + 1} 张图片用途`} value={row.role} onChange={(event) => setReferences((rows) => rows.map((item) => item.id === row.id ? { ...item, role: event.target.value } : item))}>
@@ -802,7 +803,14 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           {isMoss && selectedCapability.blockers?.length ? <ul className="asset-blocker-list">
             {selectedCapability.blockers.map((blocker, i) => <li key={`${blocker.code}-${blocker.filename ?? i}`}>
               <b>{blocker.filename ?? blocker.code}</b><span>{IMAGE_BLOCKER_LABELS[blocker.code]?.text ?? '查看本机出图配置。'}</span>
-              {blocker.stages && <small>{Object.values(blocker.stages).flatMap(({ missing_nodes }) => missing_nodes ?? []).join('、')}</small>}
+              {blocker.stages && (() => {
+                const detail = Object.values(blocker.stages).flatMap((stage) => [
+                  ...(stage.missing_nodes ?? []),
+                  ...(stage.missing_inputs ?? []).map((item) => typeof item === 'string' ? item : `${item.class_type ?? ''}.${item.input ?? ''}`),
+                  ...(stage.invalid_options ?? []).map((item) => `${item.input ?? ''}=${String(item.value ?? '')}`),
+                ]).filter(Boolean);
+                return detail.length ? <small>{detail.join('、')}</small> : null;
+              })()}
             </li>)}
           </ul> : null}
           {blockerRows.length > 0 && <ul className="asset-blocker-list">
