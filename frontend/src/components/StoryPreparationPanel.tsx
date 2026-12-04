@@ -58,7 +58,7 @@ export function StoryPreparationPanel({ projectId, documentId, documentHash, sty
   const [tasks, setTasks] = useState<StoryTask[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [facts, setFacts] = useState('');
-  const [pacing, setPacing] = useState<PacingValue>('balanced');
+  const [pacing, setPacing] = useState<PacingValue>('narrative_drama');
   const [continuity, setContinuity] = useState<Record<string, string>>({});
   const [carryover, setCarryover] = useState<Record<string, ContinuityInfo>>({});
   const [message, setMessage] = useState('');
@@ -131,7 +131,7 @@ export function StoryPreparationPanel({ projectId, documentId, documentHash, sty
         <textarea value={facts} onChange={(e) => setFacts(e.target.value)} rows={3} />
       </label>
       <fieldset className="pacing-picker">
-        <legend>剧情节奏（切换后重新提取才生效）</legend>
+        <legend>影片类型（切换后重新提取才生效）</legend>
         {pacingOptions.map(([value, label, hint]) => (
           <label key={value} className={`pacing-option${pacing === value ? ' active' : ''}`}>
             <input type="radio" name="material-outline-pacing" value={value} checked={pacing === value}

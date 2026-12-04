@@ -370,7 +370,11 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
         params=_sorted_params(
             _P("document_id", required=False, derive=True, max_length=80),
             _P("locked_facts", type="string_list", required=False, max_length=20),
-            _P("pacing", type="enum", required=False, enum=("compact", "balanced", "relaxed")),
+            # The four film profiles plus the historical three values the API
+            # still maps; the single source is shine.materialprep.pacing.
+            _P("pacing", type="enum", required=False,
+               enum=("narrative_drama", "art_house", "documentary", "commercial",
+                     "compact", "balanced", "relaxed")),
             _P("project_id", binding="path", max_length=120),
         ),
         api_route="POST /api/v1/projects/{project_id}/story-preparation/outlines",
@@ -393,7 +397,7 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
         page="导演模式",
         examples=("帮我把这本小说整理成故事大纲",),
         note="大纲确认仍由用户亲自完成。",
-        contract_revision=3,
+        contract_revision=4,
     ),
     CapabilityDeclaration(
         action_id="storyboard_generate",

@@ -33,22 +33,26 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shine.h3.narrator import is_narrator_speaker
+from shine.materialprep.pacing import FilmProfileSpec, resolve_film_profile
 
 # --- Numbers the server owns ----------------------------------------------------
 
 #: Default Mandarin pace in spoken characters per second for untagged beats.
+#: It is the default profile's number; every other profile carries its own.
 SPEECH_CHARS_PER_SECOND = 4.2
 _FAST_SPEECH_ENERGIES = ("erupt", "pressure")
 _SLOW_SPEECH_ENERGIES = ("calm", "aftermath", "turn_pause")
+#: The published rates of the default profile.  A profile that speaks at another
+#: pace scales them by the same proportion, so the fast/slow contrast survives.
+_FAST_SPEECH_RATE = 4.6
+_SLOW_SPEECH_RATE = 3.5
 #: The shortest a spoken line lasts, however few its characters.
 MIN_LINE_SECONDS = 1.2
-#: One line longer than this cannot be delivered at a natural pace inside a
-#: shot that also has to show the action: the writer splits it.
-MAX_LINE_SECONDS = 6.5
 #: All the lines of one beat together; a beat carries at most this much speech.
 MAX_BEAT_SPEECH_SECONDS = 8.5
-#: The action a beat shows around its speech, and the pause between two lines.
-BEAT_ACTION_SECONDS = 2.0
+#: The pause between two lines of one beat.  The action a beat shows around its
+#: speech, the longest one line and the lowest dialogue density are the film
+#: profile's, read through :func:`resolve_film_profile`.
 LINE_GAP_SECONDS = 0.4
 #: A scene is never asked for less than one render segment.
 MIN_SCENE_SECONDS = 4.0
@@ -69,8 +73,6 @@ _ORIENTATION_TRANSITIONS = frozenset({
     "episode_open", "time_jump", "location_switch", "flashback_in",
 })
 _CONFLICT_MODES = frozenset({"dialogue", "action", "hybrid"})
-MAX_LOW_NARRATION_RATIO = 0.35
-MIN_AVG_DIALOGUE_CHARS = 6.0
 
 #: Verbs of an inner state.  Nothing here can be photographed: a beat that uses
 #: one has not been dramatized, it has been summarised.  Emotions a performer
@@ -151,24 +153,36 @@ _BEAT_SCOPED_REFUSAL_CODES = frozenset({
 })
 
 
-def speech_rate_for_energy(beat_energy: str | None) -> float:
+def _rate_for(profile: FilmProfileSpec, published_rate: float) -> float:
+    """One energy tier's rate under a profile that may speak at another pace."""
+    if profile.speech_chars_per_second == SPEECH_CHARS_PER_SECOND:
+        return published_rate
+    return round(profile.speech_chars_per_second * published_rate / SPEECH_CHARS_PER_SECOND, 3)
+
+
+def speech_rate_for_energy(
+    beat_energy: str | None,
+    film_profile: str | FilmProfileSpec | None = None,
+) -> float:
     """Natural spoken characters per second for the source beat."""
+    profile = resolve_film_profile(film_profile)
     if beat_energy in _FAST_SPEECH_ENERGIES:
-        return 4.6
+        return _rate_for(profile, _FAST_SPEECH_RATE)
     if beat_energy in _SLOW_SPEECH_ENERGIES:
-        return 3.5
-    return SPEECH_CHARS_PER_SECOND
+        return _rate_for(profile, _SLOW_SPEECH_RATE)
+    return profile.speech_chars_per_second
 
 
-def speech_pacing_guidance() -> str:
+def speech_pacing_guidance(film_profile: str | FilmProfileSpec | None = None) -> str:
     """Project the same timing facts into the writer and director briefs."""
+    profile = resolve_film_profile(film_profile)
     fast = "/".join(_FAST_SPEECH_ENERGIES)
     slow = "/".join(_SLOW_SPEECH_ENERGIES)
     return (
         "The server estimates speech by dividing the line's character count by the beat's rate: "
-        f"{fast} at {speech_rate_for_energy(_FAST_SPEECH_ENERGIES[0]):g} chars/s, "
-        f"{slow} at {speech_rate_for_energy(_SLOW_SPEECH_ENERGIES[0]):g} chars/s, "
-        f"and other beats at {speech_rate_for_energy(None):g} chars/s. "
+        f"{fast} at {speech_rate_for_energy(_FAST_SPEECH_ENERGIES[0], profile):g} chars/s, "
+        f"{slow} at {speech_rate_for_energy(_SLOW_SPEECH_ENERGIES[0], profile):g} chars/s, "
+        f"and other beats at {speech_rate_for_energy(None, profile):g} chars/s. "
         f"Each line takes at least {MIN_LINE_SECONDS:g}s. "
     )
 
@@ -189,33 +203,43 @@ def filmability_iron_rules_guidance() -> str:
     )
 
 
-def spoken_seconds(text: str, *, beat_energy: str | None = None) -> float:
+def spoken_seconds(
+    text: str,
+    *,
+    beat_energy: str | None = None,
+    film_profile: str | FilmProfileSpec | None = None,
+) -> float:
     """Seconds a line lasts at a natural pace: its characters over the rate.
 
     Punctuation counts: a comma or an ellipsis is a pause the performer takes.
     """
-    return max(MIN_LINE_SECONDS, _spoken_char_count(text) / speech_rate_for_energy(beat_energy))
+    profile = resolve_film_profile(film_profile)
+    return max(MIN_LINE_SECONDS, _spoken_char_count(text) / speech_rate_for_energy(beat_energy, profile))
 
 
-def beat_speech_seconds(beat: dict[str, Any]) -> float:
+def beat_speech_seconds(beat: dict[str, Any], *, film_profile: str | FilmProfileSpec | None = None) -> float:
+    profile = resolve_film_profile(film_profile)
     energy = beat.get("beat_energy")
     return sum(
-        (spoken_seconds(str(line.get("text") or ""), beat_energy=energy)
+        (spoken_seconds(str(line.get("text") or ""), beat_energy=energy, film_profile=profile)
          for line in beat.get("spoken_lines") or [] if isinstance(line, dict)),
         0.0,
     )
 
 
-def beat_seconds(beat: dict[str, Any]) -> float:
+def beat_seconds(beat: dict[str, Any], *, film_profile: str | FilmProfileSpec | None = None) -> float:
     """The screen time one beat takes: its action, plus its speech with a breath between lines."""
+    profile = resolve_film_profile(film_profile)
     lines = [line for line in (beat.get("spoken_lines") or []) if isinstance(line, dict) and line.get("text")]
-    speech = beat_speech_seconds(beat) + LINE_GAP_SECONDS * max(0, len(lines) - 1)
-    return round(BEAT_ACTION_SECONDS + speech, 2)
+    speech = beat_speech_seconds(beat, film_profile=profile) + LINE_GAP_SECONDS * max(0, len(lines) - 1)
+    return round(profile.beat_action_seconds + speech, 2)
 
 
-def scene_seconds(payload: dict[str, Any]) -> float:
+def scene_seconds(payload: dict[str, Any], *, film_profile: str | FilmProfileSpec | None = None) -> float:
     """The screen time a whole drama scene script asks for."""
-    return round(sum(beat_seconds(beat) for beat in payload.get("beats") or [] if isinstance(beat, dict)), 2)
+    profile = resolve_film_profile(film_profile)
+    return round(sum(beat_seconds(beat, film_profile=profile)
+                     for beat in payload.get("beats") or [] if isinstance(beat, dict)), 2)
 
 
 # --- The L0 verdict on one scene ------------------------------------------------
@@ -251,10 +275,11 @@ def check_drama_scene(
     cast: tuple[str, ...] | list[str] = (),
     locations: tuple[str, ...] | list[str] = (),
     transition: str | None = None,
-    narration_level: str = "low",
-    dialogue_ratio_percent: int | None = 60,
+    narration_level: str | None = None,
+    dialogue_ratio_percent: int | None = None,
     scene_budget_seconds: float | None = None,
     scene_conflict_mode: str = "dialogue",
+    film_profile: str | FilmProfileSpec | None = None,
 ) -> DramaVerdict:
     """The zero-token verdict on one drama scene script.
 
@@ -262,7 +287,13 @@ def check_drama_scene(
     dialogue under non-zero ratio, and missing transition bridges are refused by
     name.  Inner states, unestablished cast, and weak openings are reported as
     non-blocking warnings.
+
+    Every threshold and every switch is read from the film profile, so a
+    documentary is not judged by a drama's numbers.  A caller that names
+    nothing gets the default profile, which is exactly the behaviour this gate
+    had before profiles existed.
     """
+    profile = resolve_film_profile(film_profile)
     verdict = DramaVerdict()
     location = str(payload.get("location") or "").strip()
     if not location:
@@ -272,14 +303,18 @@ def check_drama_scene(
     beats = [beat for beat in payload.get("beats") or [] if isinstance(beat, dict)]
     if not beats:
         verdict.refusals.append({"code": "DRAMA_BEATS_MISSING"})
-    if transition in _BRIDGE_REQUIRED_TRANSITIONS and not str(payload.get("entry_bridge") or "").strip():
+    if (profile.require_entry_bridge and transition in _BRIDGE_REQUIRED_TRANSITIONS
+            and not str(payload.get("entry_bridge") or "").strip()):
         # Any scene joining a previous scene (continuous or non-continuous jump)
         # must state how it bridges or anchors the transition.
         verdict.refusals.append({"code": "DRAMA_ENTRY_BRIDGE_MISSING", "transition": transition})
     known = set(cast)
-    effective_narration = narration_level if narration_level in {"none", "low", "high"} else "low"
+    effective_narration = (
+        narration_level if narration_level in {"none", "low", "high"} else profile.default_narration_level
+    )
     effective_ratio = (
-        60 if dialogue_ratio_percent is None or isinstance(dialogue_ratio_percent, bool)
+        profile.default_dialogue_ratio
+        if dialogue_ratio_percent is None or isinstance(dialogue_ratio_percent, bool)
         else int(dialogue_ratio_percent)
     )
     conflict_mode = scene_conflict_mode if scene_conflict_mode in _CONFLICT_MODES else "dialogue"
@@ -345,17 +380,17 @@ def check_drama_scene(
                     })
             else:
                 dialogue_char_lengths.append(char_count)
-            seconds = spoken_seconds(text, beat_energy=energy)
-            if seconds > MAX_LINE_SECONDS + 1e-9:
+            seconds = spoken_seconds(text, beat_energy=energy, film_profile=profile)
+            if seconds > profile.max_line_seconds + 1e-9:
                 verdict.refusals.append({
                     "code": "DRAMA_LINE_TOO_LONG", "beat": beat_index, "line": line_index,
                     "characters": char_count,
                     "seconds": round(seconds, 2),
-                    "max_characters": int(MAX_LINE_SECONDS * speech_rate_for_energy(energy)),
+                    "max_characters": int(profile.max_line_seconds * speech_rate_for_energy(energy, profile)),
                 })
         if beat_has_non_empty_line:
             spoken_beats_count += 1
-        speech_seconds = beat_speech_seconds(beat)
+        speech_seconds = beat_speech_seconds(beat, film_profile=profile)
         if speech_seconds > MAX_BEAT_SPEECH_SECONDS + 1e-9:
             verdict.refusals.append({
                 "code": "DRAMA_BEAT_SPEECH_TOO_LONG", "beat": beat_index,
@@ -373,7 +408,7 @@ def check_drama_scene(
                 "beat": beat_index,
                 "matched": cross_ref.group(0),
             })
-        est_beat_s = beat_seconds(beat)
+        est_beat_s = beat_seconds(beat, film_profile=profile)
         if action_text and est_beat_s <= SHORT_BEAT_OVERLOAD_SECONDS + 1e-9:
             seq_connectors = _SEQUENTIAL_ACTION_CONNECTOR.findall(action_text)
             action_clauses = [
@@ -405,7 +440,8 @@ def check_drama_scene(
 
         # Static short-dialogue pingpong detection (consecutive >=3 beats).
         if (
-            len(non_empty_lines) == 1
+            profile.check_static_pingpong
+            and len(non_empty_lines) == 1
             and not is_narrator_speaker(non_empty_lines[0][0])
             and non_empty_lines[0][1] <= 10
             and action_text
@@ -508,7 +544,7 @@ def check_drama_scene(
     if effective_narration == "low" and narration_lines_count > 0:
         max_narration_lines = 1 if len(beats) <= 2 else 2
         narration_ratio = (narration_chars / total_spoken_chars) if total_spoken_chars > 0 else 0.0
-        ratio_exceeded = effective_ratio != 0 and narration_ratio > MAX_LOW_NARRATION_RATIO + 1e-9
+        ratio_exceeded = effective_ratio != 0 and narration_ratio > profile.max_low_narration_ratio + 1e-9
         if narration_lines_count > max_narration_lines or ratio_exceeded:
             verdict.refusals.append({
                 "code": "DRAMA_NARRATION_RATIO_EXCEEDED",
@@ -517,7 +553,7 @@ def check_drama_scene(
                 "narration_chars": narration_chars,
                 "total_spoken_chars": total_spoken_chars,
                 "narration_ratio_percent": round(narration_ratio * 100, 1),
-                "max_ratio_percent": int(MAX_LOW_NARRATION_RATIO * 100),
+                "max_ratio_percent": int(profile.max_low_narration_ratio * 100),
             })
 
     if effective_ratio != 0 and len(beats) >= 3:
@@ -532,7 +568,7 @@ def check_drama_scene(
         else:
             capped_ratio = min(max(effective_ratio, 0), 65)
             min_spoken_beats = max(2, math.ceil(len(beats) * capped_ratio / 100.0))
-            min_avg_chars = MIN_AVG_DIALOGUE_CHARS
+            min_avg_chars = profile.min_avg_dialogue_chars
             sparse = (spoken_beats_count < min_spoken_beats) or (avg_dialogue_chars < min_avg_chars)
         if sparse:
             verdict.refusals.append({
@@ -727,12 +763,34 @@ def architecture_brief(outline: dict[str, Any], plan: dict[str, Any], document_t
 # --- The server's verdict on what the model wrote --------------------------------
 
 
-def scene_verdict(payload: dict[str, Any], context: dict[str, Any]) -> DramaVerdict:
+def _film_profile_of(context: dict[str, Any] | None) -> str | None:
+    """The film profile a verified context carries, when it names one.
+
+    The context is rebuilt from the confirmed outline by
+    ``story.verified_production_context``, so this reads the one fact and never
+    a second copy of it.
+    """
+    if not isinstance(context, dict):
+        return None
+    value = context.get("film_profile")
+    if not value:
+        production = context.get("production_context")
+        value = production.get("film_profile") if isinstance(production, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def scene_verdict(
+    payload: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    film_profile: str | FilmProfileSpec | None = None,
+) -> DramaVerdict:
     """``check_drama_scene`` against the verified context of one scene.
 
     The cast and the registered places are read from the same verified
     production context the writer read, so the verdict and the prompt can
-    never disagree about who and what exists.
+    never disagree about who and what exists.  The film profile is the
+    context's own fact unless a caller names one explicitly.
     """
     production = context.get("production_context") or {}
     cast = [name.strip() for character in production.get("characters") or [] if isinstance(character, dict)
@@ -742,10 +800,10 @@ def scene_verdict(payload: dict[str, Any], context: dict[str, Any]) -> DramaVerd
                  if isinstance(entry, dict) and entry.get("name")]
     slot = production.get("scene_slot") or {}
     raw_narration = context.get("narration_level")
-    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else "low"
+    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else None
     raw_ratio = context.get("dialogue_ratio_percent")
     dialogue_ratio = (
-        int(raw_ratio) if isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool) else 60
+        int(raw_ratio) if isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool) else None
     )
     raw_mode = slot.get("scene_conflict_mode")
     conflict_mode = raw_mode if raw_mode in _CONFLICT_MODES else "dialogue"
@@ -758,6 +816,7 @@ def scene_verdict(payload: dict[str, Any], context: dict[str, Any]) -> DramaVerd
         dialogue_ratio_percent=dialogue_ratio,
         scene_budget_seconds=production.get("scene_budget_seconds"),
         scene_conflict_mode=conflict_mode,
+        film_profile=film_profile if film_profile is not None else _film_profile_of(context),
     )
 
 
@@ -776,7 +835,7 @@ def drama_server_fields(payload: dict[str, Any], context: dict[str, Any]) -> dic
     production = context.get("production_context") or {}
     span = production.get("source_offsets") or {}
     slot = production.get("scene_slot") or {}
-    seconds = scene_seconds(payload)
+    seconds = scene_seconds(payload, film_profile=_film_profile_of(context))
     budget = production.get("scene_budget_seconds")
     warnings = list(scene_verdict(payload, context).warnings)
     if budget:
@@ -1036,7 +1095,7 @@ def run_drama_supervisor_and_local_repair(
     repair_payload = build_local_repair_payload(working, windows, context)
     try:
         raw_repair = call_local_repair(
-            drama_local_repair_prompt(),
+            drama_local_repair_prompt(_film_profile_of(context)),
             repair_payload,
             DramaLocalRepairPatch.model_json_schema(),
         )

@@ -163,8 +163,8 @@ REUSABLE_TASK_STATUSES = ("QUEUED", "RUNNING", "PAUSED", "NEEDS_REVIEW", "SUCCEE
 
 
 def queue_outline(db, project_id, document, gateway, facts, pacing=None):
-    from shine.materialprep.pacing import normalize_pacing
-    pacing = normalize_pacing(pacing)
+    from shine.materialprep.pacing import resolve_film_profile
+    pacing = resolve_film_profile(pacing).id
     profile = gateway.profile_for_role(db, "scriptwriter")
     fingerprint = text_consent.fingerprint(profile)
     base = {"project": project_id, "document": document.id, "hash": document.sha256,
@@ -327,8 +327,9 @@ def _extract_segment_chars(gateway, profile) -> int:
 
 
 def _merge(factory, gateway, project_id, document, ids, facts, pacing=None):
-    from shine.materialprep.pacing import normalize_pacing, pacing_instruction
-    pacing = normalize_pacing(pacing)
+    from shine.materialprep.pacing import resolve_film_profile
+    film_profile = resolve_film_profile(pacing)
+    pacing = film_profile.id
     with factory() as db:
         profile = gateway.profile_for_role(db, "scriptwriter")
         nodes = [db.get(AgentArtifact, key) for key in ids]
@@ -347,7 +348,7 @@ def _merge(factory, gateway, project_id, document, ids, facts, pacing=None):
                   "dialogue, asset IDs, production completion or H3 prompts. Return the declared shallow JSON. "
                   "For every main character that really appears, write a short introduction (identity, appearance, "
                   "temperament) grounded only in the supplied part descriptions into characters[].introduction; "
-                  "never invent a biography. " + pacing_instruction(pacing))
+                  "never invent a biography. " + film_profile.outline_instruction)
         budget = budget_report(context, schema, system, gateway.config_for(profile))
         if not budget["fits"]:
             return {"status": "FAILED", "error_code": "LLM_CONTEXT_BUDGET_EXCEEDED", "budget": budget}
@@ -838,8 +839,9 @@ def _run_pending_story_unit(factory, settings, worker_id, *, gateway=None, heart
                                 leaf_desc[r["name"]] = r["description"]
                     merge_intro = {c.get("name"): c.get("introduction", "")
                                    for c in final.payload_json.get("characters", []) if c.get("name")}
-                    from shine.materialprep.pacing import normalize_pacing, pacing_label
-                    pacing = normalize_pacing(state.get("pacing"))
+                    from shine.materialprep.pacing import resolve_film_profile
+                    film_profile = resolve_film_profile(state.get("pacing"))
+                    pacing = film_profile.id
                     payload = {**final.payload_json, "document_id": document.id, "document_sha256": document.sha256,
                         "original_text_sha256": hashlib.sha256(document.text.encode()).hexdigest(),
                         "offset_unit": "unicode_codepoint",
@@ -849,7 +851,7 @@ def _run_pending_story_unit(factory, settings, worker_id, *, gateway=None, heart
                                         "stable_identity": str(uuid5(NAMESPACE_URL,
                                                                      f"shine:{project_id}:character:{name}"))}
                                        for name in names],
-                        "pacing": pacing, "pacing_label": pacing_label(pacing),
+                        "pacing": pacing, "pacing_label": film_profile.label,
                         "source_locked_facts": [{"scene_key": leaf.payload_json["scene_key"],
                                                  "locked_facts": leaf.payload_json.get("locked_facts", []),
                                                  "artifact_id": leaf.id} for leaf in leaves],
@@ -1456,9 +1458,15 @@ def verified_production_context(db, project_id, source_text, supplied, *, requir
         for idx, ch in enumerate(outline_characters, start=1)
         if isinstance(ch, dict) and str(ch.get("entity_id") or ch.get("name") or "").strip()
     ]
+    from shine.materialprep.pacing import resolve_film_profile
+
     context = {"outline_artifact_id": outline.id, "outline_sha256": outline.sha256,
                "document_id": document.id, "document_sha256": document.sha256,
                "production_section_id": section_id, "source_offsets": span,
+               # The one fact every later stage reads: the film profile the
+               # confirmed outline was written for.  Nothing downstream keeps a
+               # second copy of it.
+               "film_profile": resolve_film_profile(outline.payload_json.get("pacing")).id,
                "story_line": outline.payload_json.get("story_line", []),
                "timeline": outline.payload_json.get("timeline", []),
                "characters": outline_characters,

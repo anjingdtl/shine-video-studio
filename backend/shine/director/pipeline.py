@@ -970,7 +970,7 @@ def _scene_qa(*, factory, gateway, project_id: str, task_id: str, trace: dict,
     unit_id = f"scene:{trace.get('volume_id')}:{section.get('section_id')}"
     # Imported here (not at module scope) so the module keeps its existing import
     # graph; the session factory is the caller's, never a new engine.
-    from shine.models import ProjectDocument
+    from shine.models import AgentArtifact, ProjectDocument
     try:
         with factory() as db:
             mode = flags.mode("qa", db, project_id)
@@ -981,11 +981,16 @@ def _scene_qa(*, factory, gateway, project_id: str, task_id: str, trace: dict,
             # The authoritative length of the document the offsets point into.
             document = db.get(ProjectDocument, trace.get("volume_document_id") or "")
             document_length = len(document.text or "") if document is not None else None
+            # The one fact the whole chain reads: the film profile the confirmed
+            # outline of this volume was written for.
+            outline = db.get(AgentArtifact, trace.get("outline_artifact_id") or "")
+            film_profile = (outline.payload_json or {}).get("pacing") if outline is not None else None
         report = qa.check_scene_script(
             payload, unit_id=unit_id, section=section, source_text=source_text,
             source_length=document_length,
             known_characters=guards["known_characters"],
-            secret_statements=guards["secret_statements"])
+            secret_statements=guards["secret_statements"],
+            film_profile=film_profile)
         summary = {"mode": mode, **report.as_dict()}
         if mode != "on" or not report.needs_semantic_review:
             return summary

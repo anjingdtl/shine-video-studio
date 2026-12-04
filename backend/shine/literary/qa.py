@@ -182,8 +182,12 @@ def check_scene_script(
     source_length: int | None = None,
     known_characters: tuple[str, ...] = (),
     secret_statements: tuple[str, ...] = (),
+    film_profile: str | None = None,
 ) -> QaReport:
     """L0 checks for one scene script.  No model, no cost, no guessing."""
+    from shine.materialprep.pacing import resolve_film_profile
+
+    profile = resolve_film_profile(film_profile)
     report = QaReport(level=L0)
     text = str(payload.get("text") or "")
 
@@ -216,7 +220,8 @@ def check_scene_script(
                 {"characters": unknown[:8]}, unit_id))
 
     leaks = [marker for marker in SECRET_MARKERS
-             if marker in text and any(marker in secret for secret in secret_statements)]
+             if profile.check_secret_markers
+             and marker in text and any(marker in secret for secret in secret_statements)]
     if leaks:
         report.checks.append(QaCheck(
             "SCENE_SECRET_LEAK_RISK", triage.LOCAL_REVIEW,

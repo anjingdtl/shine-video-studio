@@ -2864,6 +2864,14 @@ class ShotRepolishActingBody(APIModel):
     beat_energies: list[str] = Field(default_factory=list, max_length=8)
 
 
+def _confirmed_outline_film_profile(db, project_id: str) -> str | None:
+    """The film profile of the project's confirmed outline, or ``None``."""
+    from shine.api_director import _confirmed_outline
+
+    outline = _confirmed_outline(db, project_id)
+    return (outline.payload_json or {}).get("pacing") if outline is not None else None
+
+
 @router.post("/shots/{shot_id}/repolish-acting")
 def repolish_shot_acting(
     shot_id: str,
@@ -2900,6 +2908,8 @@ def repolish_shot_acting(
         call_llm=_call_acting_llm,
         previous_exit_state=req_body.previous_exit_state,
         beat_energies=req_body.beat_energies,
+        # The same one fact the scene chain read: the confirmed outline's profile.
+        film_profile=_confirmed_outline_film_profile(db, shot.project_id),
     )
     if not meta.get("polished"):
         return {

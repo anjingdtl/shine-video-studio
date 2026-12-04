@@ -88,7 +88,7 @@ def test_outline_is_queued_claimed_resumed_and_merged_with_complete_source(api, 
     assert _queue(client, project, doc) == task_id
 
 
-def test_outline_pacing_is_part_of_identity_and_characters_carry_introductions(api, monkeypatch):
+def test_outline_film_profile_is_part_of_identity_and_characters_carry_introductions(api, monkeypatch):
     from shine.director import streamline
 
     client, factory, project, doc = setup_scene(api, monkeypatch)
@@ -97,8 +97,7 @@ def test_outline_pacing_is_part_of_identity_and_characters_carry_introductions(a
     def queue(pacing):
         body = {"document_id": doc["id"], "expected_document_hash": doc["sha256"],
                 "locked_facts": []}
-        # Omitting the field is the declared default; an explicit null is not a
-        # valid literal and the API refuses it with 422.
+        # Omitting the field is the declared default profile.
         if pacing is not None:
             body["pacing"] = pacing
         r = client.post(f"/api/v1/projects/{project}/story-preparation/outlines", json=body,
@@ -106,27 +105,29 @@ def test_outline_pacing_is_part_of_identity_and_characters_carry_introductions(a
         assert r.status_code == 202, r.text
         return r.json()["task_id"]
 
-    compact = queue("compact")
-    # Same input, different pacing => a distinct outline input, not a reuse.
-    relaxed = queue("relaxed")
-    assert compact != relaxed
-    # Same pacing reuses the queued task.
-    assert queue("compact") == compact
-    # Omitting the choice is the declared default, not a fourth identity shared
-    # with another rhythm.
-    default = queue(None)
-    assert default not in (compact, relaxed)
+    drama = queue("compact")
+    # The historical values map onto the profile that means the same thing, so
+    # they are the same outline input as the default - not a fourth identity.
+    assert queue("balanced") == drama
+    assert queue(None) == drama
+    assert queue("narrative_drama") == drama
+    # A different film profile is a different outline input, never a reuse.
+    art_house = queue("relaxed")
+    documentary = queue("documentary")
+    assert len({drama, art_house, documentary}) == 3
+    # Same profile reuses the queued task.
+    assert queue("documentary") == documentary
 
     for _ in range(70):
         if not story.run_pending_story_task(factory, api[2], "worker", gateway=gateway):
             break
     with factory() as db:
-        task = db.get(AgentTaskRecord, compact)
+        task = db.get(AgentTaskRecord, drama)
         assert task.status == "SUCCEEDED", task.trace
         outline = db.get(AgentArtifact, task.trace["outline_artifact_id"])
         payload = outline.payload_json
-        assert payload["pacing"] == "compact"
-        assert payload["pacing_label"] == "紧凑剧情"
+        assert payload["pacing"] == "narrative_drama"
+        assert payload["pacing_label"] == "剧情 / 类型片"
         assert payload["characters"], "outline must list appearing characters"
         assert all(c.get("introduction") for c in payload["characters"]), \
             "every character needs an introduction grounded in the source"
@@ -135,22 +136,20 @@ def test_outline_pacing_is_part_of_identity_and_characters_carry_introductions(a
         back = streamline.markdown_to_outline(md, payload)
         assert back["characters"][0]["introduction"] == payload["characters"][0]["introduction"]
 
-        relaxed_task = db.get(AgentTaskRecord, relaxed)
-        assert relaxed_task.status == "SUCCEEDED", relaxed_task.trace
-        relaxed_payload = db.get(
-            AgentArtifact, relaxed_task.trace["outline_artifact_id"]).payload_json
-        assert relaxed_payload["pacing"] == "relaxed"
-        assert relaxed_payload["pacing_label"] == "舒缓剧情"
-        default_task = db.get(AgentTaskRecord, default)
-        assert default_task.status == "SUCCEEDED", default_task.trace
-        default_payload = db.get(
-            AgentArtifact, default_task.trace["outline_artifact_id"]).payload_json
-        assert default_payload["pacing"] == "balanced"
-        assert default_payload["pacing_label"] == "均衡剧情"
-        # Pacing shapes the narrative projection only: source segmentation,
+        art_house_payload = db.get(
+            AgentArtifact, db.get(AgentTaskRecord, art_house).trace["outline_artifact_id"]).payload_json
+        assert art_house_payload["pacing"] == "art_house"
+        assert art_house_payload["pacing_label"] == "文艺 / 抒情片"
+        documentary_task = db.get(AgentTaskRecord, documentary)
+        assert documentary_task.status == "SUCCEEDED", documentary_task.trace
+        documentary_payload = db.get(
+            AgentArtifact, documentary_task.trace["outline_artifact_id"]).payload_json
+        assert documentary_payload["pacing"] == "documentary"
+        assert documentary_payload["pacing_label"] == "纪录 / 纪实片"
+        # The profile shapes the narrative projection only: source segmentation,
         # locked facts and character identity numbering are server-owned and
-        # must be identical across all three rhythms.
-        for other in (relaxed_payload, default_payload):
+        # must be identical across every profile.
+        for other in (art_house_payload, documentary_payload):
             assert other["production_sections"] == payload["production_sections"]
             assert other["locked_facts"] == payload["locked_facts"]
             assert [c["entity_id"] for c in other["characters"]] == \

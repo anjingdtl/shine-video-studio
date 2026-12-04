@@ -32,6 +32,7 @@ from shine.agents.film_contracts import SceneSpatialLayout
 from shine.foundation.h3_audio import sanitize_foley_sfx_text
 from shine.h3.rulebook import digest
 from shine.literary.drama import speech_pacing_guidance, spoken_seconds
+from shine.materialprep.pacing import FILM_PROFILE_DEFAULT_ID, resolve_film_profile
 from shine.schemas import (
     APIModel,
     DialogueLine,
@@ -883,8 +884,12 @@ def _episode_scene_count(episode_progress: dict | None) -> int:
         return 0
 
 
-def _short_drama_rhythm(scene_budget_seconds: float | None, scene_count: int = 1) -> str:
-    """The short-drama shape of ONE EPISODE, told to the scene being directed.
+def _scene_rhythm_guidance(
+    scene_budget_seconds: float | None,
+    scene_count: int = 1,
+    film_profile: str | None = None,
+) -> str:
+    """The shape of ONE EPISODE, told to the scene being directed.
 
     A scene that is the whole episode is told the hook / escalation / climax /
     coda parts of the 60-second form (8–12s, 20–24s, 18–22s, 6–8s) as shares of
@@ -894,15 +899,13 @@ def _short_drama_rhythm(scene_budget_seconds: float | None, scene_count: int = 1
     only the contrast between short and long shots, never a second whole arc:
     a scene of a few seconds that is told to be an arc of its own overruns its
     share, and every scene's overrun adds up on the episode.
+
+    That hook/climax arc is the drama's own shape.  A profile that is not a
+    drama is told its own rhythm instead, read from the one profile table.
     """
-    if scene_count > 1:
-        return (
-            "SHORT-DRAMA CONTRAST: let tension decide a shot's length instead of a row of "
-            "even-length stationary shots — punchy exchanges and physical inserts short, "
-            "emotional turns and aftermath longer — and inside a longer shot use internal_cuts "
-            "for 2–3s high-energy insert beats (hooves shattering loess, a shield wall locking, "
-            "a blade breaking earth). "
-        )
+    profile = resolve_film_profile(film_profile)
+    if scene_count > 1 or profile.id != FILM_PROFILE_DEFAULT_ID:
+        return profile.scene_rhythm_instruction
     budget = float(scene_budget_seconds or 60.0)
 
     def span(low: float, high: float) -> str:
@@ -926,7 +929,8 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
                           translation_supplied: bool, narration_allowed: bool,
                           scene_budget_seconds: float | None = None,
                           episode_progress: dict | None = None,
-                          has_approved_assets: bool = True) -> str:
+                          has_approved_assets: bool = True,
+                          film_profile: str | None = None) -> str:
     """The scene director's system prompt.
 
     States three kinds of thing and nothing else: the director's authority,
@@ -1016,7 +1020,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         if narration_allowed else
         "Narration is switched off for this production: never write a narrator line or a voice-over."
     )
-    rhythm = _short_drama_rhythm(scene_budget_seconds, scene_count)
+    rhythm = _scene_rhythm_guidance(scene_budget_seconds, scene_count, film_profile)
     asset_clause = (
         "asset_ids lists only approved asset ids from the context: the character masters that appear, the "
         "confirmed master of this place when there is one, and EVERY approved core prop that is visible, "
@@ -1066,7 +1070,7 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "internal_cuts[0].beat_ids ONLY the post-cut beat(s) AFTER T_cut (e.g. shot.beat_ids=[\"B4\"] and "
         "internal_cuts[0].beat_ids=[\"B5\"]); NEVER list the same beat_id in two shots or in both shot.beat_ids "
         "and internal_cuts[].beat_ids. "
-        f"{speech_pacing_guidance()}"
+        f"{speech_pacing_guidance(film_profile)}"
         "give it at least that long plus a clear tail, ALWAYS leave at least 0.8 seconds of post-speech "
         "aftermath before the end of the shot (last line's end_s <= duration_s - 0.8) so a speaker is NEVER "
         "cut off mid-sentence, keep spoken dialogue comfortably under 75% of duration_s whenever possible "
@@ -1299,6 +1303,7 @@ def stage_a_skeleton_prompt(
     scene_budget_seconds: float | None = None,
     episode_progress: dict | None = None,
     has_approved_assets: bool = True,
+    film_profile: str | None = None,
 ) -> str:
     """Stage A prompt: light SceneSkeleton only (no prose, no dialogue copy, no lighting/foley)."""
     ceiling = int(max_shot_seconds) if max_shot_seconds is not None else 15
@@ -1340,7 +1345,7 @@ def stage_a_skeleton_prompt(
         "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
         "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
         f"3. DURATION & PACING: each shot duration_s is 4 to {ceiling}s. {budget_note}{progress_note}"
-        f"{speech_pacing_guidance()}"
+        f"{speech_pacing_guidance(film_profile)}"
         "Ensure duration_s leaves enough time for that shot's spoken lines plus a 1.2s breathing tail "
         "and keep at most 2 lines before internal_cuts[0].start_s so dialogue never overflows the cut window.\n"
         "4. STAGING ISOLATION & REVEALS: obey beat staging_isolation ('separate_subzone' excludes uninvolved/unaware "
@@ -1557,6 +1562,7 @@ def merge_chunked_shotboard(
     prompt_style: dict[str, Any] | None = None,
     prompt_story_facts: list[str] | None = None,
     strict_ownership: bool = False,
+    film_profile: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Stage C deterministic merger producing one authoritative SceneShotBoard."""
     from shine.agents.acting_director import (
@@ -1622,7 +1628,9 @@ def merge_chunked_shotboard(
 
         plan = (plans_by_id or {}).get(sid)
         if plan is None:
-            plan = compute_pre_speech_budget(shot, shot_beat_energies(shot, scene))
+            plan = compute_pre_speech_budget(
+                shot, shot_beat_energies(shot, scene), film_profile=film_profile
+            )
 
         # 3. Stage B-2 (Performance & Timeline): visual_description, cut visual, timeline, deliveries
         raw_b2 = b2_by_id.get(sid)

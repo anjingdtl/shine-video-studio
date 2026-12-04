@@ -36,6 +36,7 @@ from pydantic import Field, ValidationError
 from shine.agents import continuity_engine as engine
 from shine.agents.crew_salvage import normalize_vocal_delivery
 from shine.foundation.h3_audio import sanitize_foley_sfx_text
+from shine.materialprep.pacing import resolve_film_profile
 from shine.schemas import APIModel, VocalDelivery
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -332,12 +333,17 @@ def _build_window_slots(
 def compute_pre_speech_budget(
     shot: dict[str, Any],
     beat_energies: list[str] | None = None,
+    *,
+    film_profile: str | None = None,
 ) -> PreSpeechPlan:
     """Deterministically compute adaptive pre-speech pause and safe dialogue shift.
 
     Never lets the LLM perform timecode arithmetic and never produces a shift
     that violates ``sub_shot.end_s - 0.15`` or collides with ``internal_cuts``.
+    The film profile only scales how much silence the shot aims for; every
+    safety boundary below stays the same for every profile.
     """
+    profile = resolve_film_profile(film_profile)
     duration_s = float(shot.get("duration_s") or shot.get("duration_target_s") or 6.0)
     sub_end = _first_cut_start(shot, duration_s)
     raw_dialogue = [dict(line) for line in (shot.get("dialogue") or []) if isinstance(line, dict)]
@@ -374,7 +380,7 @@ def compute_pre_speech_budget(
         return PreSpeechPlan(0.0, 0.0, 0.0, "wide_shot", raw_dialogue, slots)
 
     is_close_or_intense = bool(_CLOSE_SHOT_RE.search(shot_size_text) or (energies & _INTENSE_ENERGIES))
-    target_pause_s = 1.0 if is_close_or_intense else 0.4
+    target_pause_s = round((1.0 if is_close_or_intense else 0.4) * profile.acting_pause_multiplier, 3)
 
     opening_lines = [raw_dialogue[i] for i in opening_indices]
     first_start = min(float(line["start_s"]) for line in opening_lines)
@@ -912,6 +918,7 @@ def polish_scene_board_acting(
     *,
     call_llm: LLMCaller,
     max_group_size: int = 4,
+    film_profile: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Run Scheme B acting polish across a continuity-approved ``SceneShotBoard``.
 
@@ -947,7 +954,7 @@ def polish_scene_board_acting(
         for s_idx in group_indices:
             shot = shots[s_idx]
             energies = shot_beat_energies(shot, scene)
-            plan = compute_pre_speech_budget(shot, energies)
+            plan = compute_pre_speech_budget(shot, energies, film_profile=film_profile)
             group_entries.append((s_idx, shot, plan, energies))
 
         expected_ids = [str(item[1].get("id") or f"S{item[0] + 1}") for item in group_entries]
@@ -1262,11 +1269,12 @@ def polish_single_shot_spec(
     call_llm: LLMCaller,
     previous_exit_state: str = "",
     beat_energies: list[str] | None = None,
+    film_profile: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Repolish one landed ``ShotSpec`` dict via the same non-blocking Acting Pass."""
     working = copy.deepcopy(spec_dict)
     working_with_id = {**working, "id": shot_id, "duration_s": float(working.get("duration_target_s") or 6.0)}
-    plan = compute_pre_speech_budget(working_with_id, beat_energies)
+    plan = compute_pre_speech_budget(working_with_id, beat_energies, film_profile=film_profile)
     token_map = dict(working.get("character_tokens") or {})
     system_prompt = acting_director_system_prompt()
     payload = build_acting_group_payload(

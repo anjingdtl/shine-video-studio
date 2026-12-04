@@ -65,28 +65,38 @@ from shine.models import (
     utcnow,
 )
 from shine.schemas import DEFAULT_MAX_SHOT_SECONDS
+from shine.materialprep.pacing import resolve_film_profile
 from shine.security import is_loopback_url
 from shine.services import add_audit, mark_stale_descendants, require_project, try_transition
 
+#: The default profile's published narrative policy.  ``_effective_narrative_policy``
+#: now reads the film profile, so these two stay only as the numbers a reader
+#: (or an older import) may still name.
 DEFAULT_NARRATION_LEVEL = "low"
 DEFAULT_DIALOGUE_RATIO_PERCENT = 60
 
 
-def _effective_narrative_policy(style_snapshot: dict | None) -> tuple[str, int]:
+def _effective_narrative_policy(
+    style_snapshot: dict | None,
+    film_profile: str | None = None,
+) -> tuple[str, int]:
     """Single source of truth for effective narration_level and dialogue_ratio_percent.
 
-    When unset in the style snapshot, defaults to ``("low", 60)`` (V5: high-density
-    dialogue + brief key-transition narration). Explicit ``"none"`` or ``0`` are
-    strictly preserved; frozen snapshots and their hashes are never rewritten.
+    An explicit value in the frozen style snapshot is strictly preserved (and
+    ``"none"`` / ``0`` keep their exact meaning).  When the snapshot says
+    nothing, the film profile's own defaults apply: a documentary is not
+    narrated like a drama.  Frozen snapshots and their hashes are never
+    rewritten.
     """
+    profile = resolve_film_profile(film_profile)
     snapshot = style_snapshot or {}
     raw_narration = snapshot.get("narration_level")
-    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else DEFAULT_NARRATION_LEVEL
+    narration_level = raw_narration if raw_narration in {"none", "low", "high"} else profile.default_narration_level
     raw_ratio = snapshot.get("dialogue_ratio_percent")
     if isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool):
         dialogue_ratio = raw_ratio
     else:
-        dialogue_ratio = DEFAULT_DIALOGUE_RATIO_PERCENT
+        dialogue_ratio = profile.default_dialogue_ratio
     return narration_level, dialogue_ratio
 
 
@@ -1276,17 +1286,24 @@ class FilmAgentDispatcher:
             if role == "editor"
             else [],
         }
+        if body.production_context is not None:
+            # The architect addresses the whole confirmed plan; every other
+            # caller is one unit of the source.  It is rebuilt first because the
+            # film profile it carries decides the narrative policy below.
+            context["production_context"] = verified_context(db, project_id, body)
+        film_profile = (context.get("production_context") or {}).get("film_profile")
         if contract is DramaSceneScript:
             # The narration & dialogue policy is derived once by
             # _effective_narrative_policy (never rewriting the frozen snapshot).
-            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot if style else None)
+            narration_level, dialogue_ratio = _effective_narrative_policy(
+                style.snapshot if style else None, film_profile)
             context["narration_level"] = narration_level
             context["dialogue_ratio_percent"] = dialogue_ratio
             context["project_spoken_language"] = (
                 canonical_spoken_language(project.language) or DEFAULT_SPOKEN_LANGUAGE
             )
         if contract is ScriptBreakdown and project.frozen_style_version_id and style:
-            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot)
+            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot, film_profile)
             context["dialogue_ratio_percent"] = dialogue_ratio
             context["project_spoken_language"] = (
                 canonical_spoken_language(project.language) or DEFAULT_SPOKEN_LANGUAGE
@@ -1303,13 +1320,10 @@ class FilmAgentDispatcher:
         if body.tool == "scene_board":
             if context.get("max_shot_seconds") is None:
                 context["max_shot_seconds"] = DEFAULT_MAX_SHOT_SECONDS
-            narration_level, dialogue_ratio = _effective_narrative_policy(style.snapshot if style else None)
+            narration_level, dialogue_ratio = _effective_narrative_policy(
+                style.snapshot if style else None, film_profile)
             context["narration_level"] = narration_level
             context["dialogue_ratio_percent"] = dialogue_ratio
-        if body.production_context is not None:
-            # The architect addresses the whole confirmed plan; every other
-            # caller is one unit of the source.
-            context["production_context"] = verified_context(db, project_id, body)
         if role in {"scriptwriter", "director"}:
             memory_view = _storyboard_memory_view(
                 db,
@@ -1593,6 +1607,7 @@ class FilmAgentDispatcher:
                     scene_budget_seconds=(context.get("production_context") or {}).get("scene_budget_seconds"),
                     episode_progress=(context.get("production_context") or {}).get("episode_progress"),
                     has_approved_assets=bool(context.get("assets")),
+                    film_profile=(context.get("production_context") or {}).get("film_profile"),
                 )
             if repair_visual_language:
                 prompt_text += (
@@ -1890,6 +1905,7 @@ class FilmAgentDispatcher:
                         scene_artifact.payload_json,
                         verdict_context,
                         call_llm=_call_acting_llm,
+                        film_profile=production.get("film_profile"),
                     )
                 verdict = continuity_engine.review_scene_board(
                     payload,
@@ -2794,6 +2810,7 @@ class FilmAgentDispatcher:
                 scene_budget_seconds=production.get("scene_budget_seconds"),
                 episode_progress=production.get("episode_progress"),
                 has_approved_assets=bool(context.get("assets")),
+                film_profile=production.get("film_profile"),
             )
             if repair_contract_note:
                 stage_a_sys += repair_contract_note
@@ -2953,7 +2970,9 @@ class FilmAgentDispatcher:
                 scene_payload, context, scene_stage=skeleton_board.get("scene_stage")
             )
             plans_by_id = {
-                str(s["id"]): compute_pre_speech_budget(s, shot_beat_energies(s, scene_payload))
+                str(s["id"]): compute_pre_speech_budget(
+                    s, shot_beat_energies(s, scene_payload), film_profile=production.get("film_profile")
+                )
                 for s in stub_shots
             }
             beats_by_id = {b["id"]: b for b in continuity_engine.scene_beats(scene_payload)}

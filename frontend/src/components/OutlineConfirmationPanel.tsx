@@ -62,7 +62,7 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
   const [view, setView] = useState<DirectorOutline | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [facts, setFacts] = useState('');
-  const [pacing, setPacing] = useState<PacingValue>('balanced');
+  const [pacing, setPacing] = useState<PacingValue>('narrative_drama');
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [problem, setProblem] = useState('');
@@ -235,7 +235,7 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
       <textarea value={facts} rows={3} onChange={(event) => setFacts(event.target.value)} />
     </label>
     <fieldset className="pacing-picker">
-      <legend>剧情节奏（决定大纲的叙事密度，切换后重新提取才生效）</legend>
+      <legend>影片类型（决定大纲的叙事密度与后续门禁，切换后重新提取才生效）</legend>
       {pacingOptions.map(([value, label, hint]) => (
         <label key={value} className={`pacing-option${pacing === value ? ' active' : ''}`}>
           <input type="radio" name="outline-pacing" value={value} checked={pacing === value}

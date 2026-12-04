@@ -26,7 +26,13 @@ class OutlineRequest(APIModel):
     document_id: str
     expected_document_hash: str = Field(min_length=64, max_length=64)
     locked_facts: list[str] = Field(default_factory=list, max_length=100)
-    pacing: Literal["compact", "balanced", "relaxed"] = "balanced"
+    #: The film profile this outline is written for.  The historical three
+    #: values are still accepted and mapped onto the profile that means the same
+    #: thing, so an older client keeps working without a change.
+    pacing: Literal[
+        "narrative_drama", "art_house", "documentary", "commercial",
+        "compact", "balanced", "relaxed",
+    ] | None = None
 
 
 class ScriptBasisRequest(APIModel):

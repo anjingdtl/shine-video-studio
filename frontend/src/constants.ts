@@ -467,10 +467,11 @@ export const useAsLabels: Record<string, string> = Object.fromEntries(
   useAsOptions.map(([value, text]) => [value, text]),
 );
 
-/** 大纲生成节奏三档：与后端 materialprep/pacing.py 的声明一一对应。 */
+/** 影片类型四档：与后端 materialprep/pacing.py 的 FILM_PROFILES 一一对应。 */
 export const pacingOptions = [
-  ['compact', '紧凑剧情', '冲突密集、推进快，适合短时长快切。'],
-  ['balanced', '均衡剧情', '情节与人物/氛围均衡，默认节奏。'],
-  ['relaxed', '舒缓剧情', '氛围与内心停留多、节奏慢，适合文艺慢切。'],
+  ['narrative_drama', '剧情 / 类型片', '冲突与因果推进的剧情片、武侠、奇幻、科幻、悬疑；默认节奏。'],
+  ['art_house', '文艺 / 抒情片', '长镜头、慢推拉、静默呼吸与情绪留白，适合文艺慢片。'],
+  ['documentary', '纪录 / 纪实片', '旁白主导，访谈机位与纪实 B-roll 空镜结构。'],
+  ['commercial', '广告 / 宣传片', '3–5 秒钩子、微距质感、产品英雄光与快节奏剪辑。'],
 ] as const;
 export type PacingValue = (typeof pacingOptions)[number][0];

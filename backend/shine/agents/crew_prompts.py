@@ -17,10 +17,10 @@ from __future__ import annotations
 
 from shine.literary.drama import (
     MAX_BEAT_SPEECH_SECONDS,
-    MAX_LINE_SECONDS,
     filmability_iron_rules_guidance,
     speech_pacing_guidance,
 )
+from shine.materialprep.pacing import resolve_film_profile
 
 # The official H3 constraints that every crew output must survive.  Each line
 # names the rule id of the locked pack so a rejection can be traced back to it.
@@ -325,16 +325,22 @@ def drama_screenwriter_prompt(
     *,
     narration_level: str | None = None,
     dialogue_ratio_percent: int | None = None,
+    film_profile: str | None = None,
 ) -> str:
     """The drama writer's system prompt for ONE scene of the novel.
 
     States the three kinds of thing a crew prompt states: the writer's
     authority, the limits its answer must survive, and the numbers the server
-    checks it against.
+    checks it against.  Those numbers are the film profile's, so the writer is
+    never told a threshold the gate will not enforce.
     """
-    effective_narration = narration_level if narration_level in {"none", "low", "high"} else "low"
+    profile = resolve_film_profile(film_profile)
+    effective_narration = (
+        narration_level if narration_level in {"none", "low", "high"} else profile.default_narration_level
+    )
     effective_ratio = (
-        60 if dialogue_ratio_percent is None or isinstance(dialogue_ratio_percent, bool)
+        profile.default_dialogue_ratio
+        if dialogue_ratio_percent is None or isinstance(dialogue_ratio_percent, bool)
         else int(dialogue_ratio_percent)
     )
     if scene_budget_seconds is not None and scene_budget_seconds > 0 and scene_budget_seconds < 80:
@@ -379,6 +385,11 @@ def drama_screenwriter_prompt(
             "action, performance, and (if allowed by narration_level) off-screen narration. "
         )
     else:
+        sparse_rule = (
+            f" (the server refuses sparse dialogue or hollow one-word filler averaging under "
+            f"{profile.min_avg_dialogue_chars:g} characters)"
+            if profile.min_avg_dialogue_chars > 0 else ""
+        )
         dialogue_policy = (
             f"High-density, information-bearing spoken dialogue (dialogue_ratio_percent={effective_ratio}): "
             f"unless production_context.scene_slot.scene_conflict_mode is 'action', deliver spoken "
@@ -386,15 +397,15 @@ def drama_screenwriter_prompt(
             "should include brief opponent/bystander 'voice-proxy' lines in >=25% of beats so first-time "
             "viewers follow the stakes). Every non-narrator line must advance the situation, state a "
             "stance, raise stakes, or reveal a concrete fact — prefer 8 to 24 characters per line "
-            "structured as probing/pressure -> counter-punch/card-reveal exchanges (the server refuses "
-            "sparse dialogue or hollow one-word filler averaging under 6 characters). "
+            f"structured as probing/pressure -> counter-punch/card-reveal exchanges{sparse_rule}. "
         )
     narration_policy = {
         "low": (
             "Narration handbook (narration_level='low', default): you MAY write off-screen narration "
             "as SpokenLine(speaker='旁白', emotion='...', text='...') and do NOT list '旁白' inside "
             "beat.characters[]. Keep narration disciplined: at most 1 to 2 brief narrator lines per "
-            "scene (<=1 if <=2 beats) and <=35% of total spoken characters, reserved strictly for "
+            f"scene (<=1 if <=2 beats) and <={round(profile.max_low_narration_ratio * 100)}% of total spoken "
+            "characters, reserved strictly for "
             "(1) anchoring the protagonist's predicament/stakes in the first 3 seconds of an episode, "
             "(2) a one-sentence time/space/backstory bridge on time_jump/location_switch/flashback_in, "
             "or (3) stating an unfilmable world rule or causal turn in plain language. Never narrate "
@@ -411,6 +422,19 @@ def drama_screenwriter_prompt(
             "transitions, and inner turns through on-screen character dialogue and visible action. "
         ),
     }[effective_narration]
+    bridge_policy = (
+        "entry_bridge is mandatory whenever transition_from_prev is not episode_open: for continuous_time "
+        "write the visible action or sound picking up previous_scene.exit_state (keeping ongoing object "
+        "states intact); for same_day_later, time_jump, location_switch, flashback_in, or flashback_out "
+        "write the concrete visual/time-space anchor bridging from the previous scene, honoring "
+        "production_context.previous_scene_expected_exit_state (if supplied) and active memory facts "
+        "(memory.facts, if supplied) for prop resting spots and character knowledge boundaries; for "
+        "episode_open state the concrete physical opening image/crisis hook (never abstract book/poster "
+        "imagery or ending spoilers). "
+        if profile.require_entry_bridge else
+        "entry_bridge is optional for this film profile: write it only where the scene really picks up a "
+        "previous scene's state, and leave it empty otherwise. "
+    )
     return (
         "You are Shine's drama screenwriter for one scene of a short drama. Turn the source "
         "passage into a shootable drama scene script: inner psychology and passive literary summary "
@@ -439,14 +463,7 @@ def drama_screenwriter_prompt(
         "an already-raised blade out of the ground); (c) once armies, guards, or a crowd are established "
         "in the scene, keep them present through the closing beat unless the source explicitly depicts "
         "their withdrawal or dispersal. "
-        "entry_bridge is mandatory whenever transition_from_prev is not episode_open: for continuous_time "
-        "write the visible action or sound picking up previous_scene.exit_state (keeping ongoing object "
-        "states intact); for same_day_later, time_jump, location_switch, flashback_in, or flashback_out "
-        "write the concrete visual/time-space anchor bridging from the previous scene, honoring "
-        "production_context.previous_scene_expected_exit_state (if supplied) and active memory facts "
-        "(memory.facts, if supplied) for prop resting spots and character knowledge boundaries; for "
-        "episode_open state the concrete physical opening image/crisis hook (never abstract book/poster "
-        "imagery or ending spoilers). "
+        f"{bridge_policy}"
         "exit_state is where the scene leaves its "
         "people: where they stand, what they hold, the action left unfinished. "
         "beats is the scene in order. In each beat: beat_type (strictly one of {establishing, action, "
@@ -479,9 +496,10 @@ def drama_screenwriter_prompt(
         f"{dialogue_policy}"
         f"{narration_policy}"
         "Never write a shot, a camera move, a duration in seconds, H3 prompt text or an asset id. "
-        f"{speech_pacing_guidance()}"
+        f"{speech_pacing_guidance(profile)}"
         f"{filmability_iron_rules_guidance()}"
-        f"Keep each line within {MAX_LINE_SECONDS:g}s and all lines of one beat within {MAX_BEAT_SPEECH_SECONDS:g}s. "
+        f"Keep each line within {profile.max_line_seconds:g}s and all lines of one beat within "
+        f"{MAX_BEAT_SPEECH_SECONDS:g}s. "
         f"{beat_sizing}combine two short same-speaker clauses or crisp Q&A pairs "
         "into two spoken_lines of one exchange beat, keeping punctuation, anchored "
         "with concrete physical blocking or prop interaction; NEVER emit 3 or more consecutive static "
@@ -520,8 +538,9 @@ def script_supervisor_annotation_prompt() -> str:
     )
 
 
-def drama_local_repair_prompt() -> str:
+def drama_local_repair_prompt(film_profile: str | None = None) -> str:
     """System prompt for targeted beat-window local repair (DramaLocalRepairPatch)."""
+    profile = resolve_film_profile(film_profile)
     return (
         "You are Shine's drama script fixer performing surgical beat-window repair. Return ONLY the "
         "DramaLocalRepairPatch JSON object, with no Markdown and no explanation. "
@@ -530,8 +549,9 @@ def drama_local_repair_prompt() -> str:
         "EXACT same start_index and end_index, replacing ONLY those offending beats while keeping "
         "continuity with before_context/after_context and preserving every character name, spoken "
         "line limits, staging_isolation, reveal_visibility, and prop_anchors. "
-        f"{speech_pacing_guidance()}"
-        f"Keep each line within {MAX_LINE_SECONDS:g}s and each beat within {MAX_BEAT_SPEECH_SECONDS:g}s of speech. "
+        f"{speech_pacing_guidance(profile)}"
+        f"Keep each line within {profile.max_line_seconds:g}s and each beat within "
+        f"{MAX_BEAT_SPEECH_SECONDS:g}s of speech. "
         "Never modify beats outside the requested windows."
     )
 
@@ -553,6 +573,7 @@ def crew_prompt(
     scene_budget_seconds: float | None = None,
     episode_progress: dict | None = None,
     has_approved_assets: bool = True,
+    film_profile: str | None = None,
 ) -> str:
     """The system prompt of one crew role."""
     if tool == "series_architecture":
@@ -563,6 +584,7 @@ def crew_prompt(
             episode_progress=episode_progress,
             narration_level=narration_level,
             dialogue_ratio_percent=dialogue_ratio_percent,
+            film_profile=film_profile,
         )
     if tool == "scene_board":
         from shine.agents.scene_director import scene_director_prompt
@@ -575,6 +597,7 @@ def crew_prompt(
             scene_budget_seconds=scene_budget_seconds,
             episode_progress=episode_progress,
             has_approved_assets=has_approved_assets,
+            film_profile=film_profile,
         )
     if tool == "script_prepare":
         return script_prepare_prompt()

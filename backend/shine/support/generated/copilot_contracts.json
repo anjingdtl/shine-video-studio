@@ -3648,12 +3648,6 @@
             "type": "array"
           },
           "pacing": {
-            "default": "balanced",
-            "enum": [
-              "compact",
-              "balanced",
-              "relaxed"
-            ],
             "type": "string"
           }
         },
@@ -3681,13 +3675,23 @@
               "type": "array"
             },
             "pacing": {
-              "default": "balanced",
-              "enum": [
-                "compact",
-                "balanced",
-                "relaxed"
-              ],
-              "type": "string"
+              "anyOf": [
+                {
+                  "enum": [
+                    "narrative_drama",
+                    "art_house",
+                    "documentary",
+                    "commercial",
+                    "compact",
+                    "balanced",
+                    "relaxed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -3696,7 +3700,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "e7870cdfc29e9de17380091b0af59cf2eed5ec64e2bfe4bda3342bc8eed771ba"
+        "schema_digest": "f82659c08592583162eaf8ae3f18b7eabffbec6eff6fa46cd14ddfeeadae958c"
       },
       "operation": "POST /api/v1/projects/{}/story-preparation/outlines",
       "parameters": [
@@ -5805,7 +5809,7 @@
     },
     {
       "action_id": "story_outline_generate",
-      "api_contract_digest": "30247d1dcab681a876f9e5a350717a06f3773ae656c81c0c95097a89ec370f96",
+      "api_contract_digest": "c8cf561de9315661b6ebb6854afc7e02ebf7525f54d46ec24752f90120dbf839",
       "api_operations": [
         "POST /api/v1/projects/{}/story-preparation/outlines",
         "GET /api/v1/projects/{}/story-preparation"
@@ -5814,8 +5818,8 @@
       "authority": "GET /api/v1/projects/{project_id}/story-preparation",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示将用哪份底稿与风格，确认后排队。",
-      "contract_digest": "0071ff942ab9685e08789bc72c466ef8e0664c4b92e75aa1a1a98c8f9e553dfb",
-      "contract_revision": 3,
+      "contract_digest": "6f1736043b40602cc9723431e4ba906ade76c3f89f11d0da1a72245ea93abb34",
+      "contract_revision": 4,
       "description": "复用持久大纲任务与既有角色路由；大纲确认仍由用户亲自完成。",
       "dispatch": "story_outline_generate",
       "examples": [
@@ -5863,8 +5867,12 @@
         },
         {
           "binding": "body",
-          "default": "balanced",
+          "default": null,
           "enum": [
+            "narrative_drama",
+            "art_house",
+            "documentary",
+            "commercial",
             "compact",
             "balanced",
             "relaxed"
@@ -5872,7 +5880,7 @@
           "has_default": true,
           "max_length": null,
           "name": "pacing",
-          "nullable": false,
+          "nullable": true,
           "required": false,
           "source": "shine.api_story:OutlineRequest",
           "type": "enum"
@@ -9303,9 +9311,9 @@
     }
   ],
   "digests": {
-    "api_contract": "671d1d61f79b2022d7e43b9f0b7267bfe5f877c653bd117df8bbddc8bc4bee71",
-    "api_schema": "c5798c87f5395f66ce33cfc932790faa8ec45e62f798a46755bfe30aef33a62f",
-    "contracts": "6c08662a32b4d214875a4aabfe423905c6f017c8da885b1bf561f9a80355a11f"
+    "api_contract": "a61066f3e0d787ecea90227760472b1c978c56305358f4f038809c08a3d2d0d1",
+    "api_schema": "22d64d76604b3539887733885b1092c588446696cda247a91d8035b6197dce2d",
+    "contracts": "e944c03d31e88806d3305db1103a967ff980ad746371034e88346d7f3b9761a9"
   },
   "discovered": [
     {
