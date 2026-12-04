@@ -4,22 +4,10 @@
 a provider profile, what completion budget may this request ask for, and does it
 fit the window at all?
 
-The rule is the plan's §6.1, expressed once:
-
-    O_hard    = floor(0.60 x verified_effective_output_max)
-    O_request = min(O_hard, ceil(visible_goal + reasoning_reserve + format_overhead))
-    I_final + O_request + M_safety <= verified_context_window
-
-Three deliberate positions:
-
-* ``O_hard`` is a ceiling, not the default demand.  Asking for 60% of a model's
-  maximum on every small structured call spends the provider's patience and
-  makes reasoning-heavy models truncate their visible answer.
-* a provider that declares no window is **not** treated as a 1M-token window.
-  The budget is marked unverified and computed against a conservative planning
-  window, so nobody can quote a 1M figure the workbench invented.
-* a schema's ``maxLength`` x ``maxItems`` product is a *risk check*, never the
-  target output size; the target comes from the task's visible goal.
+The initial request uses the visible goal and a reasoning reserve. The 80%
+limits bound both completion and total context occupancy, including the input
+and safety margin. A confirmed length truncation can raise the next request
+within the same limits using the prior attempt's token counts.
 """
 
 from __future__ import annotations
@@ -34,27 +22,23 @@ from shine.llm.base import (
     DEFAULT_MODEL_LIMITS_SOURCE,
     ProviderConfig,
 )
-from shine.llm.output_budget import CREATIVE_COMPLETION_SHARE, creative_completion_cap
+from shine.llm.output_budget import (
+    CONTEXT_MARGIN_TOKENS,
+    CONTEXT_SOFT_SHARE,
+    CREATIVE_COMPLETION_SHARE,
+    MIN_CREATIVE_COMPLETION_RESERVE,
+    context_headroom,
+    creative_completion_cap,
+)
 from shine.llm.transport_policy import streaming_enabled
-
-SAFETY_MARGIN_TOKENS = 512
-"""Room kept free in the window for the provider's own accounting."""
 
 FORMAT_OVERHEAD_TOKENS = 256
 """The JSON keys, braces and quoting a structured answer adds to the prose."""
 
-MIN_COMPLETION_TOKENS = 4_096
-"""The smallest completion budget worth sending.
-
-A reasoning model spends thousands of tokens before it writes the first visible
-character; a 512-token ceiling does not produce a shorter answer, it produces a
-timeout.  Measured live: a scene with a 3.3k budget hit the 300s wall twice while
-a 6.4k budget finished the same kind of scene in under two minutes.
-"""
-"""A request that cannot reserve this much completion room is not sent."""
-
-SOFT_INPUT_SHARE = 0.80
+LENGTH_RETRY_HEADROOM = 1.25
+LENGTH_RETRY_WITHOUT_BREAKDOWN = 2
 BURST_INPUT_SHARE = 0.95
+PURPOSE_COMPLETION_FLOOR = {"scene_prep": 16_384}
 
 PURPOSE_GOAL_MULTIPLIER = {
     "scene": 0.55,
@@ -91,11 +75,8 @@ PURPOSE_MIN_GOAL = {
     "observation": 1_024,
     "qa": 768,
     "structured": 1_024,
-    # A scene-preparation segment can carry the whole short script (length-driven
-    # segmentation packs it into one unit), so its visible answer is several
-    # scenes' facts — not a 1k snippet. The goal must cover that answer; with the
-    # small low-effort reserve this keeps the completion cap at the proven ~5.4k
-    # rather than flooring at 4k and returning an empty completion.
+    # A source segment can cover several scenes. The visible goal is sized for
+    # their facts, while the completion floor also leaves room for thinking.
     "scene_prep": 4_096,
     "entity_catalog": 2_048,
     "architecture": 2_048,
@@ -154,7 +135,9 @@ class CallBudget:
     context_window_tokens: int | None
     window_verified: bool
     window_source: str
+    context_soft_limit_tokens: int
     output_cap_tokens: int
+    output_max_verified: bool
     output_request_tokens: int
     margin_tokens: int
     visible_goal_tokens: int
@@ -163,6 +146,7 @@ class CallBudget:
     soft_input_limit: int
     burst_input_limit: int
     fits: bool
+    output_floor_tokens: int | None = None
     streaming: bool = False
     refusal: dict[str, Any] | None = None
     warnings: list[str] = field(default_factory=list)
@@ -183,7 +167,9 @@ class CallBudget:
             "context_window_tokens": self.context_window_tokens,
             "window_verified": self.window_verified,
             "window_source": self.window_source,
+            "context_soft_limit_tokens": self.context_soft_limit_tokens,
             "output_cap_tokens": self.output_cap_tokens,
+            "output_max_verified": self.output_max_verified,
             "completion_cap": self.output_request_tokens,
             "output_request_tokens": self.output_request_tokens,
             "margin_tokens": self.margin_tokens,
@@ -196,6 +182,7 @@ class CallBudget:
             "total_tokens_estimated": self.total_tokens_estimated,
             "fits": self.fits,
             "completion_share": CREATIVE_COMPLETION_SHARE,
+            "output_floor_tokens": self.output_floor_tokens,
             "warnings": list(self.warnings),
             "sources": list(self.sources),
             **({"refusal": dict(self.refusal)} if self.refusal else {}),
@@ -227,6 +214,20 @@ def default_visible_goal(input_tokens: int, purpose: str) -> int:
     return max(floor, min(ceiling, scaled))
 
 
+def _length_retry_floor(attempt: dict[str, Any], visible_goal: int) -> int:
+    previous_limit = attempt["output_request_tokens"]
+    completion = _positive(attempt.get("completion_tokens"))
+    reasoning = attempt.get("reasoning_tokens")
+    if completion is None or type(reasoning) is not int or not 0 <= reasoning <= completion:
+        return max(previous_limit, completion or 0) * LENGTH_RETRY_WITHOUT_BREAKDOWN
+
+    # Both usage figures are lower bounds when the answer hit its ceiling.
+    visible = max(visible_goal, math.ceil((completion - reasoning) * LENGTH_RETRY_HEADROOM))
+    thinking = math.ceil(reasoning * LENGTH_RETRY_HEADROOM)
+    return max(math.ceil(previous_limit * LENGTH_RETRY_HEADROOM),
+               thinking + visible + FORMAT_OVERHEAD_TOKENS)
+
+
 def plan_call_budget(
     config: ProviderConfig,
     request: CompiledRequest,
@@ -236,27 +237,36 @@ def plan_call_budget(
     reasoning_reserve_tokens: int | None = None,
     output_ceiling: int | None = None,
     output_floor_tokens: int | None = None,
+    truncated_attempt: dict[str, Any] | None = None,
 ) -> CallBudget:
     """Compute the one approved completion budget for this request.
 
-    ``output_floor_tokens`` raises the requested completion toward a verified
-    floor (never above the hard cap).  It is the bounded escalation a retry uses
-    after a ``finish_reason=length`` truncation: the first attempt spends the
-    estimated budget, and one retry may spend up to the verified ceiling instead
-    of re-buying the same truncation.  It never invents capacity the model did
-    not declare.
+    A caller can request an output floor directly or supply the attempt that
+    hit its output limit. Both use the same cap and context headroom.
     """
     cap_info = creative_completion_cap(config)
     warnings: list[str] = []
     sources = list(cap_info.get("sources") or [])
 
-    hard_cap = int(cap_info["completion_cap"])
-    if output_ceiling:
-        hard_cap = min(hard_cap, output_ceiling)
+    declared_window = _positive(config.context_window_tokens)
+    window = declared_window or DEFAULT_CONTEXT_WINDOW_TOKENS
+    window_verified = bool(declared_window) and config.context_window_source != DEFAULT_MODEL_LIMITS_SOURCE
+    window_source = config.context_window_source if declared_window else DEFAULT_MODEL_LIMITS_SOURCE
+    if not window_verified:
+        warnings.append("CONTEXT_WINDOW_UNVERIFIED")
+
+    context_limit = math.floor(window * CONTEXT_SOFT_SHARE)
+    context_room = context_headroom(window, request.input_tokens)
+    cap = int(cap_info["completion_cap"])
+    if output_ceiling is not None:
+        cap = max(0, min(cap, output_ceiling))
+    if context_room < cap:
+        cap = max(0, context_room)
+        sources.append({"source": "shared_window_reserve", "max": cap, "kind": "constraint"})
 
     goal = visible_goal_tokens if isinstance(visible_goal_tokens, int) and visible_goal_tokens > 0 \
         else default_visible_goal(request.input_tokens, purpose)
-    goal = min(goal, hard_cap)
+    goal = min(goal, cap)
 
     configured_reserve = _positive(config.generation_options.get("reasoning_reserve_tokens"))
     purpose_reserve = PURPOSE_REASONING_RESERVE.get(purpose)
@@ -271,55 +281,39 @@ def plan_call_budget(
     if not reserve_known:
         warnings.append("REASONING_RESERVE_CONSERVATIVE")
 
-    requested = min(hard_cap, int(math.ceil(goal + reserve + FORMAT_OVERHEAD_TOKENS)))
-    requested = max(requested, min(hard_cap, MIN_COMPLETION_TOKENS))
-    if output_floor_tokens:
-        requested = min(hard_cap, max(requested, int(output_floor_tokens)))
+    output_floor = max(output_floor_tokens or 0, PURPOSE_COMPLETION_FLOOR.get(purpose, 0))
+    if truncated_attempt is not None:
+        output_floor = max(output_floor, _length_retry_floor(truncated_attempt, goal))
+    requested = min(cap, max(goal + reserve + FORMAT_OVERHEAD_TOKENS,
+                             MIN_CREATIVE_COMPLETION_RESERVE, output_floor))
 
-    declared_window = _positive(config.context_window_tokens)
-    is_project_default = config.context_window_source == DEFAULT_MODEL_LIMITS_SOURCE
-    window = declared_window or DEFAULT_CONTEXT_WINDOW_TOKENS
-    window_verified = bool(declared_window) and not is_project_default
-    window_source = config.context_window_source if declared_window else DEFAULT_MODEL_LIMITS_SOURCE
-    if not window_verified:
-        warnings.append("CONTEXT_WINDOW_UNVERIFIED")
-
-    free = max(0, window - requested - SAFETY_MARGIN_TOKENS)
-    soft_limit = int(math.floor(free * SOFT_INPUT_SHARE))
-    burst_limit = int(math.floor(free * BURST_INPUT_SHARE))
+    soft_limit = max(0, context_limit - requested - CONTEXT_MARGIN_TOKENS)
+    free = max(0, window - requested - CONTEXT_MARGIN_TOKENS)
+    burst_limit = math.floor(free * BURST_INPUT_SHARE)
 
     refusal: dict[str, Any] | None = None
     # Order matters: when the source alone does not fit, the honest reason is
     # the window, not the output allowance.  Reporting "budget starved" there
     # would send the operator to look at the wrong setting.
-    if request.input_tokens + MIN_COMPLETION_TOKENS + SAFETY_MARGIN_TOKENS > window:
+    if context_room < MIN_CREATIVE_COMPLETION_RESERVE:
         refusal = {
             "code": "LLM_CREATIVE_CONTEXT_OVERFLOW",
-            "message_zh": "本单元内容超出模型窗口，尚未发送；请拆分该单元后重试。",
+            "message_zh": "本单元内容超出上下文预算，尚未发送。请拆分该单元后重试。",
             "next_action": "split_unit_then_retry",
             "input_tokens_estimated": request.input_tokens,
             "context_window_tokens": window,
+            "context_soft_limit_tokens": context_limit,
+            "suggested_max_input_tokens": max(0, context_limit - MIN_CREATIVE_COMPLETION_RESERVE
+                                              - CONTEXT_MARGIN_TOKENS),
         }
-    elif requested < MIN_COMPLETION_TOKENS:
+        warnings.append("REQUEST_NOT_SENT_CONTEXT_OVERFLOW")
+    elif requested < MIN_CREATIVE_COMPLETION_RESERVE:
         refusal = {
             "code": "LLM_OUTPUT_BUDGET_STARVED",
             "message_zh": "这个模型可用的输出额度太小，无法写出一场完整剧本。",
             "next_action": "choose_model_with_larger_output",
             "requested_tokens": requested,
         }
-    elif request.input_tokens + requested + SAFETY_MARGIN_TOKENS > window:
-        refusal = {
-            "code": "LLM_CREATIVE_CONTEXT_OVERFLOW",
-            "message_zh": "本单元内容超出模型窗口，尚未发送；请拆分该单元后重试。",
-            "next_action": "split_unit_then_retry",
-            "external_outcome": "NOT_SENT",
-            "context_window_tokens": window,
-            "estimated_input_tokens": request.input_tokens,
-            "output_request_tokens": requested,
-            "exceeded_by": request.input_tokens + requested + SAFETY_MARGIN_TOKENS - window,
-            "suggested_max_input_tokens": max(0, window - requested - SAFETY_MARGIN_TOKENS),
-        }
-        warnings.append("REQUEST_NOT_SENT_CONTEXT_OVERFLOW")
 
     return CallBudget(
         purpose=purpose,
@@ -327,15 +321,18 @@ def plan_call_budget(
         context_window_tokens=window,
         window_verified=window_verified,
         window_source=window_source,
-        output_cap_tokens=hard_cap,
+        context_soft_limit_tokens=context_limit,
+        output_cap_tokens=cap,
+        output_max_verified=cap_info["output_max_verified"],
         output_request_tokens=requested,
-        margin_tokens=SAFETY_MARGIN_TOKENS,
+        margin_tokens=CONTEXT_MARGIN_TOKENS,
         visible_goal_tokens=goal,
         reasoning_reserve_tokens=reserve,
         reasoning_reserve_known=reserve_known,
         soft_input_limit=soft_limit,
         burst_input_limit=burst_limit,
         fits=refusal is None,
+        output_floor_tokens=output_floor or None,
         refusal=refusal,
         warnings=warnings,
         sources=sources,

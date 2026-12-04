@@ -36,6 +36,7 @@ from shine.literary import salvage, triage
 from shine.literary.budget import CallBudget, plan_call_budget
 from shine.literary.requests import CompiledRequest, compile_request
 from shine.llm.base import LLMError, classify_external_outcome
+from shine.llm.output_budget import COMPLETION_LENGTH_REASONS
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,9 @@ DEFAULT_MATERIAL_CORRECTION_RULE = (
     " Your previous answer did not satisfy the contract. Regenerate the complete "
     "JSON object from the original task. Check the named fields against the schema. "
     "For overlong fields, shorten from actual_length to max_length, preserving essential details."
+)
+LENGTH_CORRECTION_RULE = (
+    " The previous generation hit its output limit. Complete the original JSON task."
 )
 
 PRE_REQUEST_PHASES = ("PREPARING", "WAITING_RESOURCE", "PREPARING_PROVIDER")
@@ -171,13 +175,13 @@ def _usage_tokens(usage: dict[str, Any] | None) -> dict[str, Any]:
     usage = usage if isinstance(usage, dict) else {}
     details = usage.get("completion_tokens_details")
     details = details if isinstance(details, dict) else {}
-    reasoning = details.get("reasoning_tokens")
-    if not isinstance(reasoning, int) or isinstance(reasoning, bool):
+    reasoning = usage.get("reasoning_tokens", details.get("reasoning_tokens"))
+    if type(reasoning) is not int or reasoning < 0:
         reasoning = None
     output = usage.get("completion_tokens")
-    if not isinstance(output, int) or isinstance(output, bool):
+    if type(output) is not int or output < 0:
         output = None
-    return {"completion_tokens": output or 0, "reasoning_tokens": reasoning}
+    return {"completion_tokens": output, "reasoning_tokens": reasoning}
 
 
 def _gateway_budget(budget: CallBudget, task_category: str) -> dict[str, Any]:
@@ -235,11 +239,16 @@ class CallGovernor:
         purpose: str = "creative",
         visible_goal_tokens: int | None = None,
         output_ceiling: int | None = None,
+        truncated_attempt: dict[str, Any] | None = None,
     ) -> tuple[CompiledRequest, CallBudget]:
         request = compile_request(system=system, user=user, schema=schema)
+        remaining = self.budget.max_completion_tokens - self.budget.completion_tokens
+        if remaining > 0:
+            output_ceiling = remaining if output_ceiling is None else min(remaining, output_ceiling)
         budget = plan_call_budget(
             self.config, request, purpose=purpose,
-            visible_goal_tokens=visible_goal_tokens, output_ceiling=output_ceiling)
+            visible_goal_tokens=visible_goal_tokens, output_ceiling=output_ceiling,
+            truncated_attempt=truncated_attempt)
         return request, budget
 
     # -- execution --------------------------------------------------------
@@ -291,18 +300,23 @@ class CallGovernor:
         if not self._can_repair(outcome):
             return outcome
 
-        errors = self._schema_errors(outcome)
-        correction = {
+        truncated = task_category != "creative" and outcome.finish_reason in COMPLETION_LENGTH_REASONS
+        errors = [] if truncated else self._schema_errors(outcome)
+        correction_rule = LENGTH_CORRECTION_RULE if truncated else repair_rule
+        correction_text = payload_text if truncated else json.dumps({
             "task": context if context is not None else payload_text,
             "schema_errors": errors,
             "validator": schema if schema is not None else provider_schema,
-        }
+        }, ensure_ascii=False)
         repair_request, repair_budget = self.plan(
-            system=system + repair_rule,
-            user=json.dumps(correction, ensure_ascii=False),
+            system=system + correction_rule,
+            user=correction_text,
             schema=provider_schema, purpose=purpose,
-            visible_goal_tokens=visible_goal_tokens, output_ceiling=output_ceiling)
+            visible_goal_tokens=visible_goal_tokens, output_ceiling=output_ceiling,
+            truncated_attempt=outcome.attempts[0] if truncated else None)
         if not repair_budget.fits:
+            return outcome
+        if truncated and repair_budget.output_request_tokens <= budget.output_request_tokens:
             return outcome
         repaired = self._call_and_read(
             request=repair_request, budget=repair_budget, contract=contract, schema=schema,
@@ -313,7 +327,8 @@ class CallGovernor:
             evidence={"request": repair_request.evidence(), "budget": repair_budget.as_dict(),
                       "unit_budget": self.budget.as_dict()})
         repaired.details["first_attempt_error"] = outcome.error_code
-        repaired.details["schema_errors"] = errors
+        if errors:
+            repaired.details["schema_errors"] = errors
         if repaired.ok or repaired.uncertain:
             return repaired
         # Keep the *first* answer's content when the correction produced
@@ -341,7 +356,7 @@ class CallGovernor:
         )
 
     def _can_repair(self, outcome: CallOutcome) -> bool:
-        if outcome.uncertain or outcome.external_outcome == "UNKNOWN":
+        if outcome.uncertain or outcome.external_outcome != "RESPONSE_RECEIVED":
             return False
         if outcome.error_code not in {"LLM_FORMAT", "SCHEMA_VALIDATION_FAILED"}:
             return False
@@ -529,29 +544,35 @@ class CallGovernor:
         external = classify_external_outcome(exc)
         raw = exc.details.get("provider_text")
         raw = raw if isinstance(raw, str) else ""
+        usage = _usage_tokens(exc.details)
+        self.budget.charge_tokens(usage["completion_tokens"])
+        finish_reason = exc.details.get("finish_reason")
+        finish_reason = finish_reason if isinstance(finish_reason, str) else None
         attempt.update({"external_outcome": external, "error_code": exc.code,
                         "http_status": exc.details.get("status"),
                         "provider_code": exc.details.get("provider_code"),
-                        "finish_reason": exc.details.get("finish_reason"),
-                        "last_phase": phases[-1] if phases else None, "finished": True})
+                        "finish_reason": finish_reason,
+                        "last_phase": phases[-1] if phases else None, "finished": True, **usage})
         self._emit({**attempt, "phase": "FINISHED"})
         recovered = salvage.salvage_answer(raw, aliases=aliases) if raw else None
         parsed: dict[str, Any] | None = None
-        if recovered is not None and recovered.payload is not None and contract is not None:
-            try:
-                contract.model_validate(recovered.payload)
+        limited_output = finish_reason in COMPLETION_LENGTH_REASONS or finish_reason == "content_filter"
+        if recovered is not None and recovered.payload is not None and not limited_output:
+            if contract is None:
                 parsed = recovered.payload
-            except ValidationError:
-                parsed = None
-        if recovered is not None and recovered.payload is not None and contract is None:
-            parsed = recovered.payload
+            else:
+                try:
+                    contract.model_validate(recovered.payload)
+                    parsed = recovered.payload
+                except ValidationError:
+                    pass
         received_chars = len(recovered.text) if recovered is not None else 0
         schema_errors = ([{"field": exc.details.get("path", ""), "type": exc.details.get("validator")}]
                          if exc.details.get("validator") else [])
         finding = triage.classify_failure(
             exc.code, unit_ids=(self.unit_id,),
             evidence={"http_status": exc.details.get("status"),
-                      "finish_reason": exc.details.get("finish_reason"),
+                      "finish_reason": finish_reason,
                       "text_chars": received_chars},
             received_chars=received_chars,
             details={"schema_errors": schema_errors})
@@ -569,17 +590,18 @@ class CallGovernor:
             external_outcome=external, uncertain=external == "UNKNOWN",
             details={"provider_text_kept": received_chars > 0,
                      "schema_errors": schema_errors,
-                     "finish_reason": exc.details.get("finish_reason"),
-                     "completion_tokens": exc.details.get("completion_tokens"),
-                     "reasoning_tokens": exc.details.get("reasoning_tokens"),
+                     "finish_reason": finish_reason,
+                     "response_status": attempt["http_status"],
+                     "provider_code": attempt["provider_code"],
+                     "last_phase": attempt["last_phase"],
+                     **usage,
                      "provider_schema_path": exc.details.get("path"),
                      "provider_schema_validator": exc.details.get("validator"),
                      "salvage": recovered.as_dict() if recovered is not None else None},
-            usage={"completion_tokens": exc.details.get("completion_tokens") or 0,
-                   "reasoning_tokens": exc.details.get("reasoning_tokens")},
+            usage=usage,
             budget=budget.as_dict(), request=evidence, attempts=[attempt],
             corrective=corrective,
-            finish_reason=exc.details.get("finish_reason"))
+            finish_reason=finish_reason)
 
     def _emit(self, attempt: dict[str, Any]) -> None:
         if not self._record_attempt:

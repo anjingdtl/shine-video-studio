@@ -170,13 +170,13 @@ def budget_report(context: dict[str, Any], schema: dict[str, Any], system_prompt
 
     request = compile_request(
         system=system_prompt,
-        user=json.dumps(context, ensure_ascii=False, separators=(",", ":")),
+        user=json.dumps(context, ensure_ascii=False),
         schema=schema or {"type": "object"},
     )
     budget = plan_call_budget(config, request, purpose=purpose)
     window = budget.context_window_tokens or DEFAULT_CONTEXT_WINDOW_TOKENS
-    available = int(window * input_share)
-    total = budget.input_tokens + budget.output_request_tokens + budget.margin_tokens
+    available = min(budget.context_soft_limit_tokens, int(window * input_share))
+    total = budget.total_tokens_estimated
     return {
         "input_tokens_estimated": budget.input_tokens,
         "output_reserve_tokens": budget.output_request_tokens,
@@ -187,7 +187,7 @@ def budget_report(context: dict[str, Any], schema: dict[str, Any], system_prompt
         "context_window_source": budget.window_source,
         "input_share": input_share,
         "available_tokens": available,
-        "fits": total <= available,
+        "fits": budget.fits and total <= available,
         "purpose": purpose,
     }
 

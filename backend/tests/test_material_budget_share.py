@@ -24,6 +24,7 @@ def test_budget_report_can_spend_only_two_thirds_of_the_window():
     share = budget_report(context, schema, system, _config(), input_share=2 / 3)
     assert full["input_share"] == 1.0
     assert full["fits"] is True
+    assert full["available_tokens"] == 96_000
     assert share["input_share"] == 2 / 3
     assert share["available_tokens"] == 80_000
     assert share["total_tokens_estimated"] == full["total_tokens_estimated"]
@@ -40,3 +41,10 @@ def test_budget_report_refuses_when_the_third_share_is_too_small():
     context = {"text": "x" * 240_000}
     assert budget_report(context, {}, "", _config())["fits"] is True
     assert budget_report(context, {}, "", _config(), input_share=2 / 3)["fits"] is False
+
+
+def test_full_share_cannot_pass_when_the_soft_window_leaves_too_little_output():
+    report = budget_report({"text": "x" * 279_000}, {}, "", _config(), purpose="scene_prep")
+    assert report["available_tokens"] == 96_000
+    assert report["total_tokens_estimated"] == 96_000
+    assert report["fits"] is False

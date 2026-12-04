@@ -5,6 +5,8 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
+from shine.literary.models import LLMCallAttempt
+from shine.llm.base import LLMFormatError
 from shine.llm.gateway import LLMGateway
 from shine.llm.secrets import SecretStore
 from shine.materialprep import story
@@ -32,6 +34,43 @@ def _queue(client, project, doc):
         headers=LOCAL)
     assert response.status_code == 202, response.text
     return response.json()["task_id"]
+
+
+def test_truncated_scene_extraction_increases_budget_and_records_both_attempts(api, monkeypatch):
+    client, factory, project, doc = setup_scene(api, monkeypatch)
+    scene_calls = []
+
+    def transport(messages, schema):
+        if schema["title"] == "ScriptPreparation":
+            scene_calls.append(messages)
+            if len(scene_calls) == 1:
+                raise LLMFormatError("Provider completion is truncated", details={
+                    "status": 200, "finish_reason": "length",
+                    "completion_tokens": 16_384, "reasoning_tokens": 16_384,
+                })
+        return responder(messages, schema)
+
+    gateway = LLMGateway(SecretStore(api[2].secret_store_dir), mock_responder=transport)
+    task_id = _queue(client, project, doc)
+    assert story.run_pending_story_task(factory, api[2], "worker", gateway=gateway)
+    with factory() as db:
+        task = db.get(AgentTaskRecord, task_id)
+        assert task.trace["cursor"] == 1
+        leaf = db.get(AgentArtifact, task.trace["leaf_artifact_ids"][0])
+        attempts = db.scalars(select(LLMCallAttempt).where(
+            LLMCallAttempt.task_id == leaf.source_task_id,
+        ).order_by(LLMCallAttempt.attempt_no)).all()
+        first, second = attempts
+        assert first.finish_reason == "length"
+        assert first.http_status == 200
+        assert first.output_tokens == first.reasoning_tokens == 16_384
+        assert first.output_budget["completion_cap"] == 16_384
+        assert db.get(AgentTaskRecord, leaf.source_task_id).trace["budget"]["completion_cap"] == 16_384
+        assert second.corrective and second.error_code is None
+        assert second.output_budget["completion_cap"] == 24_832
+        assert second.output_tokens == 0
+    assert len(scene_calls) == 2
+    assert scene_calls[1][-1].content == scene_calls[0][-1].content
 
 
 def test_outline_is_queued_claimed_resumed_and_merged_with_complete_source(api, monkeypatch):

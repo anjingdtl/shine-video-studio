@@ -121,6 +121,7 @@ class ProviderConfig:
     """
 
     rate_limit_retry_attempts: int = 0
+    max_output_source: str | None = None
     """How often a throttled call may wait and ask again.
 
     A 429 is a refusal: the provider answered and produced no answer, so

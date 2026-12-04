@@ -5,6 +5,7 @@ from shine.llm.base import ProviderConfig
 from shine.llm.context_window import model_context_for_profile, model_context_from_capabilities
 from shine.llm.gateway import LLMGateway
 from shine.llm.openai_compatible import OpenAICompatibleProvider
+from shine.llm.output_budget import creative_completion_cap
 from shine.llm.secrets import SecretStore
 from shine.models import ProviderProfile
 
@@ -20,6 +21,7 @@ def test_minimax_m31_flash_uses_official_one_million_context_when_endpoint_omits
         "context_window_tokens": 1_000_000,
         "max_output_tokens": 131_072,
         "source": "minimax_official_m3_1_flash_1m",
+        "max_output_source": "minimax_official_m3_1_flash_1m",
     }
 
 
@@ -58,12 +60,29 @@ def test_unknown_profile_uses_project_default_limits_and_preserves_unverified_ba
     assert config.context_window_tokens == 1_000_000
     assert config.max_output_tokens == 131_072
     assert config.context_window_source == "project_default_model_limits"
-    from shine.llm.output_budget import creative_completion_cap
     cap = creative_completion_cap(config)
-    assert cap["completion_cap"] == 78_643
+    assert cap["completion_cap"] == 104_857
     assert cap["output_max_verified"] is False
     assert cap["capability_basis"] == "project_default_min_chain"
     assert cap["requires_capability_confirmation"] is True
+
+
+@pytest.mark.parametrize(("metadata", "window_source", "output_verified", "output_cap"), [
+    ({"context_window_tokens": 200_000}, "provider_models_metadata", False, 104_857),
+    ({"max_output_tokens": 32_000}, "project_default_model_limits", True, 25_600),
+])
+def test_independent_model_limit_sources_survive_the_gateway(metadata, window_source, output_verified, output_cap):
+    profile = ProviderProfile(
+        id="partial", name="Partial declaration", kind="openai_compatible",
+        base_url="https://llm.example/v1", model="m", enabled=True,
+        capabilities={"model_metadata": [{"id": "m", **metadata}]},
+        generation_options={}, timeout_s=180, max_retries=2, temperature=0.2,
+    )
+    config = LLMGateway(None).config_for(profile)
+    assert config.context_window_source == window_source
+    cap = creative_completion_cap(config)
+    assert cap["output_max_verified"] is output_verified
+    assert cap["completion_cap"] == output_cap
 
 
 def test_model_list_context_metadata_is_returned_by_connection_check(monkeypatch):

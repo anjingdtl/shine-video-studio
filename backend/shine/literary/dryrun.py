@@ -117,7 +117,7 @@ def plan_stage_units(
         budget = plan_call_budget(config, request, purpose="scene")
         plan.context_window_tokens = budget.context_window_tokens
         plan.window_verified = budget.window_verified
-        per_beat = max(1_000, budget.burst_input_limit - SCENE_CONTEXT_OVERHEAD_TOKENS)
+        per_beat = max(1_000, budget.soft_input_limit - SCENE_CONTEXT_OVERHEAD_TOKENS)
         plan.stage_units.append(PlannedUnit(
             unit_id=str(section.get("production_section_id") or f"section-{index + 1}"),
             stage="scene",

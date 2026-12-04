@@ -318,12 +318,12 @@ def _extract_segment_chars(gateway, profile) -> int:
         config = gateway.config_for(profile)
         probe = compile_request(system="outline", user='{"source_text":""}',
                                 schema=OutlinePart.model_json_schema())
-        budget = plan_call_budget(config, probe, purpose="outline")
+        budget = plan_call_budget(config, probe, purpose="scene_prep")
     except Exception:  # noqa: BLE001 - fall back to the historical window
         return (MAX_SCENE_CHARS * 2) // 3
     # One Chinese character costs about one token; 0.8 leaves room for the
     # instruction, the locked facts and the JSON envelope.
-    return max(MAX_SCENE_CHARS, min(200_000, int(budget.burst_input_limit * 0.8)))
+    return max(MAX_SCENE_CHARS, min(200_000, int(budget.soft_input_limit * 0.8)))
 
 
 def _merge(factory, gateway, project_id, document, ids, facts, pacing=None):
@@ -349,7 +349,7 @@ def _merge(factory, gateway, project_id, document, ids, facts, pacing=None):
                   "For every main character that really appears, write a short introduction (identity, appearance, "
                   "temperament) grounded only in the supplied part descriptions into characters[].introduction; "
                   "never invent a biography. " + film_profile.outline_instruction)
-        budget = budget_report(context, schema, system, gateway.config_for(profile))
+        budget = budget_report(context, schema, system, gateway.config_for(profile), purpose="outline")
         if not budget["fits"]:
             return {"status": "FAILED", "error_code": "LLM_CONTEXT_BUDGET_EXCEEDED", "budget": budget}
         fingerprint = text_consent.fingerprint(profile)

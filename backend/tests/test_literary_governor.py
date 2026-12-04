@@ -118,12 +118,24 @@ def test_the_request_is_not_sent_when_it_cannot_fit_the_window():
     assert outcome.findings[0].retryable is True
 
 
-def test_the_output_request_never_exceeds_the_sixty_percent_cap():
+def test_the_output_request_never_exceeds_the_eighty_percent_cap():
     budget = plan_call_budget(_config(max_output_tokens=32_000),
                               compile_request(system="s", user="u", schema={"type": "object"}),
                               purpose="scene", visible_goal_tokens=30_000)
-    assert budget.output_cap_tokens == 19_200
+    assert budget.output_cap_tokens == 25_600
     assert budget.output_request_tokens <= budget.output_cap_tokens
+
+
+def test_retry_uses_only_the_context_room_left_below_eighty_percent():
+    request = compile_request(system="", user="潮" * 760_000)
+    budget = plan_call_budget(
+        _config(context_window_tokens=1_000_000, max_output_tokens=131_072),
+        request, purpose="scene_prep", output_floor_tokens=104_857,
+    )
+    assert budget.fits
+    assert budget.context_soft_limit_tokens == 800_000
+    assert budget.output_request_tokens == 39_488
+    assert budget.total_tokens_estimated == 800_000
 
 
 def test_a_small_task_asks_for_a_small_completion_not_the_ceiling():
@@ -184,13 +196,64 @@ def test_a_single_correction_is_the_whole_repair_budget():
     ], budget=UnitBudget(max_calls=10, max_repair_rounds=1))
     governor.execute(system=BASE_SYSTEM, context=BASE_CONTEXT,
                      schema=SceneDraft.model_json_schema(), contract=SceneDraft,
-                     purpose="scene", session_factory=contextlib.nullcontext)
+                     purpose="scene_prep", task_category="default",
+                     session_factory=contextlib.nullcontext)
     assert len(gateway.sent) == 2
+    assert gateway.sent[0]["budget"] == gateway.sent[1]["budget"]
+    assert "schema_errors" in gateway.sent[1]["user"]
 
 
-def test_an_unknown_outcome_is_never_corrected_or_replayed():
+@pytest.mark.parametrize(("usage", "expected_cap"), [
+    ({"completion_tokens": 16_384, "reasoning_tokens": 16_384}, 24_832),
+    ({"completion_tokens": 16_384, "reasoning_tokens": 0}, 20_736),
+    ({}, 32_768),
+])
+def test_a_truncation_uses_observed_usage_or_the_bounded_fallback(usage, expected_cap):
+    records = []
+    gateway = ScriptedGateway([
+        LLMFormatError("length", details={"status": 200, "finish_reason": "length", **usage}),
+        {"text": "完整正文"},
+    ])
+    governor = CallGovernor(gateway, _config(max_output_tokens=131_072), role="scriptwriter", unit_id="s1",
+                            record_attempt=records.append)
+    outcome = governor.execute(system=BASE_SYSTEM, context=BASE_CONTEXT,
+                               schema=SceneDraft.model_json_schema(), contract=SceneDraft,
+                               purpose="scene_prep", task_category="default",
+                               session_factory=contextlib.nullcontext)
+    assert outcome.ok and outcome.corrective
+    assert [sent["budget"]["completion_cap"] for sent in gateway.sent] == [16_384, expected_cap]
+    assert gateway.sent[1]["user"] == gateway.sent[0]["user"]
+    first_finished = records[1]
+    assert first_finished["finish_reason"] == "length"
+    assert first_finished["completion_tokens"] == usage.get("completion_tokens")
+    assert first_finished["reasoning_tokens"] == usage.get("reasoning_tokens")
+    assert first_finished["unit_budget"]["completion_tokens"] == usage.get("completion_tokens", 0)
+    assert outcome.budget["output_floor_tokens"] == expected_cap
+
+
+def test_a_truncation_without_room_to_increase_keeps_the_failure():
     gateway, governor = _governor([
-        LLMTimeout("request timed out", details={"external_outcome": "UNKNOWN"}),
+        LLMFormatError("length", details={
+            "status": 200, "finish_reason": "length", "completion_tokens": 16_384,
+            "reasoning_tokens": 16_000, "provider_text": '{"text":"仍可能缺失内容"}',
+        }),
+    ], budget=UnitBudget(max_completion_tokens=32_768))
+    outcome = governor.execute(system=BASE_SYSTEM, context=BASE_CONTEXT,
+                               schema=SceneDraft.model_json_schema(), contract=SceneDraft,
+                               purpose="scene_prep", task_category="default",
+                               session_factory=contextlib.nullcontext)
+    assert len(gateway.sent) == 1
+    assert outcome.error_code == "LLM_FORMAT"
+    assert outcome.text == "仍可能缺失内容"
+    assert governor.budget.completion_tokens == 16_384
+
+
+@pytest.mark.parametrize("finish_reason", [None, "length"])
+def test_an_unknown_outcome_is_never_corrected_or_replayed(finish_reason):
+    gateway, governor = _governor([
+        LLMTimeout("request timed out", details={
+            "external_outcome": "UNKNOWN", "finish_reason": finish_reason,
+        }),
     ])
     outcome = governor.execute(system=BASE_SYSTEM, context=BASE_CONTEXT,
                                schema=SceneDraft.model_json_schema(), contract=SceneDraft,

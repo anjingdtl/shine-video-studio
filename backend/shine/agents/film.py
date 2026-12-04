@@ -51,6 +51,7 @@ from shine.h3.spoken_language import DEFAULT_SPOKEN_LANGUAGE, canonical_spoken_l
 from shine.llm.base import LLMError, text_provider_snapshot
 from shine.llm.context_window import model_context_for_profile
 from shine.llm.gateway import LLMGateway
+from shine.materialprep.pacing import resolve_film_profile
 from shine.media.artifacts import safe_asset_path
 from shine.models import (
     AgentArtifact,
@@ -65,7 +66,6 @@ from shine.models import (
     utcnow,
 )
 from shine.schemas import DEFAULT_MAX_SHOT_SECONDS
-from shine.materialprep.pacing import resolve_film_profile
 from shine.security import is_loopback_url
 from shine.services import add_audit, mark_stale_descendants, require_project, try_transition
 
@@ -1659,7 +1659,7 @@ class FilmAgentDispatcher:
                                    role, text_consent.fingerprint(profile), self.gateway)(db)
             # The five crew roles share the literary chain's one call-budget
             # calculation (streamline plan §6.3): the rendered request is
-            # measured exactly once, the completion budget follows the 60%
+            # measured exactly once, the completion budget follows the shared
             # hard-cap rule with the role's own ceiling, and a request that
             # cannot fit the window is refused by name before it is sent.
             from shine.literary.budget import plan_call_budget

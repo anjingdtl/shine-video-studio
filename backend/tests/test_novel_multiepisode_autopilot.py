@@ -137,6 +137,7 @@ def _config(max_output=131_072, window=1_000_000, configured=32_768):
         kind="openai_compatible", base_url="https://api.minimax.cn/v1",
         model="MiniMax-M3.1-Flash", api_key="x",
         context_window_tokens=window, max_output_tokens=max_output,
+        context_window_source="provider_declared",
         generation_options={"max_completion_tokens": configured},
     )
 
@@ -147,9 +148,9 @@ def test_output_floor_raises_budget_toward_verified_cap_not_beyond():
     escalated = plan_call_budget(_config(), request, purpose="structured",
                                  output_ceiling=32_768, output_floor_tokens=32_768)
     assert escalated.output_request_tokens > base.output_request_tokens
-    # The hard cap is 60% of the configured 32768 = 19660; the floor never exceeds it.
+    # The configured constraint is already a ceiling.
     assert escalated.output_request_tokens == base.output_cap_tokens
-    assert escalated.output_request_tokens <= 19_660
+    assert escalated.output_request_tokens == 32_768
     assert escalated.fits
 
 
@@ -160,7 +161,7 @@ def test_output_floor_cannot_exceed_a_small_verified_cap():
                                  purpose="structured", output_ceiling=8_192,
                                  output_floor_tokens=1_000_000)
     assert escalated.output_request_tokens <= escalated.output_cap_tokens
-    assert escalated.output_cap_tokens == int(8_192 * 0.60)
+    assert escalated.output_cap_tokens == 6_553
 
 
 # ---------------------------------------------------------------------------

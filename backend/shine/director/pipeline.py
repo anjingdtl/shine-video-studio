@@ -1793,7 +1793,7 @@ def _scene_beat_plan(db, gateway, section: dict, source_text: str, schema: dict)
     probe = compile_request(system=SCENE_SYSTEM_PROMPT,
                             user='{"section":{}, "source_text":""}', schema=schema)
     budget = plan_call_budget(config, probe, purpose="scene")
-    target = max(2_000, budget.burst_input_limit - SCENE_CONTEXT_OVERHEAD_TOKENS)
+    target = max(2_000, budget.soft_input_limit - SCENE_CONTEXT_OVERHEAD_TOKENS)
     return beat_lib.plan_beats(source_text, section_id=str(section.get("section_id") or "section"),
                                target_chars=target)
 

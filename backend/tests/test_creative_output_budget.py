@@ -1,4 +1,4 @@
-"""The creative output budget: 60% of a verified output maximum, never more."""
+"""The soft model limits and the absolute request constraints."""
 import pytest
 
 from shine.llm.base import ProviderConfig
@@ -24,48 +24,47 @@ def _cfg(**overrides) -> ProviderConfig:
     return ProviderConfig(**base)
 
 
-def test_128k_declared_yields_76800():
+def test_128k_decimal_declared_yields_102400():
     cap = creative_completion_cap(_cfg(max_output_tokens=128000))
-    assert cap["completion_cap"] == 76800
+    assert cap["completion_cap"] == 102_400
     assert cap["output_max_verified"] is True
     assert cap["sources"][0]["source"] == "provider_declared_max_output"
 
 
-def test_131072_declared_yields_78643():
-    assert creative_completion_cap(_cfg(max_output_tokens=131072))["completion_cap"] == 78643
+def test_128k_binary_declared_yields_104857():
+    assert creative_completion_cap(_cfg(max_output_tokens=131_072))["completion_cap"] == 104_857
 
 
 def test_undeclared_keeps_conservative_default_and_stays_unverified():
     """A fallback ceiling is the 128K reasoning-model budget, not a 16K guess."""
     cap = creative_completion_cap(_cfg(model="minimax-m3.1-flash"))
-    assert cap["completion_cap"] == 131_072
+    assert cap["completion_cap"] == 104_857
     assert cap["output_max_verified"] is False
     assert cap["sources"][0]["source"] == "conservative_default_not_declared"
 
 
 def test_configured_smaller_cap_enters_the_min_chain():
     cap = creative_completion_cap(_cfg(max_output_tokens=128000, generation_options={"max_completion_tokens": 16384}))
-    assert cap["completion_cap"] == 9830
+    assert cap["completion_cap"] == 16_384
     assert {s["source"] for s in cap["sources"]} >= {"profile_configured_cap"}
 
 
 def test_smaller_declared_max_wins_over_bigger_configured():
     cap = creative_completion_cap(_cfg(max_output_tokens=20000, generation_options={"max_completion_tokens": 100000}))
-    assert cap["completion_cap"] == 12000
+    assert cap["completion_cap"] == 16_000
 
 
-def test_shared_window_reserve_shrinks_the_cap():
-    # A 1M window with a tiny remaining share after the input: the cap can
-    # never claim more than the window has room for.
+@pytest.mark.parametrize(("input_tokens", "expected"), [(75_000, 4_488), (95_000, 0)])
+def test_shared_window_reserve_shrinks_the_cap(input_tokens, expected):
     cap = creative_completion_cap(_cfg(max_output_tokens=128000, context_window_tokens=100000),
-                                  estimated_input_tokens=95_000)
-    assert cap["completion_cap"] == 5000
+                                  estimated_input_tokens=input_tokens)
+    assert cap["completion_cap"] == expected
     assert {s["source"] for s in cap["sources"]} >= {"shared_window_reserve"}
 
 
 def test_anthropic_adapter_cap_bounds_the_cap():
     cap = creative_completion_cap(_cfg(kind="anthropic", max_output_tokens=128000))
-    assert cap["completion_cap"] == 2457  # floor(0.6 x 4096)
+    assert cap["completion_cap"] == 4_096
     assert {s["source"] for s in cap["sources"]} >= {"adapter_cap"}
 
 
@@ -97,7 +96,7 @@ def test_estimate_input_tokens_is_conservative():
 
 
 def test_gateway_creative_call_sends_cap_and_records_budget():
-    """A creative call injects the 60% cap and records the auditable budget."""
+    """A creative call injects the output soft limit with auditable sources."""
     from shine.llm.gateway import LLMGateway
     from shine.llm.output_budget import apply_output_budget, estimate_input_tokens
     gw = LLMGateway(None, mock_responder=lambda m, s: {"ok": True})
@@ -120,7 +119,7 @@ def test_gateway_creative_call_sends_cap_and_records_budget():
     config = gw.config_for(profile)
     budget = creative_completion_cap(config, estimated_input_tokens=estimate_input_tokens("x"))
     config = apply_output_budget(config, budget)
-    assert config.generation_options["max_completion_tokens"] == 76800
+    assert config.generation_options["max_completion_tokens"] == 102_400
 
 
 def test_context_overflow_refuses_before_sending():
@@ -131,8 +130,9 @@ def test_context_overflow_refuses_before_sending():
     assert verdict is not None
     assert verdict["code"] == "LLM_CREATIVE_CONTEXT_OVERFLOW"
     assert verdict["external_outcome"] == "NOT_SENT"
-    assert verdict["headroom_tokens"] == 2192
-    assert context_overflow(cfg, estimated_input_tokens=3000) is None
+    assert verdict["headroom_tokens"] == 41
+    assert verdict["context_soft_limit_tokens"] == 6_553
+    assert context_overflow(cfg, estimated_input_tokens=1800) is None
     assert context_overflow(_cfg(context_window_tokens=None), estimated_input_tokens=10**9) is None
 
 
@@ -162,7 +162,8 @@ def test_gateway_creative_overflow_is_a_classified_local_refusal():
     gw.profile_for_role = lambda db, role: OverflowProfile()
     gw.secrets = None
     with pytest.raises(LLMError) as err:
-        gw.complete_for_role(None, "scriptwriter", system="x" * 14000, user="y",
+        gw.complete_for_role(None, "scriptwriter", system="x" * 3000, user="y",
+                             schema={"type": "object", "description": "a" * 3000},
                              task_category="creative")
     assert err.value.details["code"] == "LLM_CREATIVE_CONTEXT_OVERFLOW"
     assert classify_external_outcome(err.value) == "NOT_SENT"

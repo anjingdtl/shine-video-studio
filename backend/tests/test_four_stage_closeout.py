@@ -614,14 +614,14 @@ def test_f08_a_configured_cap_never_certifies_capability():
     assert cap["capability_basis"] == "unverified_conservative_ceiling"
     assert cap["requires_capability_confirmation"] is True
     assert {row["kind"] for row in cap["sources"]} == {"constraint", "fallback"}
-    assert cap["completion_cap"] <= 100_000
+    assert cap["completion_cap"] == 104_857
 
 
 def test_f08_declared_metadata_is_the_only_capability_source():
     cap = creative_completion_cap(_config(max_output_tokens=131072))
     assert cap["output_max_verified"] is True
     assert cap["capability_basis"] == "capability_min_chain"
-    assert cap["completion_cap"] == 78643
+    assert cap["completion_cap"] == 104_857
     assert [row["kind"] for row in cap["sources"]][0] == "capability"
 
 
@@ -629,7 +629,7 @@ def test_f08_a_probe_counts_and_records_adapter_semantics():
     cap = creative_completion_cap(_config(
         generation_options={"probed_max_output_tokens": 20000}))
     assert cap["output_max_verified"] is True
-    assert cap["completion_cap"] == 12000
+    assert cap["completion_cap"] == 16_000
     anthropic = creative_completion_cap(_config(kind="anthropic"))
     assert anthropic["capability_class"] == "anthropic"
     assert anthropic["completion_budget_semantics"].startswith("max_tokens caps the whole")

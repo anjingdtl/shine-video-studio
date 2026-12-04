@@ -98,8 +98,10 @@ def record_row(db, *, project_id: str, attempt: dict[str, Any],
     row.external_outcome = str(attempt.get("external_outcome") or row.external_outcome)
     row.corrective = bool(attempt.get("corrective", row.corrective))
     row.input_tokens = _as_int(attempt.get("input_tokens_estimated")) or row.input_tokens
-    row.output_tokens = _as_int(attempt.get("completion_tokens")) or row.output_tokens
-    row.reasoning_tokens = _as_int(attempt.get("reasoning_tokens")) or row.reasoning_tokens
+    if (output_tokens := _as_int(attempt.get("completion_tokens"))) is not None:
+        row.output_tokens = output_tokens
+    if (reasoning_tokens := _as_int(attempt.get("reasoning_tokens"))) is not None:
+        row.reasoning_tokens = reasoning_tokens
     row.output_budget = attempt.get("output_budget") if isinstance(attempt.get("output_budget"), dict) \
         else row.output_budget
     row.http_status = _as_int(attempt.get("http_status")) or row.http_status

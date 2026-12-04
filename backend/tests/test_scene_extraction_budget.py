@@ -1,11 +1,4 @@
-"""场景提取的输出预算按结构化任务右尺寸（穿测发现的卡住根因）。
-
-《雨夜归人》487 字符被逐场提取时，purpose="scene_prep" 不在 PURPOSE 映射里，
-回退到 creative 档（visible goal 4096 + reasoning reserve 8192 → completion_cap
-约 12–13K）。模型把大额度用来反复思考、迟迟不出可见答案，流式静默超过 idle
-被切成 UNKNOWN，用户被迫逐段手动重试。健康修法不是加时限，而是让结构化抽取
-拿结构化档（goal 1024 + reserve 4096 → cap 约 5–6K），约束思考量本身。
-"""
+"""Scene extraction keeps a bounded JSON goal and a 16K completion floor."""
 import pytest
 
 from shine.literary.budget import PURPOSE_MAX_GOAL, default_visible_goal, plan_call_budget
@@ -44,21 +37,26 @@ def test_scene_prep_uses_the_structured_goal_not_the_creative_fallback():
     assert creative.reasoning_reserve_tokens >= 4_096
 
 
-def test_scene_prep_asks_for_a_smaller_completion_than_creative():
+def test_scene_prep_starts_at_sixteen_k():
     request = _request()
     scene_prep = plan_call_budget(_config(), request, purpose="scene_prep")
-    creative = plan_call_budget(_config(), request, purpose="creative")
     assert scene_prep.visible_goal_tokens == 4_096
     assert scene_prep.reasoning_reserve_tokens == 1_024
-    assert scene_prep.output_request_tokens < creative.output_request_tokens
-    assert scene_prep.output_request_tokens <= scene_prep.output_cap_tokens
+    assert scene_prep.output_request_tokens == 16_384
 
 
-def test_a_large_scene_still_scales_but_stays_below_creative():
-    request = compile_request(system="s", user="浪" * 6_000, schema={"type": "object"})
+def test_a_large_scene_keeps_a_bounded_visible_goal():
+    request = compile_request(system="s", user="浪" * 70_000, schema={"type": "object"})
     scene_prep = plan_call_budget(_config(), request, purpose="scene_prep")
-    creative = plan_call_budget(_config(), request, purpose="creative")
-    assert scene_prep.output_request_tokens < creative.output_request_tokens
+    assert scene_prep.visible_goal_tokens == PURPOSE_MAX_GOAL["scene_prep"]
+    assert scene_prep.output_request_tokens == 16_384
+
+
+def test_scene_prep_respects_a_smaller_operator_cap():
+    config = _config(generation_options={"max_completion_tokens": 8_192})
+    scene_prep = plan_call_budget(config, _request(), purpose="scene_prep")
+    assert scene_prep.fits
+    assert scene_prep.output_request_tokens == 8_192
 
 
 def test_low_effort_purposes_share_one_small_reserve_in_the_mechanism():

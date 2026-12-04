@@ -1,38 +1,28 @@
-"""Creative-task output budgets: the 60% completion cap with auditable sources.
+"""Provider completion and shared context limits with auditable sources.
 
-Long-form creative calls (global story bible, volume planning, scene scripts)
-get a production-relevant budget rule that small structured agents do not.
-The four-stage plan pins the rule:
-
-    per-call completion cap = floor(60% x verified effective output maximum)
-
-* effective_output_max = min(provider-declared max output, user-configured
-  cap, adapter cap).  Reasoning/thinking tokens count toward the same
-  completion budget when the provider bills them as completion, so the cap
-  includes them by construction.
-* With nothing verifiable, the conservative defaults stay (131,072 - the 128K
-  output ceiling a 1M-context reasoning model is budgeted against) and
-  output_max_verified is False: a fallback never certifies a model maximum, it
-  only states the ceiling the workbench refuses to exceed.
-* On a shared window the cap can never exceed window minus the estimated
-  input: the completion budget is reserved out of the same window the input
-  uses, so a huge input can only shrink the cap, never grow it.
+Apply the 80% planning share to the model's output maximum and context window.
+The configured and adapter caps are absolute constraints. Reasoning tokens
+count toward the completion ceiling when the provider bills them that way.
+Project defaults supply planning numbers without certifying model capability.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import replace
 
-from shine.llm.base import DEFAULT_MODEL_LIMITS_SOURCE, ProviderConfig
+from shine.llm.base import DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL_LIMITS_SOURCE, ProviderConfig
 
-CREATIVE_COMPLETION_SHARE = 0.60
-CONSERVATIVE_DEFAULT_LIMIT = 131_072
-MINIMAX_M31_FLASH_DEFAULT_LIMIT = 131_072
+CREATIVE_COMPLETION_SHARE = 0.80
+CONTEXT_SOFT_SHARE = 0.80
+CONTEXT_MARGIN_TOKENS = 512
+MIN_CREATIVE_COMPLETION_RESERVE = 4_096
+COMPLETION_LENGTH_REASONS = frozenset({"length", "max_tokens"})
 ANTHROPIC_DEFAULT_MAX_TOKENS = 4_096
 
 
-def _model_id(config: ProviderConfig) -> str:
-    return str(config.model or "").strip().casefold().replace("_", "-")
+def context_headroom(window: int, input_tokens: int) -> int:
+    """How many completion tokens fit under the shared context soft limit."""
+    return math.floor(window * CONTEXT_SOFT_SHARE) - input_tokens - CONTEXT_MARGIN_TOKENS
 
 
 def _positive_int(value) -> int | None:
@@ -76,7 +66,7 @@ def adapter_token_semantics(config: ProviderConfig) -> dict:
             "completion_budget_semantics": semantics.get(config.kind, "unknown adapter semantics")}
 
 
-def creative_completion_cap(config: ProviderConfig, *, estimated_input_tokens: int = 0) -> dict:
+def creative_completion_cap(config: ProviderConfig, *, estimated_input_tokens: int | None = None) -> dict:
     """The per-call completion cap for one creative call, with its sources.
 
     Three different things can bound a completion budget and they are not
@@ -98,7 +88,8 @@ def creative_completion_cap(config: ProviderConfig, *, estimated_input_tokens: i
     probed = _probed_cap(config)
     configured = _positive_int(config.generation_options.get("max_completion_tokens"))
     adapter_cap = _adapter_cap(config)
-    is_project_default = config.context_window_source == DEFAULT_MODEL_LIMITS_SOURCE
+    output_source = config.max_output_source or config.context_window_source
+    is_project_default = output_source == DEFAULT_MODEL_LIMITS_SOURCE
 
     if probed:
         sources.append({"source": "probed_output_max", "max": probed, "kind": "capability"})
@@ -117,37 +108,26 @@ def creative_completion_cap(config: ProviderConfig, *, estimated_input_tokens: i
     capability = [int(item["max"]) for item in sources if item["kind"] == "capability"]
     constraints = [int(item["max"]) for item in sources if item["kind"] == "constraint"]
     if capability:
-        ceiling = min([min(capability), *constraints])
-        cap = int(math.floor(ceiling * CREATIVE_COMPLETION_SHARE))
-        verified = True
+        ceiling = min(capability)
         basis = "capability_min_chain"
-    elif declared and is_project_default:
-        ceiling = min([declared, *constraints])
-        cap = int(math.floor(ceiling * CREATIVE_COMPLETION_SHARE))
-        verified = False
+    elif declared:
+        ceiling = declared
         basis = "project_default_min_chain"
     else:
-        model = _model_id(config)
-        baseline = MINIMAX_M31_FLASH_DEFAULT_LIMIT if model in {
-            "minimax-m3.1-flash", "minimax-m3-1-flash"} else CONSERVATIVE_DEFAULT_LIMIT
-        # Without capability evidence the conservative default is the ceiling:
-        # a configured value may lower it but can never raise it, so an
-        # unverified provider is never sent a budget it merely asked for.
-        ceiling = min([baseline, *(int(math.floor(value * CREATIVE_COMPLETION_SHARE))
-                                   for value in constraints)])
-        cap = ceiling
-        verified = False
+        ceiling = DEFAULT_MAX_OUTPUT_TOKENS
         basis = "unverified_conservative_ceiling"
-        sources.append({"source": "conservative_default_not_declared", "max": cap,
+        sources.append({"source": "conservative_default_not_declared", "max": ceiling,
                         "kind": "fallback"})
 
+    cap = min([math.floor(ceiling * CREATIVE_COMPLETION_SHARE), *constraints])
     window = _positive_int(config.context_window_tokens)
-    if window:
-        share_of_window = window - max(0, estimated_input_tokens)
-        if share_of_window > 0 and share_of_window < cap:
-            cap = share_of_window
-            sources.append({"source": "shared_window_reserve", "max": share_of_window,
+    if window and estimated_input_tokens is not None:
+        remaining = max(0, context_headroom(window, max(0, estimated_input_tokens)))
+        if remaining < cap:
+            cap = remaining
+            sources.append({"source": "shared_window_reserve", "max": remaining,
                             "kind": "constraint"})
+    verified = bool(capability)
     return {
         "completion_cap": cap,
         "output_max_verified": verified,
@@ -200,7 +180,7 @@ def truncated_output(exc: Exception) -> bool:
     details = getattr(exc, "details", None)
     if isinstance(details, dict):
         finish = details.get("finish_reason")
-        if finish in {"length", "max_tokens", "content_filter"}:
+        if finish in COMPLETION_LENGTH_REASONS or finish == "content_filter":
             return True
     return "truncated" in str(exc).casefold()
 
@@ -252,12 +232,6 @@ def estimate_input_tokens(text: str) -> int:
     return max(1, math.ceil(len(text.encode("utf-8")) / 3))
 
 
-#: A creative call that cannot leave this much completion room in a shared
-#: window is refused before sending: a request whose input nearly fills the
-#: window can neither produce a usable answer nor fail as a clean refusal.
-MIN_CREATIVE_COMPLETION_RESERVE = 4_096
-
-
 def context_overflow(config: ProviderConfig, estimated_input_tokens: int) -> dict | None:
     """The refusal evidence when the input cannot fit the shared window.
 
@@ -269,12 +243,13 @@ def context_overflow(config: ProviderConfig, estimated_input_tokens: int) -> dic
     window = config.context_window_tokens
     if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
         return None
-    headroom = window - estimated_input_tokens
+    headroom = context_headroom(window, estimated_input_tokens)
     if headroom >= MIN_CREATIVE_COMPLETION_RESERVE:
         return None
     return {
         "code": "LLM_CREATIVE_CONTEXT_OVERFLOW",
         "context_window_tokens": window,
+        "context_soft_limit_tokens": math.floor(window * CONTEXT_SOFT_SHARE),
         "estimated_input_tokens": estimated_input_tokens,
         "headroom_tokens": headroom,
         "required_reserve_tokens": MIN_CREATIVE_COMPLETION_RESERVE,

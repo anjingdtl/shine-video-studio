@@ -349,7 +349,7 @@ def prepare_scenes(
                 spans = remaining[:count]
                 fragment = Scene(scene.key, scene.title, "".join(s.text for s in spans), tuple(spans))
                 if budget_report(build_scene_context(scene=fragment, locked_story_facts=facts),
-                                 schema, system_prompt, config, input_share=2 / 3)["fits"]:
+                                 schema, system_prompt, config, input_share=2 / 3, purpose="scene_prep")["fits"]:
                     break
                 count = max(1, count // 2)
             spans = remaining[:count]
@@ -380,7 +380,7 @@ def prepare_scenes(
                          "options": profile.generation_options, "temperature": profile.temperature,
                          "capabilities": profile.capabilities},
         })
-        budget = budget_report(context, schema, system_prompt, config)
+        budget = budget_report(context, schema, system_prompt, config, purpose="scene_prep")
         if not budget["fits"]:
             results.append({"scene_key": scene.key, "status": "REFUSED",
                             "error_code": "LLM_CONTEXT_BUDGET_EXCEEDED", "budget": budget})

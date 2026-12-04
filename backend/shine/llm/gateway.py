@@ -208,6 +208,7 @@ class LLMGateway:
             context_window_tokens=model_context["context_window_tokens"],
             max_output_tokens=model_context["max_output_tokens"],
             context_window_source=model_context["source"],
+            max_output_source=model_context["max_output_source"],
         )
 
     def provider_for(self, profile: ProviderProfile, *, api_key_override: str | None = None) -> Any:
@@ -358,6 +359,13 @@ class LLMGateway:
 
         if precompiled is not None:
             system, user, schema = precompiled.system, precompiled.user, precompiled.schema
+        elif schema is not None:
+            user = (
+                f"{user}\n\n"
+                "Return one JSON object and nothing else. It must validate against "
+                "this JSON schema:\n"
+                f"{json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}"
+            )
         profile = self.profile_for_role(db, role)
         config = self.config_for(profile)
         budget_evidence = None
@@ -380,13 +388,6 @@ class LLMGateway:
             budget_evidence = budget
         config = replace(config, rate_limit_retry_attempts=AGENT_RATE_LIMIT_RETRY_ATTEMPTS)
         provider = self.provider_factory(config, self.mock_responder)
-        if schema is not None and precompiled is None:
-            user = (
-                f"{user}\n\n"
-                "Return one JSON object and nothing else. It must validate against "
-                "this JSON schema:\n"
-                f"{json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}"
-            )
         needs_local_gpu = profile.kind != "mock" and (
             profile.kind == "ollama" or is_loopback_url(config.base_url))
         return {
@@ -554,7 +555,7 @@ class LLMGateway:
                 else "Generation and structured output succeeded"
             ),
             # The creative budget evidence: what the provider declares (or
-            # fails to declare) and the 60% cap the workbench would send.
+            # fails to declare) and the soft cap the workbench would send.
             "creative_output_budget": creative_completion_cap(config),
         }
 

@@ -64,50 +64,43 @@ def official_model_context(base_url: str, model: str) -> dict | None:
     return None
 
 
+def _resolve_declared_limits(metadata: dict, fallback: dict, source: str) -> dict | None:
+    context_window = _positive_int(metadata.get("context_window_tokens") or metadata.get("context_window"))
+    max_output = _positive_int(metadata.get("max_output_tokens"))
+    if context_window is None and max_output is None:
+        return None
+    return {
+        "model": fallback["model"],
+        "context_window_tokens": context_window or fallback["context_window_tokens"],
+        "max_output_tokens": max_output or fallback["max_output_tokens"],
+        "source": source if context_window is not None else fallback["source"],
+        "max_output_source": str(metadata.get("max_output_source") or source)
+        if max_output is not None else fallback["max_output_source"],
+    }
+
+
 def model_context_from_capabilities(capabilities: dict | None, base_url: str, model: str) -> dict:
     capabilities = capabilities if isinstance(capabilities, dict) else {}
-    official = official_model_context(base_url, model)
-    for item in capabilities.get("model_metadata") or []:
-        if not isinstance(item, dict) or str(item.get("id", "")).casefold() != model.casefold():
-            continue
-        context_window = _positive_int(item.get("context_window_tokens") or item.get("context_window"))
-        max_output = _positive_int(item.get("max_output_tokens"))
-        if context_window is not None or max_output is not None:
-            return {
-                "model": model,
-                "context_window_tokens": (
-                    context_window or (official or {}).get("context_window_tokens") or DEFAULT_CONTEXT_WINDOW_TOKENS
-                ),
-                "max_output_tokens": (
-                    max_output or (official or {}).get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS
-                ),
-                "source": "provider_models_metadata" if context_window is not None else (
-                    "provider_output_with_official_context" if official else DEFAULT_MODEL_LIMITS_SOURCE
-                ),
-            }
-    declared = capabilities.get("model_context")
-    if isinstance(declared, dict) and str(declared.get("model", "")).casefold() == model.casefold():
-        context_window = _positive_int(declared.get("context_window_tokens"))
-        max_output = _positive_int(declared.get("max_output_tokens"))
-        if context_window is not None or max_output is not None:
-            return {
-                "model": model,
-                "context_window_tokens": (
-                    context_window or (official or {}).get("context_window_tokens") or DEFAULT_CONTEXT_WINDOW_TOKENS
-                ),
-                "max_output_tokens": (
-                    max_output or (official or {}).get("max_output_tokens") or DEFAULT_MAX_OUTPUT_TOKENS
-                ),
-                "source": str(declared.get("source") or "provider_models_metadata") if context_window is not None else (
-                    "provider_output_with_official_context" if official else DEFAULT_MODEL_LIMITS_SOURCE
-                ),
-            }
-    return official or {
+    fallback = official_model_context(base_url, model) or {
         "model": model,
         "context_window_tokens": DEFAULT_CONTEXT_WINDOW_TOKENS,
         "max_output_tokens": DEFAULT_MAX_OUTPUT_TOKENS,
         "source": DEFAULT_MODEL_LIMITS_SOURCE,
     }
+    fallback["max_output_source"] = fallback["source"]
+    for item in capabilities.get("model_metadata") or []:
+        if not isinstance(item, dict) or str(item.get("id", "")).casefold() != model.casefold():
+            continue
+        limits = _resolve_declared_limits(item, fallback, "provider_models_metadata")
+        if limits is not None:
+            return limits
+    declared = capabilities.get("model_context")
+    if isinstance(declared, dict) and str(declared.get("model", "")).casefold() == model.casefold():
+        source = str(declared.get("source") or "provider_models_metadata")
+        limits = _resolve_declared_limits(declared, fallback, source)
+        if limits is not None:
+            return limits
+    return fallback
 
 
 def model_context_for_profile(profile) -> dict:
