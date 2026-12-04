@@ -36,7 +36,10 @@ from shine.manual4.prompts.service import (
     validate_frozen_prompt_for_shot,
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness
+from shine.manual4.storage.db import begin_m4_write
 from shine.manual4.storage.models import (
+    M4_ACTIVE_RUN_STATUSES,
+    M4_IN_FLIGHT_JOB_STATUSES,
     M4AssetVersion,
     M4AuditEvent,
     M4EpisodePlan,
@@ -1027,6 +1030,28 @@ def preview_execution_snapshot(
     }
 
 
+def _require_no_other_active_run(m4_db: Session, project_id: str, *, run_id: str | None = None) -> None:
+    active_run = m4_db.scalar(select(M4ProductionRun).where(
+        M4ProductionRun.project_id == project_id,
+        M4ProductionRun.id != run_id,
+        M4ProductionRun.status.in_(M4_ACTIVE_RUN_STATUSES),
+    ).limit(1))
+    if active_run is not None:
+        raise HTTPException(409, {
+            "code": "M4_RUN_ALREADY_ACTIVE",
+            "run_id": active_run.id,
+            "message": f"项目已有正在执行的排片批次（{active_run.status}），请先等待完成或暂停/取消。",
+        })
+
+
+def cancel_queued_m4_jobs(jobs: list[M4Job], now) -> None:
+    for job in jobs:
+        if job.status == "QUEUED":
+            job.status = "CANCELLED"
+            job.state_version += 1
+            job.updated_at = now
+
+
 def create_production_run(
     m4_db: Session,
     project: M4Project,
@@ -1047,6 +1072,7 @@ def create_production_run(
     platform_db: Session | None = None,
     settings: Any | None = None,
 ) -> dict[str, Any]:
+    begin_m4_write(m4_db)
     confirmed, config_json, items, snap_sha = _build_snapshot_payload(
         m4_db,
         project,
@@ -1082,11 +1108,9 @@ def create_production_run(
         existing_live = m4_db.scalar(
             select(M4ProductionRun).where(
                 M4ProductionRun.project_id == project.id,
-                M4ProductionRun.idempotency_key.like(f"{base_idem}%"),
-                M4ProductionRun.status.in_(
-                    ["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "PAUSED", "CANCEL_REQUESTED"]
-                ),
-            ).limit(1)
+                M4ProductionRun.status.in_((*M4_ACTIVE_RUN_STATUSES, "PAUSED")),
+                M4ProductionRun.idempotency_key.startswith(base_idem),
+            ).order_by(M4ProductionRun.created_at.desc()).limit(1)
         )
         if existing_live is not None:
             jobs = m4_db.scalars(
@@ -1095,23 +1119,23 @@ def create_production_run(
             return _serialize_run(existing_live, [_serialize_job(j) for j in jobs])
         idem = f"{base_idem}:{uuid4().hex[:8]}"
 
-    active_run = m4_db.scalar(
-        select(M4ProductionRun)
+    _require_no_other_active_run(m4_db, project.id)
+    unresolved = m4_db.execute(
+        select(M4Job.id, M4Shot.shot_code)
+        .join(M4Shot, M4Job.shot_id == M4Shot.id)
         .where(
-            M4ProductionRun.project_id == project.id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
+            M4Job.project_id == project.id,
+            M4Job.status == "NEEDS_REVIEW",
+            M4Shot.shot_code.in_({item["shot_code"] for item in items}),
         )
         .limit(1)
-    )
-    if active_run is not None:
-        raise HTTPException(
-            409,
-            {
-                "code": "M4_RUN_ALREADY_ACTIVE",
-                "run_id": active_run.id,
-                "message": f"项目已有正在执行的排片批次（{active_run.status}），请先等待完成或暂停/取消。",
-            },
-        )
+    ).first()
+    if unresolved is not None:
+        raise HTTPException(409, {
+            "code": "M4_SHOT_NEEDS_REVIEW",
+            "message": f"镜头 {unresolved.shot_code} 有待核对任务，请先在③排片详情处理。",
+            "job_id": unresolved.id,
+        })
 
     clean_items = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
     snapshot = M4ExecutionSnapshot(
@@ -1213,9 +1237,6 @@ def create_production_run(
     return _serialize_run(run, [_serialize_job(j) for j in created_jobs])
 
 
-_IN_FLIGHT_JOB_STATUSES = {"QUEUED", "SUBMITTING", "RUNNING", "QC_PENDING"}
-
-
 def evaluate_shot_retake_eligibility(
     m4_db: Session,
     shot: M4Shot,
@@ -1235,7 +1256,7 @@ def evaluate_shot_retake_eligibility(
             "code": "M4_SHOT_NEEDS_REVIEW",
             "message": "该镜存在待人工核对的外部提交（UNKNOWN），请先到③完成对账，不能盲目重发。",
         }
-    if latest_job is not None and latest_job.status in _IN_FLIGHT_JOB_STATUSES:
+    if latest_job is not None and latest_job.status in ("QUEUED", *M4_IN_FLIGHT_JOB_STATUSES):
         return False, {
             "code": "M4_RETAKE_IN_PROGRESS",
             "message": f"该镜已有任务正在推进（{latest_job.status}），请等待当前重制完成。",
@@ -1268,6 +1289,7 @@ def create_retake_job_run(
     settings: Any | None = None,
 ) -> dict[str, Any]:
     """Schedule a single-shot retake run, preserving all historical passed jobs & artifacts."""
+    begin_m4_write(m4_db)
     shot = m4_db.get(M4Shot, shot_id)
     if shot is None or shot.project_id != project.id:
         raise HTTPException(404, {"code": "M4_SHOT_NOT_FOUND", "message": "镜头不存在。"})
@@ -1318,12 +1340,15 @@ def control_production_run(
     actor: str,
     action: str,
 ) -> dict[str, Any]:
+    begin_m4_write(m4_db)
     run = m4_db.get(M4ProductionRun, run_id)
     if run is None or run.project_id != project.id:
         raise HTTPException(404, {"code": "M4_RUN_NOT_FOUND", "message": "排片批次不存在。"})
     act = (action or "").strip().lower()
     now = m4_utcnow()
     jobs = m4_db.scalars(select(M4Job).where(M4Job.run_id == run.id).order_by(M4Job.ordinal)).all()
+    has_inflight = any(job.status in M4_IN_FLIGHT_JOB_STATUSES for job in jobs)
+    has_unresolved = any(job.status == "NEEDS_REVIEW" for job in jobs)
     if act == "pause":
         if run.status in {"PAUSED", "PAUSE_REQUESTED"}:
             pass
@@ -1335,53 +1360,35 @@ def control_production_run(
         else:
             raise HTTPException(409, {"code": "M4_RUN_CANNOT_PAUSE", "message": f"状态 {run.status} 不可暂停。"})
     elif act == "resume":
-        if run.status == "PAUSE_REQUESTED":
-            has_inflight = any(j.status in {"SUBMITTING", "RUNNING", "QC_PENDING"} for j in jobs)
-            if has_inflight or run.worker_id:
-                run.status = "RUNNING"
-            else:
-                run.status = "PENDING"
-                run.worker_id = None
-                run.lease_id = None
-                run.lease_owner = None
-        elif run.status == "PAUSED":
-            if any(j.status == "NEEDS_REVIEW" for j in jobs):
-                raise HTTPException(
-                    409,
-                    {"code": "M4_RUN_NEEDS_REVIEW", "message": "批次存在待核对镜头，请先完成人工对账后再继续。"},
-                )
+        if has_unresolved:
+            raise HTTPException(409, {
+                "code": "M4_RUN_NEEDS_REVIEW", "message": "批次存在待核对镜头，请先完成人工对账后再继续。",
+            })
+        if run.status not in {"PAUSED", "PAUSE_REQUESTED"}:
+            raise HTTPException(409, {
+                "code": "M4_RUN_CANNOT_RESUME", "message": "仅 PAUSED 或暂停中状态可恢复继续跑。",
+            })
+        _require_no_other_active_run(m4_db, project.id, run_id=run.id)
+        if has_inflight or (run.status == "PAUSE_REQUESTED" and run.worker_id):
+            run.status = "RUNNING"
+        else:
             run.status = "PENDING"
             run.worker_id = None
             run.lease_id = None
             run.lease_owner = None
-        else:
-            raise HTTPException(
-                409,
-                {"code": "M4_RUN_CANNOT_RESUME", "message": "仅 PAUSED 或暂停中状态可恢复继续跑。"},
-            )
     elif act == "cancel":
         if run.status in {"COMPLETED", "CANCELLED"}:
             raise HTTPException(409, {"code": "M4_RUN_ALREADY_TERMINAL", "message": "批次已结束。"})
-        has_inflight = any(j.status in {"SUBMITTING", "RUNNING", "QC_PENDING"} for j in jobs) or (
-            run.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED"} and bool(run.worker_id)
-        )
-        if has_inflight or run.status == "CANCEL_REQUESTED":
-            for job in jobs:
-                if job.status == "QUEUED":
-                    job.status = "CANCELLED"
-                    job.state_version += 1
-                    job.updated_at = now
+        cancel_queued_m4_jobs(jobs, now)
+        if run.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"} or has_inflight:
             run.status = "CANCEL_REQUESTED"
+        elif has_unresolved:
+            run.status = "NEEDS_REVIEW"
         else:
             run.status = "CANCELLED"
             run.worker_id = None
             run.lease_id = None
             run.lease_owner = None
-            for job in jobs:
-                if job.status in {"QUEUED", "NEEDS_REVIEW"}:
-                    job.status = "CANCELLED"
-                    job.state_version += 1
-                    job.updated_at = now
     else:
         raise HTTPException(422, {"code": "M4_RUN_ACTION_INVALID", "message": f"不支持的批次控制动作：{act}"})
     run.updated_at = now
@@ -1417,6 +1424,7 @@ def reconcile_m4_job(
     decision: str,
 ) -> dict[str, Any]:
     """Explicit reconciliation of a NEEDS_REVIEW job (never blind-resubmit without operator choice)."""
+    begin_m4_write(m4_db)
     job = m4_db.get(M4Job, job_id)
     if job is None or job.project_id != project.id:
         raise HTTPException(404, {"code": "M4_JOB_NOT_FOUND", "message": "镜头任务不存在。"})
@@ -1430,26 +1438,23 @@ def reconcile_m4_job(
     now = m4_utcnow()
     run = m4_db.get(M4ProductionRun, job.run_id)
     if dec == "requeue":
+        _require_no_other_active_run(m4_db, project.id, run_id=job.run_id)
         job.status = "QUEUED"
         job.failure_code = None
         job.failure_detail = ""
         job.state_version += 1
         job.updated_at = now
-        if run is not None and run.status in {"FAILED", "NEEDS_REVIEW"}:
+        if run is not None and run.status in {"FAILED", "NEEDS_REVIEW", "PAUSED"}:
             run.status = "PENDING"
             run.updated_at = now
     elif dec == "mark_failed":
         job.status = "FAILED"
         job.state_version += 1
         job.updated_at = now
-        if run is not None and run.status == "NEEDS_REVIEW":
+        if run is not None and run.status in {"NEEDS_REVIEW", "PAUSED"}:
             siblings = m4_db.scalars(select(M4Job).where(M4Job.run_id == run.id)).all()
             if not any(s.status == "NEEDS_REVIEW" for s in siblings):
-                for s in siblings:
-                    if s.status == "QUEUED":
-                        s.status = "CANCELLED"
-                        s.state_version += 1
-                        s.updated_at = now
+                cancel_queued_m4_jobs(siblings, now)
                 run.status = "FAILED"
                 run.updated_at = now
     else:

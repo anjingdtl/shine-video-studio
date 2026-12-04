@@ -159,6 +159,25 @@ def test_p2_rich_markdown_import_preserves_shots_and_explicit_durations(tmp_path
     assert any(note["code"] == "M4_AMBIGUITY_MISSING_DURATION" for note in payload["ambiguities"])
 
 
+def test_p2_shot_time_range_before_title_keeps_explicit_duration(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    text = "第1集：夜景\n第1镜 10–16 秒 雨夜转场\n第2镜（16–22 秒）：街灯亮起\n"
+    with TestClient(app) as client:
+        pid = client.post(
+            "/api/v1/platform/manual4-projects", headers=LOCAL_ACTION_HEADERS, json={"title": "时间区间分镜"},
+        ).json()["id"]
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/storyboard/import",
+            headers=LOCAL_ACTION_HEADERS,
+            data={"text": text},
+        )
+    assert response.status_code == 201, response.text
+    shots = response.json()["draft"]["payload"]["episodes"][0]["shots"]
+    assert [(shot["target_seconds"], shot["summary"]) for shot in shots] == [
+        (6.0, "雨夜转场"), (6.0, "街灯亮起"),
+    ]
+
+
 def test_p2_word_table_import_keeps_columns_and_real_shot_numbers(tmp_path):
     app, _ = _setup_m4_client(tmp_path)
     rows = [

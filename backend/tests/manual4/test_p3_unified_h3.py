@@ -34,7 +34,7 @@ from shine.manual4.storage.models import (
     M4WorkerInstance,
     m4_utcnow,
 )
-from shine.manual4.worker import _execute_single_job, reconcile_stalled_m4_runs
+from shine.manual4.worker import _claim_next_run, _execute_single_job, reconcile_stalled_m4_runs
 
 pytestmark = pytest.mark.integration
 
@@ -485,6 +485,7 @@ def test_p3_a11_a17_utf8_prompt_pre_submit_sha_list_history_reconcile(tmp_path: 
         assert r_aud.status_code == 201
         r_aud_id = r_aud.json()["run"]["id"]
         j_aud_id = r_aud.json()["run"]["jobs"][0]["id"]
+        assert _claim_next_run(m4_factory, "w-test") == r_aud_id
         with m4_factory() as m4_db:
             run_row = m4_db.get(M4ProductionRun, r_aud_id)
             snap = m4_db.get(M4ExecutionSnapshot, run_row.execution_snapshot_id)
@@ -550,7 +551,11 @@ def test_p3_a11_a17_utf8_prompt_pre_submit_sha_list_history_reconcile(tmp_path: 
             assert any(c["name"] == "audio_track" and c["status"] == "fail" for c in jr.qc_result["checks"])
 
         # Clear active r_aud run, then test no-audio shot preserves NEEDS_REVIEW when ffprobe/ffmpeg missing
-        client.post(f"/api/v1/manual4/projects/{pid2}/production/runs/{r_aud_id}/cancel", headers=LOCAL_ACTION_HEADERS)
+        stopped = client.post(
+            f"/api/v1/manual4/projects/{pid2}/production/runs/{r_aud_id}/cancel", headers=LOCAL_ACTION_HEADERS,
+        )
+        assert stopped.json()["run"]["status"] == "CANCEL_REQUESTED"
+        assert reconcile_stalled_m4_runs(m4_factory) == 1
         r_no_aud = client.post(
             f"/api/v1/manual4/projects/{pid2}/production/runs",
             headers=LOCAL_ACTION_HEADERS,
@@ -559,6 +564,7 @@ def test_p3_a11_a17_utf8_prompt_pre_submit_sha_list_history_reconcile(tmp_path: 
         assert r_no_aud.status_code == 201
         r_na_id = r_no_aud.json()["run"]["id"]
         j_na_id = r_no_aud.json()["run"]["jobs"][0]["id"]
+        assert _claim_next_run(m4_factory, "w-test") == r_na_id
         with m4_factory() as m4_db:
             r_na_row = m4_db.get(M4ProductionRun, r_na_id)
             s_na = m4_db.get(M4ExecutionSnapshot, r_na_row.execution_snapshot_id)

@@ -34,6 +34,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from shine.comfyops import deployment, verification_receipts
+from shine.materialprep.engines import moss_krea2
 
 logger = logging.getLogger(__name__)
 
@@ -45,21 +46,10 @@ _active_lock = threading.Lock()
 IMAGE_CAPABILITY_CATALOG = deployment.IMAGE_CAPABILITY_CATALOG
 
 
-_MOSS_CAPABILITIES = frozenset({"moss_krea2", "moss_fast_lora", "moss_base"})
-
-
-def _moss_component_ids(capability: str) -> tuple[str, ...]:
-    if capability == "moss_fast_lora":
-        return deployment.MOSS_FAST_LORA_COMPONENTS
-    if capability == "moss_base":
-        return deployment.MOSS_BASE_COMPONENTS
-    return deployment.MOSS_KREA2_COMPONENTS
-
-
 def _capability_catalog(capability: str) -> dict:
     if capability == "image":
         return deployment.load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
-    if capability in _MOSS_CAPABILITIES:
+    if capability in moss_krea2.SETUP_CAPABILITIES:
         return deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
     if capability == "relayvsr":
         return deployment.load_deployment_catalog(deployment.RELAYVSR_CATALOG)
@@ -76,7 +66,7 @@ def _required_keys(catalog: dict, capability: str) -> set[tuple[str, str, str, i
     ``kind`` is the only filter: a review model is not a video weight, but both
     are real files of the same catalog and both may be imported by hand.
     """
-    if capability in {"h3", "image", *_MOSS_CAPABILITIES}:
+    if capability in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}:
         from shine.comfyops.adoption import _required_capability_files
 
         return _required_capability_files(catalog, capability)
@@ -226,6 +216,12 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
             catalog = load_binding(variant_id).catalog
         else:
             catalog = _capability_catalog(capability)
+        if capability in moss_krea2.SETUP_CAPABILITIES:
+            component_ids = moss_krea2.setup_component_ids(catalog, capability)
+            catalog = {
+                **catalog,
+                "components": [row for row in catalog["components"] if row["component_id"] in component_ids],
+            }
         served_placed: list[str] = []
         if capability == "relayvsr" and path:
             # Place verified bytes before inspection so the receipt binds the
@@ -233,12 +229,12 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
             if claim_guard is not None:
                 claim_guard(db)
             served_placed = _place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor)
-        elif capability in _MOSS_CAPABILITIES and path:
+        elif capability in moss_krea2.SETUP_CAPABILITIES and path:
             if claim_guard is not None:
                 claim_guard(db)
             served_placed = _place_moss_served(
                 db, settings, catalog, Path(path) / "models",
-                actor=actor, component_ids=_moss_component_ids(capability),
+                actor=actor, capability=capability,
             )
         if path:
             report = inspect(path, catalog)
@@ -312,10 +308,10 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         if capability == "relayvsr" and path:
             # Manual intake may have filled the cache during this reconciliation.
             served_placed.extend(_place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor))
-        elif capability in _MOSS_CAPABILITIES and path:
+        elif capability in moss_krea2.SETUP_CAPABILITIES and path:
             served_placed.extend(_place_moss_served(
                 db, settings, catalog, Path(path) / "models",
-                actor=actor, component_ids=_moss_component_ids(capability),
+                actor=actor, capability=capability,
             ))
         candidate_paths = {row["path"] for row in candidates}
         candidate_dirs = [cache_root, *(Path(row["path"]).parent for row in candidates)]
@@ -330,7 +326,10 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         complete = bool(required) and required <= verified_keys
         adoption = None
         managed_own_instance = _is_managed_non_adopted_instance(db, settings, path)
-        if adopt and path and not managed_own_instance and capability in {"h3", "image", "moss_krea2"}:
+        if (
+            adopt and path and not managed_own_instance
+            and capability in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}
+        ):
             if complete:
                 try:
                     adoption = adopt_existing_installation(
@@ -577,14 +576,13 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
 
 
 def _place_moss_served(
-    db, settings, catalog: dict, served_root: Path, *,
-    actor: str, component_ids: tuple[str, ...] | frozenset[str] | set[str] | None = None,
+    db, settings, catalog: dict, served_root: Path, *, actor: str, capability: str = "moss_krea2",
 ) -> list[str]:
     """Additively place verified MOSS + Krea 2 bytes into the active ComfyUI models tree."""
     from shine.comfyops.existing_installation import component_model_sources
     from shine.services import add_audit
 
-    allowed = set(component_ids) if component_ids is not None else set(deployment.MOSS_KREA2_COMPONENTS)
+    allowed = moss_krea2.setup_component_ids(catalog, capability)
     cache = Path(settings.comfyops_dir) / "isolated-packages" / ".cache"
     placed: list[str] = []
     refused: list[dict] = []

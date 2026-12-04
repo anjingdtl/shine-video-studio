@@ -276,6 +276,11 @@ class M4ExecutionSnapshot(M4Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, nullable=False)
 
 
+M4_CLAIMED_RUN_STATUSES = ("CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED")
+M4_ACTIVE_RUN_STATUSES = ("PENDING", *M4_CLAIMED_RUN_STATUSES)
+M4_IN_FLIGHT_JOB_STATUSES = ("SUBMITTING", "RUNNING", "QC_PENDING")
+
+
 class M4ProductionRun(M4Base):
     __tablename__ = "m4_production_runs"
 

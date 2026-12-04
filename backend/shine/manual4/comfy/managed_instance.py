@@ -101,12 +101,12 @@ def reconcile_m4_renderer(platform_factory, m4_factory, data_dir: Path) -> dict[
     """
     from sqlalchemy import select
 
-    from shine.manual4.storage.models import M4ProductionRun
+    from shine.manual4.storage.models import M4_CLAIMED_RUN_STATUSES, M4ProductionRun
 
     with m4_factory.begin() as db:
         state = db.get(M4RendererState, "comfyui-m4")
         active_run = db.scalar(select(M4ProductionRun).where(
-            M4ProductionRun.status.in_(("CLAIMED", "RUNNING", "PAUSE_REQUESTED"))))
+            M4ProductionRun.status.in_(M4_CLAIMED_RUN_STATUSES)).limit(1))
         if state is None or state.status == "STOPPED":
             if active_run is not None:
                 return {"reconciled": False, "status": "STOPPED"}

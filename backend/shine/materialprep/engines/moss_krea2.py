@@ -21,6 +21,12 @@ MANIFEST_PATH = Path(__file__).resolve().parents[4] / "config/deployment/moss-kr
 DEFAULT_DENOISE = 0.35
 DENOISE_MIN, DENOISE_MAX = 0.15, 0.60
 DEFAULT_PARAMS = {"refiner_denoise": DEFAULT_DENOISE, "moss_variant": "sft", "use_moss_fast_lora": False}
+SETUP_VARIANT_PARAMS = {
+    "moss_krea2": DEFAULT_PARAMS,
+    "moss_fast_lora": {**DEFAULT_PARAMS, "use_moss_fast_lora": True},
+    "moss_base": {**DEFAULT_PARAMS, "moss_variant": "base"},
+}
+SETUP_CAPABILITIES = frozenset(SETUP_VARIANT_PARAMS)
 CAPABILITY_KEYS = {"T2I": "MOSS_KREA2_T2I", "I2I": "MOSS_KREA2_I2I_REFINE"}
 CAPABILITY_2K = "MOSS_KREA2_2K"
 REQUIRED_NODES = {
@@ -35,14 +41,23 @@ def manifest() -> dict[str, Any]:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
-def required_components(catalog: dict, mode: str, params: dict) -> list[dict]:
+def _required_roles(mode: str, params: dict) -> set[str]:
     roles = {"krea_unet", "krea_clip", "krea_vae"}
     if mode == "T2I":
         roles.update({f"moss_{params['moss_variant']}", "moss_clip", "moss_vae"})
         if params["use_moss_fast_lora"]:
             roles.add("moss_fast_lora")
+    return roles
+
+
+def required_components(catalog: dict, mode: str, params: dict) -> list[dict]:
     by_role = {row["role"]: row for row in catalog["components"]}
-    return [by_role[role] for role in sorted(roles)]
+    return [by_role[role] for role in sorted(_required_roles(mode, params))]
+
+
+def setup_component_ids(catalog: dict, capability: str) -> set[str]:
+    roles = _required_roles("T2I", SETUP_VARIANT_PARAMS[capability])
+    return {row["component_id"] for row in catalog["components"] if row.get("role") in roles}
 
 
 def adapt_prompt(prompt: str, family: str, *, refine: bool) -> str:

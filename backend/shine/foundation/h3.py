@@ -48,6 +48,7 @@ from shine.comfy.graph_compiler import (
     validate_style_lora_trigger_word,
 )
 from shine.comfy.provider import (
+    PreparedSubmission,
     find_output,
     prepare_workflow_submission,
     reconcile_submission,
@@ -814,13 +815,16 @@ class ComfyH3Executor:
 
 
 def run_relayvsr_x2_upscale(
-    client: Any,
+    client: ComfyUIClient,
     source_bytes: bytes,
     *,
+    work_dir: Path,
+    idempotency_key: str,
+    on_before_submit: Callable[[dict[str, Any]], None],
+    on_submitted: Callable[[str], None],
     object_info: dict[str, Any] | None = None,
     quality_preset: str = "balanced",
     seed: int = 0,
-    idempotency_key: str = "",
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
     poll_timeout_s: float = 1800.0,
@@ -831,7 +835,6 @@ def run_relayvsr_x2_upscale(
     import tempfile
 
     from shine.comfyops import relayvsr
-    from shine.media.probe import probe_file
 
     live_object_info = client.object_info() if object_info is None else object_info
     readiness = relayvsr.relayvsr_readiness(object_info=live_object_info)
@@ -840,50 +843,29 @@ def run_relayvsr_x2_upscale(
         detail = str(blockers[0].get("detail") or blockers[0].get("code") or "RelayVSR 在本机 ComfyUI 不可用。")
         raise H3ExecutionError(str(blockers[0].get("code") or "RELAYVSR_UNAVAILABLE"), detail, {"blockers": blockers})
 
-    if hasattr(client, "free_models"):
-        try:
-            client.free_models()
-        except ComfyError as exc:
-            raise H3ExecutionError(
-                "RELAY_MODEL_RELEASE_FAILED",
-                f"切换 RelayVSR 前释放 H3 显存失败：{exc}",
-            ) from exc
+    try:
+        client.free_models()
+    except ComfyError as exc:
+        raise H3ExecutionError(
+            "RELAY_MODEL_RELEASE_FAILED",
+            f"切换 RelayVSR 前释放 H3 显存失败：{exc}",
+        ) from exc
 
     preset = str(quality_preset or "balanced").strip().lower()
     detail = {"fast": 0.65, "balanced": 1.0, "quality": 1.25}.get(preset, 1.0)
-    resolved_ffmpeg = shutil.which(ffmpeg_path) or ffmpeg_path
-    resolved_ffprobe = shutil.which(ffprobe_path) or ffprobe_path
     source_sha = hashlib.sha256(source_bytes).hexdigest()
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        source_path = tmp_dir / "source-h3.mp4"
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        source_path = Path(tmp) / "source-h3.mp4"
         source_path.write_bytes(source_bytes)
-        source_info = probe_file(source_path, ffprobe_path=resolved_ffprobe, ffmpeg_path=resolved_ffmpeg)
-        if not source_info.has_video or not source_info.width or not source_info.height:
-            raise H3ExecutionError("RELAY_SOURCE_NOT_A_VIDEO", "H3 原始视频无法解析宽高信息，禁止超分。")
+        source_info = _probe_relay_source(source_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
         fps = float(source_info.fps or 24.0)
         upload_name = f"shine-m4-relay-{source_sha[:12]}.mp4"
         transfer = relayvsr.VIDEO_TRANSFER
-        if hasattr(client, "upload_file"):
-            uploaded = client.upload_file(
-                upload_name,
-                source_bytes,
-                upload_path=transfer["upload_path"],
-                field_name=transfer["field_name"],
-                subfolder=transfer["subfolder"],
-                content_type="video/mp4",
-                style=transfer["style"],
-            )
-        else:
-            uploaded = client.upload_image(
-                upload_name,
-                source_bytes,
-                upload_path=transfer["upload_path"],
-                field_name=transfer["field_name"],
-                subfolder=transfer["subfolder"],
-                content_type="video/mp4",
-            )
+        uploaded = client.upload_file(
+            upload_name, source_bytes, upload_path=transfer["upload_path"], field_name=transfer["field_name"],
+            subfolder=transfer["subfolder"], content_type="video/mp4", style=transfer["style"],
+        )
         source_name = str((uploaded or {}).get("name") or upload_name)
         graph = relayvsr.build_relayvsr_x2_graph()
         prompt = apply_parameters(
@@ -898,17 +880,39 @@ def run_relayvsr_x2_upscale(
         )
         graph_sha = graph_hash(prompt)
         intent = relayvsr.stage_intent_digest(source_sha256=source_sha, detail=detail, fps=fps)
-        extra_data = {"shine": {"intent_sha256": intent, "engine": "relayvsr", "variant": "x2"}}
-        if idempotency_key:
-            extra_data["shine"]["idempotency_key"] = idempotency_key
-        body = client.queue_prompt(prompt, extra_data=extra_data)
-        prompt_id = str((body or {}).get("prompt_id") or "")
-        if not prompt_id:
-            raise ComfySubmissionUncertain("RelayVSR 提交未返回 prompt_id，需要人工核对。")
+        evidence = {
+            "enabled": True,
+            "stage": "relayvsr_x2",
+            "engine": "relayvsr",
+            "variant": "x2",
+            "quality_preset": preset,
+            "detail": detail,
+            "source_sha256": source_sha,
+            "intent_sha256": intent,
+            "prompt_graph_sha256": graph_sha,
+            "idempotency_key": idempotency_key,
+            "is_mock": False,
+        }
+        on_before_submit(evidence)
+        try:
+            prompt_id = submit_prepared_prompt(
+                client, PreparedSubmission(prompt, graph_sha, graph_hash(graph), 1),
+                idempotency_key=idempotency_key, prompt_sha256=intent,
+                extra_data={"shine": {"intent_sha256": intent, "engine": "relayvsr", "variant": "x2"}},
+            ).prompt_id
+        except ComfySubmissionUncertain:
+            prompt_id, _, _ = reconcile_submission(
+                client, prompt_id=None, prompt_graph_sha256=graph_sha, idempotency_key=idempotency_key,
+            )
+            if prompt_id is None:
+                raise
+        try:
+            on_submitted(prompt_id)
+        except Exception as exc:
+            raise ComfySubmissionUncertain("RelayVSR 已回执，未能保存 prompt_id，请核对队列。") from exc
 
         deadline = time.monotonic() + max(1.0, poll_timeout_s)
         interval = max(0.05, poll_interval_s)
-        history_rec: dict[str, Any] | None = None
         while True:
             _matched_id, state, rec = reconcile_submission(
                 client,
@@ -923,8 +927,11 @@ def run_relayvsr_x2_upscale(
                     {"error_info": error_info, "prompt_id": prompt_id},
                 )
             if state == "completed" and rec is not None:
-                history_rec = rec
-                break
+                return _collect_relay_output(
+                    client, rec, source_path, source_info,
+                    evidence={**evidence, "prompt_id": prompt_id},
+                    ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path,
+                )
             if state == "completed_without_output":
                 raise H3ExecutionError("RELAY_OUTPUT_EMPTY", "RelayVSR 执行完成但未产出超分视频。")
             if on_heartbeat is not None:
@@ -933,51 +940,71 @@ def run_relayvsr_x2_upscale(
                 raise ComfySubmissionUncertain(f"RelayVSR 超分轮询超时（prompt_id={prompt_id}），请核对队列。")
             time.sleep(interval)
 
-        filename, subfolder, file_type = extract_video_output(history_rec)
-        rendered = client.view(filename, subfolder=subfolder, file_type=file_type)
-        if not rendered:
-            raise H3ExecutionError("RELAY_OUTPUT_EMPTY", "RelayVSR 下载超分视频字节为空。")
 
-        raw_path = tmp_dir / "relay-raw.mp4"
-        raw_path.write_bytes(rendered)
-        muxed_path = tmp_dir / "relay-muxed.mp4"
-        mux_errors = relayvsr.mux_source_audio(raw_path, source_path, muxed_path, ffmpeg=resolved_ffmpeg)
-        if mux_errors:
-            raise H3ExecutionError("RELAY_AUDIO_MUX_FAILED", f"RelayVSR 音频合流失败：{'; '.join(mux_errors[:3])}")
-        output_info = probe_file(muxed_path, ffprobe_path=resolved_ffprobe, ffmpeg_path=resolved_ffmpeg)
-        violations = relayvsr.verify_upscale_contract(
-            source_width=source_info.width,
-            source_height=source_info.height,
-            source_duration_s=source_info.duration_s or 0.0,
-            source_fps=fps,
-            output_width=output_info.width or 0,
-            output_height=output_info.height or 0,
-            output_duration_s=output_info.duration_s or 0.0,
-            output_fps=output_info.fps or 0.0,
+def _probe_relay_source(source_path: Path, *, ffmpeg_path: str, ffprobe_path: str):
+    from shine.media.probe import probe_file
+
+    info = probe_file(source_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
+    if not info.has_video or not info.width or not info.height:
+        raise H3ExecutionError("RELAY_SOURCE_NOT_A_VIDEO", "H3 原始视频无法解析宽高信息，禁止超分。")
+    return info
+
+
+def _collect_relay_output(client, record, source_path, source_info, *, evidence, ffmpeg_path, ffprobe_path):
+    from shine.comfyops import relayvsr
+    from shine.media.probe import probe_file
+
+    filename, subfolder, file_type = extract_video_output(record)
+    rendered = client.view(filename, subfolder=subfolder, file_type=file_type)
+    if not rendered:
+        raise H3ExecutionError("RELAY_OUTPUT_EMPTY", "RelayVSR 下载超分视频字节为空。")
+    raw_path = source_path.with_name("relay-raw.mp4")
+    raw_path.write_bytes(rendered)
+    muxed_path = source_path.with_name("relay-muxed.mp4")
+    mux_errors = relayvsr.mux_source_audio(raw_path, source_path, muxed_path, ffmpeg=ffmpeg_path)
+    if mux_errors:
+        raise H3ExecutionError("RELAY_AUDIO_MUX_FAILED", f"RelayVSR 音频合流失败：{'; '.join(mux_errors[:3])}")
+    output_info = probe_file(muxed_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
+    violations = relayvsr.verify_upscale_contract(
+        source_width=source_info.width,
+        source_height=source_info.height,
+        source_duration_s=source_info.duration_s or 0.0,
+        source_fps=float(source_info.fps or 24.0),
+        output_width=output_info.width or 0,
+        output_height=output_info.height or 0,
+        output_duration_s=output_info.duration_s or 0.0,
+        output_fps=output_info.fps or 0.0,
+    )
+    if violations:
+        raise H3ExecutionError(
+            violations[0], f"RelayVSR 2X 输出合同校验未通过：{'; '.join(violations)}", {"violations": violations},
         )
-        if violations:
-            raise H3ExecutionError(
-                violations[0],
-                f"RelayVSR 2X 输出合同校验未通过：{'; '.join(violations)}",
-                {"violations": violations},
-            )
-        muxed_bytes = muxed_path.read_bytes()
-        return muxed_bytes, {
-            "enabled": True,
-            "stage": "relayvsr_x2",
-            "engine": "relayvsr",
-            "variant": "x2",
-            "quality_preset": preset,
-            "detail": detail,
-            "source_sha256": source_sha,
-            "source_width": source_info.width,
-            "source_height": source_info.height,
-            "output_width": output_info.width,
-            "output_height": output_info.height,
-            "prompt_id": prompt_id,
-            "intent_sha256": intent,
-            "is_mock": False,
-        }
+    return muxed_path.read_bytes(), {
+        **evidence,
+        "source_width": source_info.width,
+        "source_height": source_info.height,
+        "output_width": output_info.width,
+        "output_height": output_info.height,
+    }
+
+
+def recover_relayvsr_x2_output(
+    client: ComfyUIClient, record: dict[str, Any], source_bytes: bytes, *,
+    evidence: dict[str, Any], work_dir: Path, ffmpeg_path: str, ffprobe_path: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Collect a proven RelayVSR result from history without submitting work."""
+    import tempfile
+
+    if hashlib.sha256(source_bytes).hexdigest() != evidence.get("source_sha256"):
+        raise H3ExecutionError("RELAY_SOURCE_HASH_MISMATCH", "H3 原始视频与超分提交记录的校验值不符。")
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        source_path = Path(tmp) / "source-h3.mp4"
+        source_path.write_bytes(source_bytes)
+        source_info = _probe_relay_source(source_path, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path)
+        return _collect_relay_output(
+            client, record, source_path, source_info,
+            evidence=evidence, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path,
+        )
 
 
 __all__ = [
@@ -1033,6 +1060,7 @@ __all__ = [
     "low_vram_attention_form_of_graph",
     "low_vram_threshold_from_env",
     "reconcile_submission",
+    "recover_relayvsr_x2_output",
     "resolve_frozen_graph_execution_form",
     "resolve_frozen_graph_form",
     "run_relayvsr_x2_upscale",

@@ -29,6 +29,7 @@ from sqlalchemy import select
 from shine.comfyops import deployment
 from shine.comfyops.instances import instance_identity, instance_root
 from shine.comfyops.models import ComfyInstance
+from shine.materialprep.engines import moss_krea2
 
 CHOICE_KEY = "setup-installation-choice"
 SNAPSHOT_VERSION = 1
@@ -68,12 +69,9 @@ CAPABILITY_LABELS = {
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
-    "moss_krea2", "moss_fast_lora", "moss_base",
-    "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
+    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
 })
 IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
-MOSS_OPTIONAL_CAPABILITIES = frozenset({"moss_fast_lora", "moss_base"})
-MOSS_ALL_CAPABILITIES = frozenset({"moss_krea2", *MOSS_OPTIONAL_CAPABILITIES})
 
 
 # --- installation selection -------------------------------------------------
@@ -492,12 +490,8 @@ def _catalog_for(capability: str) -> dict | None:
 def _component_ids_for(capability: str, catalog: dict) -> set[str]:
     if capability == "image":
         return set(IMAGE_COMPONENTS)
-    if capability == "moss_krea2":
-        return set(_catalog_components(catalog)).intersection(deployment.MOSS_KREA2_COMPONENTS)
-    if capability == "moss_fast_lora":
-        return set(_catalog_components(catalog)).intersection(deployment.MOSS_FAST_LORA_COMPONENTS)
-    if capability == "moss_base":
-        return set(_catalog_components(catalog)).intersection(deployment.MOSS_BASE_COMPONENTS)
+    if capability in moss_krea2.SETUP_CAPABILITIES:
+        return moss_krea2.setup_component_ids(catalog, capability)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
     if capability == "image_loras":
@@ -535,7 +529,7 @@ def _effective_models_root(settings, capability: str, installation: dict | None)
     runtime must not be told they are missing just because no external
     installation was scanned.
     """
-    if capability in {"image", *MOSS_ALL_CAPABILITIES} and not installation:
+    if capability in {"image", *moss_krea2.SETUP_CAPABILITIES} and not installation:
         from shine.materialprep import runtime
 
         config = runtime.load_config(settings)
@@ -674,7 +668,8 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     extra = (runtime_root(settings, Path(installation["root"]), installation["instance_id"])
              / "shine-node-paths.yaml" if installation and installation.get("adopted") else None)
     declared = (declared_model_family_roots(Path(installation["root"]), extra_config=extra)
-                if installation and installation.get("root") and capability in {"h3", "image", *MOSS_ALL_CAPABILITIES}
+                if installation and installation.get("root")
+                and capability in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}
                 else {})
     presence = model_file_presence(served_root, catalog, component_ids, package_root=package_root,
                                    declared=declared)
@@ -692,7 +687,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     # as owned bytes, and unfound files under an incomplete/truncated/depth-limited
     # scan stay UNKNOWN instead of claiming MISSING.
     unknown_keys: set[tuple[str, str]] = set()
-    if db is not None and capability in {"h3", "image", *MOSS_ALL_CAPABILITIES}:
+    if db is not None and capability in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}:
         from shine.comfyops import resource_discovery
 
         discovery = resource_discovery.report(db)
@@ -800,17 +795,12 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and facts["INSTANCE_BOUND"]
                                              and facts["WORKFLOW_VALIDATED"] and facts["RENDER_VERIFIED"])
             advisories.extend(report.get("blockers") or [])
-        elif capability in MOSS_ALL_CAPABILITIES:
+        elif capability in moss_krea2.SETUP_CAPABILITIES:
             from shine.asset_center.evidence import validated_library_task
             from shine.materialprep import runtime
-            from shine.materialprep.engines import moss_krea2
             from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
 
-            variant_params = {
-                "moss_krea2": dict(moss_krea2.DEFAULT_PARAMS),
-                "moss_fast_lora": {**moss_krea2.DEFAULT_PARAMS, "moss_variant": "sft", "use_moss_fast_lora": True},
-                "moss_base": {**moss_krea2.DEFAULT_PARAMS, "moss_variant": "base", "use_moss_fast_lora": False},
-            }[capability]
+            variant_params = moss_krea2.SETUP_VARIANT_PARAMS[capability]
             binding = _image_binding_state(settings)
             config = runtime.load_config(settings)
             facts["BINDING_STATE"] = binding["binding_state"]
@@ -989,7 +979,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
                         unknown_files: list | None = None,
                         relay_runtime_gap: dict | None = None) -> tuple[str, str, dict | None]:
     """The one sentence a person reads, and the single action behind it."""
-    if capability in {"image", *MOSS_ALL_CAPABILITIES} and facts.get("BINDING_STATE") == "PENDING_RECIPE":
+    if capability in {"image", *moss_krea2.SETUP_CAPABILITIES} and facts.get("BINDING_STATE") == "PENDING_RECIPE":
         # The dominant fact is not "a file is missing": the person already
         # chose this renderer, the binding is saved and the weights may be
         # verified.  What is absent is the startable recipe, so that is the one
@@ -1038,7 +1028,7 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if not (facts.get("INSTANCE_BOUND") or facts.get("RUNTIME_SERVICES_VERIFIED")):
-        if capability in {"image", *MOSS_ALL_CAPABILITIES}:
+        if capability in {"image", *moss_krea2.SETUP_CAPABILITIES}:
             return "VERIFIED", "已经找到出图资源，尚需完善本机运行配置。", {
                 "code": "PENDING_RECIPE", "label": "完善本机运行配置",
                 "reason": "文件已核验，本机还缺一份可启动的运行配置。", "action": "PREPARE_ENVIRONMENT",

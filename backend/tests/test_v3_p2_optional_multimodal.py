@@ -603,7 +603,7 @@ def test_episode_input_digest_changes_when_relay_upscale_artifact_lands(api):
 def test_manual4_worker_video_reference_sha_and_graph_binding(api, tmp_path):
     """4-stage worker validates vid_items SHA and binds reference_video_1 to VHS_LoadVideo."""
     from shine.manual4.storage.models import M4ExecutionSnapshot, M4Job, M4ProductionRun
-    from shine.manual4.worker import _execute_single_job
+    from shine.manual4.worker import _claim_next_run, _execute_single_job
 
     client, factory, settings = api
     headers = {"x-shine-local-action": "1"}
@@ -660,6 +660,7 @@ def test_manual4_worker_video_reference_sha_and_graph_binding(api, tmp_path):
     assert run_res.status_code == 201, run_res.text
     run_id = run_res.json()["run"]["id"]
     job_id = run_res.json()["run"]["jobs"][0]["id"]
+    assert _claim_next_run(m4_factory, "w-m4") == run_id
 
     vid_rel = f"projects/{pid}/refs/motion.mp4"
     vid_path = m4_root / vid_rel

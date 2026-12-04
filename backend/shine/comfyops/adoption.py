@@ -145,6 +145,7 @@ def _required_h3_files(catalog: dict) -> set[tuple[str, str, str, int]]:
 
 
 def _required_capability_files(catalog: dict, capability: str) -> set[tuple[str, str, str, int]]:
+    from shine.materialprep.engines import moss_krea2
     """The bytes whose presence *this* capability needs, and no others.
 
     Ownership evidence (adapter, python, revision, node tree) is the same for
@@ -167,18 +168,8 @@ def _required_capability_files(catalog: dict, capability: str) -> set[tuple[str,
             if component.get("kind") == "model"
             for item in component.get("files", [])
         }
-    if capability in {"moss_krea2", "moss_fast_lora", "moss_base"}:
-        from shine.comfyops.deployment import (
-            MOSS_BASE_COMPONENTS,
-            MOSS_FAST_LORA_COMPONENTS,
-            MOSS_KREA2_COMPONENTS,
-        )
-
-        allowed = {
-            "moss_krea2": MOSS_KREA2_COMPONENTS,
-            "moss_fast_lora": MOSS_FAST_LORA_COMPONENTS,
-            "moss_base": MOSS_BASE_COMPONENTS,
-        }[capability]
+    if capability in moss_krea2.SETUP_CAPABILITIES:
+        allowed = moss_krea2.setup_component_ids(catalog, capability)
         return {
             (component["component_id"], item["relative_path"], item["sha256"], item["size"])
             for component in catalog.get("components", [])
@@ -306,8 +297,9 @@ def adopt_existing_installation(
     )
     from shine.comfyops.existing_installation import component_model_sources
     from shine.comfyops.verification_receipts import installed_directory
+    from shine.materialprep.engines import moss_krea2
 
-    if capability not in {"h3", "image", "moss_krea2"}:
+    if capability not in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}:
         raise HTTPException(409, "ADOPTION_CAPABILITY_UNKNOWN")
     if project_id is not None:
         require_project(db, project_id)
@@ -315,7 +307,7 @@ def adopt_existing_installation(
         load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
         if capability == "image"
         else load_deployment_catalog(MOSS_KREA2_CATALOG)
-        if capability == "moss_krea2"
+        if capability in moss_krea2.SETUP_CAPABILITIES
         else load_default_catalog()
     )
     selected = local_path(path)
@@ -368,8 +360,8 @@ def adopt_existing_installation(
     missing = sorted(required - verified_keys)
     if missing:
         raise HTTPException(409, {
-            "code": "EXISTING_MODEL_FILES_INCOMPLETE" if capability == "image"
-            else "EXISTING_H3_MODEL_FILES_INCOMPLETE",
+            "code": "EXISTING_H3_MODEL_FILES_INCOMPLETE" if capability == "h3"
+            else "EXISTING_MODEL_FILES_INCOMPLETE",
             "capability": capability,
             "missing_components": sorted({item[0] for item in missing}),
             "downloaded_bytes": 0,

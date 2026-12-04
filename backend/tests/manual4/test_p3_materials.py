@@ -398,7 +398,7 @@ def test_p3_batch_operations_generate_promote_and_decline(tmp_path):
 def test_p3_canonical_reference_manifest_orders_subjects_by_cast_before_scenes(tmp_path):
     from shine.manual4.comfy.h3_adapter import compile_m4_ref2va_workflow
     from shine.manual4.storage.models import M4ExecutionSnapshot, M4ProductionRun
-    from shine.manual4.worker import _execute_single_job
+    from shine.manual4.worker import _claim_next_run, _execute_single_job
 
     app, _ = _setup_m4_client(tmp_path)
     linwan_png = _minimal_png(16, 16)
@@ -545,6 +545,7 @@ def test_p3_canonical_reference_manifest_orders_subjects_by_cast_before_scenes(t
                 return b"\x00\x00\x00\x18ftypmp42fake"
 
         spy = _OrderSpyComfy()
+        assert _claim_next_run(app.state.m4_session_factory, "w-order") == run["id"]
         with app.state.m4_session_factory() as m4_db:
             r_row = m4_db.get(M4ProductionRun, run["id"])
             snap = m4_db.get(M4ExecutionSnapshot, r_row.execution_snapshot_id)

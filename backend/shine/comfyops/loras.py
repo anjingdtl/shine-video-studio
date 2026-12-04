@@ -1580,13 +1580,13 @@ def _ensure_lora_not_in_use(
 
     if m4_session_factory is not None:
         try:
-            from shine.manual4.storage.models import M4ExecutionSnapshot, M4ProductionRun
+            from shine.manual4.storage.models import M4_ACTIVE_RUN_STATUSES, M4ExecutionSnapshot, M4ProductionRun
 
             with m4_session_factory() as m4_db:
                 m4_runs = m4_db.scalars(
                     select(M4ProductionRun).where(
                         M4ProductionRun.status.in_(
-                            ["PENDING", "CLAIMED", "RUNNING", "PAUSED", "PAUSE_REQUESTED", "NEEDS_REVIEW"]
+                            (*M4_ACTIVE_RUN_STATUSES, "PAUSED", "NEEDS_REVIEW")
                         )
                     )
                 ).all()

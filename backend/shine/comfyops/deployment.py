@@ -881,14 +881,15 @@ def generate_configuration(db, settings: Settings, project_id: str | None, *,
         relocated_managed_root,
         runtime_binding_sha256,
     )
+    from shine.materialprep.engines import moss_krea2
 
-    if capability not in {'h3', 'image'}:
+    if capability not in {'h3', 'image', *moss_krea2.SETUP_CAPABILITIES}:
         raise HTTPException(409, 'RUNTIME_CAPABILITY_UNKNOWN')
     env_path = runtime_settings_path(settings)
     # The variant contract is resolved before any transaction: an undetermined
     # startup (unknown render-time floors) is refused by name here and never
     # written into the recipe with the baseline's numbers.
-    if capability == 'image':
+    if capability != 'h3':
         from shine.comfyops.capability import IMAGE_RUNTIME_REQUIREMENTS
 
         requirements = {
@@ -951,8 +952,11 @@ def generate_configuration(db, settings: Settings, project_id: str | None, *,
     root = Path(payload["root"]).resolve() if adopted else ladder_root
     if adopted:
         from shine.comfyops.adoption import adopted_installation_blockers
-        evidence_catalog = (load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
-                            if capability == 'image' else load_default_catalog())
+        if capability in moss_krea2.SETUP_CAPABILITIES:
+            evidence_catalog = load_deployment_catalog(MOSS_KREA2_CATALOG)
+        else:
+            evidence_catalog = (load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
+                                if capability == 'image' else load_default_catalog())
         blockers = adopted_installation_blockers(instance, evidence_catalog,
                                                  capability=capability)
         if blockers:

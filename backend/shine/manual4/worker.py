@@ -54,11 +54,13 @@ from shine.foundation.h3 import (
     format_comfy_history_error,
     low_vram_threshold_from_env,
     reconcile_submission,
+    recover_relayvsr_x2_output,
     run_relayvsr_x2_upscale,
 )
 from shine.foundation.materials import resolve_library_version_file
 from shine.manual4.comfy.managed_instance import managed_m4_comfyui, reconcile_m4_renderer
 from shine.manual4.delivery.technical_qc import M4TechnicalExpectations, run_m4_technical_qc
+from shine.manual4.production.service import cancel_queued_m4_jobs
 from shine.manual4.prompts.service import validate_frozen_prompt_for_shot
 from shine.manual4.storage.db import (
     begin_m4_write,
@@ -70,6 +72,8 @@ from shine.manual4.storage.db import (
 from shine.manual4.storage.files import safe_m4_filename, safe_m4_path, sha256_bytes, store_m4_bytes
 from shine.manual4.storage.migrations import MANUAL4_RUNTIME_VERSION, ensure_m4_schema
 from shine.manual4.storage.models import (
+    M4_CLAIMED_RUN_STATUSES,
+    M4_IN_FLIGHT_JOB_STATUSES,
     M4AuditEvent,
     M4ExecutionSnapshot,
     M4Job,
@@ -82,6 +86,8 @@ from shine.manual4.storage.models import (
 )
 
 logger = logging.getLogger("shine.manual4.worker")
+_RELAY_INTENT_EVENT = "M4_RELAY_SUBMIT_INTENT"
+_RELAY_ACK_EVENT = "M4_RELAY_SUBMITTED"
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -196,6 +202,60 @@ def _attempt_idempotency_key(job_key: str, attempt_no: int) -> str:
     return f"{job_key}:attempt:{attempt_no}"
 
 
+def _settle_run(db, run: M4ProductionRun, jobs: list[M4Job], *, recovering: bool = False) -> None:
+    """Apply control requests at a shot boundary, keeping unsettled work reviewable."""
+    now = m4_utcnow()
+    if run.status == "CANCEL_REQUESTED":
+        cancel_queued_m4_jobs(jobs, now)
+    for job in jobs:
+        if job.status not in M4_IN_FLIGHT_JOB_STATUSES:
+            continue
+        job.status = "NEEDS_REVIEW"
+        job.failure_code = job.failure_code or "M4_WORKER_CRASHED_IN_FLIGHT"
+        job.failure_detail = job.failure_detail or "Worker 在任务执行期间退出，已挂起等待对账，禁止自动重投。"
+        job.state_version += 1
+        job.updated_at = now
+        for attempt in db.scalars(select(M4JobAttempt).where(
+            M4JobAttempt.job_id == job.id,
+            M4JobAttempt.status.in_(("SUBMITTING", "RUNNING")),
+        )):
+            attempt.status = "NEEDS_REVIEW"
+            attempt.error_code = job.failure_code
+            attempt.updated_at = now
+
+    has_queued = any(job.status == "QUEUED" for job in jobs)
+    if any(job.status == "NEEDS_REVIEW" for job in jobs):
+        run.status = "NEEDS_REVIEW"
+    elif run.status == "CANCEL_REQUESTED":
+        run.status = "CANCELLED"
+    elif jobs and all(job.status == "PASSED" for job in jobs):
+        run.status = "COMPLETED"
+    elif run.status == "PAUSE_REQUESTED" and has_queued:
+        run.status = "PAUSED"
+    elif recovering and has_queued:
+        run.status = "PENDING"
+    elif run.error_code or any(job.status in {"FAILED", "BLOCKED"} for job in jobs) or not has_queued:
+        run.status = "FAILED"
+    else:
+        run.status = "PAUSED"
+
+    if run.status != "NEEDS_REVIEW":
+        run.worker_id = None
+        run.lease_id = None
+        run.lease_owner = None
+    run.updated_at = now
+
+
+def _relay_submission_evidence(db, attempt_id: str) -> dict[str, Any]:
+    events = dict(db.execute(select(M4AuditEvent.event_type, M4AuditEvent.payload).where(
+        M4AuditEvent.entity_type == "m4_job_attempt",
+        M4AuditEvent.entity_id == attempt_id,
+        M4AuditEvent.event_type.in_((_RELAY_INTENT_EVENT, _RELAY_ACK_EVENT)),
+    )).all())
+    intent = events.get(_RELAY_INTENT_EVENT)
+    return {**intent, **events.get(_RELAY_ACK_EVENT, {})} if intent else {}
+
+
 def reconcile_stalled_m4_runs(
     m4_factory: sessionmaker,
     *,
@@ -212,16 +272,14 @@ def reconcile_stalled_m4_runs(
     """
     recovered = 0
     cutoff = m4_utcnow() - timedelta(seconds=stale_seconds)
-    now = m4_utcnow()
     pending_reconcile: list[
-        tuple[str, str, str, str, str | None, str | None, str, int, float, bool, str, list[dict[str, Any]]]
+        tuple[str, str, str, str, str | None, str | None, str, int, float, dict[str, Any], dict[str, Any]]
     ] = []
 
     with m4_factory.begin() as db:
+        begin_m4_write(db)
         active_runs = db.scalars(
-            select(M4ProductionRun).where(
-                M4ProductionRun.status.in_(["CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"])
-            )
+            select(M4ProductionRun).where(M4ProductionRun.status.in_(M4_CLAIMED_RUN_STATUSES))
         ).all()
         for run in active_runs:
             worker = db.get(M4WorkerInstance, run.worker_id) if run.worker_id else None
@@ -229,19 +287,19 @@ def reconcile_stalled_m4_runs(
                 worker is None
                 or worker.status == "OFFLINE"
                 or worker.last_heartbeat_at < cutoff
+                or (worker.current_run_id != run.id and run.updated_at < cutoff)
             )
             if not is_stale:
                 continue
             snap = db.get(M4ExecutionSnapshot, run.execution_snapshot_id)
             snap_by_shot = {str(it["shot_id"]): it for it in (snap.items_json if snap else [])}
+            requires_relay = bool(((snap.config_json or {}).get("upscale") or {}).get("enabled")) if snap else False
             jobs = db.scalars(
                 select(M4Job).where(M4Job.run_id == run.id).order_by(M4Job.ordinal)
             ).all()
             pending_before = len(pending_reconcile)
-            has_uncertain = False
-            has_queued = False
             for job in jobs:
-                if job.status in {"SUBMITTING", "RUNNING", "QC_PENDING"}:
+                if job.status in M4_IN_FLIGHT_JOB_STATUSES:
                     latest_att = db.scalar(
                         select(M4JobAttempt)
                         .where(
@@ -251,15 +309,16 @@ def reconcile_stalled_m4_runs(
                         .order_by(M4JobAttempt.attempt_no.desc())
                         .limit(1)
                     )
+                    relay = _relay_submission_evidence(db, latest_att.id) if requires_relay and latest_att else {}
+                    if requires_relay and not (relay and comfy_client is not None):
+                        job.failure_code = "M4_RELAY_RESULT_UNCONFIRMED"
+                        job.failure_detail = "RelayVSR 2X 输出尚未结清，请核对超分回执。"
+                        continue
                     if (
                         comfy_client is not None
                         and latest_att is not None
                         and (latest_att.prompt_id or latest_att.prompt_graph_sha256)
                     ):
-                        item = snap_by_shot.get(job.shot_id) or {}
-                        has_audio = any(
-                            r.get("use_as") == "audio" for r in (item.get("reference_manifest") or [])
-                        )
                         pending_reconcile.append(
                             (
                                 run.id,
@@ -271,55 +330,12 @@ def reconcile_stalled_m4_runs(
                                 job.idempotency_key,
                                 latest_att.attempt_no,
                                 float(job.target_seconds),
-                                has_audio,
-                                str(item.get("prompt_text") or ""),
-                                list(item.get("dialogue") or []),
+                                snap_by_shot.get(job.shot_id) or {},
+                                relay,
                             )
                         )
-                    else:
-                        job.status = "NEEDS_REVIEW"
-                        job.failure_code = "M4_WORKER_CRASHED_IN_FLIGHT"
-                        job.failure_detail = "Worker 在任务执行期间退出，已挂起等待对账，禁止自动重投。"
-                        job.state_version += 1
-                        job.updated_at = now
-                        for att in db.scalars(
-                            select(M4JobAttempt).where(
-                                M4JobAttempt.job_id == job.id,
-                                M4JobAttempt.status.in_(["SUBMITTING", "RUNNING"]),
-                            )
-                        ).all():
-                            att.status = "NEEDS_REVIEW"
-                            att.error_code = "M4_WORKER_CRASHED_IN_FLIGHT"
-                            att.updated_at = now
-                    has_uncertain = True
-                elif job.status == "QUEUED":
-                    has_queued = True
             if len(pending_reconcile) == pending_before:
-                if has_uncertain:
-                    run.status = "NEEDS_REVIEW"
-                elif run.status == "CANCEL_REQUESTED":
-                    for qjob in jobs:
-                        if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
-                            qjob.status = "CANCELLED"
-                            qjob.state_version += 1
-                            qjob.updated_at = now
-                    run.status = "CANCELLED"
-                    run.worker_id = None
-                    run.lease_id = None
-                    run.lease_owner = None
-                elif run.status == "PAUSE_REQUESTED" and has_queued:
-                    run.status = "PAUSED"
-                    run.worker_id = None
-                    run.lease_id = None
-                    run.lease_owner = None
-                elif has_queued:
-                    run.status = "PENDING"
-                    run.worker_id = None
-                    run.lease_id = None
-                    run.lease_owner = None
-                else:
-                    run.status = "COMPLETED" if all(j.status == "PASSED" for j in jobs) else "FAILED"
-                run.updated_at = now
+                _settle_run(db, run, list(jobs), recovering=True)
                 recovered += 1
 
     # Reconcile in-flight submissions outside DB transaction against ComfyUI /history & /queue
@@ -334,38 +350,57 @@ def reconcile_stalled_m4_runs(
         job_key,
         attempt_no,
         dur_s,
-        has_audio,
-        snap_prompt_text,
-        snap_dialogue,
+        snap_item,
+        relay,
     ) in pending_reconcile:
         touched_runs.add(run_id)
         matched_id, state, rec = reconcile_submission(
             comfy_client,
-            prompt_id=pid,
-            prompt_graph_sha256=gsha,
-            idempotency_key=_attempt_idempotency_key(job_key, attempt_no),
-            legacy_job_id=job_id if attempt_no == 1 else None,
+            prompt_id=relay.get("prompt_id") if relay else pid,
+            prompt_graph_sha256=relay.get("prompt_graph_sha256") if relay else gsha,
+            idempotency_key=relay.get("idempotency_key") if relay else _attempt_idempotency_key(job_key, attempt_no),
+            legacy_job_id=job_id if not relay and attempt_no == 1 else None,
         )
         if state == "completed" and rec is not None and m4_root is not None:
             try:
-                fname, sub, ftype = extract_video_output(rec)
+                source_rec = rec
+                if relay:
+                    _, source_state, source_rec = reconcile_submission(
+                        comfy_client, prompt_id=pid, prompt_graph_sha256=gsha,
+                        idempotency_key=_attempt_idempotency_key(job_key, attempt_no),
+                    )
+                    if source_state != "completed" or source_rec is None:
+                        raise H3ExecutionError("RELAY_SOURCE_ARTIFACT_MISSING", "无法核对超分所用的 H3 原始视频。")
+                fname, sub, ftype = extract_video_output(source_rec)
                 out_name = safe_m4_filename(fname)
                 out_bytes = comfy_client.view(fname, subfolder=sub, file_type=ftype)
-                eff_prompt_text = snap_prompt_text or extract_comfy_prompt_texts(rec.get("prompt"))
+                references = snap_item.get("reference_manifest") or []
+                ffmpeg = getattr(settings, "ffmpeg_path", "ffmpeg") or "ffmpeg"
+                ffprobe = getattr(settings, "ffprobe_path", "ffprobe") or "ffprobe"
                 out_bytes = enforce_h3_render_audio_contract(
                     out_bytes,
-                    prompt_text=eff_prompt_text,
-                    dialogue=snap_dialogue,
-                    ffmpeg_path=(getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg",
+                    prompt_text=snap_item.get("prompt_text") or extract_comfy_prompt_texts(source_rec.get("prompt")),
+                    dialogue=list(snap_item.get("dialogue") or []),
+                    references=references,
+                    ffmpeg_path=ffmpeg,
                 )
+                upscale_provenance = None
+                if relay:
+                    out_bytes, upscale_provenance = recover_relayvsr_x2_output(
+                        comfy_client, rec, out_bytes, evidence={**relay, "prompt_id": matched_id},
+                        work_dir=m4_root, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe,
+                    )
+                    out_name = safe_m4_filename(f"{Path(out_name).stem}-relayvsr-x2.mp4")
                 rel_out, out_sha, abs_out = store_m4_bytes(m4_root, proj_id, "renders", out_name, out_bytes)
                 qc = evaluate_h3_technical_qc(
                     abs_out,
                     duration_s=dur_s,
-                    expect_audio=has_audio,
-                    ffprobe_path=getattr(settings, "ffprobe_path", "ffprobe") or "ffprobe",
-                    ffmpeg_path=getattr(settings, "ffmpeg_path", "ffmpeg") or "ffmpeg",
+                    expect_audio=any(ref.get("use_as") == "audio" for ref in references),
+                    ffprobe_path=ffprobe,
+                    ffmpeg_path=ffmpeg,
                 )
+                if upscale_provenance is not None:
+                    qc["upscale"] = upscale_provenance
                 j_status = _qc_status_for(qc)
             except Exception as exc:
                 with m4_factory.begin() as db:
@@ -378,7 +413,8 @@ def reconcile_stalled_m4_runs(
                         j.state_version += 1
                         j.updated_at = m4_utcnow()
                     if a:
-                        a.prompt_id = a.prompt_id or matched_id
+                        if not relay:
+                            a.prompt_id = a.prompt_id or matched_id
                         a.status = "NEEDS_REVIEW"
                         a.error_code = "M4_RECONCILE_FETCH_FAILED"
                         a.updated_at = m4_utcnow()
@@ -401,7 +437,8 @@ def reconcile_stalled_m4_runs(
                     j.state_version += 1
                     j.updated_at = m4_utcnow()
                 if a:
-                    a.prompt_id = a.prompt_id or matched_id
+                    if not relay:
+                        a.prompt_id = a.prompt_id or matched_id
                     a.output_filename = out_name
                     a.output_sha256 = out_sha
                     a.output_bytes = len(out_bytes)
@@ -422,58 +459,34 @@ def reconcile_stalled_m4_runs(
                     j.state_version += 1
                     j.updated_at = m4_utcnow()
                 if a:
-                    a.prompt_id = a.prompt_id or matched_id
+                    if not relay:
+                        a.prompt_id = a.prompt_id or matched_id
                     a.status = "FAILED"
                     a.error_code = code
                     a.updated_at = m4_utcnow()
             else:
                 if j:
                     j.status = "NEEDS_REVIEW"
-                    j.failure_code = (
+                    j.failure_code = "M4_RELAY_RESULT_UNCONFIRMED" if relay else (
                         "M4_COMFY_STILL_ACTIVE" if state in {"running", "pending"} else "M4_WORKER_CRASHED_IN_FLIGHT"
                     )
                     j.state_version += 1
                     j.updated_at = m4_utcnow()
                 if a:
-                    a.prompt_id = a.prompt_id or matched_id
+                    if not relay:
+                        a.prompt_id = a.prompt_id or matched_id
                     a.status = "NEEDS_REVIEW"
                     a.error_code = j.failure_code if j else "M4_WORKER_CRASHED_IN_FLIGHT"
                     a.updated_at = m4_utcnow()
 
     for run_id in touched_runs:
         with m4_factory.begin() as db:
+            begin_m4_write(db)
             run = db.get(M4ProductionRun, run_id)
-            if run is None:
+            if run is None or run.status not in M4_CLAIMED_RUN_STATUSES:
                 continue
             jobs = db.scalars(select(M4Job).where(M4Job.run_id == run_id)).all()
-            if any(j.status == "NEEDS_REVIEW" for j in jobs):
-                run.status = "NEEDS_REVIEW"
-            elif run.status == "CANCEL_REQUESTED":
-                now_c = m4_utcnow()
-                for qjob in jobs:
-                    if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
-                        qjob.status = "CANCELLED"
-                        qjob.state_version += 1
-                        qjob.updated_at = now_c
-                run.status = "CANCELLED"
-                run.worker_id = None
-                run.lease_id = None
-                run.lease_owner = None
-            elif jobs and all(j.status == "PASSED" for j in jobs):
-                run.status = "COMPLETED"
-            elif run.status == "PAUSE_REQUESTED" and any(j.status == "QUEUED" for j in jobs):
-                run.status = "PAUSED"
-                run.worker_id = None
-                run.lease_id = None
-                run.lease_owner = None
-            elif any(j.status == "QUEUED" for j in jobs):
-                run.status = "PENDING"
-                run.worker_id = None
-                run.lease_id = None
-                run.lease_owner = None
-            else:
-                run.status = "FAILED"
-            run.updated_at = m4_utcnow()
+            _settle_run(db, run, list(jobs), recovering=True)
             recovered += 1
     return recovered
 
@@ -481,6 +494,7 @@ def reconcile_stalled_m4_runs(
 def _claim_next_run(m4_factory: sessionmaker, worker_id: str) -> str | None:
     now = m4_utcnow()
     with m4_factory.begin() as db:
+        begin_m4_write(db)
         candidate_id = db.scalar(
             select(M4ProductionRun.id)
             .where(M4ProductionRun.status == "PENDING")
@@ -1047,11 +1061,20 @@ def _execute_single_job(
     oom_fallback_triggered = False
     low_vram_attention_used: bool | None = None
     upscale_provenance: dict[str, Any] | None = None
+    relay_intent_persisted = False
+    relay_prompt_id = ""
 
     def _persist_submit_intent(graph_sha: str, _graph: dict[str, Any] | None = None) -> None:
         nonlocal attempt_id, expected_state_ver, submitted_graph_sha
         submitted_graph_sha = graph_sha
         with m4_factory.begin() as db:
+            begin_m4_write(db)
+            run = db.get(M4ProductionRun, run_info["id"])
+            if (
+                run is None or run.worker_id != worker_id or run.status not in M4_CLAIMED_RUN_STATUSES
+                or (attempt_id is None and run.status in {"PAUSE_REQUESTED", "CANCEL_REQUESTED"})
+            ):
+                raise H3ExecutionError("M4_RUN_STOPPED", "排片暂停或取消，当前镜尚未提交。")
             j_row = db.get(M4Job, job_id)
             if j_row is None or j_row.state_version != expected_state_ver:
                 raise H3ExecutionError("M4_STATE_CONFLICT", "任务状态已被并发修改，中止提交。")
@@ -1113,6 +1136,29 @@ def _execute_single_job(
                 a_row.submit_ack_at = m4_utcnow()
                 a_row.status = "RUNNING"
                 a_row.updated_at = m4_utcnow()
+
+    def _record_relay_event(event_type: str, evidence: dict[str, Any]) -> None:
+        with m4_factory.begin() as db:
+            begin_m4_write(db)
+            run = db.get(M4ProductionRun, run_info["id"])
+            job = db.get(M4Job, job_id)
+            if (run is None or run.worker_id != worker_id or run.status not in M4_CLAIMED_RUN_STATUSES
+                    or job is None or job.state_version != expected_state_ver or attempt_id is None):
+                raise H3ExecutionError("M4_STATE_CONFLICT", "任务状态已变更，无法记录超分回执。")
+            db.add(M4AuditEvent(
+                project_id=run_info["project_id"], actor=f"m4-worker-{worker_id}", stage="production",
+                event_type=event_type, entity_type="m4_job_attempt", entity_id=attempt_id, payload=evidence,
+            ))
+
+    def _persist_relay_intent(evidence: dict[str, Any]) -> None:
+        nonlocal relay_intent_persisted
+        _record_relay_event(_RELAY_INTENT_EVENT, evidence)
+        relay_intent_persisted = True
+
+    def _persist_relay_ack(pid: str) -> None:
+        nonlocal relay_prompt_id
+        relay_prompt_id = pid
+        _record_relay_event(_RELAY_ACK_EVENT, {"prompt_id": pid})
 
     try:
         if video_stub is not None:
@@ -1215,10 +1261,13 @@ def _execute_single_job(
                 out_bytes, upscale_provenance = run_relayvsr_x2_upscale(
                     comfy_client,
                     out_bytes,
+                    work_dir=m4_root,
                     object_info=object_info,
                     quality_preset=str(upscale_cfg.get("quality_preset") or "balanced"),
                     seed=seed,
                     idempotency_key=f"{idempotency_key}:relayvsr",
+                    on_before_submit=_persist_relay_intent,
+                    on_submitted=_persist_relay_ack,
                     ffmpeg_path=(getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg",
                     ffprobe_path=(getattr(settings, "ffprobe_path", "ffprobe") if settings else None) or "ffprobe",
                     poll_timeout_s=float(
@@ -1233,22 +1282,26 @@ def _execute_single_job(
                 out_filename = safe_m4_filename(f"{stem}-relayvsr-x2.mp4")
 
     except ComfySubmissionUncertain as exc:
+        code = "M4_RELAY_RESULT_UNCONFIRMED" if relay_intent_persisted else "M4_COMFY_SUBMISSION_OUTCOME_UNKNOWN"
+        detail = f"{exc}（RelayVSR prompt_id={relay_prompt_id}）" if relay_prompt_id else str(exc)
         with m4_factory.begin() as db:
             j_row = db.get(M4Job, job_id)
             a_row = db.get(M4JobAttempt, attempt_id) if attempt_id else None
             if j_row:
                 j_row.status = "NEEDS_REVIEW"
-                j_row.failure_code = "M4_COMFY_SUBMISSION_OUTCOME_UNKNOWN"
-                j_row.failure_detail = str(exc)
+                j_row.failure_code = code
+                j_row.failure_detail = detail
                 j_row.state_version += 1
                 j_row.updated_at = m4_utcnow()
             if a_row:
                 a_row.status = "NEEDS_REVIEW"
-                a_row.error_code = "M4_COMFY_SUBMISSION_OUTCOME_UNKNOWN"
-                a_row.error_detail = str(exc)
+                a_row.error_code = code
+                a_row.error_detail = detail
                 a_row.updated_at = m4_utcnow()
         return "NEEDS_REVIEW"
     except Exception as exc:
+        if isinstance(exc, H3ExecutionError) and exc.code == "M4_RUN_STOPPED":
+            return "STOPPED"
         with m4_factory.begin() as db:
             j_row = db.get(M4Job, job_id)
             a_row = db.get(M4JobAttempt, attempt_id) if attempt_id else None
@@ -1425,7 +1478,8 @@ def execute_next_m4_run(
                 on_heartbeat=_on_hb,
             ) as (client, _spec):
                 object_info = client.object_info()
-                for jid in queued_job_ids:
+                relay_enabled = bool(((run_info["config"] or {}).get("upscale") or {}).get("enabled"))
+                for index, jid in enumerate(queued_job_ids):
                     with m4_factory() as db:
                         job_obj = db.get(M4Job, jid)
                         shot_id = job_obj.shot_id if job_obj else ""
@@ -1446,6 +1500,8 @@ def execute_next_m4_run(
                     )
                     if outcome in {"STOPPED", "NEEDS_REVIEW"}:
                         break
+                    if relay_enabled and index + 1 < len(queued_job_ids):
+                        client.free_models()
     except Exception as exc:
         detail = getattr(exc, "detail", None)
         exc_code = getattr(exc, "code", None) or (
@@ -1453,9 +1509,9 @@ def execute_next_m4_run(
             else detail if isinstance(detail, str) else None
         ) or "M4_RUN_EXECUTION_ERROR"
         with m4_factory.begin() as db:
+            begin_m4_write(db)
             r = db.get(M4ProductionRun, run_id)
-            if r and r.status in {"CLAIMED", "RUNNING"}:
-                r.status = "FAILED"
+            if r and r.worker_id == worker_id and r.status in M4_CLAIMED_RUN_STATUSES:
                 r.error_code = str(exc_code)[:120]
                 detail_msg = (
                     detail.get("message")
@@ -1466,33 +1522,11 @@ def execute_next_m4_run(
                 r.updated_at = m4_utcnow()
     finally:
         with m4_factory.begin() as db:
+            begin_m4_write(db)
             r = db.get(M4ProductionRun, run_id)
-            if r and r.status in {"CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"}:
+            if r and r.worker_id == worker_id and r.status in M4_CLAIMED_RUN_STATUSES:
                 jobs = db.scalars(select(M4Job).where(M4Job.run_id == run_id)).all()
-                if r.status == "PAUSE_REQUESTED":
-                    r.status = "PAUSED"
-                elif r.status == "CANCEL_REQUESTED":
-                    now = m4_utcnow()
-                    for qjob in jobs:
-                        if qjob.status in {"QUEUED", "NEEDS_REVIEW"}:
-                            qjob.status = "CANCELLED"
-                            qjob.state_version += 1
-                            qjob.updated_at = now
-                    r.status = "CANCELLED"
-                elif any(j.status == "NEEDS_REVIEW" for j in jobs):
-                    r.status = "NEEDS_REVIEW"
-                elif jobs and all(j.status == "PASSED" for j in jobs):
-                    r.status = "COMPLETED"
-                elif any(j.status == "FAILED" for j in jobs):
-                    r.status = "FAILED"
-                elif any(j.status == "BLOCKED" for j in jobs):
-                    r.status = "FAILED"
-                else:
-                    r.status = "PAUSED"
-                r.worker_id = None
-                r.lease_id = None
-                r.lease_owner = None
-                r.updated_at = m4_utcnow()
+                _settle_run(db, r, list(jobs))
             if r and r.status == "FAILED":
                 now = m4_utcnow()
                 for qjob in db.scalars(select(M4Job).where(

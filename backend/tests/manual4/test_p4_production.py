@@ -343,6 +343,122 @@ def test_p4_worker_crash_reconciliation_and_cross_line_gpu_lease_exclusion(tmp_p
         assert rec.json()["job"]["status"] == "QUEUED"
 
 
+@pytest.mark.parametrize("action", ["pause", "cancel"])
+def test_m4_control_keeps_uncertain_current_shot_and_refuses_duplicate(tmp_path, action):
+    from shine.foundation.h3 import ComfySubmissionUncertain
+
+    app, data_dir = _setup_m4_client(tmp_path)
+    factory = app.state.m4_session_factory
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        url = f"/api/v1/manual4/projects/{pid}"
+        for shot in shots:
+            assert client.post(
+                f"{url}/shots/{shot['id']}/prompt/freeze",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"prompt_text": "detailed_description:\nLin Wan waits under a streetlamp."},
+            ).status_code == 200
+        config = {"scope_kind": "project", "provider": "mock"}
+        created = client.post(f"{url}/production/runs", headers=LOCAL_ACTION_HEADERS, json=config)
+        assert created.status_code == 201, created.text
+        run = created.json()["run"]
+
+        def lose_ack(**_kwargs):
+            response = client.post(
+                f"{url}/production/runs/{run['id']}/{action}", headers=LOCAL_ACTION_HEADERS,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["run"]["status"] == f"{action.upper()}_REQUESTED"
+            raise ComfySubmissionUncertain("外部回执丢失")
+
+        assert execute_next_m4_run(
+            app.state.session_factory, factory, app.state.settings, data_dir / "manual4",
+            worker_id="control-test", video_stub=lose_ack,
+        ) == run["id"]
+        with factory() as db:
+            assert db.get(M4ProductionRun, run["id"]).status == "NEEDS_REVIEW"
+            current, next_job = (db.get(M4Job, job["id"]) for job in run["jobs"])
+            assert current.status == "NEEDS_REVIEW"
+            assert next_job.status == ("CANCELLED" if action == "cancel" else "QUEUED")
+
+        duplicate = client.post(f"{url}/production/runs", headers=LOCAL_ACTION_HEADERS, json={**config, "seed": 123})
+        assert duplicate.status_code == 409, duplicate.text
+        assert duplicate.json()["detail"]["code"] == "M4_SHOT_NEEDS_REVIEW"
+
+
+@pytest.mark.parametrize("has_relay_receipt", [False, True])
+def test_m4_recovery_requires_relay_receipt_before_adopting_an_upscaled_shot(
+    tmp_path, monkeypatch, has_relay_receipt,
+):
+    from shine.manual4.storage.models import M4AuditEvent
+
+    app, data_dir = _setup_m4_client(tmp_path)
+    factory = app.state.m4_session_factory
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        url = f"/api/v1/manual4/projects/{pid}"
+        assert client.post(
+            f"{url}/shots/{shots[0]['id']}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": "detailed_description:\nLin Wan waits under a streetlamp."},
+        ).status_code == 200
+        result = client.post(
+            f"{url}/production/runs", headers=LOCAL_ACTION_HEADERS,
+            json={"scope_kind": "shot", "scope_target_ids": [shots[0]["id"]],
+                  "provider": "mock", "upscale": {"enabled": True}},
+        )
+        assert result.status_code == 201, result.text
+        run = result.json()["run"]
+    job_id = run["jobs"][0]["id"]
+    with factory.begin() as db:
+        db.get(M4ProductionRun, run["id"]).status = "RUNNING"
+        db.get(M4Job, job_id).status = "RUNNING"
+        attempt = M4JobAttempt(job_id=job_id, attempt_no=1, prompt_id="h3-only", status="RUNNING")
+        db.add(attempt)
+        if has_relay_receipt:
+            db.flush()
+            for event, evidence in (
+                ("M4_RELAY_SUBMIT_INTENT", {"prompt_graph_sha256": "relay-graph", "idempotency_key": "relay-key"}),
+                ("M4_RELAY_SUBMITTED", {"prompt_id": "relay-id"}),
+            ):
+                db.add(M4AuditEvent(
+                    project_id=pid, actor="worker", stage="production", event_type=event,
+                    entity_type="m4_job_attempt", entity_id=attempt.id, payload=evidence,
+                ))
+
+    class FakeComfy:
+        def history(self, prompt_id):
+            assert prompt_id in {"h3-only", "relay-id"}
+            return {prompt_id: {"outputs": {"video": {"videos": [{"filename": f"{prompt_id}.mp4"}]}}}}
+
+        def view(self, filename, **_kwargs):
+            assert filename == "h3-only.mp4"
+            return b"h3-source-output"
+
+    def finalize_relay(client, record, source, *, evidence, **_kwargs):
+        assert record == client.history("relay-id")["relay-id"]
+        assert source == b"h3-source-output"
+        assert evidence["prompt_id"] == "relay-id"
+        return b"relay-2x-output", evidence
+
+    monkeypatch.setattr("shine.manual4.worker.enforce_h3_render_audio_contract", lambda data, **_kwargs: data)
+    monkeypatch.setattr("shine.manual4.worker.recover_relayvsr_x2_output", finalize_relay)
+    monkeypatch.setattr(
+        "shine.manual4.worker.evaluate_h3_technical_qc",
+        lambda *_args, **_kwargs: {"result": "passed", "duration_s": 6, "width": 672, "height": 384, "fps": 24},
+    )
+    assert reconcile_stalled_m4_runs(factory, comfy_client=FakeComfy(), m4_root=data_dir / "manual4") == 1
+    with factory() as db:
+        job = db.get(M4Job, job_id)
+        if has_relay_receipt:
+            assert job.status == "PASSED"
+            assert job.qc_result["upscale"]["prompt_id"] == "relay-id"
+            assert (data_dir / "manual4" / job.output_storage_path).read_bytes() == b"relay-2x-output"
+        else:
+            assert job.status == "NEEDS_REVIEW"
+            assert job.output_storage_path is None
+
+
 def _m4_renderer_state(mf, lease_id, owner, *, status="RECONCILE_REQUIRED"):
     from shine.manual4.storage.models import M4RendererState
     with mf.begin() as db:
@@ -387,7 +503,8 @@ def test_idle_m4_renderer_orphan_is_stopped_and_lease_released(tmp_path, monkeyp
         assert db.get(ResourceLease, lease_id).status == "RELEASED"
 
 
-def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_status", ["RUNNING", "CANCEL_REQUESTED"])
+def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkeypatch, run_status):
     """有活跃运行时渲染器是真在途工作，reconcile 不得停止它，租约保留。"""
     from shine.manual4.comfy import managed_instance
     from shine.manual4.storage.models import (
@@ -416,11 +533,14 @@ def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkey
         db.flush()
         db.add(M4ProductionRun(
             project_id=project.id, execution_snapshot_id=snapshot.id,
-            idempotency_key="active-run-1", scope_kind="project", status="RUNNING"))
+            idempotency_key="active-run-1", scope_kind="project", status=run_status))
 
     monkeypatch.setattr(managed_instance, "_renderer_is_gone", lambda state: False)
 
+    termination_attempts = []
+
     def forbidden_terminate(job_name, timeout=15):
+        termination_attempts.append(job_name)
         raise AssertionError("an active run's renderer must never be stopped")
 
     monkeypatch.setattr(managed_instance, "terminate_named_group", forbidden_terminate)
@@ -428,6 +548,7 @@ def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkey
         managed_instance.reconcile_m4_renderer(pf, mf, data_dir)
     assert exc.value.status_code == 409
     assert exc.value.detail["code"] == "M4_RENDERER_STILL_RUNNING"
+    assert termination_attempts == []
     with pf() as db:
         assert db.get(ResourceLease, lease_id).status == "ACTIVE"
     with mf() as db:
@@ -803,7 +924,7 @@ def test_p4_sqlite_lock_retry_config_timeout_and_needs_review_closure(tmp_path, 
         assert closed_run["jobs"][0]["status"] == "FAILED"
         assert closed_run["jobs"][1]["status"] == "CANCELLED"
 
-        # And cancelling a NEEDS_REVIEW run closes both QUEUED and NEEDS_REVIEW jobs
+        # A cancellation stops queued work. Closing a review requires the job decision.
         run2 = client.post(
             f"/api/v1/manual4/projects/{pid}/production/runs",
             headers=LOCAL_ACTION_HEADERS,
@@ -817,8 +938,8 @@ def test_p4_sqlite_lock_retry_config_timeout_and_needs_review_closure(tmp_path, 
             headers=LOCAL_ACTION_HEADERS,
         )
         assert cancelled.status_code == 200
-        assert cancelled.json()["run"]["status"] == "CANCELLED"
-        assert all(j["status"] == "CANCELLED" for j in cancelled.json()["run"]["jobs"])
+        assert cancelled.json()["run"]["status"] == "NEEDS_REVIEW"
+        assert [j["status"] for j in cancelled.json()["run"]["jobs"]] == ["NEEDS_REVIEW", "CANCELLED"]
 
 
 def test_p4_h3_audio_contract_enforces_chinese_tags_and_silences_hallucinations(tmp_path):

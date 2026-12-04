@@ -457,6 +457,8 @@ def report(db) -> dict:
     A file found on disk is a *candidate*, never a verified byte; the report
     keeps those two facts apart so the page cannot turn a scan into a claim.
     """
+    from shine.materialprep.engines import moss_krea2
+
     state = read_state(db)
     resources = state["resources"]
     scan = state["scan"]
@@ -475,6 +477,7 @@ def report(db) -> dict:
     per_capability: dict[str, dict] = {}
     for catalog in _catalogues():
         catalog_id = str(catalog.get("catalog_id") or "")
+        moss_ids_by_capability = {}
         if catalog_id in _IMAGE_CATALOG_IDS:
             default_cap = "image"
             required_h3_ids: set[str] | None = None
@@ -490,6 +493,10 @@ def report(db) -> dict:
         elif catalog_id in _MOSS_KREA2_CATALOG_IDS:
             default_cap = "moss_krea2"
             required_h3_ids = None
+            moss_ids_by_capability = {
+                cap: moss_krea2.setup_component_ids(catalog, cap)
+                for cap in moss_krea2.SETUP_VARIANT_PARAMS
+            }
         else:
             default_cap = "h3"
             from shine.comfyops.setup_summary import REVIEW_COMPONENTS
@@ -513,20 +520,12 @@ def report(db) -> dict:
                     capability = "pdd" if "pdd" in cid else "h3"
                 else:
                     capability = "h3"
-            elif default_cap == "moss_krea2":
-                if cid in deployment.MOSS_FAST_LORA_COMPONENTS:
-                    capability = "moss_fast_lora"
-                elif cid in deployment.MOSS_BASE_COMPONENTS:
-                    capability = "moss_base"
-                elif cid in deployment.MOSS_KREA2_COMPONENTS:
-                    capability = "moss_krea2"
-                else:
-                    continue
             else:
                 capability = default_cap
-            bucket = per_capability.setdefault(capability, {
-                "catalog_id": catalog["catalog_id"], "found": [], "missing": [], "unknown": [],
-            })
+            capability_ids = (
+                [cap for cap, ids in moss_ids_by_capability.items() if cid in ids]
+                if moss_ids_by_capability else [capability]
+            )
             for spec in component.get("files", []):
                 sources = [row for row in resources["model_candidates"]
                            if row["component_id"] == component["component_id"]
@@ -535,12 +534,12 @@ def report(db) -> dict:
                          "relative_path": spec["relative_path"],
                          "size": spec["size"], "sha256": spec["sha256"],
                          "sources": [row["path"] for row in sources]}
-                if sources:
-                    bucket["found"].append(entry)
-                elif can_assert_missing:
-                    bucket["missing"].append(entry)
-                else:
-                    bucket["unknown"].append(entry)
+                state_key = "found" if sources else "missing" if can_assert_missing else "unknown"
+                for cap in capability_ids:
+                    bucket = per_capability.setdefault(cap, {
+                        "catalog_id": catalog["catalog_id"], "found": [], "missing": [], "unknown": [],
+                    })
+                    bucket[state_key].append(entry)
     return {
         "status": scan.get("status") or "IDLE",
         "message": scan.get("message"),

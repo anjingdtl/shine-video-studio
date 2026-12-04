@@ -20,6 +20,7 @@ from shine.foundation.h3 import MAX_AUDIO_SLOTS, MAX_IMAGE_SLOTS, MAX_TOTAL_SLOT
 from shine.manual4.contracts.schemas import M4ReadinessVerdict, M4StageKey, M4StageSummary
 from shine.manual4.storage.migrations import MANUAL4_RUNTIME_VERSION, MANUAL4_SCHEMA_VERSION
 from shine.manual4.storage.models import (
+    M4_ACTIVE_RUN_STATUSES,
     M4AssetVersion,
     M4AuditEvent,
     M4Delivery,
@@ -395,7 +396,7 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
                     }
                 )
         elif (
-            latest_run.status in {"PENDING", "CLAIMED", "RUNNING", "PAUSED", "PAUSE_REQUESTED"}
+            latest_run.status in (*M4_ACTIVE_RUN_STATUSES, "PAUSED", "NEEDS_REVIEW")
             or passed_jobs_count < len(shots)
         ):
             prod_blockers.append(
@@ -628,7 +629,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
         select(M4ProductionRun)
         .where(
             M4ProductionRun.project_id == project_id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
+            M4ProductionRun.status.in_(M4_ACTIVE_RUN_STATUSES),
         )
         .order_by(M4ProductionRun.created_at.desc())
         .limit(1)
@@ -662,7 +663,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
     next_queued = next((j for j in jobs if j.status == "QUEUED"), None)
     active_job = in_progress or (next_queued if run.status in {"PENDING", "CLAIMED", "RUNNING"} else None)
 
-    is_working = run.status in {"PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"}
+    is_working = run.status in M4_ACTIVE_RUN_STATUSES
     if run.status == "COMPLETED":
         phase = "COMPLETED"
         phase_label = "本批次全部镜头已通过"

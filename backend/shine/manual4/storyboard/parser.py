@@ -308,12 +308,14 @@ def _duration(value: str, *, require_unit: bool = False, allow_range: bool = Fal
     if allow_range:
         range_match = _DURATION_RANGE_RE.match(value)
         if range_match and (not require_unit or range_match[3]):
-            tail = value[range_match.end():].lstrip().removeprefix("**").removeprefix("__").lstrip()
-            if not tail or tail[0] in "（(，,。；;：:·|｜":
+            suffix = value[range_match.end():]
+            tail = suffix.lstrip().removeprefix("**").removeprefix("__").lstrip()
+            if not tail or tail[0] in "（(，,。；;：:·|｜" or (suffix[:1].isspace() and range_match[3]):
                 start_s = float(range_match[1].replace("．", "."))
                 end_s = float(range_match[2].replace("．", "."))
                 if math.isfinite(start_s) and math.isfinite(end_s) and end_s > start_s:
                     return round(end_s - start_s, 3), tail
+                return None, value
     match = _DURATION_RE.match(value)
     if not match or (require_unit and not match[2]):
         return None, value

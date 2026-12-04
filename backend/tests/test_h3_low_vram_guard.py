@@ -45,7 +45,7 @@ from shine.manual4.storage.models import (
     M4JobAttempt,
     M4ProductionRun,
 )
-from shine.manual4.worker import _execute_single_job
+from shine.manual4.worker import _claim_next_run, _execute_single_job
 from shine.models import AuditEvent, Job
 from shine.strategy import DEFAULT_STRATEGY
 from shine.worker import run_one
@@ -505,6 +505,7 @@ def test_manual4_worker_persists_two_attempts_on_oom_fallback(tmp_path: Path):
 
         m4_factory = app.state.m4_session_factory
         m4_root = Path(app.state.m4_root)
+        assert _claim_next_run(m4_factory, "w-m4-oom") == run_id
         with m4_factory() as m4_db:
             run_row = m4_db.get(M4ProductionRun, run_id)
             snap = m4_db.get(M4ExecutionSnapshot, run_row.execution_snapshot_id)

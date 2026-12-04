@@ -527,6 +527,48 @@ describe('四阶流水线 7 项修复前端回归', () => {
     });
   });
 
+  it('能力暂不可用时保留已选二次精修倍率和 RelayVSR，提交由服务端裁决', async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem('shine.m4.scheduleConfig.p-ux', JSON.stringify({
+      scopeKind: 'project',
+      secondPassEnabled: true,
+      secondPassScale: 1.5,
+      upscaleEnabled: true,
+    }));
+    const prodState: M4ProductionState = {
+      confirmed_revision: null,
+      episodes: [],
+      runs: [],
+      options: {
+        variants: [],
+        accelerators: [],
+        frames: [],
+        second_pass: { supported: false, blockers: [{ code: 'SECOND_PASS_BACKEND_UNAVAILABLE' }] },
+        upscale: [{ engine: 'relayvsr', variant: 'x2', enabled: false }],
+      },
+      readiness: BASE_OVERVIEW.readiness,
+    };
+    activeStub = new StudioStub([
+      { method: 'GET', pattern: /production\/state$/, respond: () => jsonResponse(prodState) },
+      { method: 'GET', pattern: /llm-options$/, respond: () => jsonResponse([]) },
+      {
+        method: 'POST',
+        pattern: /production\/snapshot\/preview$/,
+        respond: () => jsonResponse({ detail: { code: 'STRATEGY_BLOCKED', message: '增强能力未就绪' } }, 409),
+      },
+    ]);
+    render(<ScheduleProduceStagePage overview={BASE_OVERVIEW} onRefresh={async () => {}} onNextStage={() => {}} />);
+
+    expect(await screen.findByRole('checkbox', { name: /RelayVSR 2 倍超分.*本机还没就绪/ })).toBeChecked();
+    expect(screen.getByText('沿用原排片精修倍率 1.5×')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '预览提交快照' }));
+    await waitFor(() => expect(activeStub?.callsOf('POST', /snapshot\/preview$/)).toHaveLength(1));
+    expect(activeStub.callsOf('POST', /snapshot\/preview$/)[0].body).toMatchObject({
+      second_pass: { enabled: true, latent_scale: 1.5 },
+      upscale: { enabled: true, variant: 'x2' },
+    });
+  });
+
   it('问题5+6：阶段③整份提示词导入默认折叠、点击后前置到提示词上方，且逐镜支持绑定/上传/替换/移除参考素材', async () => {
     const user = userEvent.setup();
     const asset1 = {

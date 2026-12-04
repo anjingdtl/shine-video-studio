@@ -125,9 +125,9 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
   const stages = overview?.readiness.stages ?? [];
   const stageByKey = Object.fromEntries(stages.map((s) => [s.key, s]));
   const environment = sysStatus?.environment;
-  const h3 = SETUP_CAPABILITY_LABEL[environment?.capabilities.h3?.state ?? 'UNKNOWN'];
-  const image = SETUP_CAPABILITY_LABEL[environment?.capabilities.image?.state ?? 'UNKNOWN'];
-  const moss = SETUP_CAPABILITY_LABEL[environment?.capabilities.moss_krea2?.state ?? 'UNKNOWN'];
+  const h3 = SETUP_CAPABILITY_LABEL[environment?.capabilities?.h3?.state ?? 'UNKNOWN'];
+  const image = SETUP_CAPABILITY_LABEL[environment?.capabilities?.image?.state ?? 'UNKNOWN'];
+  const moss = SETUP_CAPABILITY_LABEL[environment?.capabilities?.moss_krea2?.state ?? 'UNKNOWN'];
   const comfyUI = environment?.services_verified ? '已就绪' : environment?.comfyui_root ? '待核验' : '待配置';
 
   const handleGlobalRunControl = async (runId: string, action: 'pause' | 'resume' | 'cancel') => {
@@ -152,7 +152,9 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
         onMessageRef.current?.('已恢复拍摄，四阶 Worker 将从下一未完成镜头继续。', 'success');
       } else {
         onMessageRef.current?.(
-          res.run.status === 'CANCEL_REQUESTED'
+          res.run.status === 'NEEDS_REVIEW'
+            ? '已取消排队镜头，当前镜头仍需人工核对。'
+            : res.run.status === 'CANCEL_REQUESTED'
             ? '已请求取消：等待当前镜头与显卡资源收尾，已产出镜头全部保留。'
             : '已取消本批次运行，已产出镜头全部保留。',
           'success',
@@ -257,8 +259,8 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
               <strong>
                 {progress.status === 'COMPLETED'
                   ? `本批次生产完成（${progress.passed_jobs} / ${progress.total_jobs} 镜全部通过）`
-                  : progress.is_working
-                    ? `正在生成第 ${progress.current_shot_no} / ${progress.total_jobs} 镜${progress.active_job ? `（${progress.active_job.shot_code}）` : ''}`
+                  : progress.status === 'RUNNING' && progress.active_job
+                    ? `正在生成第 ${progress.current_shot_no} / ${progress.total_jobs} 镜（${progress.active_job.shot_code}）`
                     : `排片批次 ${RUN_STATUS_LABELS[progress.status] ?? progress.status} · 已通过 ${progress.passed_jobs} / ${progress.total_jobs} 镜`}
               </strong>
               <span className={`m4-badge ${progress.status === 'COMPLETED' ? 'ok' : progress.is_working ? 'busy' : 'warn'}`}>

@@ -24,6 +24,7 @@ from shine.manual4.production.service import _job_elapsed_seconds, evaluate_shot
 from shine.manual4.status.readiness import current_passed_jobs_by_shot, evaluate_m4_readiness
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 from shine.manual4.storage.models import (
+    M4_ACTIVE_RUN_STATUSES,
     M4AuditEvent,
     M4Delivery,
     M4DeliveryAcceptance,
@@ -242,7 +243,7 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
         select(M4ProductionRun)
         .where(
             M4ProductionRun.project_id == project.id,
-            M4ProductionRun.status.in_(["PENDING", "CLAIMED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]),
+            M4ProductionRun.status.in_(M4_ACTIVE_RUN_STATUSES),
         )
         .order_by(M4ProductionRun.created_at.desc())
         .limit(1)

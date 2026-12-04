@@ -49,7 +49,7 @@ from shine.comfyops.loras import (
 from shine.comfyops.mode_capabilities import sealed_mode_nodes_compatible
 from shine.foundation.h3 import compile_h3_ref2va_graph
 from shine.manual4.storage.models import M4Job, M4ProductionRun
-from shine.manual4.worker import _execute_single_job, _load_run_context
+from shine.manual4.worker import _claim_next_run, _execute_single_job, _load_run_context
 from shine.models import Job
 from shine.strategy import DEFAULT_STRATEGY, StyleLoraConfig, model_variant_options
 from shine.worker import run_one
@@ -773,6 +773,7 @@ def test_four_stage_e2e_dual_lora_lowvram_trigger_and_continuity(tmp_path, monke
             assert r_del_m4.json()["detail"]["code"] == "LORA_IN_USE"
 
             m4_factory = app.state.m4_session_factory
+            assert _claim_next_run(m4_factory, "m4-w1") == run_id
             run_info, items_by_shot, _ = _load_run_context(m4_factory, run_id)
             comfy_cli = ComfyUIClient(server.base_url)
 

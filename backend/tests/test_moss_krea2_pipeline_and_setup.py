@@ -499,7 +499,36 @@ def test_m4_prompt_compiler_unique_seeds_group_framing_and_engine_persistence(tm
         assert "male Jurchen prince-general" in provider_calls[2]["prompt"]
 
 
-def test_moss_fast_lora_and_base_setup_discovery_plan_and_reconcile(tmp_path):
+@pytest.mark.parametrize("capability_id,params", [
+    ("moss_fast_lora", {"moss_variant": "sft", "use_moss_fast_lora": True}),
+    ("moss_base", {"moss_variant": "base", "use_moss_fast_lora": False}),
+])
+def test_moss_optional_setup_on_empty_install_uses_the_runtime_weight_set(
+    api, tmp_path, capability_id, params,
+):
+    _, factory, settings = api
+    catalog = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
+    required = moss_krea2.required_components(catalog, "T2I", {**moss_krea2.DEFAULT_PARAMS, **params})
+    root = tmp_path / "ComfyUI"
+    (root / "models").mkdir(parents=True)
+    (root / "comfy").mkdir()
+    (root / "main.py").write_text("# stub\n", encoding="utf-8")
+    with factory() as db:
+        bundle = setup_preparation.plan_prepare_downloads(
+            db, settings, capabilities=[capability_id],
+            installation_path=str(root), verify_runtime=True,
+        )
+        combined = setup_preparation.plan_prepare_downloads(
+            db, settings, capabilities=["moss_fast_lora", "moss_base"],
+            installation_path=str(root), verify_runtime=True,
+        )
+    assert bundle["plans"][0]["components"] == sorted(row["component_id"] for row in required)
+    assert bundle["download_bytes"] == sum(f["size"] for row in required for f in row["files"])
+    combined_components = [cid for plan in combined["plans"] for cid in plan["components"]]
+    assert len(combined_components) == len(set(combined_components)) == len(catalog["components"])
+
+
+def test_moss_fast_lora_and_base_setup_discovery_plan_and_reconcile(tmp_path, monkeypatch):
     """MOSS 4-step LoRA and MOSS Base appear as optional Setup capabilities with zero cache copy."""
     import hashlib
     from types import SimpleNamespace
@@ -514,46 +543,28 @@ def test_moss_fast_lora_and_base_setup_discovery_plan_and_reconcile(tmp_path):
     (comfy_root / "models").mkdir(parents=True)
     (comfy_root / "comfy").mkdir(parents=True)
     (comfy_root / "main.py").write_text("# stub\n", encoding="utf-8")
-    for folder in ("loras", "diffusion_models"):
-        (comfy_root / "models" / folder).mkdir(parents=True, exist_ok=True)
     db_url = f"sqlite:///{(data_dir / 'shine.db').as_posix()}"
     settings = SimpleNamespace(data_dir=data_dir, comfyops_dir=data_dir / "comfyops", database_url=db_url)
     engine = make_engine(db_url)
     Base.metadata.create_all(engine)
     factory = make_session_factory(engine)
 
-    # Tiny isolated catalog subset preserving real structure & sha checks for optional capabilities
     full_catalog = deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
-    fast_bytes = b"moss-fast-lora-test-bytes"
-    base_bytes = b"moss-base-model-test-bytes"
-    fast_sha = hashlib.sha256(fast_bytes).hexdigest()
-    base_sha = hashlib.sha256(base_bytes).hexdigest()
-
-    fast_file = comfy_root / "models" / "loras" / "moss_image_sft_4step_v2.0.safetensors"
-    base_file = comfy_root / "models" / "diffusion_models" / "moss_image_base_int8_convrot.safetensors"
-    fast_file.write_bytes(fast_bytes)
-    base_file.write_bytes(base_bytes)
-    # Also make sure sparse dummy exists in case size check looks for non-zero bytes
-    assert make_sparse_file is not None
-
-    patched_catalog = {
-        **full_catalog,
-        "components": [
-            {
-                **c,
-                "files": (
-                    [{**c["files"][0], "sha256": fast_sha, "size": len(fast_bytes)}]
-                    if c["component_id"] == "moss-fast-lora"
-                    else (
-                        [{**c["files"][0], "sha256": base_sha, "size": len(base_bytes)}]
-                        if c["component_id"] == "moss-base"
-                        else c["files"]
-                    )
-                ),
-            }
-            for c in full_catalog["components"]
-        ],
-    }
+    optional_ids = {"moss-fast-lora", "moss-base"}
+    optional_files = {}
+    model_components = []
+    for component in full_catalog["components"]:
+        cid = component["component_id"]
+        content = f"fixture {cid}\n".encode()
+        spec = {**component["files"][0], "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        model_components.append({**component, "files": [spec]})
+        target = comfy_root / "models" / component["destination_family"] / spec["relative_path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if cid in optional_ids:
+            optional_files[cid] = (target, content)
+        else:
+            target.write_bytes(content)
+    patched_catalog = {**full_catalog, "components": model_components}
 
     orig_loader = deployment.load_deployment_catalog
 
@@ -562,55 +573,31 @@ def test_moss_fast_lora_and_base_setup_discovery_plan_and_reconcile(tmp_path):
             return patched_catalog
         return orig_loader(name)
 
-    from unittest.mock import patch
+    monkeypatch.setattr(deployment, "load_deployment_catalog", _mock_load_catalog)
+    variants = {"moss_fast_lora": "moss-fast-lora", "moss_base": "moss-base"}
+    with factory() as db:
+        for cap, cid in variants.items():
+            plan = plan_prepare_downloads(
+                db, settings, capabilities=[cap], installation_path=str(comfy_root), verify_runtime=True,
+            )
+            assert [row["component_id"] for row in plan["capabilities"][cap]["missing_files"]] == [cid]
+            assert plan["download_bytes"] == len(optional_files[cid][1])
 
-    with patch.object(deployment, "load_deployment_catalog", side_effect=_mock_load_catalog):
-        with factory() as db:
-            # 1. Missing when checking empty directory -> exact single component download byte counts
-            empty_root = tmp_path / "EmptyComfy"
-            (empty_root / "models").mkdir(parents=True)
-            (empty_root / "comfy").mkdir(parents=True)
-            (empty_root / "main.py").write_text("# stub\n", encoding="utf-8")
-            plan_fast = plan_prepare_downloads(
-                db, settings, capabilities=["moss_fast_lora"], installation_path=str(empty_root), verify_runtime=True
+        for target, content in optional_files.values():
+            target.write_bytes(content)
+        for cap in variants:
+            result = setup_reconcile.reconcile_installation(
+                db, settings, path=str(comfy_root), capability=cap, adopt=False,
             )
-            assert plan_fast["plans"][0]["capability"] == "moss_fast_lora"
-            assert plan_fast["plans"][0]["components"] == ["moss-fast-lora"]
-            assert plan_fast["download_bytes"] == len(fast_bytes)
-
-            plan_base = plan_prepare_downloads(
-                db, settings, capabilities=["moss_base"], installation_path=str(empty_root), verify_runtime=True
+            assert result["complete"] is True
+            assert result["verified"] == len(moss_krea2.setup_component_ids(patched_catalog, cap))
+            assert result["copied_bytes"] == 0
+            verdict = setup_summary.capability_report(
+                db, settings, cap, installation={"root": str(comfy_root)}, project_id=None,
             )
-            assert plan_base["plans"][0]["capability"] == "moss_base"
-            assert plan_base["plans"][0]["components"] == ["moss-base"]
-            assert plan_base["download_bytes"] == len(base_bytes)
-
-            # 2. Reconcile against populated ComfyUI: zero redundant .cache copies & honest non-READY verdict
-            res_fast = setup_reconcile.reconcile_installation(
-                db, settings, path=str(comfy_root), capability="moss_fast_lora", adopt=False
-            )
-            res_base = setup_reconcile.reconcile_installation(
-                db, settings, path=str(comfy_root), capability="moss_base", adopt=False
-            )
-            assert res_fast["complete"] is True
-            assert res_fast["verified"] == 2
-            assert res_fast["copied_bytes"] == 0
-            assert res_base["complete"] is True
-            assert res_base["verified"] == 2
-            assert res_base["copied_bytes"] == 0
-
-            cap_fast = setup_summary.capability_report(
-                db, settings, "moss_fast_lora", installation={"root": str(comfy_root)}, project_id=None
-            )
-            cap_base = setup_summary.capability_report(
-                db, settings, "moss_base", installation={"root": str(comfy_root)}, project_id=None
-            )
-            assert cap_fast["facts"]["FILES_VERIFIED"] is True
-            assert cap_fast["facts"]["RENDER_VERIFIED"] is False
-            assert cap_fast["state"] != "READY"
-            assert cap_base["facts"]["FILES_VERIFIED"] is True
-            assert cap_base["facts"]["RENDER_VERIFIED"] is False
-            assert cap_base["state"] != "READY"
+            assert verdict["facts"]["FILES_VERIFIED"] is True
+            assert verdict["facts"]["RENDER_VERIFIED"] is False
+            assert verdict["state"] != "READY"
 
 
 def test_m4_upscale_parity_gating_worker_and_pause_resume_cancel(tmp_path, monkeypatch):
@@ -849,12 +836,18 @@ def test_m4_upscale_parity_gating_worker_and_pause_resume_cancel(tmp_path, monke
             return {"name": filename, "subfolder": "", "type": "input"}
 
         def queue_prompt(self, prompt, **kw):
+            assert seen_calls[-1] == "persist_intent"
+            self.submitted_prompt = prompt
+            self.submitted_metadata = kw["extra_data"]
             seen_calls.append("queue_prompt")
-            return {"prompt_id": "relay-pid-1"}
+            from shine.foundation.h3 import ComfySubmissionUncertain
+
+            raise ComfySubmissionUncertain("unreadable ACK")
 
         def history(self, prompt_id=None):
             return {
                 "relay-pid-1": {
+                    "prompt": [0, "relay-pid-1", self.submitted_prompt, self.submitted_metadata],
                     "status": {"completed": True, "status_str": "success"},
                     "outputs": {"51": {"videos": [{"filename": "up.mp4", "subfolder": "", "type": "output"}]}},
                 }
@@ -874,12 +867,20 @@ def test_m4_upscale_parity_gating_worker_and_pause_resume_cancel(tmp_path, monke
         return []
 
     monkeypatch.setattr("shine.comfyops.relayvsr.mux_source_audio", _fake_mux)
+
+    def persist_intent(evidence):
+        assert evidence["prompt_graph_sha256"]
+        seen_calls.append("persist_intent")
+
     out_2x, prov_2x = foundation_h3.run_relayvsr_x2_upscale(
-        FakeUpscaleClient(), b"h3-1x-bytes", poll_interval_s=0.01
+        FakeUpscaleClient(), b"h3-1x-bytes", work_dir=tmp_path, idempotency_key="relay-attempt",
+        on_before_submit=persist_intent,
+        on_submitted=lambda pid: seen_calls.append(f"persist_ack:{pid}"),
+        poll_interval_s=0.01,
     )
     assert out_2x == b"muxed-2x"
     assert seen_calls[0] == "free_models"
-    assert "queue_prompt" in seen_calls
+    assert seen_calls[2:] == ["persist_intent", "queue_prompt", "persist_ack:relay-pid-1"]
     assert prov_2x["output_width"] == 1344
     assert prov_2x["output_height"] == 768
 
