@@ -20,11 +20,21 @@ import json
 import re
 from typing import Any, Literal
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.foundation.director_styles import detect_character_subject_mode
+from shine.foundation.director_styles import canonical_sha256, detect_character_subject_mode
+from shine.foundation.material_prompt_reparser import (
+    REPARSE_VERSION,
+    SYSTEM_PROMPT,
+    EvidenceBoundPrompt,
+    MaterialPromptEvidenceBundle,
+    ReparsedMaterialPrompt,
+    suggest_subject_mode,
+)
 from shine.manual4.storage.models import (
+    M4ManualPromptRevision,
     M4MaterialRequirement,
     M4Project,
     M4Shot,
@@ -71,7 +81,7 @@ def _extract_doc_context(
     project: M4Project,
     req: M4MaterialRequirement,
 ) -> dict[str, Any]:
-    """Read the project's latest source document + linked shot summaries."""
+    """Read the requirement's source and the actual linked storyboard and H3 revisions."""
     rev = m4_db.get(M4StoryboardRevision, req.storyboard_revision_id)
     doc: M4SourceDocument | None = None
     if rev and rev.source_document_id:
@@ -85,15 +95,31 @@ def _extract_doc_context(
         )
     doc_text = (doc.text or "") if doc is not None else ""
 
-    linked_shots: list[str] = []
+    linked_shots = {}
+    h3_prompts = {}
     if req.shot_ids:
         rows = m4_db.scalars(
             select(M4Shot).where(
                 M4Shot.project_id == project.id,
-                M4Shot.id.in_(list(req.shot_ids)[:6]),
-            )
+                M4Shot.storyboard_revision_id == req.storyboard_revision_id,
+                M4Shot.id.in_(req.shot_ids),
+            ).order_by(M4Shot.episode_id, M4Shot.shot_no, M4Shot.id).limit(10)
         ).all()
-        linked_shots = [f"{s.shot_code}: {s.summary[:240]}" for s in rows if s.summary]
+        linked_shots = {
+            f"shot:{shot.shot_code}": {
+                "shot_revision": shot.revision, "summary": shot.summary[:2400], "dialogue": shot.dialogue,
+                "requested_assets": shot.requested_assets, "source_span": shot.source_span,
+                "blocking_anchor": shot.blocking_anchor, "target_seconds": shot.target_seconds,
+                "aspect_ratio": shot.aspect_ratio, "continuity_mode": shot.continuity_mode,
+            } for shot in rows
+        }
+        codes = {shot.id: shot.shot_code for shot in rows}
+        for prompt in m4_db.scalars(select(M4ManualPromptRevision).where(
+            M4ManualPromptRevision.project_id == project.id,
+            M4ManualPromptRevision.shot_id.in_(codes),
+        ).order_by(M4ManualPromptRevision.revision.desc())):
+            if prompt.prompt_text:
+                h3_prompts.setdefault(f"h3:{codes[prompt.shot_id]}", prompt.prompt_text[:3200])
 
     global_anchors: list[str] = []
     entity_lines: list[str] = []
@@ -111,21 +137,56 @@ def _extract_doc_context(
                 in_global = True
             elif stripped.startswith("## 第") or stripped.startswith("# 第"):
                 in_global = False
-            if in_global and len("\n".join(global_anchors)) < 1200:
+            if in_global and len("\n".join(global_anchors)) < 3200:
                 global_anchors.append(stripped)
             if entity_tokens and any(tok in stripped for tok in entity_tokens):
-                entity_lines.append(stripped)
+                if len(entity_lines) < 12:
+                    entity_lines.append(stripped)
                 if not direct_english_anchor:
                     m = _BACKTICK_EN_RE.search(stripped)
                     if m and not _CJK_RE.search(m.group(1)):
                         direct_english_anchor = m.group(1).strip()
 
     return {
-        "global_anchors": "\n".join(global_anchors)[:1200],
-        "entity_lines": "\n".join(entity_lines[:8])[:1200],
+        "global_anchors": "\n".join(global_anchors)[:3200],
+        "entity_lines": "\n".join(entity_lines)[:5000],
         "direct_english_anchor": direct_english_anchor,
-        "linked_shots": linked_shots[:4],
+        "linked_shots": linked_shots,
+        "h3_prompts": h3_prompts,
+        "document_sha256": doc.sha256 if doc else None,
     }
+
+
+def m4_prompt_evidence(m4_db, project, req) -> tuple[MaterialPromptEvidenceBundle, str]:
+    ctx = _extract_doc_context(m4_db, project, req)
+    bundle = MaterialPromptEvidenceBundle(
+        project={"title": project.title, "language": project.language, "document_sha256": ctx["document_sha256"]},
+        world_and_era=ctx["global_anchors"],
+        director_style=project.director_style_binding or {},
+        family=req.family,
+        requirement={"name": req.entity_name, "variant": req.variant_name, "description": req.description,
+                     "entity_context": ctx["entity_lines"], "source_english_anchor": ctx["direct_english_anchor"]},
+        script_excerpts={"source:entity": ctx["entity_lines"]} if ctx["entity_lines"] else {},
+        storyboard_excerpts=ctx["linked_shots"], h3_prompt_excerpts=ctx["h3_prompts"],
+        suggested_subject_mode=suggest_subject_mode(req.family, req.entity_name, req.description),
+    )
+    return bundle, canonical_sha256({"version": REPARSE_VERSION, "evidence": bundle.model_dump(mode="json")})
+
+
+def reparse_m4_prompt(bundle: MaterialPromptEvidenceBundle, call) -> tuple[ReparsedMaterialPrompt, bool]:
+    contract = EvidenceBoundPrompt(bundle)
+    context = bundle.provider_context()
+    request = {**context, "output_contract": ReparsedMaterialPrompt.model_json_schema()}
+    value = call(SYSTEM_PROMPT, json.dumps(request, ensure_ascii=False))
+    try:
+        return contract.model_validate(value), False
+    except ValidationError as exc:
+        errors = [{"field": ".".join(map(str, error["loc"])), "message": error["msg"]}
+                  for error in exc.errors(include_url=False)]
+    request["schema_errors"] = errors
+    value = call(SYSTEM_PROMPT + "\nCorrect the identified fields once and return the full JSON object.",
+                 json.dumps(request, ensure_ascii=False))
+    return contract.model_validate(value), True
 
 
 def _clean_avoid_list(raw: Any) -> list[str]:
@@ -177,7 +238,7 @@ def compile_m4_material_visual_prompt(
             "user_custom_prompt": clean_user,
             "source_global_anchors": ctx["global_anchors"],
             "source_entity_matches": ctx["entity_lines"],
-            "linked_shots": ctx["linked_shots"],
+            "linked_shots": [f"{key}: {row['summary'][:240]}" for key, row in list(ctx["linked_shots"].items())[:4]],
             "suggested_subject_kind": det_mode or "single",
         }
         user_msg = json.dumps(payload, ensure_ascii=False, indent=2)

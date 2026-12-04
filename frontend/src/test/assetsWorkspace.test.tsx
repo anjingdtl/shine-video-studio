@@ -74,6 +74,8 @@ const apiMock = vi.hoisted(() => {
   })),
   saveProjectAssetToLibrary: vi.fn(async () => ({ id: 'library-1', title: 'locked' })),
   listLibraryAssets: vi.fn(async () => ({ items: [] as unknown[], limit: 100, offset: 0 })),
+  listLibraryImageTasks: vi.fn(async (limit = 4, offset = 0) => ({ items: [] as unknown[], limit, offset, total: 0, has_more: false })),
+  deleteLibraryTaskCandidate: vi.fn(async (_id: string) => ({ deleted: true })),
   listLibraryVoices: vi.fn(async () => ({ items: [] as unknown[] })),
   getLibraryAsset: vi.fn(async (_id: string): Promise<unknown> => { throw new Error('asset not found'); }),
   grantVersionPromotion: vi.fn(async () => ({ grant_id: 'grant-1', snapshot: 'version-snapshot', expires_at: '2026-11-09' })),
@@ -104,6 +106,8 @@ vi.mock('../asset-center/api', () => ({
   createVoiceJob: apiMock.createVoiceJob,
   saveProjectAssetToLibrary: apiMock.saveProjectAssetToLibrary,
   listLibraryAssets: apiMock.listLibraryAssets,
+  listLibraryImageTasks: apiMock.listLibraryImageTasks,
+  deleteLibraryTaskCandidate: apiMock.deleteLibraryTaskCandidate,
   listLibraryVoices: apiMock.listLibraryVoices,
   getLibraryAsset: apiMock.getLibraryAsset,
   grantVersionPromotion: apiMock.grantVersionPromotion,
@@ -168,6 +172,10 @@ afterEach(() => {
   // 列表默认实现必须复位：clearAllMocks 只清调用记录，不清实现，
   // 否则某个用例塞进去的素材会漏到下一个用例里。
   apiMock.listLibraryAssets.mockResolvedValue({ items: [], limit: 100, offset: 0 });
+  apiMock.listLibraryImageTasks.mockReset();
+  apiMock.listLibraryImageTasks.mockImplementation(async (limit = 4, offset = 0) => ({
+    items: [], limit, offset, total: 0, has_more: false,
+  }));
   apiMock.getCapabilities.mockImplementation(apiMock.defaultCapabilities);
   apiMock.getSetupCapabilities.mockImplementation(apiMock.defaultSetupCapabilities);
   apiMock.getLibraryTask.mockImplementation(apiMock.taskMissing);
@@ -569,7 +577,6 @@ it('未晋升的候选也有预览：首页最近素材与全局素材库读同�
 });
 
 it('任务完成后出现结果卡：可以放大、继续修改、重新生成，并走同一条链路确认入库', async () => {
-  localStorage.setItem('shine-assets-recent-tasks', JSON.stringify([{ id: 'task-done', kind: 'image' }]));
   const result = {
     id: 'v-1', asset_id: 'a-1', asset_title: '灯笼', asset_category: 'prop', ordinal: 1, status: 'READY_FOR_REVIEW',
     kind: 'image', filename: 'lantern.png', content_type: 'image/png', width: 768, height: 1024,
@@ -581,10 +588,13 @@ it('任务完成后出现结果卡：可以放大、继续修改、重新生成�
     character_sheet: false, character_sheet_mode: false, scene_sheet_mode: false,
     image_engine: 'qwen_image_2_1', engine_params: {},
   };
-  apiMock.getLibraryTask.mockResolvedValue({
+  const finishedTask = {
     id: 'task-done', kind: 'image', mode: 'T2I', status: 'CANDIDATE_READY', state_version: 2, error_code: null,
     external_outcome: 'SUCCEEDED', external_prompt_id: 'p-1', result_version_id: 'v-1', elapsed_seconds: 42,
     capability: null, candidate_index: 0, result_version: result, request, attempts: [], created_at: '', updated_at: '',
+  };
+  apiMock.listLibraryImageTasks.mockResolvedValue({
+    items: [finishedTask], total: 1, limit: 4, offset: 0, has_more: false,
   });
   apiMock.getCapabilities.mockResolvedValue({
     workspaces: ['director', 'assets'],
@@ -620,25 +630,66 @@ it('任务完成后出现结果卡：可以放大、继续修改、重新生成�
 
   // 确认入库：与素材库详情调用的是同一条晋升链，传的是这个结果版本在库里的状态。
   apiMock.reviewAndPromoteVersion.mockClear();
+  apiMock.listLibraryImageTasks.mockResolvedValue({
+    items: [{ ...finishedTask, result_version: { ...result, status: 'PROMOTED' } }],
+    total: 1, limit: 4, offset: 0, has_more: false,
+  });
   await user.click(screen.getByRole('button', { name: '检查并确认入库' }));
   await waitFor(() => expect(apiMock.reviewAndPromoteVersion).toHaveBeenCalledTimes(1));
   expect(apiMock.reviewAndPromoteVersion).toHaveBeenCalledWith(expect.objectContaining({ id: 'v-1', status: 'READY_FOR_REVIEW' }));
   expect(await screen.findByText(/「灯笼」V1 已通过检查并入库/)).toBeInTheDocument();
-  expect(screen.getByText('生成结果 · V1 · 已晋升')).toBeInTheDocument();
+  expect(await screen.findByText('生成结果 · V1 · 已晋升')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '检查并确认入库' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '删除' })).toBeNull();
 });
 
 it('结果不确定的任务没有结果卡，也不会出现「重新生成」', async () => {
   // UNKNOWN 只对账：结果不确定时绝不因为多了一个按钮就被重发。
-  localStorage.setItem('shine-assets-recent-tasks', JSON.stringify([{ id: 'task-unknown', kind: 'image' }]));
-  apiMock.getLibraryTask.mockResolvedValue({
+  apiMock.listLibraryImageTasks.mockResolvedValue({ items: [{
     id: 'task-unknown', kind: 'image', mode: 'T2I', status: 'UNKNOWN', state_version: 1, error_code: null,
     external_outcome: 'UNKNOWN', external_prompt_id: 'p-1', result_version_id: null,
     capability: null, candidate_index: 0, attempts: [], created_at: '', updated_at: '',
-  });
+  }], total: 1, limit: 4, offset: 0, has_more: false });
   render(<AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
     projects={[]} projectId="" projectAssets={[]} />);
   expect(await screen.findByRole('button', { name: '对账' })).toBeInTheDocument();
   expect(screen.queryByTestId('image-task-result')).toBeNull();
   expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull();
+});
+
+it('任务记录每页四条，晋升结果隐藏删除按钮，删空末页会返回上一页', async () => {
+  let items = Array.from({ length: 5 }, (_, index) => ({
+    id: `task-${index}`, kind: 'image', mode: 'T2I', status: 'CANDIDATE_READY',
+    result_version_id: `version-${index}`,
+    result_version: {
+      id: `version-${index}`, kind: 'image', status: index === 0 ? 'PROMOTED' : 'CANDIDATE',
+      asset_title: `素材 ${index + 1}`, ordinal: 1, media_url: '/candidate.png',
+    },
+  }));
+  apiMock.listLibraryImageTasks.mockImplementation(async (limit = 4, offset = 0) => ({
+    items: items.slice(offset, offset + limit), limit, offset, total: items.length, has_more: offset + limit < items.length,
+  }));
+  apiMock.deleteLibraryTaskCandidate.mockImplementationOnce(async (id) => {
+    items = items.filter((item) => item.id !== id);
+    return { deleted: true };
+  });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    const user = userEvent.setup();
+    render(<AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
+      projects={[]} projectId="" projectAssets={[]} />);
+    expect(await screen.findByText('第 1 / 2 页 · 共 5 条')).toBeInTheDocument();
+    expect(screen.getAllByTestId('image-task-result')).toHaveLength(4);
+    expect(screen.getAllByRole('button', { name: '删除' })).toHaveLength(3);
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    expect(await screen.findByText('第 2 / 2 页 · 共 5 条')).toBeInTheDocument();
+    expect(apiMock.listLibraryImageTasks).toHaveBeenCalledWith(4, 4);
+    expect(screen.getAllByTestId('image-task-result')).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    expect(await screen.findByText('第 1 / 1 页 · 共 4 条')).toBeInTheDocument();
+    expect(apiMock.deleteLibraryTaskCandidate).toHaveBeenCalledWith('task-4');
+    expect(screen.getAllByTestId('image-task-result')).toHaveLength(4);
+  } finally {
+    confirm.mockRestore();
+  }
 });

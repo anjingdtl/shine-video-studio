@@ -187,6 +187,11 @@
   color: var(--ui-text-strong);
 }
 
+.m4-prompt-toolbar, .m4-prompt-card { margin-block: 10px; }
+.m4-compiled-prompt { margin-top: 8px; }
+.m4-compiled-prompt > label { display: grid; gap: 4px; margin-block: 8px; }
+.m4-compiled-prompt textarea { width: 100%; resize: vertical; }
+
 .m4-panel-desc {
   margin: 0;
   font-size: 13px;

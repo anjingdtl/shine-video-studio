@@ -35,7 +35,7 @@ from pydantic import ValidationError
 from shine.literary import salvage, triage
 from shine.literary.budget import CallBudget, plan_call_budget
 from shine.literary.requests import CompiledRequest, compile_request
-from shine.llm.base import LLMError
+from shine.llm.base import LLMError, classify_external_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,8 @@ def _error_entry(error: dict[str, Any]) -> dict[str, Any]:
         context = error.get("ctx") or {}
         entry.update(actual_length=len(value) if isinstance(value, str) else None,
                      max_length=context.get("max_length"))
+    if error.get("type") == "material_prompt_evidence":
+        entry["message"] = error["msg"]
     return entry
 
 
@@ -176,19 +178,6 @@ def _usage_tokens(usage: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(output, int) or isinstance(output, bool):
         output = None
     return {"completion_tokens": output or 0, "reasoning_tokens": reasoning}
-
-
-def classify_external_outcome(exc: LLMError) -> str:
-    """Name what the provider actually did, without guessing."""
-    recorded = exc.details.get("external_outcome")
-    if recorded in {"NOT_SENT", "UNKNOWN"}:
-        return recorded
-    if exc.code in {"LLM_NOT_CONFIGURED", "LLM_CAPABILITY"}:
-        return "NOT_SENT"
-    status = exc.details.get("status")
-    if isinstance(status, int) and not isinstance(status, bool) and status < 500:
-        return "RESPONSE_RECEIVED"
-    return "UNKNOWN"
 
 
 def _gateway_budget(budget: CallBudget, task_category: str) -> dict[str, Any]:
@@ -325,7 +314,7 @@ class CallGovernor:
                       "unit_budget": self.budget.as_dict()})
         repaired.details["first_attempt_error"] = outcome.error_code
         repaired.details["schema_errors"] = errors
-        if repaired.ok:
+        if repaired.ok or repaired.uncertain:
             return repaired
         # Keep the *first* answer's content when the correction produced
         # nothing better: a complete first draft outranks an empty retry.

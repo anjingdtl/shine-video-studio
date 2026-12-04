@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 
+from shine.foundation.material_prompt_reparser import QUALITY_SLOGANS as QUALITY_SLOGANS
 from shine.materialprep.contracts import MaterialFamily, MaterialVisualDirection
 
 STANDARD_ID = "qwen-image-2.1-prompt-standard"
@@ -34,14 +35,6 @@ LAYER_ORDER: tuple[str, ...] = (
     "subject", "must_keep", "composition", "medium", "era", "lighting", "materials", "exclusions",
 )
 """The layer order the standard prescribes, kept as data so evidence can name it."""
-
-QUALITY_SLOGANS = (
-    "masterpiece", "best quality", "highest quality", "ultra detailed", "ultra-detailed",
-    "highly detailed", "extremely detailed", "hyper detailed", "8k", "4k", "16k",
-    "award winning", "award-winning", "professional photography", "trending on artstation",
-    "hdr", "ray tracing", "octane render", "unreal engine",
-)
-"""Slogans that add no picture information; the provider guidance rules them out."""
 
 _QUALITY_PATTERN = re.compile(
     r"(?i)\b(?:" + "|".join(re.escape(item) for item in QUALITY_SLOGANS) + r")\b[,\s]*"

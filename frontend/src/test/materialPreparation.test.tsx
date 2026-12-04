@@ -107,6 +107,32 @@ it('素材页读取服务器的需求清单，刷新不会重新提交分析', a
   expect(stub.callsOf('GET', /material-preparation$/)).toHaveLength(1);
 });
 
+it('可以勾选需求先解析，显示服务端写入计数和锁定摘要', async () => {
+  let parsed = false;
+  stub.add({ method: 'GET', pattern: /projects\/p1\/material-preparation$/, respond: () => jsonResponse({
+    ...STATE, requirements: STATE.requirements.map((req) => ({
+      ...req, reparser_meta: parsed ? {
+        version: 'v1', subject_mode: 'single', gender_and_age_lock: 'A 42-year-old male general',
+      } : null,
+    })),
+  }) });
+  stub.add({ method: 'POST', pattern: /material-preparation\/compile-prompts$/, respond: () => {
+    parsed = true;
+    return jsonResponse({ total: 1, items: [{ requirement_id: 'req-1', status: 'compiled' }] });
+  } });
+  const user = userEvent.setup();
+  render(<MaterialPreparationPanel projectId="p1" />);
+  await user.click(await screen.findByRole('checkbox', { name: '选择解析 林知远' }));
+  await user.click(screen.getByRole('button', { name: '解析勾选项（1）' }));
+  expect(await screen.findByText('已深度解析')).toBeInTheDocument();
+  expect(screen.getByText(/A 42-year-old male general/)).toBeInTheDocument();
+  expect(screen.getByText(/已写入 1 \/ 1 项/)).toBeInTheDocument();
+  expect(stub.callsOf('POST', /compile-prompts$/)[0].body).toMatchObject({
+    requirement_ids: ['req-1'], force_overwrite_manual: false,
+  });
+  expect(stub.callsOf('POST', /material-preparation\/generate$/)).toHaveLength(0);
+});
+
 it('来源下拉「从素材中心导入」弹窗选素材并走既有分配执行者', async () => {
   const libraryItem = {
     asset: { id: 'lib-asset-1', title: '林知远 · 长风衣', category: 'character', kind: 'image' },

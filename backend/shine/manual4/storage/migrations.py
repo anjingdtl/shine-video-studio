@@ -22,6 +22,7 @@ _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("m4_shots", "blocking_anchor", "VARCHAR(240) NOT NULL DEFAULT ''"),
     ("m4_material_requirements", "pending_task_id", "VARCHAR(36)"),
     ("m4_material_requirements", "source_choice", "VARCHAR(24) NOT NULL DEFAULT ''"),
+    ("m4_material_requirements", "compiled_prompt_json", "JSON"),
     ("m4_asset_versions", "library_asset_id", "VARCHAR(36)"),
     ("m4_asset_versions", "library_version_id", "VARCHAR(36)"),
     ("m4_asset_versions", "library_rights_id", "VARCHAR(36)"),

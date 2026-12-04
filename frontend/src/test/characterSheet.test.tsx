@@ -27,6 +27,7 @@ const apiMock = vi.hoisted(() => ({
     width: 768, height: 1024, media_url: '/api/v1/asset-center/media/media-char-1/content', rights_id: 'r-1',
   })),
   listLibraryAssets: vi.fn(async () => ({ items: [] as unknown[], limit: 100, offset: 0 })),
+  listLibraryImageTasks: vi.fn(async () => ({ items: [] as unknown[], total: 0, limit: 4, offset: 0, has_more: false })),
   getLibraryAsset: vi.fn(),
   getLibraryTask: vi.fn(async () => ({
     id: 'cs-task-1', kind: 'image', mode: 'I2I', status: 'CANDIDATE_READY', state_version: 5,
@@ -54,6 +55,7 @@ vi.mock('../asset-center/api', () => ({
   createImageJobs: apiMock.createImageJobs,
   uploadLibraryMedia: apiMock.uploadLibraryMedia,
   listLibraryAssets: apiMock.listLibraryAssets,
+  listLibraryImageTasks: apiMock.listLibraryImageTasks,
   getLibraryAsset: apiMock.getLibraryAsset,
   getLibraryTask: apiMock.getLibraryTask,
   createLibraryAsset: vi.fn(),
@@ -79,6 +81,7 @@ afterEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
   apiMock.listLibraryAssets.mockResolvedValue({ items: [], limit: 100, offset: 0 });
+  apiMock.listLibraryImageTasks.mockResolvedValue({ items: [], total: 0, limit: 4, offset: 0, has_more: false });
 });
 
 function capabilitiesPayload(loraReady: boolean) {
@@ -153,6 +156,10 @@ it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物�
 
   const submitBtn = screen.getByRole('button', { name: /生成 16:9 角色定妆照/ });
   expect(submitBtn).toBeEnabled();
+  apiMock.listLibraryImageTasks.mockImplementation(async () => ({
+    items: (await apiMock.createImageJobs.mock.results[0].value).items,
+    total: 1, limit: 4, offset: 0, has_more: false,
+  }));
   await user.click(submitBtn);
 
   await waitFor(() => expect(apiMock.createImageJobs).toHaveBeenCalledTimes(1));
@@ -165,8 +172,10 @@ it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物�
 
   expect(await screen.findByText(/步骤 3\/5：全身正面照/)).toBeInTheDocument();
 
-  // Simulate task polling update with composite + intermediate outputs
-  localStorage.setItem('shine-assets-recent-tasks', JSON.stringify([{ id: 'cs-task-1', kind: 'image' }]));
+  // The server page carries the completed composite and its intermediate outputs.
+  apiMock.listLibraryImageTasks.mockResolvedValue({
+    items: [await apiMock.getLibraryTask()], total: 1, limit: 4, offset: 0, has_more: false,
+  });
   cleanup();
   render(
     <AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}

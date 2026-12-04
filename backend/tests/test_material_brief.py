@@ -15,17 +15,23 @@ import json
 import pytest
 from sqlalchemy import select
 
+from shine.api_common import llm_gateway
 from shine.comfy.workflow import graph_hash
 from shine.comfyops.models import (
     PLAN_PURPOSE_ASSET_PREPARATION,
     AssetRequirement,
     PreProductionPlan,
 )
+from shine.foundation.material_prompt_reparser import (
+    MaterialPromptEvidenceBundle,
+    ReparsedMaterialPrompt,
+    validate_reparsed_prompt,
+)
 from shine.llm.base import LLMFormatError, LLMTimeout
 from shine.llm.gateway import LLMGateway
 from shine.materialprep import brief, image_prompts
 from shine.materialprep.models import MaterialItem, MaterialRun
-from shine.models import AgentArtifact, AgentTaskRecord, ProjectDocument
+from shine.models import AgentArtifact, AgentTaskRecord, ProjectDocument, Shot
 from tests.conftest import PNG
 
 BRIEF_ANSWER = {
@@ -157,6 +163,105 @@ def _item(db, project_id: str, *, description: str = "三十岁上下，长风�
     db.flush()
     db.commit()
     return item
+
+
+def test_deep_reparse_reads_script_and_shot_corrects_gender_and_reuses_saved_brief(api, monkeypatch):
+    client, factory, settings = api
+    project_id = _project(client)
+    profile_id = _route(client)
+    with factory.begin() as db:
+        item = _item(db, project_id, description="女真将领，42岁，宋金时期，毛领铁甲。")
+        item_id, version, req_id = item.id, item.state_version, item.requirement_id
+    with factory.begin() as db:
+        requirement = db.get(AssetRequirement, req_id)
+        document_id = db.get(PreProductionPlan, requirement.plan_id).payload["document_id"]
+        shot = Shot(project_id=project_id, name="城门", spec={"visual_description": "披着深棕毛领的女真将领。"})
+        db.add(shot)
+        db.flush()
+        requirement.payload = {**requirement.payload, "used_shot_ids": [shot.id]}
+        script_task = AgentTaskRecord(
+            project_id=project_id, role_id="scriptwriter", input_hash="i" * 64,
+            asset_manifest_hash="a" * 64, rulepack_id="fixture", rulepack_hash="r" * 64,
+            model_profile_id=profile_id, model_id="producer", status="SUCCEEDED",
+        )
+        db.add(script_task)
+        db.flush()
+        db.add(AgentArtifact(
+            project_id=project_id, kind="FourStageSceneScript", schema_version="1.0", sha256="s" * 64,
+            producer_role="scriptwriter", input_revision_ids=[], source_task_id=script_task.id,
+            payload_json={"section_id": "section-1", "scene_key": "S1", "title": "关门",
+                          "text": "林知远停在城门前，细密铁札以深棕皮绳相连。",
+                          "source_refs": {"volume_document_id": document_id}},
+        ))
+    request_payloads = []
+    answer = {
+        "appearance_en": "A 42-year-old male Jurchen general in laced iron armor with a dark brown fur collar.",
+        "subject_mode": "single", "gender_and_age_lock": "42-year-old male Jurchen general",
+        "era_and_costume_lock": "Song-Jin period iron lamellar armor with a dark brown fur collar",
+        "evidence_citations": ["requirement", "scene-script:section-1", f"shot:{shot.id}"],
+    }
+
+    def respond(messages, _schema):
+        request_payloads.append(json.JSONDecoder().raw_decode(messages[-1].content)[0])
+        if len(request_payloads) == 1:
+            return {**answer, "appearance_en": "A 42-year-old female Jurchen general."}
+        return answer
+
+    client.app.dependency_overrides[llm_gateway] = (
+        lambda: LLMGateway(brief.SecretStore(settings.data_dir / "secrets"), mock_responder=respond)
+    )
+    headers = {"X-Shine-Local-Action": "1"}
+    compile_endpoint = f"/api/v1/projects/{project_id}/material-preparation/compile-prompts"
+    compiled = client.post(compile_endpoint, headers=headers, json={"requirement_ids": [req_id]})
+    assert compiled.status_code == 200, compiled.text
+    assert compiled.json()["items"][0]["status"] == "compiled", compiled.text
+    assert len(request_payloads) == 2
+    assert "深棕皮绳" in str(request_payloads[0]["script_excerpts"])
+    assert "深棕毛领" in str(request_payloads[0]["storyboard_excerpts"])
+    assert request_payloads[1]["schema_errors"][0]["field"] == "appearance_en"
+    assert "male" in request_payloads[1]["schema_errors"][0]["message"]
+
+    reused = client.post(compile_endpoint, headers=headers, json={})
+    assert reused.json()["items"][0]["status"] == "reused"
+    monkeypatch.setattr(brief, "LLMGateway", lambda *_: pytest.fail("Worker repeated the producer call"))
+    worker = brief.ensure_brief(factory, settings, item_id, "worker-1", version=version)
+    assert worker["reused"] and worker["ready"]
+    assert {"female", "modern wristwatch"} <= set(worker["brief"]["avoid"])
+    preview_endpoint = f"/api/v1/projects/{project_id}/director/materials/requirements/{req_id}/prompt"
+    preview = client.get(preview_endpoint).json()
+    assert "male Jurchen general" in preview["prompt"]
+    assert preview["reparser_meta"]["subject_mode"] == "single"
+    manual = "A personally reviewed male general in iron armor."
+    edited = client.put(preview_endpoint, headers=headers, json={"prompt": manual, "negative_prompt": ""})
+    assert edited.status_code == 200
+    locked = client.post(compile_endpoint, headers=headers, json={})
+    assert locked.json()["items"][0]["status"] == "manual_locked"
+    assert client.get(preview_endpoint).json()["prompt"] == manual
+    assert len(request_payloads) == 2
+
+
+def test_reparsed_complex_prop_requires_one_complete_unheld_object():
+    from pydantic import ValidationError
+
+    bundle = MaterialPromptEvidenceBundle(
+        project={"title": "Seal"}, family="prop", world_and_era="宋金时期",
+        requirement={"name": "铜印", "description": "青铜方印上方铆接一只短柱状乌木柄。"},
+    )
+    parsed = ReparsedMaterialPrompt(
+        appearance_en="A square bronze seal with a short upright ebony grip riveted to the center of the top face.",
+        subject_mode="single", era_and_costume_lock="Song-Jin bronze casting with a period ebony grip",
+        prop_structure_lock="Short ebony cylinder standing upright on the square cast bronze face, joined by a rivet.",
+        must_keep_en=["square bronze face", "centered cylindrical ebony grip", "riveted join"],
+        evidence_citations=["requirement", "world"],
+    )
+    result = validate_reparsed_prompt(bundle, parsed)
+    assert {"hands", "multiple states", "modern wristwatch"} <= set(result.avoid_en)
+    invalid = ("A bronze seal held by a hand.", "A seal shown in multiple states.", "青铜印", "Masterpiece seal")
+    for appearance in invalid:
+        with pytest.raises(ValidationError, match="appearance_en"):
+            validate_reparsed_prompt(bundle, parsed.model_copy(update={"appearance_en": appearance}))
+
+
 def test_the_producer_writes_the_brief_and_the_item_carries_it(api, monkeypatch):
     client, factory, settings = api
     project_id = _project(client)

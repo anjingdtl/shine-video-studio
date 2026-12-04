@@ -1119,6 +1119,7 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .material-requirement-list li{border:1px solid var(--ok-line);border-radius:7px;padding:9px 11px;margin-bottom:8px;background:var(--field)}
 .material-requirement-list b{display:block;font-size:var(--fs-caption);color:var(--ink-mid)}
 .material-requirement-list small{display:block;font-size:var(--fs-caption);color:var(--muted);margin:3px 0 6px;line-height:1.6}
+.material-prompt-locks{display:grid;gap:4px;overflow-wrap:anywhere}
 .material-library-result{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;margin-top:7px;border:1px solid var(--ok-line);border-radius:8px;background:var(--surface-3)}
 .material-library-result b,.material-library-result small{display:block}
 .material-library-result b{font-size:var(--fs-caption);color:var(--ok-ink-2)}

@@ -613,7 +613,7 @@ def _collect_targets(db, old_root: Path) -> list[_Target]:
             f"素材中心文件 {media.filename}", apply,
         ))
 
-    for version in db.scalars(select(LibraryVersion)).all():
+    for version in db.scalars(select(LibraryVersion).where(LibraryVersion.status != "DELETED")).all():
         asset = db.get(LibraryAsset, version.library_asset_id)
         title = asset.title if asset is not None else version.filename
         base = f"{readable_base(title, version.filename)}_v{version.ordinal}"
@@ -828,8 +828,8 @@ def _referenced_paths(db, project_id: str | None = None) -> set[str]:
                 paths.add(view["storage_path"])
     for value in unowned(LibraryMedia.storage_path):
         paths.add(str(value))
-    for value in unowned(LibraryVersion.storage_path):
-        paths.add(str(value))
+    if project_id is None:
+        paths.update(db.scalars(select(LibraryVersion.storage_path).where(LibraryVersion.status != "DELETED")))
     for value in owned(MediaArtifact, MediaArtifact.storage_path):
         paths.add(str(value))
     for value in owned(JobAttempt, JobAttempt.output_path):

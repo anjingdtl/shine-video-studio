@@ -92,6 +92,7 @@
 /* 大图是「点击放大」的按钮（与七阶、四阶素材卡同一个预览组件）：按钮本身不带框。 */
 .asset-center-shell .asset-preview-button { display: block; width: 100%; height: auto; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
 .asset-workshop-layout, .asset-voice-layout, .asset-library-layout { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(260px, .75fr); gap: 15px; align-items: start; }
+.asset-workshop-layout { grid-template-columns: minmax(0, 1.15fr) minmax(380px, 1fr); gap: 18px; }
 .asset-workshop-form, .asset-voice-form { padding: 22px; }
 .asset-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin: 22px 0 18px; }
 .asset-mode-grid button { min-height: 39px; padding: 7px 9px; border: 1px solid var(--control-border); border-radius: var(--radius-control); color: var(--control-text); background: var(--control-bg); cursor: pointer; font: inherit; font-size:var(--fs-caption); }
@@ -148,7 +149,11 @@
 .asset-inline-error, .asset-success-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 10px; border-radius: 8px; font-size:var(--fs-caption); line-height:var(--lh-body); overflow-wrap: anywhere; }
 .asset-inline-error { color: var(--asset-danger); border: 1px solid var(--asset-danger-line); background: var(--asset-danger-bg); }
 .asset-success-note { color: var(--asset-ok-2); border: 1px solid var(--lib-line); background: var(--asset-ok-bg); }
-.asset-workshop-side { display: grid; gap: 12px; }
+.asset-workshop-side { display: grid; gap: 12px; position: sticky; top: 92px; }
+.asset-workshop-task-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.asset-workshop-task-grid .asset-task-row { flex-wrap: wrap; }
+.asset-workshop-task-grid .asset-cs-task-preview { max-height: 168px; object-fit: contain; }
+.asset-workshop-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
 .asset-task-list { display: grid; gap: 8px; margin-top: 12px; }
 .asset-task-row, .asset-project-save-row { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 9px; border: 1px solid var(--asset-line-2); border-radius: 9px; }
 .asset-task-row > div, .asset-project-save-row > div { flex: 1; min-width: 0; }
@@ -162,7 +167,7 @@
 /* 任务完成后那张图的卡片：预览（点击放大）+ 这张图在素材库里的状态 + 下一步。 */
 .asset-result-card { display: grid; gap: 8px; padding: 8px 10px 10px; border: 1px solid var(--asset-line-2); border-radius: 10px; background: var(--asset-surface-2); }
 .asset-result-preview { display: block; width: 100%; height: auto; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
-.asset-result-image { display: block; width: 100%; height: auto; max-height: 260px; object-fit: contain; border-radius: 8px; background: var(--media-stage); }
+.asset-result-image { display: block; width: 100%; height: auto; max-height: 168px; object-fit: contain; border-radius: 8px; background: var(--media-stage); }
 .asset-result-meta b, .asset-result-meta small { display: block; }
 .asset-result-meta b { color: var(--asset-ink-2); font-size:var(--fs-caption); }
 .asset-result-meta small { margin-top: 3px; color: var(--asset-muted); font-size:var(--fs-caption); overflow-wrap: anywhere; }
@@ -247,6 +252,10 @@
 .asset-project-save-row { margin-top: 8px; }
 .asset-spin { animation: assetSpin 1s linear infinite; }
 @keyframes assetSpin { to { transform: rotate(360deg); } }
+@media (max-width: 1120px) {
+  .asset-workshop-layout { grid-template-columns: minmax(0, 1fr); }
+  .asset-workshop-side { position: static; }
+}
 @media (max-width: 1000px) {
   .asset-center-shell { grid-template-columns: 205px minmax(0, 1fr); }
   .asset-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -255,6 +264,7 @@
   .asset-detail-card { max-height: none; }
 }
 @media (max-width: 650px) {
+  .asset-workshop-task-grid { grid-template-columns: minmax(0, 1fr); }
   .asset-center-shell { display: block; }
   .asset-center-sidebar { position: relative; z-index: 4; height: auto; padding: 12px; border-right: 0; border-bottom: 1px solid var(--asset-line); }
   .asset-center-brand { padding: 0 5px 11px; }

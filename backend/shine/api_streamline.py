@@ -738,7 +738,7 @@ def _composed_requirement_prompt(db, requirement, *, image_style: dict | None = 
     """
     from shine.comfyops.loras import image_style_payload
     from shine.comfyops.models import PreProductionPlan
-    from shine.materialprep.brief import context_for_item
+    from shine.materialprep.brief import context_for_item, current_compiled_brief
     from shine.materialprep.contracts import MaterialImageBrief, MaterialVisualDirection
     from shine.materialprep.models import MaterialItem
     from shine.materialprep.prompt_source import (
@@ -755,7 +755,9 @@ def _composed_requirement_prompt(db, requirement, *, image_style: dict | None = 
         MaterialItem.requirement_id == requirement.id,
     ).order_by(MaterialItem.created_at.desc())).first()
     frozen = frozen_prompt(payload)
-    brief_raw = ((item.payload or {}).get("brief") if item is not None else None) or payload.get("brief")
+    compiled_brief = current_compiled_brief(db, requirement)
+    item_brief = (item.payload or {}).get("brief") if item is not None else None
+    brief_raw = compiled_brief or item_brief or payload.get("brief")
     plan = db.get(PreProductionPlan, requirement.plan_id) if requirement.plan_id else None
     direction = MaterialVisualDirection.model_validate(
         (plan.payload or {}).get("visual_direction") or {} if plan is not None else {})
@@ -787,11 +789,12 @@ def _composed_requirement_prompt(db, requirement, *, image_style: dict | None = 
         return {"prompt": "", "negative_prompt": "", "blocked": "MATERIAL_BRIEF_INVALID"}
     # The next automatic producer answer can change when the active style or
     # script basis changes. A frozen manual prompt has no such dependency.
-    draft = not frozen and bool(item and (
+    draft = not frozen and not compiled_brief and bool(item and (
         style != recorded_style or item.payload.get("brief_basis") != context_for_item(db, item)["brief_basis"]
     ))
     return {"prompt": composed.prompt, "negative_prompt": composed.negative_prompt, "blocked": None,
             "prompt_sha256": composed.sha256, "preview_uses_saved_brief": draft,
+            "reparser_meta": compiled_brief.get("reparser_meta") if compiled_brief else None,
             **({"editor_prompt": base.prompt, "editor_negative_prompt": base.negative_prompt,
                 "style_preset": style.get("style_preset"),
                 "style_loras": style.get("style_loras", [])} if style else {})}
@@ -923,6 +926,7 @@ def director_material_requirements(project_id: str, db: DBSession, settings: Set
     from shine.comfyops.models import AssetRequirement
     from shine.comfyops.preproduction import current_material_plan
     from shine.materialprep import service
+    from shine.materialprep.brief import current_compiled_brief
     from shine.materialprep.service import confirmation_snapshot_hash
 
     require_project(db, project_id)
@@ -948,6 +952,7 @@ def director_material_requirements(project_id: str, db: DBSession, settings: Set
         # status update the moment an upload is adopted.
         matched_id = payload.get("bound_asset_id") or payload.get("matched_master_id")
         manual_prompt = dict(payload.get("manual_prompt") or {})
+        compiled_brief = current_compiled_brief(db, row)
         used_shot_ids = list(payload.get("used_shot_ids") or [])
         requirements.append({
             "requirement_id": row.id,
@@ -964,6 +969,7 @@ def director_material_requirements(project_id: str, db: DBSession, settings: Set
                 "chars": len(str(manual_prompt.get("prompt") or "")),
                 "frozen_at": manual_prompt.get("frozen_at"),
             } if manual_prompt.get("prompt") else None),
+            "reparser_meta": compiled_brief.get("reparser_meta") if compiled_brief else None,
             "variants": list(payload.get("variants") or []),
             "used_shot_ids": used_shot_ids,
             "used_shot_count": len(used_shot_ids),

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive, ArrowLeft, ArrowRight, AudioLines, BadgeCheck, Brush, Check, ChevronDown,
   Copy, Eraser, FileAudio2, FileImage, ImagePlus, LibraryBig, LoaderCircle, Mic2,
-  RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Upload, WandSparkles, X,
+  RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Trash2, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { ApiError } from '../api';
 import { formatElapsedSeconds } from '../shared/formatElapsed';
@@ -10,8 +10,8 @@ import { ImagePreview } from '../shared/ImagePreview';
 import type { Asset, Project } from '../api';
 import {
   archiveLibraryAsset, assignLibraryVersion, createImageJobs, createLibraryAsset,
-  createVoiceFreezeGrant, createVoiceJob, freezeLibraryVoice, getCapabilities, getLibraryAsset,
-  getLibraryTask, getSetupCapabilities, getVisualFacts, listAssignments, listLibraryAssets, listLibraryVoices,
+  createVoiceFreezeGrant, createVoiceJob, deleteLibraryTaskCandidate, freezeLibraryVoice, getCapabilities, getLibraryAsset,
+  getLibraryTask, getSetupCapabilities, getVisualFacts, listAssignments, listLibraryAssets, listLibraryImageTasks, listLibraryVoices,
   newLibraryImageAttempt,
   patchLibraryAsset, reconcileLibraryImageTask,
   reviewAndPromoteVersion,
@@ -34,6 +34,8 @@ type ReferenceMedia = {
   media_url: string; rights_id: string; role: string; order: number; media_id?: string; version_id?: string;
 };
 type PendingIntent = { idempotency_key: string; fingerprint: string; body: Record<string, unknown> };
+const IMAGE_TASK_PAGE_SIZE = 4;
+const POLLED_IMAGE_TASK_STATES = new Set(['QUEUED', 'WAITING_GPU', 'RUNNING', 'CANCEL_REQUESTED']);
 
 const PAGES: Array<{ id: AssetCenterPage; label: string; icon: typeof Sparkles }> = [
   { id: 'home', label: '创作首页', icon: Sparkles },
@@ -229,10 +231,14 @@ function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOp
   const taskIdsKey = 'shine-assets-recent-tasks';
   useEffect(() => {
     let ids: Array<{ id: string; kind: 'image' | 'voice' }> = [];
-    try { ids = JSON.parse(window.localStorage.getItem(taskIdsKey) ?? '[]').slice(0, 8); } catch { ids = []; }
+    try { ids = JSON.parse(window.localStorage.getItem(taskIdsKey) ?? '[]').filter((row: { kind: string }) => row.kind === 'voice').slice(0, 5); } catch { ids = []; }
     let alive = true;
-    Promise.all(ids.map((row) => getLibraryTask(row.id, row.kind).catch(() => null))).then((rows) => {
-      if (alive) setTasks(rows.filter((row): row is LibraryTask => row !== null));
+    Promise.all([
+      listLibraryImageTasks(5).then((page) => page.items).catch(() => []),
+      Promise.all(ids.map((row) => getLibraryTask(row.id, row.kind).catch(() => null))),
+    ]).then(([images, voices]) => {
+      if (alive) setTasks([...images, ...voices.filter((row): row is LibraryTask => row !== null)]
+        .sort((left, right) => right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id)));
     }).catch((reason) => { if (alive) setTaskError(errorText(reason)); });
     return () => { alive = false; };
   }, []);
@@ -311,13 +317,23 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(() => readPendingIntent(pendingIntentStorageKey));
   const [reusableAssets, setReusableAssets] = useState<LibraryAsset[]>([]);
   const [tasks, setTasks] = useState<LibraryTask[]>([]);
+  const [taskPage, setTaskPage] = useState(1);
+  const [taskTotal, setTaskTotal] = useState(0);
+  const [taskRefresh, setTaskRefresh] = useState(0);
+  const [taskError, setTaskError] = useState('');
+  const [tasksLoading, setTasksLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savedMask, setSavedMask] = useState(Boolean(base.maskMedia));
   const fileInput = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLElement>(null);
-  const taskStorageKey = 'shine-assets-recent-tasks';
+  const refreshTasks = useCallback(() => setTaskRefresh((value) => value + 1), []);
+  const openTaskPage = useCallback((page: number) => {
+    setTasksLoading(true);
+    setTaskPage(page);
+    refreshTasks();
+  }, [refreshTasks]);
   const loadReusableAssets = useCallback(() => {
     let alive = true;
     listLibraryAssets('', '').then((result) => {
@@ -382,19 +398,33 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   }
 
   useEffect(() => {
-    try {
-      const ids = JSON.parse(window.localStorage.getItem(taskStorageKey) ?? '[]') as Array<{ id: string; kind: 'image' | 'voice' }>;
-      Promise.all(ids.filter((row) => row.kind === 'image').slice(0, 8).map((row) => getLibraryTask(row.id).catch(() => null)))
-        .then((rows) => setTasks(rows.filter((row): row is LibraryTask => row !== null)));
-    } catch { /* task IDs are a convenience; server rows remain authoritative */ }
-  }, []);
+    let alive = true;
+    listLibraryImageTasks(IMAGE_TASK_PAGE_SIZE, (taskPage - 1) * IMAGE_TASK_PAGE_SIZE)
+      .then(({ items, total }) => {
+        if (!alive) return;
+        const lastPage = Math.max(1, Math.ceil(total / IMAGE_TASK_PAGE_SIZE));
+        if (!items.length && taskPage > lastPage) {
+          setTaskPage(lastPage);
+          return;
+        }
+        setTasks(items);
+        setTaskTotal(total);
+        setTaskError('');
+        setTasksLoading(false);
+      })
+      .catch((reason) => {
+        if (!alive) return;
+        setTaskError(errorText(reason));
+        setTasksLoading(false);
+      });
+    return () => { alive = false; };
+  }, [taskPage, taskRefresh]);
+  const hasPendingTask = tasks.some((task) => POLLED_IMAGE_TASK_STATES.has(task.status));
   useEffect(() => {
-    if (!tasks.length) return;
-    const interval = window.setInterval(() => {
-      Promise.all(tasks.map((task) => getLibraryTask(task.id).catch(() => task))).then(setTasks);
-    }, 2500);
+    if (tasksLoading || busy || !hasPendingTask) return;
+    const interval = window.setInterval(refreshTasks, 2500);
     return () => window.clearInterval(interval);
-  }, [tasks.map((task) => task.id).join('|')]);
+  }, [tasksLoading, busy, hasPendingTask, refreshTasks]);
   useEffect(() => {
     window.localStorage.setItem(draftStorageKey, JSON.stringify({
       mode, title, prompt, category, width, height, candidateCount, transparent, references, maskMedia, targetAssetId,
@@ -411,12 +441,6 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [mode, references.length, maskMedia]);
-
-  function saveTaskIds(next: LibraryTask[]) {
-    const prior = (() => { try { return JSON.parse(window.localStorage.getItem(taskStorageKey) ?? '[]'); } catch { return []; } })();
-    const merged = [...next.map((task) => ({ id: task.id, kind: 'image' as const })), ...prior.filter((item: any) => !next.some((task) => task.id === item.id))].slice(0, 8);
-    window.localStorage.setItem(taskStorageKey, JSON.stringify(merged));
-  }
 
   function selectTargetAsset(assetId: string) {
     setTargetAssetId(assetId);
@@ -487,8 +511,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     setPendingIntent(intent);
     try {
       const response = await createImageJobs({ ...body, idempotency_key: intent.idempotency_key });
-      setTasks((rows) => [...response.items, ...rows].slice(0, 8));
-      saveTaskIds(response.items);
+      openTaskPage(1);
       clearPendingIntent(pendingIntentStorageKey, intent, setPendingIntent);
       setNotice(response.notice);
     } catch (reason) {
@@ -581,15 +604,25 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     if (!result || busy) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const version = await reviewAndPromoteVersion(result);
-      setTasks((rows) => rows.map((row) => row.id === task.id
-        ? { ...row, result_version: { ...result, status: version.status } } : row));
+      await reviewAndPromoteVersion(result);
+      refreshTasks();
       setNotice(`「${result.asset_title ?? '这张图'}」V${result.ordinal} 已通过检查并入库，成为正式版本。`);
       loadReusableAssets();
     } catch (reason) {
       setError(errorText(reason));
     }
     finally { setBusy(false); }
+  }
+
+  async function deleteCandidate(task: LibraryTask) {
+    if (busy || !window.confirm('确认删除此任务的候选图和它未被引用的文件？')) return;
+    setBusy(true); setTaskError('');
+    try {
+      await deleteLibraryTaskCandidate(task.id);
+      openTaskPage(taskPage);
+    } catch (reason) {
+      setTaskError(errorText(reason));
+    } finally { setBusy(false); }
   }
 
   /** 结果卡上的「继续修改」：把这张图载入为底图，交给表单去写修改指令。
@@ -627,11 +660,10 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     if (!pendingIntent || busy) return;
     setBusy(true); setError(''); setNotice('');
     try {
-      const response = await createImageJobs({
+      await createImageJobs({
         ...pendingIntent.body, idempotency_key: pendingIntent.idempotency_key,
       });
-      setTasks((rows) => [...response.items, ...rows].slice(0, 8));
-      saveTaskIds(response.items);
+      openTaskPage(1);
       clearPendingIntent(pendingIntentStorageKey, pendingIntent, setPendingIntent);
       setNotice('已按同一幂等请求恢复任务；不会重复创建生成任务。');
     } catch (reason) {
@@ -648,6 +680,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     && references[0].width === width && references[0].height === height;
   const csLoraMissing = Boolean(characterSheetCapability && !characterSheetCapability.lora_ready);
   const noticeNeedsSetup = Boolean(notice && notice.includes('基础配置'));
+  const taskPageCount = Math.max(1, Math.ceil(taskTotal / IMAGE_TASK_PAGE_SIZE));
   return <div className="asset-workshop-layout">
     <section className="asset-card asset-workshop-form" ref={formRef} aria-label="图片创作表单">
       <div className="asset-card-heading"><div><div className="asset-eyebrow">图片工坊</div><h2>创作一组可审核的图片候选</h2><p>原图和参考图会保留来源，生成任务刷新后仍可查看。</p></div></div>
@@ -819,9 +852,19 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     </section>
     <aside className="asset-workshop-side">
       <div className="asset-card"><div className="asset-card-heading"><div><h2>任务记录</h2><p>页面不会自动重提任何任务。</p></div><RefreshCw size={15} /></div>
-        {tasks.length ? <div className="asset-task-list">{tasks.map((task) => <TaskRow key={task.id} task={task} onLibrary={() => onNavigate('library')}
-          onEdit={editResult} onRegenerate={regenerate} onAdmit={admitResult} actionBusy={busy} />)}</div>
+        {taskError && <div className="asset-inline-error" role="alert">{taskError}</div>}
+        {tasksLoading ? <div className="asset-empty-small" role="status">正在读取任务记录…</div>
+          : tasks.length ? <div className="asset-workshop-task-grid">{tasks.map((task) => <TaskRow key={task.id} task={task} onLibrary={() => onNavigate('library')}
+          onEdit={editResult} onRegenerate={regenerate} onAdmit={admitResult} onDelete={deleteCandidate}
+          onTaskChanged={refreshTasks} onNewTask={() => openTaskPage(1)} actionBusy={busy} />)}</div>
           : <div className="asset-empty-small">保存任务后，状态会出现在这里。</div>}
+        <nav className="asset-workshop-pagination" aria-label="图片任务分页">
+          <button type="button" className="btn-secondary" disabled={busy || tasksLoading || taskPage <= 1}
+            onClick={() => openTaskPage(taskPage - 1)}>上一页</button>
+          <span aria-live="polite">第 {taskPage} / {taskPageCount} 页 · 共 {taskTotal} 条</span>
+          <button type="button" className="btn-secondary" disabled={busy || tasksLoading || taskPage >= taskPageCount}
+            onClick={() => openTaskPage(taskPage + 1)}>下一页</button>
+        </nav>
       </div>
     </aside>
   </div>;
@@ -1401,10 +1444,11 @@ function AssignmentsPage({ projects, projectId, projectAssets }: { projects: Pro
   </div>;
 }
 
-function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }: {
+function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, onDelete, onTaskChanged, onNewTask, actionBusy }: {
   task: LibraryTask; onLibrary?: () => void;
   onEdit?: (task: LibraryTask) => void; onRegenerate?: (task: LibraryTask) => void;
-  onAdmit?: (task: LibraryTask) => void; actionBusy?: boolean;
+  onAdmit?: (task: LibraryTask) => void; onDelete?: (task: LibraryTask) => void;
+  onTaskChanged?: () => void; onNewTask?: () => void; actionBusy?: boolean;
 }) {
   const [reconciling, setReconciling] = useState(false);
   const [reconcileMessage, setReconcileMessage] = useState('');
@@ -1413,6 +1457,7 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }:
     try {
       const result = await reconcileLibraryImageTask(task.id);
       setReconcileMessage(result.next_action ?? '已读取既有 ComfyUI 结果；没有重新提交任务。');
+      onTaskChanged?.();
     } catch (error) { setReconcileMessage(errorText(error)); }
     finally { setReconciling(false); }
   }
@@ -1421,9 +1466,8 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }:
     setReconciling(true); setReconcileMessage('');
     try {
       const created = await newLibraryImageAttempt(task.id);
-      const prior = (() => { try { return JSON.parse(window.localStorage.getItem('shine-assets-recent-tasks') ?? '[]'); } catch { return []; } })();
-      window.localStorage.setItem('shine-assets-recent-tasks', JSON.stringify([{ id: created.id, kind: 'image' }, ...prior].slice(0, 8)));
-      setReconcileMessage(`已创建新任务 ${created.id.slice(0, 8)}；刷新后可继续查看。`);
+      setReconcileMessage(`已创建新任务 ${created.id.slice(0, 8)}。`);
+      onNewTask?.();
     } catch (error) { setReconcileMessage(errorText(error)); }
     finally { setReconciling(false); }
   }
@@ -1461,7 +1505,7 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }:
         <small>{result.asset_title ?? '未命名素材'}{result.width && result.height ? ` · ${result.width} × ${result.height}` : ''}
           {result.is_mock ? ' · 模拟结果' : ''}</small>
       </div>
-      {(onEdit || onRegenerate || onAdmit) && <div className="asset-button-row asset-result-actions">
+      {(onEdit || onRegenerate || onAdmit || onDelete) && <div className="asset-button-row asset-result-actions">
         {onEdit && !sheetMode && <button type="button" className="btn-secondary" disabled={actionBusy}
           onClick={() => onEdit(task)}>继续修改</button>}
         {onRegenerate && task.request && <button type="button" className="btn-secondary" disabled={actionBusy}
@@ -1470,6 +1514,8 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }:
           && <button type="button" className="btn-secondary" disabled={actionBusy}
             title="技术检查通过后人工晋升为正式版本，与全局素材库里的入口是同一条链路"
             onClick={() => onAdmit(task)}>检查并确认入库</button>}
+        {onDelete && result.status !== 'PROMOTED' && <button type="button" className="btn-danger-subtle"
+          disabled={actionBusy} onClick={() => onDelete(task)}><Trash2 size={14} />删除</button>}
       </div>}
     </div>}
     {csInfo?.enabled && csOutputs?.composite_sheet && (

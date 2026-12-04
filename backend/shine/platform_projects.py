@@ -26,6 +26,7 @@ from shine.api_operator import Operator
 from shine.config import Settings
 from shine.llm.base import ChatMessage, LLMFormatError, ProviderConfig
 from shine.llm.base import LLMError as LLMError
+from shine.llm.base import classify_external_outcome as classify_external_outcome
 from shine.llm.openai_compatible import OpenAICompatibleProvider, chat_completions_url
 from shine.llm.secrets import SecretStore
 from shine.models import Project, ProjectWorkflow, ProviderProfile, utcnow

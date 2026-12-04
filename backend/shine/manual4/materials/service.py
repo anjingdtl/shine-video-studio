@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,7 @@ from shine.foundation.director_styles import (
     summarize_director_style,
 )
 from shine.foundation.h3 import MAX_AUDIO_SLOTS, MAX_IMAGE_SLOTS, MAX_TOTAL_SLOTS, MAX_VIDEO_SLOTS
+from shine.foundation.material_prompt_reparser import prompt_anchors, reparser_metadata, valid_reparsed_prose
 from shine.foundation.materials import (
     LIBRARY_IMAGE_RETRYABLE_STATUSES,
     authorize_library_version_for_project,
@@ -38,7 +40,11 @@ from shine.manual4.comfy.image_workflow import (
     MODEL_FAMILY,
 )
 from shine.manual4.materials.probe import probe_file
-from shine.manual4.materials.prompt_compiler import compile_m4_material_visual_prompt
+from shine.manual4.materials.prompt_compiler import (
+    compile_m4_material_visual_prompt,
+    m4_prompt_evidence,
+    reparse_m4_prompt,
+)
 from shine.manual4.prompts.service import (
     build_shot_reference_manifest,
     label_ordered_m4_bindings,
@@ -72,6 +78,7 @@ from shine.manual4.storyboard.parser import (
     normalize_requested_asset,
     unify_storyboard_entity_variants,
 )
+from shine.platform_projects import LLMError, classify_external_outcome, complete_platform_llm_json
 
 VALID_FAMILIES = {"character", "scene", "prop", "voice", "reference_video"}
 VALID_SOURCE_CHOICES = {"", "generate", "import_center", "upload", "reuse", "decline"}
@@ -844,6 +851,7 @@ def get_materials_state(
                     "variant_name": req.variant_name,
                     "canonical_key": req.canonical_key,
                     "description": req.description,
+                    "compiled_prompt": current_m4_compiled_prompt(m4_db, project, req),
                     "shot_ids": req.shot_ids,
                     "status": req.status,
                     "bound_asset_version_id": req.bound_asset_version_id,
@@ -1251,6 +1259,131 @@ def upload_m4_asset(
     return _serialize_asset(asset)
 
 
+def current_m4_compiled_prompt(m4_db, project, req) -> dict | None:
+    saved = req.compiled_prompt_json
+    if saved and (saved.get("user_edited") or saved.get("basis") == m4_prompt_evidence(m4_db, project, req)[1]):
+        return saved
+    return None
+
+
+def _m4_image_requirements(m4_db, project, requirement_ids: list[str] | None) -> list[M4MaterialRequirement]:
+    current_revision = select(M4StoryboardRevision.id).where(
+        M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED",
+    ).order_by(M4StoryboardRevision.revision.desc()).limit(1).scalar_subquery()
+    rows = m4_db.scalars(select(M4MaterialRequirement).where(
+        M4MaterialRequirement.project_id == project.id,
+        M4MaterialRequirement.storyboard_revision_id == current_revision,
+        M4MaterialRequirement.family.in_(("character", "scene", "prop")),
+        M4MaterialRequirement.user_declined.is_(False),
+    ).order_by(M4MaterialRequirement.id)).all()
+    selected = set(requirement_ids or [])
+    if selected - {row.id for row in rows}:
+        raise HTTPException(422, {"code": "M4_REQUIREMENT_NOT_ELIGIBLE", "message": "所选需求不属于当前图片素材清单。"})
+    return [row for row in rows if not selected or row.id in selected]
+
+
+def compile_m4_material_prompts(
+    m4_db, project, requirement_ids, *, actor, force: bool, connection, mock_responder,
+) -> list[dict]:
+    project_id = project.id
+    ids = [row.id for row in _m4_image_requirements(m4_db, project, requirement_ids)]
+    results = []
+    for req_id in ids:
+        begin_m4_write(m4_db)
+        req = _m4_image_requirements(m4_db, project, [req_id])[0]
+        original = req.compiled_prompt_json
+        bundle, basis = m4_prompt_evidence(m4_db, project, req)
+        result = {"requirement_id": req_id}
+        if original and not force:
+            if original.get("user_edited") or original.get("basis") == basis:
+                results.append({**result, "status": "manual_locked" if original.get("user_edited") else "reused"})
+                m4_db.rollback()
+                continue
+        prior = m4_db.scalar(select(M4AuditEvent).where(
+            M4AuditEvent.project_id == project_id, M4AuditEvent.entity_id == req_id,
+            M4AuditEvent.event_type == "M4_MATERIAL_PROMPT_COMPILE",
+            M4AuditEvent.payload["basis"].as_string() == basis,
+            M4AuditEvent.payload["outcome"].as_string().in_(("RUNNING", "UNKNOWN")),
+        ).limit(1))
+        if prior is not None or not (connection or mock_responder):
+            code = "MATERIAL_PROMPT_REQUEST_UNSETTLED" if prior else "LLM_NOT_CONFIGURED"
+            results.append({**result, "status": "failed", "code": code})
+            m4_db.rollback()
+            continue
+        event = M4AuditEvent(
+            project_id=project_id, actor=actor, stage="materials", event_type="M4_MATERIAL_PROMPT_COMPILE",
+            entity_type="m4_material_requirement", entity_id=req_id, payload={"basis": basis, "outcome": "RUNNING"},
+        )
+        m4_db.add(event)
+        m4_db.flush()
+        event_id = event.id
+        m4_db.commit()
+
+        def call(system, context):
+            if mock_responder:
+                return mock_responder(system, context)
+            return complete_platform_llm_json(connection, system, context)
+
+        try:
+            parsed, corrected = reparse_m4_prompt(bundle, call)
+        except (ValidationError, LLMError) as exc:
+            external = classify_external_outcome(exc) if isinstance(exc, LLMError) else "RESPONSE_RECEIVED"
+            code = exc.code if isinstance(exc, LLMError) else "SCHEMA_VALIDATION_FAILED"
+            event = m4_db.get(M4AuditEvent, event_id)
+            event.payload = {"basis": basis, "outcome": external, "code": code}
+            m4_db.commit()
+            results.append({**result, "status": "failed", "code": code})
+            continue
+
+        begin_m4_write(m4_db)
+        m4_db.refresh(project)
+        req = m4_db.get(M4MaterialRequirement, req_id, populate_existing=True)
+        event = m4_db.get(M4AuditEvent, event_id)
+        if req is None or req.compiled_prompt_json != original or m4_prompt_evidence(m4_db, project, req)[1] != basis:
+            code = "MATERIAL_PROMPT_EVIDENCE_CHANGED"
+            event.payload = {"basis": basis, "outcome": "RESPONSE_RECEIVED", "code": code}
+            m4_db.commit()
+            results.append({**result, "status": "failed", "code": code})
+            continue
+        composed = compose_material_image_prompt(
+            req.family, subject=req.entity_name, variant=req.variant_name, description=req.description,
+            user_prompt=parsed.appearance_en, binding=project.director_style_binding,
+            negative_prompt=", ".join(parsed.avoid_en), subject_mode=parsed.subject_mode,
+            must_keep=prompt_anchors(parsed),
+        )
+        meta = {**reparser_metadata(bundle, parsed), "correction_used": corrected, "is_mock": bool(mock_responder)}
+        req.compiled_prompt_json = {
+            **composed, "basis": basis, "reparser_meta": meta, "user_edited": False,
+            "appearance": parsed.appearance_en, "compiler_model": (connection or {}).get("model"),
+        }
+        event.payload = {"basis": basis, "outcome": "SUCCEEDED", "prompt_sha256": composed["prompt_sha256"]}
+        m4_db.commit()
+        results.append({**result, "status": "compiled", "reparser_meta": meta})
+    return results
+
+
+def edit_m4_compiled_prompt(m4_db, project, req_id, *, prompt, negative_prompt, expected_sha256, actor) -> dict:
+    begin_m4_write(m4_db)
+    req = _m4_image_requirements(m4_db, project, [req_id])[0]
+    existing = req.compiled_prompt_json or {}
+    if not existing or existing.get("prompt_sha256") != expected_sha256:
+        raise HTTPException(409, {"code": "MATERIAL_PROMPT_EVIDENCE_CHANGED", "message": "提示词已变更，请重新读取。"})
+    prompt, negative_prompt = prompt.strip(), negative_prompt.strip()
+    if not prompt or not all(map(valid_reparsed_prose, (prompt, negative_prompt))):
+        raise HTTPException(422, {"code": "MATERIAL_PROMPT_INVALID", "message": "请填写英文提示词，去掉画质口号。"})
+    digest = hashlib.sha256((prompt + "\n" + negative_prompt).encode("utf-8")).hexdigest()
+    req.compiled_prompt_json = {
+        **existing, "prompt": prompt, "negative_prompt": negative_prompt, "prompt_sha256": digest, "user_edited": True,
+    }
+    m4_db.add(M4AuditEvent(
+        project_id=project.id, actor=actor, stage="materials", event_type="M4_MATERIAL_PROMPT_EDITED",
+        entity_type="m4_material_requirement", entity_id=req.id,
+        payload={"previous_sha256": expected_sha256, "prompt_sha256": digest},
+    ))
+    m4_db.commit()
+    return req.compiled_prompt_json
+
+
 def select_or_generate_material(
     m4_db: Session,
     platform_factory: Any,
@@ -1276,6 +1409,7 @@ def select_or_generate_material(
     use_llm_prompt: bool = True,
     llm_connection: dict[str, Any] | None = None,
     llm_mock_responder: Any = None,
+    llm_resolver=None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1397,25 +1531,22 @@ def select_or_generate_material(
         req.status = "missing"
         req.updated_at = m4_utcnow()
 
-    compiled = compile_m4_material_visual_prompt(
-        m4_db,
-        project,
-        req,
-        user_prompt=prompt or "",
-        use_llm=use_llm_prompt,
-        llm_connection=llm_connection,
-        llm_mock_responder=llm_mock_responder,
-    )
-    composed = compose_material_image_prompt(
-        req.family,
-        subject=req.entity_name,
-        variant=req.variant_name,
-        description=req.description,
-        user_prompt=compiled["appearance"],
-        binding=project.director_style_binding,
-        negative_prompt=", ".join(compiled["avoid"]),
-        subject_mode=compiled["subject_mode"],
-    )
+    saved = current_m4_compiled_prompt(m4_db, project, req) if not (prompt or "").strip() else None
+    if saved:
+        composed = saved
+        compiled = {**saved, "compiler_mode": "user_edited" if saved.get("user_edited") else "deep_reparse"}
+    else:
+        if llm_resolver is not None and use_llm_prompt:
+            llm_connection, llm_mock_responder = llm_resolver()
+        compiled = compile_m4_material_visual_prompt(
+            m4_db, project, req, user_prompt=prompt or "", use_llm=use_llm_prompt,
+            llm_connection=llm_connection, llm_mock_responder=llm_mock_responder,
+        )
+        composed = compose_material_image_prompt(
+            req.family, subject=req.entity_name, variant=req.variant_name, description=req.description,
+            user_prompt=compiled["appearance"], binding=project.director_style_binding,
+            negative_prompt=", ".join(compiled["avoid"]), subject_mode=compiled["subject_mode"],
+        )
     effective_prompt = composed["prompt"]
     effective_negative_prompt = composed["negative_prompt"]
     template_version = composed["template_version"]
@@ -1432,6 +1563,7 @@ def select_or_generate_material(
         "prompt_template_version": template_version,
         "prompt_compiler": compiled["compiler_mode"],
         "compiled_appearance": compiled["appearance"],
+        **({"reparser_meta": compiled["reparser_meta"]} if compiled.get("reparser_meta") else {}),
         **({"prompt_compiler_model": compiled["compiler_model"]} if compiled.get("compiler_model") else {}),
         **({"prompt_compiler_warning": compiled["compiler_warning"]} if compiled.get("compiler_warning") else {}),
         **({"subject_mode": composed.get("subject_mode")} if composed.get("subject_mode") else {}),
@@ -1767,6 +1899,7 @@ def batch_operate_m4_requirements(
     use_llm_prompt: bool = True,
     llm_connection: dict[str, Any] | None = None,
     llm_mock_responder: Any = None,
+    llm_resolver=None,
     image_provider: Any = None,
     platform_db: Session | None = None,
 ) -> dict[str, Any]:
@@ -1852,6 +1985,7 @@ def batch_operate_m4_requirements(
                         use_llm_prompt=use_llm_prompt,
                         llm_connection=llm_connection,
                         llm_mock_responder=llm_mock_responder,
+                        llm_resolver=llm_resolver,
                         image_provider=image_provider,
                         platform_db=platform_db,
                     )

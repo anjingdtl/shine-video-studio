@@ -2038,6 +2038,7 @@ def set_material_preferences(
 def plan_progress(db, project_id: str, *, data_dir=None, settings: Any | None = None) -> dict[str, Any]:
     """The material page's state: plan, requirements, matches, batches, blockers."""
     from shine.comfyops.preproduction import current_material_plan
+    from shine.materialprep.brief import current_compiled_brief
 
     project = require_project(db, project_id)
     plan = current_material_plan(db, project_id)
@@ -2067,6 +2068,7 @@ def plan_progress(db, project_id: str, *, data_dir=None, settings: Any | None = 
             if candidates:
                 master = max(candidates, key=lambda a: a.created_at)
         used_shot_ids = payload.get("used_shot_ids") or []
+        compiled = current_compiled_brief(db, row)
         requirements.append({
             "requirement_id": row.id,
             "requirement_hash": row.sha256,
@@ -2078,6 +2080,8 @@ def plan_progress(db, project_id: str, *, data_dir=None, settings: Any | None = 
             "bound_asset_id": payload.get("bound_asset_id"),
             "brief_note": payload.get("brief_note"),
             "description": payload.get("description") or "",
+            "manual_prompt_locked": bool((payload.get("manual_prompt") or {}).get("prompt")),
+            "reparser_meta": compiled.get("reparser_meta") if compiled else None,
             "core_prop_reason": payload.get("core_prop_reason") or "",
             "name": payload.get("entity_id"),
             "optional": payload.get("family") != "character",

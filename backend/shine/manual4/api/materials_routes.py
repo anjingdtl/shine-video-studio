@@ -22,8 +22,10 @@ from shine.manual4.materials.service import (
     adopt_library_version_for_m4,
     backfill_m4_project_assets,
     batch_operate_m4_requirements,
+    compile_m4_material_prompts,
     create_m4_material_requirement,
     decline_m4_requirement,
+    edit_m4_compiled_prompt,
     get_materials_state,
     promote_m4_asset,
     put_shot_bindings,
@@ -251,6 +253,48 @@ def _resolve_m4_prompt_llm(
     return resolve_default_local_llm_connection(platform_db, settings), mock_responder
 
 
+class M4CompilePromptsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requirement_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    force: bool = False
+    llm_profile_id: str | None = None
+    remote_consent: bool = False
+
+
+class M4EditCompiledPromptBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1, max_length=12000)
+    negative_prompt: str = Field(default="", max_length=5000)
+    expected_sha256: str = Field(min_length=64, max_length=64)
+
+
+@materials_router.post("/projects/{project_id}/materials/compile-prompts")
+def m4_compile_prompts(
+    project_id: str, body: M4CompilePromptsBody, request: Request,
+    actor: M4Operator, platform_db: PlatformDB, m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    connection, responder = _resolve_m4_prompt_llm(
+        platform_db=platform_db, request=request, use_llm_prompt=True,
+        llm_profile_id=body.llm_profile_id, remote_consent=body.remote_consent,
+    )
+    result = compile_m4_material_prompts(
+        m4_db, project, body.requirement_ids, actor=actor, force=body.force,
+        connection=connection, mock_responder=responder,
+    )
+    return {"items": result, "total": len(result),
+            "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings)}
+
+
+@materials_router.put("/projects/{project_id}/materials/{req_id}/compiled-prompt")
+def m4_put_compiled_prompt(
+    project_id: str, req_id: str, body: M4EditCompiledPromptBody,
+    actor: M4Operator, platform_db: PlatformDB, m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    return edit_m4_compiled_prompt(m4_db, project, req_id, actor=actor, **body.model_dump())
+
+
 @materials_router.post("/projects/{project_id}/materials/{req_id}/select-or-generate")
 def m4_select_or_generate(
     project_id: str,
@@ -263,15 +307,6 @@ def m4_select_or_generate(
 ) -> dict[str, Any]:
     project = _project(project_id, platform_db, m4_db)
     provider = getattr(request.app.state, "m4_image_provider", None)
-    llm_conn, llm_mock = (None, None)
-    if (body.mode or "generate").strip().lower() == "generate" and not body.asset_version_id:
-        llm_conn, llm_mock = _resolve_m4_prompt_llm(
-            platform_db=platform_db,
-            request=request,
-            use_llm_prompt=body.use_llm_prompt,
-            llm_profile_id=body.llm_profile_id,
-            remote_consent=body.remote_consent,
-        )
     result = select_or_generate_material(
         m4_db,
         request.app.state.session_factory,
@@ -294,8 +329,10 @@ def m4_select_or_generate(
         image_engine=body.image_engine,
         engine_params=body.engine_params,
         use_llm_prompt=body.use_llm_prompt,
-        llm_connection=llm_conn,
-        llm_mock_responder=llm_mock,
+        llm_resolver=lambda: _resolve_m4_prompt_llm(
+            platform_db=platform_db, request=request, use_llm_prompt=body.use_llm_prompt,
+            llm_profile_id=body.llm_profile_id, remote_consent=body.remote_consent,
+        ),
         image_provider=provider,
         platform_db=platform_db,
     )
@@ -337,15 +374,6 @@ def m4_batch_requirements(
 ) -> dict[str, Any]:
     project = _project(project_id, platform_db, m4_db)
     provider = getattr(request.app.state, "m4_image_provider", None)
-    llm_conn, llm_mock = (None, None)
-    if (body.action or "").strip().lower() == "generate":
-        llm_conn, llm_mock = _resolve_m4_prompt_llm(
-            platform_db=platform_db,
-            request=request,
-            use_llm_prompt=body.use_llm_prompt,
-            llm_profile_id=body.llm_profile_id,
-            remote_consent=body.remote_consent,
-        )
     result = batch_operate_m4_requirements(
         m4_db,
         request.app.state.session_factory,
@@ -363,8 +391,10 @@ def m4_batch_requirements(
         image_engine=body.image_engine,
         engine_params=body.engine_params,
         use_llm_prompt=body.use_llm_prompt,
-        llm_connection=llm_conn,
-        llm_mock_responder=llm_mock,
+        llm_resolver=lambda: _resolve_m4_prompt_llm(
+            platform_db=platform_db, request=request, use_llm_prompt=body.use_llm_prompt,
+            llm_profile_id=body.llm_profile_id, remote_consent=body.remote_consent,
+        ),
         image_provider=provider,
         platform_db=platform_db,
     )

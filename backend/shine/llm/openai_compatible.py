@@ -124,7 +124,7 @@ def _format_failure_details(status: int, finish_reason: str | None, usage: dict[
     """The one evidence shape a format failure carries, for every transport.
 
     ``status`` is the key the single outcome classifier
-    (:func:`shine.literary.governor.classify_external_outcome`) reads.  A
+    (:func:`shine.llm.base.classify_external_outcome`) reads.  A
     streaming failure that only carried ``http_status`` was filed as UNKNOWN
     even though the provider had answered (200 + a terminal finish_reason),
     which stranded the scene behind the unknown-outcome gate instead of the

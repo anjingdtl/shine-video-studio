@@ -161,6 +161,7 @@ def compose_material_image_prompt(
     binding: dict[str, Any] | None = None,
     negative_prompt: str = "",
     subject_mode: Literal["single", "group"] | None = None,
+    must_keep: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compose a family-safe Qwen-Image-2.1 prompt + negative pair through the single composer.
 
@@ -220,7 +221,7 @@ def compose_material_image_prompt(
     avoid = [part.strip() for part in (negative_prompt or "").split(",") if part.strip()]
     brief = MaterialImageBrief.model_construct(
         appearance=appearance,
-        must_keep=[],
+        must_keep=must_keep or [],
         avoid=avoid,
         questions=[],
     )

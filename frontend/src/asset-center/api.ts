@@ -166,6 +166,16 @@ export function uploadLibraryMedia(file: File, purpose: 'source' | 'reference' |
 export function createImageJobs(body: Record<string, unknown>) {
   return api<{ items: LibraryTask[]; capability: any; notice: string }>('/asset-center/image-jobs', json('POST', body));
 }
+export function listLibraryImageTasks(limit = 4, offset = 0) {
+  return api<{ items: LibraryTask[]; total: number; limit: number; offset: number; has_more: boolean }>(
+    `/asset-center/image-jobs?limit=${limit}&offset=${offset}`,
+  );
+}
+export function deleteLibraryTaskCandidate(taskId: string) {
+  return api<{ id: string; deleted: boolean }>(`/asset-center/image-jobs/${encodeURIComponent(taskId)}/candidate`, {
+    method: 'DELETE',
+  });
+}
 export function getVisualFacts(projectId: string) {
   return api<{ project_id: string; project_title: string; film_style: string; film_type: string | null; world: string; style_version: number | null }>(`/asset-center/visual-facts?project_id=${encodeURIComponent(projectId)}`);
 }

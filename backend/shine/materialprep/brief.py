@@ -24,9 +24,19 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from shine.agents.crew_prompts import material_image_brief_prompt
+from shine.foundation.material_prompt_reparser import (
+    REPARSE_VERSION,
+    SYSTEM_PROMPT,
+    EvidenceBoundPrompt,
+    MaterialPromptEvidenceBundle,
+    ReparsedMaterialPrompt,
+    prompt_anchors,
+    reparser_metadata,
+    suggest_subject_mode,
+)
 from shine.h3.rulebook import digest
 from shine.llm.base import LLMError
 from shine.llm.gateway import LLMGateway
@@ -257,6 +267,119 @@ def _entity_dossier(db, project_id: str, requirement: dict, document_id: str | N
     }
 
 
+def _collect_script_and_shot_evidence(db, project_id: str, document, payload: dict) -> tuple[dict, dict, dict]:
+    from shine.director.models import ShotPromptRevision
+    from shine.director.pipeline import SCENE_SCRIPT_KIND
+    from shine.materialprep.source_spans import segment_document
+    from shine.materialprep.story import section_storyboard_shot_ids
+    from shine.models import Job, Shot
+
+    scene_keys = set(payload.get("scene_keys") or [])
+    scenes = [scene for scene in segment_document(document.text or "") if scene.key in scene_keys] if document else []
+    spans = [(scene.spans[0].start_offset, scene.spans[-1].end_offset) for scene in scenes if scene.spans]
+    scripts = {f"source:{scene.key}": scene.text[:2600] for scene in scenes[:8]}
+    entity_name = str(payload.get("entity_id") or "")
+    if document and not scripts and entity_name:
+        paragraphs = [line for line in (document.text or "").splitlines() if entity_name in line]
+        if paragraphs:
+            scripts["source:entity"] = "\n".join(paragraphs[:10])[:3600]
+    shot_ids = set(payload.get("used_shot_ids") or [])
+    sections: set[str] = set()
+    for row in db.scalars(select(AgentArtifact).where(
+        AgentArtifact.project_id == project_id, AgentArtifact.kind == SCENE_SCRIPT_KIND, AgentArtifact.stale.is_(False),
+    ).order_by(AgentArtifact.created_at.desc(), AgentArtifact.id.desc())):
+        source = row.payload_json or {}
+        refs = source.get("source_refs") or {}
+        doc_id = refs.get("volume_document_id") or refs.get("document_id")
+        if document is None or (doc_id and doc_id != document.id):
+            continue
+        section = source.get("section_id")
+        if not section or section in sections:
+            continue
+        start, end = refs.get("start_offset"), refs.get("end_offset")
+        overlaps = isinstance(start, int) and isinstance(end, int) and any(start < b and end > a for a, b in spans)
+        if source.get("scene_key") not in scene_keys and not overlaps:
+            continue
+        sections.add(section)
+        if len(sections) <= 8:
+            scripts[f"scene-script:{section}"] = {
+                "title": source.get("title"), "text": str(source.get("text") or "")[:3800],
+                "characters": source.get("characters") or [], "dialogue": (source.get("dialogue") or [])[:12],
+                "costumes": source.get("costumes"), "props": source.get("props"), "sha256": row.sha256,
+            }
+            shot_ids.update(section_storyboard_shot_ids(db, project_id, section)["shot_ids"])
+    shots = db.scalars(select(Shot).where(Shot.project_id == project_id, Shot.id.in_(shot_ids))
+                       .order_by(Shot.created_at, Shot.id).limit(10)).all()
+    storyboard = {f"shot:{shot.id}": {"name": shot.name, "revision": shot.revision, "spec": shot.spec}
+                  for shot in shots}
+    prompts = {}
+    shot_revisions = {shot.id: shot.revision for shot in shots}
+    for row in db.scalars(select(ShotPromptRevision).where(
+        ShotPromptRevision.project_id == project_id,
+        ShotPromptRevision.shot_id.in_(shot_revisions),
+        ShotPromptRevision.status.in_(("DRAFT", "FROZEN")),
+    ).order_by(ShotPromptRevision.revision.desc())):
+        if row.prompt and row.shot_revision == shot_revisions[row.shot_id]:
+            prompts.setdefault(f"h3:{row.shot_id}", row.prompt[:2400])
+    missing_prompts = [shot_id for shot_id in shot_revisions if f"h3:{shot_id}" not in prompts]
+    for job in db.scalars(select(Job).where(
+        Job.project_id == project_id, Job.shot_id.in_(missing_prompts),
+    ).order_by(Job.created_at.desc(), Job.id.desc())):
+        prompt = (job.request or {}).get("compiled_prompt")
+        if isinstance(prompt, str) and prompt and job.shot_revision == shot_revisions[job.shot_id]:
+            prompts.setdefault(f"h3:{job.shot_id}", prompt[:2400])
+    return scripts, storyboard, prompts
+
+
+def requirement_prompt_evidence(db, requirement) -> tuple[MaterialPromptEvidenceBundle, str, Any]:
+    from shine.comfyops.models import PreProductionPlan
+    from shine.materialprep.prompt_source import project_visual_facts
+    from shine.models import ProjectDocument
+
+    plan = db.get(PreProductionPlan, requirement.plan_id)
+    plan_payload = (plan.payload or {}) if plan else {}
+    project = db.get(Project, requirement.project_id)
+    payload = requirement.payload or {}
+    document_id = plan_payload.get("document_id")
+    document = db.get(ProjectDocument, document_id) if document_id else None
+    if document is not None and document.project_id != requirement.project_id:
+        document = None
+    facts = project_visual_facts(db, requirement.project_id, document_id=document.id if document else None)
+    scene_keys = set(payload.get("scene_keys") or [])
+    scenes = [row for row in plan_payload.get("scene_preparations") or [] if row.get("scene_key") in scene_keys]
+    dossier = _entity_dossier(db, requirement.project_id, payload, document.id if document else None, scenes)
+    scripts, storyboard, h3 = _collect_script_and_shot_evidence(db, requirement.project_id, document, payload)
+    name = str(payload.get("entity_id") or "")
+    family = str(payload.get("family") or "")
+    bundle = MaterialPromptEvidenceBundle(
+        project={
+            "title": project.title, "language": project.language,
+            "document_sha256": document.sha256 if document else None,
+        },
+        family=family, world_and_era=str(facts["world"] or ""),
+        director_style={
+            "film_style": facts["film_style"], "style_bible": facts["snapshot"],
+            "director": facts.get("director_style_binding"), "material_direction": plan_payload.get("visual_direction"),
+        },
+        requirement={"name": name, "carrier": payload.get("carrier"), **dossier},
+        script_excerpts=scripts, storyboard_excerpts=storyboard, h3_prompt_excerpts=h3,
+        suggested_subject_mode=suggest_subject_mode(
+            family, name, " ".join(str(payload.get(field) or "") for field in ("description", "brief_note")),
+        ),
+    )
+    return bundle, digest({"version": REPARSE_VERSION, "evidence": bundle.model_dump(mode="json")}), document
+
+
+def current_compiled_brief(db, requirement) -> dict | None:
+    if requirement is None:
+        return None
+    payload = requirement.payload or {}
+    if not payload.get("compiled_brief"):
+        return None
+    _, current_basis, _ = requirement_prompt_evidence(db, requirement)
+    return payload["compiled_brief"] if payload.get("compiled_brief_basis") == current_basis else None
+
+
 def context_for_item(db, item: MaterialItem) -> dict[str, Any]:
     from shine.comfyops.models import AssetRequirement, PreProductionPlan
     from shine.materialprep.prompt_source import film_style_for, project_visual_facts
@@ -318,6 +441,7 @@ def context_for_item(db, item: MaterialItem) -> dict[str, Any]:
         "locked_facts": locked_facts,
         "project_language": (project.language if project else "") or "",
         "existing_brief": payload.get("brief"),
+        "compiled_brief": current_compiled_brief(db, requirement),
     }
 
 
@@ -345,6 +469,9 @@ def ensure_brief(factory, settings, item_id: str, worker_id: str, *, version: in
         or data["item_payload"].get("kind") == "validation"
     ):
         return {"status": data["item_status"], "brief": data["existing_brief"],
+                "state_version": version, "reused": True, "ready": True}
+    if data["compiled_brief"]:
+        return {"status": data["item_status"], "brief": data["compiled_brief"],
                 "state_version": version, "reused": True, "ready": True}
 
     context = build_context(
@@ -499,6 +626,105 @@ def ensure_brief(factory, settings, item_id: str, worker_id: str, *, version: in
                              brief_artifact_id=artifact_id, payload=item_payload)
     return {"status": ITEM_BRIEF_READY, "code": None, "state_version": new_version,
             "brief": payload, "artifact_id": artifact_id, "correction_used": correction_used, "ready": True}
+
+
+def compile_requirement_prompt(factory, gateway, requirement_id: str, actor: str, *, force: bool = False) -> dict:
+    """Run a scoped producer request and publish against the same evidence after the call."""
+    from shine.comfyops.models import AssetRequirement
+    from shine.comfyops.preproduction import current_material_plan
+    from shine.materialprep.prompt_source import frozen_prompt
+
+    with factory.begin() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        req = db.get(AssetRequirement, requirement_id)
+        if req is None:
+            raise BriefError("MATERIAL_REQUIREMENT_NOT_FOUND")
+        plan = current_material_plan(db, req.project_id)
+        if plan is None or req.plan_id != plan.id:
+            raise BriefError("MATERIAL_PLAN_STALE")
+        project_id = req.project_id
+        manual = frozen_prompt(req.payload or {})
+        if manual and not force:
+            return {"requirement_id": requirement_id, "status": "manual_locked"}
+        bundle, basis, document = requirement_prompt_evidence(db, req)
+        if not force and (req.payload or {}).get("compiled_brief_basis") == basis:
+            return {"requirement_id": requirement_id, "status": "reused"}
+        prior = db.scalar(select(AgentTaskRecord).where(
+            AgentTaskRecord.project_id == project_id, AgentTaskRecord.input_hash == basis,
+            AgentTaskRecord.trace["tool"].as_string() == "material_prompt_reparser",
+            AgentTaskRecord.trace["requirement_id"].as_string() == requirement_id,
+            AgentTaskRecord.status.in_(("RUNNING", "NEEDS_REVIEW")),
+        ).limit(1))
+        if prior is not None:
+            raise BriefError("MATERIAL_PROMPT_REQUEST_UNSETTLED", task_id=prior.id)
+        profile = gateway.profile_for_role(db, BRIEF_ROLE)
+        if not text_consent.allowed(db, project_id, document, BRIEF_ROLE, profile):
+            raise BriefError("REMOTE_AGENT_CONSENT_REQUIRED")
+        context = bundle.provider_context()
+        schema = ReparsedMaterialPrompt.model_json_schema()
+        budget = budget_report(context, schema, SYSTEM_PROMPT, gateway.config_for(profile))
+        if not budget["fits"]:
+            raise BriefError("LLM_CONTEXT_BUDGET_EXCEEDED")
+        fingerprint = text_consent.fingerprint(profile)
+        guard = text_consent.guard(project_id, document.id, document.sha256, BRIEF_ROLE, fingerprint, gateway) \
+            if document else None
+        task = AgentTaskRecord(
+            project_id=project_id, role_id=BRIEF_ROLE, input_hash=basis, style_version_id=None,
+            asset_manifest_hash=basis, rulepack_id=RULEPACK_ID, rulepack_hash=digest(SYSTEM_PROMPT),
+            model_profile_id=profile.id, model_id=profile.model, schema_version=REPARSE_VERSION, status="RUNNING",
+            trace={"tool": "material_prompt_reparser", "requirement_id": requirement_id,
+                   "phase": "PREPARING", "is_mock": profile.kind == "mock"},
+        )
+        db.add(task)
+        db.flush()
+        task_id = task.id
+
+    def verify(db):
+        if guard is not None:
+            guard(db)
+        elif text_consent.fingerprint(gateway.profile_for_role(db, BRIEF_ROLE)) != fingerprint:
+            raise text_consent.TextConsentRequired("The producer route changed before sending.")
+
+    contract = EvidenceBoundPrompt(bundle)
+    result = call_material_agent(
+        gateway, factory, BRIEF_ROLE, system=SYSTEM_PROMPT, context=context, schema=schema, contract=contract,
+        before_call=verify, project_id=project_id, task_id=task_id, unit_id=requirement_id,
+    )
+    failure = None
+    with factory.begin() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        task = db.get(AgentTaskRecord, task_id)
+        task.trace = {**task.trace, "external_outcome": result.details.get("external_outcome"),
+                      "correction_used": result.correction_used, "schema_errors": result.schema_errors}
+        req = db.get(AssetRequirement, requirement_id)
+        if not result.ok:
+            failure = result.error_code
+        elif (req is None or frozen_prompt(req.payload or {}) != manual
+              or requirement_prompt_evidence(db, req)[1] != basis):
+            failure = "MATERIAL_PROMPT_EVIDENCE_CHANGED"
+        if failure:
+            task.status = "NEEDS_REVIEW" if result.uncertain else "REJECTED"
+            task.error_code = failure
+        else:
+            parsed = contract.model_validate(result.parsed)
+            metadata = {**reparser_metadata(bundle, parsed), "task_id": task_id,
+                        "correction_used": result.correction_used, "is_mock": task.trace["is_mock"]}
+            compiled = MaterialImageBrief(
+                appearance=parsed.appearance_en, must_keep=prompt_anchors(parsed), avoid=parsed.avoid_en,
+                subject_mode=parsed.subject_mode, reparser_meta=metadata,
+            ).model_dump(mode="json")
+            payload = {**req.payload, "compiled_brief": compiled,
+                       "compiled_brief_basis": basis, "reparser_meta": metadata}
+            if force:
+                payload.pop("manual_prompt", None)
+            req.payload = payload
+            req.sha256 = digest(payload)
+            task.status = "SUCCEEDED"
+            add_audit(db, actor, "MATERIAL_PROMPTS_COMPILED", "asset_requirement", req.id,
+                      {"basis": basis, "task_id": task_id, "replaced_manual": bool(manual)}, project_id=project_id)
+    if failure:
+        raise BriefError(failure, task_id=task_id)
+    return {"requirement_id": requirement_id, "status": "compiled", "reparser_meta": metadata}
 
 
 def reconcile_orphan_brief_tasks(factory) -> int:

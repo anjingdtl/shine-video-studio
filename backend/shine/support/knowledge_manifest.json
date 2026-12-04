@@ -1,7 +1,7 @@
 {
   "api_contract_digest": "671d1d61f79b2022d7e43b9f0b7267bfe5f877c653bd117df8bbddc8bc4bee71",
   "api_contract_version": "openapi-normalized-2026.11-v1",
-  "api_schema_digest": "585bc85a349470b6faac3766077f5979b934af2ff9b679201948eb1c430154db",
+  "api_schema_digest": "c5798c87f5395f66ce33cfc932790faa8ec45e62f798a46755bfe30aef33a62f",
   "app_version": "2.2.0",
   "capability_count": 40,
   "content_sha256": "f5265b67c8cabb33abdae99dcaf5ef2d5c971f0db7d56acfecf2d5b0bfabe42e",

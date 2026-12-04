@@ -178,6 +178,7 @@ class M4MaterialRequirement(M4Base):
     variant_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     canonical_key: Mapped[str] = mapped_column(String(160), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    compiled_prompt_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     shot_ids: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="missing", nullable=False)
     bound_asset_version_id: Mapped[str | None] = mapped_column(

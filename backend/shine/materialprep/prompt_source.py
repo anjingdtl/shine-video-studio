@@ -216,7 +216,7 @@ def compose_requirement_prompt(
     if family not in image_prompts.COMPOSITION_RULES:
         raise PromptSourceError("UNKNOWN_MATERIAL_FAMILY", family=str(family))
     resolved_film_style = film_style_for(style_snapshot, family=family) if style_snapshot else film_style
-    resolved_world = world_note_for_family(
+    resolved_world = "" if brief.reparser_meta else world_note_for_family(
         family, world_note, world_source=world_source, user_text=False
     )
     from shine.director_styles.service import image_style_projection
@@ -233,6 +233,7 @@ def compose_requirement_prompt(
             film_style=resolved_film_style,
             world_note=resolved_world,
             styled=bool(image_style),
+            subject_mode=brief.subject_mode,
         ), image_style if include_triggers else None)
     except image_prompts.ImagePromptError as exc:
         raise PromptSourceError(exc.code, **exc.details) from exc

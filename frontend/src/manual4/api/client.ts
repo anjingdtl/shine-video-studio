@@ -1,6 +1,8 @@
 /** Isolated API client for Manual4 (`/api/v1/manual4/*` only).
  *  Never calls seven-stage endpoints. */
 
+import type { MaterialPromptCompileResult, MaterialReparserMeta } from '../../api';
+
 const M4_API_BASE = '/api/v1';
 
 export type M4StageKey = 'storyboard' | 'materials' | 'production' | 'delivery';
@@ -310,6 +312,14 @@ export type M4MaterialTask = {
   updated_at?: string | null;
 };
 
+export type M4CompiledMaterialPrompt = {
+  prompt: string;
+  negative_prompt: string;
+  prompt_sha256: string;
+  user_edited: boolean;
+  reparser_meta: MaterialReparserMeta;
+};
+
 export type M4MaterialRequirement = {
   id: string;
   project_id: string;
@@ -319,6 +329,7 @@ export type M4MaterialRequirement = {
   variant_name: string;
   canonical_key: string;
   description: string;
+  compiled_prompt?: M4CompiledMaterialPrompt | null;
   shot_ids: string[];
   status: string;
   bound_asset_version_id: string | null;
@@ -330,6 +341,24 @@ export type M4MaterialRequirement = {
   candidates: M4AssetVersion[];
   reusable_assets: M4AssetVersion[];
 };
+
+export function compileM4MaterialPrompts(projectId: string, body: {
+  requirement_ids?: string[]; force?: boolean; llm_profile_id?: string; remote_consent?: boolean;
+}) {
+  return m4Request<MaterialPromptCompileResult & { state: M4MaterialsState }>(
+    `/manual4/projects/${projectId}/materials/compile-prompts`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+  );
+}
+
+export function saveM4CompiledMaterialPrompt(projectId: string, reqId: string, body: {
+  expected_sha256: string; prompt: string; negative_prompt: string;
+}) {
+  return m4Request<M4CompiledMaterialPrompt>(
+    `/manual4/projects/${projectId}/materials/${reqId}/compiled-prompt`,
+    { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+  );
+}
 
 export type M4ShotBinding = {
   id: string;

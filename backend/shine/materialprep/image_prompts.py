@@ -32,6 +32,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from shine.foundation.material_prompt_reparser import detect_character_subject_mode as detect_character_subject_mode
 from shine.materialprep import qwen_image_standard as standard
 from shine.materialprep.contracts import (
     MaterialCarrier,
@@ -75,33 +76,6 @@ CHARACTER_GROUP_COMPOSITION_RULE = (
     "with consistent period armor, clothing and equipment, unobstructed posture and natural proportions, "
     "against a plain neutral grey-white background."
 )
-
-_CHARACTER_GROUP_RE = re.compile(
-    r"(?:骑兵|铁浮屠|步兵|甲士|军阵|阵列|队列|群像|军队|军团|士兵|士卒|亲卫|卫队|护卫队|"
-    r"弓手|弩手|枪兵|营地|宋军|金军|背嵬军)"
-    r"|\b(?:cavalry|cavalrymen|infantry|soldiers|troops|army|formation|ranks|squad|guards|"
-    r"archers|crossbowmen|spearmen|horsemen|riders|group\s+portrait|group\s+study)\b",
-    flags=re.IGNORECASE,
-)
-_SINGLE_PERSON_MARKER_RE = re.compile(
-    r"\b(?:\d{1,2}-year-old\s+(?:east\s+asian\s+)?(?:man|woman|emperor|general|prince-general|scholar|monk))\b"
-    r"|\b(?:one\s+person|single\s+character|solo\s+portrait)\b"
-    r"|\d{1,2}岁(?:男|女|东亚|女真|宋|金)?(?:皇帝|将领|宗室将领|书生|女子|男子)",
-    flags=re.IGNORECASE,
-)
-
-
-def detect_character_subject_mode(text: str) -> Literal["single", "group"]:
-    """Distinguish a solo character portrait from a cavalry/infantry/crowd group study."""
-    clean = (text or "").strip()
-    if not clean:
-        return "single"
-    if _SINGLE_PERSON_MARKER_RE.search(clean):
-        return "single"
-    if _CHARACTER_GROUP_RE.search(clean):
-        return "group"
-    return "single"
-
 
 COMPOSITION_RULES: dict[MaterialFamily, str] = {
     "character": (

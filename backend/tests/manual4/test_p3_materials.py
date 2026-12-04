@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import struct
 import zlib
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from shine.config import Settings
 from shine.db import Base, make_engine, make_session_factory
 from shine.main import create_app
+from shine.manual4.storage.models import M4ManualPromptRevision, M4MaterialRequirement
 
 pytestmark = pytest.mark.integration
 
@@ -72,6 +74,74 @@ def _confirm_sample_storyboard(client: TestClient, title: str = "素材阶段测
     assert conf.status_code == 200
     state = client.get(f"/api/v1/manual4/projects/{pid}/materials/requirements").json()
     return pid, state
+
+
+def test_m4_deep_prompt_uses_h3_revision_and_reads_saved_prompt_without_llm(tmp_path):
+    app, data_dir = _setup_m4_client(tmp_path)
+    calls = []
+    rendered = []
+
+    def responder(_system, user):
+        calls.append(json.loads(user))
+        return {
+            "appearance_en": "One translucent oil-paper umbrella with bamboo ribs joined to a polished central shaft.",
+            "subject_mode": "single",
+            "prop_structure_lock": "Bamboo ribs radiate from the top of the polished shaft under the oil-paper canopy.",
+            "must_keep_en": ["translucent oil-paper canopy", "radial bamboo ribs", "polished central shaft"],
+            "evidence_citations": ["requirement", next(iter(calls[-1]["h3_prompt_excerpts"]))],
+        }
+
+    def image_provider(**kwargs):
+        rendered.append(kwargs["prompt"])
+        return {"bytes": _minimal_png(), "is_mock": True}
+
+    app.state.m4_llm_responder = responder
+    app.state.m4_image_provider = image_provider
+    with TestClient(app) as client:
+        pid, state = _confirm_sample_storyboard(client)
+        prop = next(req for req in state["requirements"] if req["family"] == "prop")
+        shot = state["shots"][0]
+        with app.state.m4_session_factory.begin() as db:
+            db.add(M4ManualPromptRevision(
+                project_id=pid, shot_id=shot["id"], revision=1, shot_revision=1,
+                target_seconds=6, status="DRAFT",
+                prompt_text="The bamboo ribs meet at the polished shaft directly below the canopy finial.",
+                prompt_sha256="a" * 64,
+            ))
+        url = f"/api/v1/manual4/projects/{pid}/materials"
+        before = (data_dir / "shine.db").read_bytes()
+        response = client.post(f"{url}/compile-prompts", headers=LOCAL_ACTION_HEADERS,
+                               json={"requirement_ids": [prop["id"]]})
+        assert response.status_code == 200, response.text
+        assert response.json()["items"][0]["status"] == "compiled", response.text
+        assert "below the canopy finial" in str(calls[0]["h3_prompt_excerpts"])
+        assert "雨夜窄巷" in str(calls[0]["storyboard_excerpts"])
+        saved_row = next(row for row in response.json()["state"]["requirements"] if row["id"] == prop["id"])
+        saved = saved_row["compiled_prompt"]
+        assert "radial bamboo ribs" in saved["prompt"]
+        assert "hands" in saved["negative_prompt"]
+        assert (data_dir / "shine.db").read_bytes() == before
+        with sqlite3.connect(data_dir / "shine.db") as connection:
+            assert connection.execute("select count(*) from asset_requirements").fetchone()[0] == 0
+            assert not connection.execute(
+                "select name from sqlite_master where name = 'm4_material_requirements'",
+            ).fetchall()
+        edited = client.put(f"{url}/{prop['id']}/compiled-prompt", headers=LOCAL_ACTION_HEADERS, json={
+            "expected_sha256": saved["prompt_sha256"], "prompt": saved["prompt"] + " A darker oiled bamboo finish.",
+            "negative_prompt": saved["negative_prompt"],
+        })
+        assert edited.status_code == 200 and edited.json()["user_edited"], edited.text
+        manual = edited.json()["prompt"]
+        with app.state.m4_session_factory() as db:
+            assert db.get(M4MaterialRequirement, prop["id"]).compiled_prompt_json["prompt"] == manual
+        locked = client.post(f"{url}/compile-prompts", headers=LOCAL_ACTION_HEADERS,
+                             json={"requirement_ids": [prop["id"]]})
+        assert locked.json()["items"][0]["status"] == "manual_locked"
+        generated = client.post(f"{url}/{prop['id']}/select-or-generate", headers=LOCAL_ACTION_HEADERS,
+                                json={"mode": "generate", "use_llm_prompt": True, "llm_profile_id": "missing"})
+        assert generated.status_code == 200, generated.text
+        assert rendered == [manual]
+        assert len(calls) == 1
 
 
 def test_p3_upload_generate_reuse_promote_and_zero_seven_stage_writes(tmp_path):

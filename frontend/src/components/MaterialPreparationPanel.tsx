@@ -4,9 +4,10 @@ import { ImagePreview } from './ImagePreview';
 import { AssetCenterPicker } from '../shared/AssetCenterPicker';
 import { StoryPreparationPanel } from './StoryPreparationPanel';
 import { ScriptTextConsent } from './ScriptTextConsent';
+import { MaterialPromptLocks, summarizePromptCompilation } from '../shared/MaterialPromptLocks';
 import {
-  API, api, ApiError, ERROR_CODE_LABELS, updateMaterialPreferences,
-  type Asset, type MaterialPreferences, type Shot, type StyleVersion,
+  API, api, ApiError, compileMaterialPrompts, ERROR_CODE_LABELS, updateMaterialPreferences,
+  type Asset, type MaterialPreferences, type MaterialReparserMeta, type Shot, type StyleVersion,
 } from '../api';
 import { assignLibraryVersion, searchLibraryForProject } from '../asset-center/api';
 import { reportCopilotFault } from '../copilotContext';
@@ -48,6 +49,8 @@ export type MaterialRequirement = {
   bound_asset_id: string | null;
   brief_note: string;
   description: string;
+  manual_prompt_locked?: boolean;
+  reparser_meta?: MaterialReparserMeta | null;
   carrier?: string | null;
   carrier_variants?: string[];
   core_prop_reason?: string;
@@ -258,6 +261,8 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
     [imageEngine, mossParams, imageStyle],
   );
   const [promptTarget, setPromptTarget] = useState<MaterialRequirement | null>(null);
+  const [promptSelection, setPromptSelection] = useState<string[]>([]);
+  const [promptCompileReport, setPromptCompileReport] = useState('');
   /** The stage the person has open; null means "follow the server". */
   // Which stage fold the page opens with. A person's own toggles are native and
   // never written back here, so this only tracks "the server moved the journey".
@@ -809,6 +814,18 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
   });
   const regenerateAll = () => regenerateRequirements([]);
   const regenerateSelected = () => regenerateRequirements(Object.keys(selected));
+  const compilePrompts = (ids: string[]) => run(async () => {
+    setPromptCompileReport(`正在解析 ${ids.length} 项…`);
+    try {
+      const result = await compileMaterialPrompts(projectId, ids);
+      if (activeProject.current !== projectId) return;
+      setPromptCompileReport(summarizePromptCompilation(result));
+      await load();
+    } catch (error) {
+      if (activeProject.current === projectId) setPromptCompileReport('');
+      throw error;
+    }
+  });
 
   const cancelRun = (runId: string) => run(async () => {
     const target = runs.find((row) => row.run_id === runId);
@@ -1174,8 +1191,15 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
             <ul className="material-requirement-list">
               {requirements.map((requirement) => (
                 <li key={requirement.requirement_id}>
+                  {defaultStrategy(requirement) !== 'omit_prop' && <input type="checkbox"
+                    aria-label={`选择解析 ${requirement.entity_id}`} disabled={busy}
+                    checked={promptSelection.includes(requirement.requirement_id)}
+                    onChange={(event) => setPromptSelection((current) => event.target.checked
+                      ? [...current, requirement.requirement_id] : current.filter((id) => id !== requirement.requirement_id))} />}
                   <b>{FAMILY_LABELS[requirement.family] ?? requirement.family} · {requirement.entity_id}</b>
+                  <small>{requirement.manual_prompt_locked ? '已手动锁定' : requirement.reparser_meta ? '已深度解析' : '待解析'}</small>
                   <button type="button" className="btn-text" onClick={() => setPromptTarget(requirement)}>查看出图提示词</button>
+                  {requirement.reparser_meta && <MaterialPromptLocks meta={requirement.reparser_meta} />}
                   {requirement.family === 'character' && requirement.character_definition && (
                     <div className="material-character-definition">
                       <small className="material-canonical-name">
@@ -1334,6 +1358,17 @@ function MaterialPreparationContent({ projectId, onMessage, onPromoted, frozenSt
           </details>}
           {stepReport.confirm && <p className="material-step-report">{stepReport.confirm}</p>}
           {stepReport.generate && <p className="material-step-report">{stepReport.generate}</p>}
+          {requirements.length > 0 && (() => {
+            const eligible = requirements.filter((req) => defaultStrategy(req) !== 'omit_prop');
+            const selectedIds = eligible.filter((req) => promptSelection.includes(req.requirement_id)).map((req) => req.requirement_id);
+            return <div className="material-actions">
+              <button type="button" className="btn-secondary" disabled={busy || !eligible.length}
+                onClick={() => compilePrompts(eligible.map((req) => req.requirement_id))}>深度解析并写入生图提示词</button>
+              <button type="button" className="btn-secondary" disabled={busy || !selectedIds.length}
+                onClick={() => compilePrompts(selectedIds)}>解析勾选项（{selectedIds.length}）</button>
+              {promptCompileReport && <p role="status">{promptCompileReport}</p>}
+            </div>;
+          })()}
           {hasContracts && <button type="button" className="btn-text" disabled={busy || !storyboardReady} onClick={deriveFromAnalysis}>
             复用分镜分析重新生成清单
           </button>}

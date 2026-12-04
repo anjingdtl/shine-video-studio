@@ -26,6 +26,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StringConstraints, ValidationInfo, field_validator, model_serializer
 
 from shine.comfy.graph_compiler import MAX_STYLE_LORAS, STYLE_LORA_STRENGTH_MAX, STYLE_LORA_STRENGTH_MIN
+from shine.foundation.material_prompt_reparser import LOCK_MAX_LENGTH
 from shine.schemas import APIModel
 
 SCHEMA_VERSION = "1.0"
@@ -71,7 +72,11 @@ and may legitimately carry text the script itself asks for.
 _SpanId = Annotated[str, StringConstraints(min_length=1, max_length=80)]
 _LockedFact = Annotated[str, StringConstraints(min_length=1, max_length=300)]
 _ShortQuestion = Annotated[str, StringConstraints(min_length=1, max_length=200)]
-_KeepItem = Annotated[str, StringConstraints(min_length=1, max_length=160)]
+#: A keep/avoid item is one visual anchor the prompt composes from. The
+#: reparser's locks land in the same list, so this ceiling is the reparser's own
+#: lock ceiling: one number, one place, and both workflows read it.
+KEEP_ITEM_MAX_LENGTH = LOCK_MAX_LENGTH
+_KeepItem = Annotated[str, StringConstraints(min_length=1, max_length=KEEP_ITEM_MAX_LENGTH)]
 
 
 class ScriptPreparationRequirement(APIModel):
@@ -144,6 +149,8 @@ class MaterialImageBrief(APIModel):
     must_keep: list[_KeepItem] = Field(default_factory=list, max_length=12)
     avoid: list[_KeepItem] = Field(default_factory=list, max_length=12)
     questions: list[_ShortQuestion] = Field(default_factory=list, max_length=6)
+    subject_mode: Literal["single", "group"] | None = None
+    reparser_meta: dict[str, Any] | None = None
 
     @field_validator("appearance", "must_keep", "avoid")
     @classmethod

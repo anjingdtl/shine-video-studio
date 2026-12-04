@@ -21,9 +21,11 @@ import {
 } from '../../shared/ImageEngineSelector';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
+import { MaterialPromptLocks, summarizePromptCompilation } from '../../shared/MaterialPromptLocks';
 import {
   adoptM4LibraryVersion,
   batchM4Requirements,
+  compileM4MaterialPrompts,
   createM4MaterialRequirement,
   declineM4Material,
   fetchM4LlmOptions,
@@ -31,12 +33,14 @@ import {
   fetchM4MaterialTask,
   promoteM4Asset,
   putM4ShotBindings,
+  saveM4CompiledMaterialPrompt,
   searchM4Library,
   selectOrGenerateM4Material,
   setM4DirectorStyle,
   updateM4ProjectImageEngine,
   uploadM4Asset,
   type M4AssetVersion,
+  type M4CompiledMaterialPrompt,
   type M4LibraryItem,
   type M4LlmOption,
   type M4MaterialBatchAction,
@@ -58,6 +62,10 @@ type Props = {
 type CardPhase = 'declined' | 'generating' | 'bound' | 'candidate' | 'pending';
 type FamilyFilter = 'all' | 'character' | 'scene' | 'prop' | 'voice' | 'reference_video';
 type PhaseFilter = 'all' | 'pending' | 'generating' | 'candidate' | 'bound';
+
+function isImageRequirement(req: M4MaterialRequirement) {
+  return req.family === 'character' || req.family === 'scene' || req.family === 'prop';
+}
 
 const FAMILY_LABELS: Record<string, string> = {
   character: '人物',
@@ -90,6 +98,28 @@ const SHEET_MODE_LABELS: Record<string, string> = {
   character_sheet: '人物五视图',
   scene_sheet: '场景四视图',
 };
+
+function CompiledPromptEditor({ compiled, disabled, onSave }: {
+  compiled: M4CompiledMaterialPrompt;
+  disabled: boolean;
+  onSave: (prompt: string, negative: string) => void;
+}) {
+  const [prompt, setPrompt] = useState(compiled.prompt);
+  const [negative, setNegative] = useState(compiled.negative_prompt);
+  return <details className="m4-compiled-prompt">
+    <summary>查看与微调出图提示词</summary>
+    <MaterialPromptLocks meta={compiled.reparser_meta} showEvidence />
+    <label>正向工作流提示词
+      <textarea className="m4-input" rows={7} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+    </label>
+    <label>负向工作流提示词
+      <textarea className="m4-input" rows={3} value={negative} onChange={(event) => setNegative(event.target.value)} />
+    </label>
+    <button type="button" className="btn-secondary m4-btn-sm"
+      disabled={disabled || !prompt.trim() || (prompt === compiled.prompt && negative === compiled.negative_prompt)}
+      onClick={() => onSave(prompt, negative)}>保存并锁定提示词</button>
+  </details>;
+}
 
 const TERMINAL_TASK_FAILURE_STATUSES = new Set([
   'FAILED',
@@ -311,6 +341,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>('all');
   const [selectedReqIds, setSelectedReqIds] = useState<string[]>([]);
   const [promptsByReq, setPromptsByReq] = useState<Record<string, string>>({});
+  const [promptCompileReport, setPromptCompileReport] = useState('');
   const [promptOpenByReq, setPromptOpenByReq] = useState<Record<string, boolean>>({});
   const [reuseOpenByReq, setReuseOpenByReq] = useState<Record<string, boolean>>({});
   const [reuseByReq, setReuseByReq] = useState<Record<string, string>>({});
@@ -520,8 +551,47 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     }
   };
 
+  const handleCompilePrompts = async (ids: string[], force = false) => {
+    if (!ids.length || !ensureLlmReady()) return;
+    if (!useLlmPrompt) {
+      onMessage?.('请先启用素材提示词编译模型。', 'error');
+      return;
+    }
+    if (force && activeRequirements.some((req) => ids.includes(req.id) && req.compiled_prompt?.user_edited)
+      && !window.confirm('重新解析会替换这项已手动锁定的提示词。确认继续？')) return;
+    if (needsRemoteConsent && !window.confirm(
+      '深度解析会把所选需求关联的剧本、分镜与 H3 提示词摘录发送至所选远端模型。确认发送？',
+    )) return;
+    setBusyKey('compile-prompts');
+    setPromptCompileReport(`正在解析 ${ids.length} 项…`);
+    try {
+      const res = await compileM4MaterialPrompts(projectId, {
+        requirement_ids: ids, force, llm_profile_id: llmProfileId || undefined,
+        remote_consent: needsRemoteConsent && remoteConsent,
+      });
+      await applyNewState(res.state);
+      setPromptCompileReport(summarizePromptCompilation(res));
+    } catch (err) {
+      setPromptCompileReport(err instanceof Error ? err.message : String(err));
+    } finally { setBusyKey(null); }
+  };
+
+  const handleSaveCompiledPrompt = async (req: M4MaterialRequirement, prompt: string, negative: string) => {
+    if (!req.compiled_prompt) return;
+    setBusyKey(`prompt:${req.id}`);
+    try {
+      await saveM4CompiledMaterialPrompt(projectId, req.id, {
+        prompt, negative_prompt: negative, expected_sha256: req.compiled_prompt.prompt_sha256,
+      });
+      await applyNewState(await fetchM4Materials(projectId));
+      onMessage?.('已保存并锁定出图提示词。', 'success');
+    } catch (err) {
+      onMessage?.(err instanceof Error ? err.message : String(err), 'error');
+    } finally { setBusyKey(null); }
+  };
+
   const handleGenerate = async (req: M4MaterialRequirement) => {
-    if (!ensureLlmReady()) return;
+    if ((!req.compiled_prompt || promptsByReq[req.id]?.trim()) && !ensureLlmReady()) return;
     const reqId = req.id;
     setBusyKey(`gen:${reqId}`);
     setSubmittingGenIds([reqId]);
@@ -760,7 +830,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     opts?: { clearSelection?: boolean; label?: string },
   ) => {
     if (targetIds.length === 0) return;
-    if (action === 'generate' && !ensureLlmReady()) return;
+    if (action === 'generate' && requirements.some((req) => targetIds.includes(req.id)
+      && (!req.compiled_prompt || promptsByReq[req.id]?.trim())) && !ensureLlmReady()) return;
     setBusyKey(`batch:${action}`);
     if (action === 'generate') {
       setSubmittingGenIds(targetIds);
@@ -934,7 +1005,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const renderRequirementCard = (req: M4MaterialRequirement) => {
     const phase = deriveCardPhase(req, submittingSet.has(req.id));
     const isChecked = validSelectedIds.includes(req.id);
-    const isImageFamily = req.family !== 'voice' && req.family !== 'reference_video';
+    const isImageFamily = isImageRequirement(req);
     const progress = describeGenProgress(req, submittingSet.has(req.id));
     const promptVal = promptsByReq[req.id] ?? '';
     const promptOpen = Boolean(promptOpenByReq[req.id] || promptVal.trim());
@@ -992,6 +1063,21 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
           </div>
           <span className={`m4-badge ${badge.tone}`}>{badge.label}</span>
         </div>
+
+        {isImageFamily && phase !== 'declined' && <div className="m4-prompt-card">
+          <div className="m4-toolbar">
+            <span className={`m4-badge ${req.compiled_prompt ? 'ok' : ''}`}>
+              {req.compiled_prompt?.user_edited ? '已手动锁定' : req.compiled_prompt ? '已深度解析' : '待解析'}
+            </span>
+            <button type="button" className="btn-text" disabled={busyKey !== null}
+              onClick={() => void handleCompilePrompts([req.id], Boolean(req.compiled_prompt))}>
+              {req.compiled_prompt ? '重新解析' : '解析此项'}
+            </button>
+          </div>
+          {req.compiled_prompt && <CompiledPromptEditor key={req.compiled_prompt.prompt_sha256}
+            compiled={req.compiled_prompt} disabled={busyKey !== null}
+            onSave={(positive, negative) => void handleSaveCompiledPrompt(req, positive, negative)} />}
+        </div>}
 
         <div className="m4-shot-pill-row">
           <span className="m4-footer-note">关联镜头：</span>
@@ -1283,6 +1369,14 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
             ? `镜头就绪 ${shotsReady} / ${shotsTotal} · 素材定稿 ${phaseCounts.bound} / ${activeRequirements.length}`
             : `素材定稿 ${phaseCounts.bound} / ${activeRequirements.length} 项`}
         </span>
+      </div>
+
+      <div className="m4-toolbar m4-prompt-toolbar">
+        <button type="button" className="btn-secondary" disabled={busyKey !== null || !activeRequirements.some(isImageRequirement)}
+          onClick={() => void handleCompilePrompts(activeRequirements.filter(isImageRequirement).map((req) => req.id))}>
+          一键深度解析并写入生图提示词
+        </button>
+        {promptCompileReport && <span role="status">{promptCompileReport}</span>}
       </div>
 
       <div className="m4-command-strip" role="status" aria-label="素材准备总览">

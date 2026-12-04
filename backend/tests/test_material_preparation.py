@@ -24,6 +24,7 @@ from shine.comfyops.models import (
     PreProductionPlan,
 )
 from shine.materialprep.contracts import (
+    KEEP_ITEM_MAX_LENGTH,
     MaterialConfirmation,
     MaterialImageBrief,
     RequirementDecision,
@@ -314,7 +315,7 @@ def test_material_image_brief_carries_no_execution_authority():
         {"appearance": "x", "workflow": "qwen"},
         {"appearance": "x", "node_id": "461"},
         {"appearance": ""},
-        {"appearance": "x", "must_keep": ["y" * 161]},
+        {"appearance": "x", "must_keep": ["y" * (KEEP_ITEM_MAX_LENGTH + 1)]},
         {"appearance": "x", "questions": ["q"] * 7},
     ):
         with pytest.raises(ValidationError):

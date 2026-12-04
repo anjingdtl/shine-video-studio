@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from itertools import islice
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -9,7 +10,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from shine.api_common import DBSession, app_settings
@@ -45,6 +46,7 @@ from shine.asset_center.models import (
     LibraryProjectLink,
     LibraryRenderTask,
     LibraryRights,
+    LibrarySourceReference,
     LibraryTaskAttempt,
     LibraryVersion,
     LibraryVoiceProfile,
@@ -64,6 +66,10 @@ from shine.services import add_audit
 
 router = APIRouter(prefix="/api/v1", tags=["shine-assets-center"])
 SettingsDep = Annotated[Settings, Depends(app_settings)]
+log = logging.getLogger(__name__)
+_ACTIVE_OR_UNCERTAIN_IMAGE_TASKS = (
+    "QUEUED", "WAITING_GPU", "RUNNING", "CANCEL_REQUESTED", "UNKNOWN", "RECONCILE_REQUIRED",
+)
 
 
 def _require_director7_project_if_present(db: DBSession, project_id: str | None) -> None:
@@ -602,6 +608,7 @@ def _matches_library_query(asset: LibraryAsset, term: str) -> bool:
 
 @router.post("/asset-center/assets", status_code=201)
 def create_library_asset(body: CreateAsset, settings: SettingsDep, db: DBSession):
+    db.execute(text("BEGIN IMMEDIATE"))
     title = body.title.strip()
     if not title:
         raise HTTPException(422, {"code": "ASSET_TITLE_REQUIRED", "message": "请填写素材名称"})
@@ -717,6 +724,7 @@ def archive_library_asset(asset_id: str, db: DBSession):
 
 @router.post("/asset-center/assets/{asset_id}/versions", status_code=201)
 def new_library_version(asset_id: str, body: NewVersion, settings: SettingsDep, db: DBSession):
+    db.execute(text("BEGIN IMMEDIATE"))
     asset = db.get(LibraryAsset, asset_id)
     media = db.get(LibraryMedia, body.media_id)
     if asset is None:
@@ -745,7 +753,7 @@ def list_library_versions(asset_id: str, db: DBSession):
         raise HTTPException(404, {"code": "LIBRARY_ASSET_NOT_FOUND", "message": "素材不存在"})
     rows = db.scalars(
         select(LibraryVersion)
-        .where(LibraryVersion.library_asset_id == asset_id)
+        .where(LibraryVersion.library_asset_id == asset_id, LibraryVersion.status != "DELETED")
         .order_by(LibraryVersion.ordinal.desc())
     ).all()
     return [service.version_data(db, row) for row in rows]
@@ -906,13 +914,17 @@ def qc_library_version(version_id: str, settings: SettingsDep, db: DBSession):
         "is_mock": row.is_mock,
         "dialogue": dialogue_qc,
     }
-    row.qc = qc
     if hard_dialogue_errors or decoded.status == "fail":
-        row.status = "QC_FAILED"
+        status = "QC_FAILED"
     else:
         # ``unavailable``（工具缺失，无法判定）与 ``pass`` 都进入人工审片：
         # 审查模块以辅助为定位，不作为项目硬阻滞设置；只有真实技术失败或对白硬错误才标 QC_FAILED。
-        row.status = "READY_FOR_REVIEW"
+        status = "READY_FOR_REVIEW"
+    updated = db.execute(update(LibraryVersion).where(
+        LibraryVersion.id == version_id, LibraryVersion.status == row.status,
+    ).values(qc=qc, status=status))
+    if updated.rowcount != 1:
+        raise HTTPException(409, {"code": "LIBRARY_VERSION_CHANGED", "message": "素材版本已变更，请刷新。"})
     add_audit(db, "local-user", "LIBRARY_VERSION_TECHNICAL_QC", "library_version", row.id, qc)
     db.commit()
     return service.version_data(db, row)
@@ -933,6 +945,7 @@ def grant_version_promotion(version_id: str, actor: Operator, db: DBSession):
 
 @router.post("/asset-center/versions/{version_id}/promote")
 def promote_version(version_id: str, body: PromoteVersion, actor: Operator, settings: SettingsDep, db: DBSession):
+    db.execute(text("BEGIN IMMEDIATE"))
     row = db.get(LibraryVersion, version_id)
     if row is None:
         raise HTTPException(404, {"code": "LIBRARY_VERSION_NOT_FOUND", "message": "素材版本不存在"})
@@ -1527,7 +1540,7 @@ def _task_result_version(db, version: LibraryVersion | None) -> dict[str, Any] |
     row through here, so a result card and the library page can never describe
     the same picture differently.
     """
-    if version is None:
+    if version is None or version.status == "DELETED":
         return None
     asset = db.get(LibraryAsset, version.library_asset_id)
     provenance = version.provenance if isinstance(version.provenance, dict) else {}
@@ -1623,7 +1636,7 @@ def task_data(db, row: LibraryRenderTask):
             entry = raw_outputs.get(role_key)
             if isinstance(entry, dict) and entry.get("version_id"):
                 ver = db.get(LibraryVersion, entry["version_id"])
-                if ver is not None:
+                if ver is not None and ver.status != "DELETED":
                     outputs_map[role_key] = {
                         "version_id": ver.id,
                         "asset_id": ver.library_asset_id,
@@ -1715,6 +1728,145 @@ def task_data(db, row: LibraryRenderTask):
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
+
+
+@router.get("/asset-center/image-jobs")
+def list_library_image_tasks(
+    db: DBSession, limit: int = Query(4, ge=1, le=20), offset: int = Query(0, ge=0),
+):
+    db.execute(text("BEGIN"))
+    visible = (
+        LibraryRenderTask.kind == "image",
+        func.coalesce(LibraryRenderTask.payload["hidden_in_workshop"].as_boolean(), False).is_not(True),
+    )
+    total = db.scalar(select(func.count()).select_from(LibraryRenderTask).where(*visible)) or 0
+    rows = db.scalars(
+        select(LibraryRenderTask).where(*visible)
+        .order_by(LibraryRenderTask.created_at.desc(), LibraryRenderTask.id.desc())
+        .offset(offset).limit(limit)
+    ).all()
+    return {"items": [task_data(db, row) for row in rows], "total": total,
+            "limit": limit, "offset": offset, "has_more": offset + len(rows) < total}
+
+
+def _ensure_candidate_deletable(db, task: LibraryRenderTask) -> tuple[list[LibraryVersion], set[str]]:
+    if task.status in _ACTIVE_OR_UNCERTAIN_IMAGE_TASKS:
+        raise HTTPException(409, {
+            "code": "LIBRARY_TASK_ACTIVE_OR_UNKNOWN", "message": "任务仍在执行或等待核对，暂不能删除候选图。",
+        })
+    sheet_outputs = (task.payload or {}).get("character_sheet_outputs") or {}
+    output_ids = {task.result_version_id} - {None}
+    output_ids.update(
+        entry["version_id"] for entry in sheet_outputs.values()
+        if isinstance(entry, dict) and entry.get("version_id")
+    )
+    versions = db.scalars(select(LibraryVersion).where(or_(
+        LibraryVersion.id.in_(output_ids),
+        LibraryVersion.provenance["task_id"].as_string() == task.id,
+    ))).all()
+    ids = [version.id for version in versions]
+    if not ids:
+        raise HTTPException(404, {"code": "LIBRARY_CANDIDATE_NOT_FOUND", "message": "此任务没有候选图片。"})
+    blockers = (
+        (select(LibraryAsset.id).where(LibraryAsset.current_version_id.in_(ids)),
+         "LIBRARY_CANDIDATE_CURRENT", "当前采用的版本不能删除。"),
+        (select(LibraryProjectLink.id).where(LibraryProjectLink.library_version_id.in_(ids)),
+         "LIBRARY_CANDIDATE_ASSIGNED", "已分配给作品的版本不能删除。"),
+        (select(LibrarySourceReference.id).where(LibrarySourceReference.source_version_id.in_(ids)),
+         "LIBRARY_CANDIDATE_REFERENCED", "其他素材版本正在引用这张图，不能删除。"),
+        (select(LibraryVersion.id).where(LibraryVersion.parent_version_id.in_(ids)),
+         "LIBRARY_CANDIDATE_HAS_CHILDREN", "这张图已有派生版本，不能删除。"),
+    )
+    if any(version.status == "PROMOTED" for version in versions):
+        raise HTTPException(409, {"code": "LIBRARY_CANDIDATE_PROMOTED", "message": "已正式入库的版本不能删除。"})
+    payload = task.payload or {}
+    if payload.get("requesting_line") == WORKFLOW_MANUAL4 and payload.get("requesting_project_id"):
+        raise HTTPException(409, {
+            "code": "LIBRARY_CANDIDATE_ASSIGNED", "message": "此候选图已交给四阶项目，不能从图片工坊删除。",
+        })
+    for query, code, message in blockers:
+        if db.scalar(query.limit(1)) is not None:
+            raise HTTPException(409, {"code": code, "message": message})
+    media_ids = {(version.provenance or {}).get("source_media_id") for version in versions} - {None}
+    version_ids = set(ids)
+    for payload in db.scalars(select(LibraryRenderTask.payload).where(
+        LibraryRenderTask.id != task.id, LibraryRenderTask.status.in_(_ACTIVE_OR_UNCERTAIN_IMAGE_TASKS),
+    )):
+        for reference in (*(payload.get("references") or []), payload.get("mask") or {}):
+            if isinstance(reference, dict):
+                media_ids.discard(reference.get("media_id"))
+                if reference.get("version_id") in version_ids:
+                    raise HTTPException(409, {
+                        "code": "LIBRARY_CANDIDATE_REFERENCED", "message": "在途任务正在引用这张图，暂不能删除。",
+                    })
+    return versions, media_ids
+
+
+def _retire_generated_candidate_media(db, media_ids: set[str]) -> set[str]:
+    """Generated source media can also be the input to another render or version."""
+    paths = set()
+    for media in db.scalars(select(LibraryMedia).where(
+        LibraryMedia.id.in_(media_ids), LibraryMedia.purpose == "generated",
+        LibraryMedia.created_by == "shine-worker",
+    )):
+        used = (
+            select(LibraryVersion.id).where(
+                LibraryVersion.status != "DELETED",
+                LibraryVersion.provenance["source_media_id"].as_string() == media.id,
+            ),
+            select(LibrarySourceReference.id).where(LibrarySourceReference.media_id == media.id),
+            select(LibraryVoiceProfile.id).where(LibraryVoiceProfile.conditioning_media_id == media.id),
+        )
+        if not any(db.scalar(query.limit(1)) for query in used):
+            paths.add(media.storage_path)
+            db.delete(media)
+    return paths
+
+
+@router.delete("/asset-center/image-jobs/{task_id}/candidate")
+def delete_library_image_candidate(task_id: str, actor: Operator, settings: SettingsDep, db: DBSession):
+    from shine.media.output_layout import _referenced_paths, ensure_storage_writable
+
+    db.execute(text("BEGIN IMMEDIATE"))
+    ensure_storage_writable(db)
+    task = db.get(LibraryRenderTask, task_id)
+    if task is None or task.kind != "image":
+        raise HTTPException(404, {"code": "LIBRARY_TASK_NOT_FOUND", "message": "图片任务不存在。"})
+    if (task.payload or {}).get("hidden_in_workshop"):
+        return {"id": task_id, "deleted": True}
+    versions, media_ids = _ensure_candidate_deletable(db, task)
+    paths = {version.storage_path for version in versions}
+    for version in versions:
+        version.status = "DELETED"
+    db.flush()
+    paths.update(_retire_generated_candidate_media(db, media_ids))
+    for asset_id in {version.library_asset_id for version in versions}:
+        if db.scalar(select(LibraryVersion.id).where(
+            LibraryVersion.library_asset_id == asset_id, LibraryVersion.status != "DELETED",
+        ).limit(1)) is None:
+            asset = db.get(LibraryAsset, asset_id)
+            asset.status = "ARCHIVED"
+            asset.state_version += 1
+    task.payload = {**(task.payload or {}), "hidden_in_workshop": True, "candidate_deleted_at": utcnow().isoformat()}
+    task.state_version += 1
+    add_audit(db, actor, "LIBRARY_CANDIDATE_DELETED", "library_render_task", task_id,
+              {"version_ids": sorted(version.id for version in versions)})
+    root = _asset_root(db, settings)
+    db.commit()
+
+    db.execute(text("BEGIN IMMEDIATE"))
+    try:
+        live = _referenced_paths(db)
+        for key in paths - live:
+            try:
+                path = safe_asset_path(root, key)
+                if path.is_file():
+                    path.unlink()
+            except (HTTPException, OSError):
+                log.warning("Candidate file cleanup failed for task %s", task_id, exc_info=True)
+    finally:
+        db.rollback()
+    return {"id": task_id, "deleted": True}
 
 
 @router.get("/asset-center/image-jobs/{task_id}")

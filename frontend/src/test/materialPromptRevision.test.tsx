@@ -54,3 +54,26 @@ it('素材提示词可以人工编辑、保存并冻结，规范建议不阻止�
   expect(await screen.findByText(/提示词已冻结/)).toBeInTheDocument();
   stub.restore();
 });
+
+it('解析结果在出图前显示主体、时代和引用证据', async () => {
+  const stub = new StudioStub([{ method: 'GET', pattern: /\/requirements\/req-1\/prompt$/, respond: () => jsonResponse({
+    ...VIEW, reparser_meta: {
+      version: 'v1', subject_mode: 'single',
+      era_and_costume_lock: 'Song-Jin period lamellar armor',
+      evidence_citations: [{ id: 'shot:s1', label: '分镜 · 第一镜' }],
+    },
+  }) }]);
+  try {
+    const user = userEvent.setup();
+    render(<MaterialPromptModal projectId="proj-1" requirement={{
+      requirement_id: 'req-1', name: 'Lin', family: 'character', description: '',
+    }} onClose={vi.fn()} />);
+    expect(await screen.findByText('已深度解析')).toBeInTheDocument();
+    expect(screen.getByText(/Song-Jin period lamellar armor/)).toBeInTheDocument();
+    await user.click(screen.getByText('解析依据'));
+    expect(screen.getByText('分镜 · 第一镜')).toBeVisible();
+    expect(screen.getByLabelText(/正向提示词/)).toHaveValue(VIEW.prompt);
+  } finally {
+    stub.restore();
+  }
+});

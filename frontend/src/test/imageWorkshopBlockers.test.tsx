@@ -14,6 +14,7 @@ vi.mock('../asset-center/api', () => ({
   createVoiceJob: vi.fn(async () => ({ item: {}, capability: {}, notice: '' })),
   saveProjectAssetToLibrary: vi.fn(async () => ({ id: 'library-1', title: 'locked' })),
   listLibraryAssets: vi.fn(async () => ({ items: [], limit: 100, offset: 0 })),
+  listLibraryImageTasks: vi.fn(async () => ({ items: [], total: 0, limit: 4, offset: 0, has_more: false })),
   listLibraryVoices: vi.fn(async () => ({ items: [] })),
   getLibraryAsset: vi.fn(async () => { throw new Error('asset not found'); }),
   grantVersionPromotion: vi.fn(async () => ({ grant_id: 'g', snapshot: 's', expires_at: '' })),

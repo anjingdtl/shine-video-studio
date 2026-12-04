@@ -1999,12 +1999,37 @@ export const compileEpisodeSubtitles = (projectId: string, episodeId: string) =>
  * ④ 素材提示词人工修订（Qwen-Image-2.1 规范为软检查）
  * ------------------------------------------------------------------------- */
 
+export type MaterialReparserMeta = {
+  version: string;
+  subject_mode: 'single' | 'group';
+  gender_and_age_lock?: string;
+  era_and_costume_lock?: string;
+  prop_structure_lock?: string;
+  evidence_citations?: Array<{ id: string; label: string; excerpt?: string }>;
+  is_mock?: boolean;
+};
+
+export type MaterialPromptCompileResult = {
+  items: Array<{
+    requirement_id: string;
+    status: 'compiled' | 'reused' | 'manual_locked' | 'failed';
+    code?: string;
+    task_id?: string;
+  }>;
+  total: number;
+};
+
+export const compileMaterialPrompts = (projectId: string, requirementIds?: string[], forceOverwriteManual = false) =>
+  api<MaterialPromptCompileResult>(`/projects/${projectId}/material-preparation/compile-prompts`,
+    json('POST', { requirement_ids: requirementIds, force_overwrite_manual: forceOverwriteManual }));
+
 export type MaterialPromptView = {
   requirement_id: string; family: string; entity_id: string | null; description: string;
   prompt: string; negative_prompt: string;
   source: 'frozen' | 'composed' | 'empty';
   editor_prompt?: string; editor_negative_prompt?: string;
   preview_uses_saved_brief?: boolean;
+  reparser_meta?: MaterialReparserMeta | null;
   style_loras?: Array<{ lora_id: string; sha256: string }>;
   blocked: string | null;
   frozen: { sha256: string; frozen_at: string; frozen_by: string; chars: number } | null;

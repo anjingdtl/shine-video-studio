@@ -65,6 +65,8 @@ def media_bytes(settings, row: LibraryMedia, *, root=None) -> bytes:
 
 
 def version_bytes(settings, row: LibraryVersion, *, root=None) -> bytes:
+    if row.status == "DELETED":
+        raise HTTPException(404, {"code": "LIBRARY_VERSION_NOT_FOUND", "message": "素材版本已删除。"})
     path = safe_asset_path(root or settings.data_dir, row.storage_path)
     try:
         content = path.read_bytes()
@@ -505,7 +507,9 @@ def consume_grant(db: Session, actor: str, action: str, row: LibraryVersion, gra
 
 def asset_data(db: Session, row: LibraryAsset, *, include_versions: bool = False) -> dict[str, Any]:
     versions = db.scalars(
-        select(LibraryVersion).where(LibraryVersion.library_asset_id == row.id).order_by(LibraryVersion.ordinal.desc())
+        select(LibraryVersion)
+        .where(LibraryVersion.library_asset_id == row.id, LibraryVersion.status != "DELETED")
+        .order_by(LibraryVersion.ordinal.desc())
     ).all()
     current = db.get(LibraryVersion, row.current_version_id) if row.current_version_id else None
     result = {

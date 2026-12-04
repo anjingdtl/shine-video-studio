@@ -7,7 +7,7 @@ import struct
 import wave
 import zlib
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
@@ -45,7 +45,7 @@ from shine.comfyops.models import (
     VoiceProfile,
 )
 from shine.materialprep import runtime as image_runtime
-from shine.models import Asset, Project, utcnow
+from shine.models import Asset, AuditEvent, Project, utcnow
 
 pytestmark = pytest.mark.integration
 
@@ -648,6 +648,71 @@ def test_rgba_manual_cutout_runs_as_local_worker_candidate_without_qwen_or_gpu(a
         assert {row.slot_role for row in sources} == {"canvas", "mask"}
         output = service.version_bytes(settings, version)
         assert validate_rgba_output(output)["transparent_pixels"] == 256 * 128
+        version_id, asset_id = version.id, version.library_asset_id
+        storage_path = version.storage_path
+        output_path = settings.data_dir / storage_path
+        assert output_path.is_file()
+
+    headers = {"X-Shine-Local-Action": "1"}
+    endpoint = f"/api/v1/asset-center/image-jobs/{task_id}/candidate"
+    denied = client.delete(endpoint)
+    assert denied.status_code in (401, 403), denied.text
+    with factory.begin() as db:
+        db.get(LibraryVersion, version_id).status = "PROMOTED"
+    denied = client.delete(endpoint, headers=headers)
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "LIBRARY_CANDIDATE_PROMOTED"
+    assert output_path.is_file()
+    with factory.begin() as db:
+        db.get(LibraryVersion, version_id).status = "READY_FOR_REVIEW"
+    deleted = client.delete(endpoint, headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    assert client.delete(endpoint, headers=headers).status_code == 200
+    assert not output_path.exists()
+    assert client.get(f"/api/v1/asset-center/versions/{version_id}/media").status_code == 404
+    assert client.get(f"/api/v1/asset-center/assets/{asset_id}/versions").json() == []
+    assert client.get("/api/v1/asset-center/image-jobs").json()["items"] == []
+    from shine.media.output_layout import _collect_targets, _referenced_paths
+
+    with factory() as db:
+        assert db.get(LibraryVersion, version_id).status == "DELETED"
+        assert db.get(LibraryAsset, asset_id).status == "ARCHIVED"
+        assert db.get(LibraryRenderTask, task_id).payload["candidate_deleted_at"]
+        assert storage_path not in _referenced_paths(db)
+        assert not any(target.old_rel == storage_path for target in _collect_targets(db, settings.data_dir))
+        events = db.scalars(select(AuditEvent).where(AuditEvent.event_type == "LIBRARY_CANDIDATE_DELETED")).all()
+        assert [event.entity_id for event in events] == [task_id]
+
+
+def test_image_workshop_pagination_filters_kind_and_tombstones_and_breaks_timestamp_ties(api):
+    client, factory, _ = api
+    timestamp = datetime(2026, 1, 1)
+    visible = [
+        LibraryRenderTask(
+            id=f"task-{i}", idempotency_key=f"job-{i}", request_hash="a" * 64,
+            kind="image", mode="T2I", status="QUEUED", created_at=timestamp, payload={},
+        )
+        for i in range(5)
+    ]
+    with factory.begin() as db:
+        db.add_all(visible + [
+            LibraryRenderTask(
+                id="task-hidden", idempotency_key="job-hidden", request_hash="a" * 64, kind="image",
+                mode="T2I", status="CANDIDATE_READY", created_at=timestamp, payload={"hidden_in_workshop": True},
+            ),
+            LibraryRenderTask(
+                id="task-voice", idempotency_key="job-voice", request_hash="a" * 64,
+                kind="voice", mode="DESIGN", status="RUNNING", created_at=timestamp,
+            ),
+        ])
+    endpoint = "/api/v1/asset-center/image-jobs"
+    first = client.get(endpoint).json()
+    last = client.get(endpoint, params={"limit": 4, "offset": 4}).json()
+    assert [item["id"] for item in first["items"]] == ["task-4", "task-3", "task-2", "task-1"]
+    assert first["total"] == 5 and first["has_more"]
+    assert [item["id"] for item in last["items"]] == ["task-0"]
+    assert last["offset"] == 4 and not last["has_more"]
+    denied = client.delete(f"{endpoint}/task-0/candidate", headers={"X-Shine-Local-Action": "1"})
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "LIBRARY_TASK_ACTIVE_OR_UNKNOWN"
 
 
 def test_projectless_image_job_is_persisted_but_never_claimed_as_ready(api):
@@ -1621,6 +1686,25 @@ def test_project_assignment_is_scoped_immutable_and_idempotency_binds_identity(a
         project_asset_b = db.get(Asset, assigned_b.json()["project_asset_id"])
         assert project_asset_a.project_id == project_a and project_asset_b.project_id == project_b
         assert project_asset_a.sha256 == project_asset_b.sha256 == asset["versions"][0]["content_sha256"]
+
+    with factory.begin() as db:
+        # Exercise the project-link guard independently of the earlier promotion/current-version guards.
+        version = db.get(LibraryVersion, version_id)
+        version.status = "READY_FOR_REVIEW"
+        db.get(LibraryAsset, version.library_asset_id).current_version_id = None
+        image_task = LibraryRenderTask(
+            idempotency_key="project-link-delete-fixture", request_hash="a" * 64,
+            kind="image", mode="T2I", status="CANDIDATE_READY", result_version_id=version_id,
+        )
+        db.add(image_task)
+        db.flush()
+        image_task_id = image_task.id
+    denied = client.delete(f"/api/v1/asset-center/image-jobs/{image_task_id}/candidate", headers=local_action)
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "LIBRARY_CANDIDATE_ASSIGNED"
+    with factory.begin() as db:
+        version = db.get(LibraryVersion, version_id)
+        version.status = "PROMOTED"
+        db.get(LibraryAsset, version.library_asset_id).current_version_id = version_id
 
     source_v2 = _rights_upload(client, _png(2, [[(110, 120, 130, 255), (140, 150, 160, 255)]]))
     with factory() as db:

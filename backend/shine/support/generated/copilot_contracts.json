@@ -9304,7 +9304,7 @@
   ],
   "digests": {
     "api_contract": "671d1d61f79b2022d7e43b9f0b7267bfe5f877c653bd117df8bbddc8bc4bee71",
-    "api_schema": "585bc85a349470b6faac3766077f5979b934af2ff9b679201948eb1c430154db",
+    "api_schema": "c5798c87f5395f66ce33cfc932790faa8ec45e62f798a46755bfe30aef33a62f",
     "contracts": "6c08662a32b4d214875a4aabfe423905c6f017c8da885b1bf561f9a80355a11f"
   },
   "discovered": [
@@ -9312,6 +9312,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "DELETE /api/v1/agent-routes/{}",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "DELETE /api/v1/asset-center/image-jobs/{}/candidate",
       "status": "DISCOVERED"
     },
     {
@@ -9378,6 +9384,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "GET /api/v1/asset-center/capabilities",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/asset-center/image-jobs",
       "status": "DISCOVERED"
     },
     {
@@ -10865,6 +10877,12 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/materials/compile-prompts",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/materials/library/adopt",
       "status": "DISCOVERED"
     },
@@ -11292,6 +11310,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/projects/{}/material-preparation/analyze",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/projects/{}/material-preparation/compile-prompts",
       "status": "DISCOVERED"
     },
     {
@@ -12042,6 +12066,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "PUT /api/v1/manual4/projects/{}/image-engine",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "PUT /api/v1/manual4/projects/{}/materials/{}/compiled-prompt",
       "status": "DISCOVERED"
     },
     {

@@ -18,6 +18,19 @@ class LLMError(RuntimeError):
         self.details = details or {}
 
 
+def classify_external_outcome(exc: LLMError) -> str:
+    """Name what the provider actually did, without guessing."""
+    recorded = exc.details.get("external_outcome")
+    if recorded in {"NOT_SENT", "UNKNOWN"}:
+        return recorded
+    if exc.code in {"LLM_NOT_CONFIGURED", "LLM_CAPABILITY"}:
+        return "NOT_SENT"
+    status = exc.details.get("status")
+    if isinstance(status, int) and not isinstance(status, bool) and status < 500:
+        return "RESPONSE_RECEIVED"
+    return "UNKNOWN"
+
+
 class LLMNotConfigured(LLMError):
     code = "LLM_NOT_CONFIGURED"
 

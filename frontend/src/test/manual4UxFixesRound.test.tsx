@@ -233,6 +233,28 @@ describe('四阶流水线 7 项修复前端回归', () => {
           }),
       },
       {
+        method: 'POST', pattern: /manual4\/projects\/p-ux\/materials\/compile-prompts$/,
+        respond: () => {
+          materialsState.requirements[0].compiled_prompt = {
+            prompt: 'A solo performer in a navy cotton robe.', negative_prompt: 'modern clothing',
+            prompt_sha256: 'c'.repeat(64), user_edited: false,
+            reparser_meta: { version: 'v1', subject_mode: 'single', era_and_costume_lock: 'Period navy robe' },
+          };
+          return jsonResponse({ total: 2, items: [
+            { status: 'compiled', requirement_id: 'req-char' }, { status: 'manual_locked', requirement_id: 'req-scene' },
+          ], state: materialsState });
+        },
+      },
+      {
+        method: 'PUT', pattern: /manual4\/projects\/p-ux\/materials\/req-char\/compiled-prompt$/,
+        respond: (_u, init) => {
+          const { prompt, negative_prompt } = JSON.parse(String(init?.body));
+          const saved = { ...materialsState.requirements[0].compiled_prompt!, prompt, negative_prompt, user_edited: true };
+          materialsState.requirements[0].compiled_prompt = saved;
+          return jsonResponse(saved);
+        },
+      },
+      {
         method: 'PUT',
         pattern: /manual4\/projects\/p-ux\/director-style$/,
         respond: (_u, init) => {
@@ -260,6 +282,16 @@ describe('四阶流水线 7 项修复前端回归', () => {
 
     // Issue 7: candidate displays elapsed time and sheet mode
     expect(await screen.findByText(/人物五视图.*生成耗时 1分8秒（68秒）/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '一键深度解析并写入生图提示词' }));
+    expect(await screen.findByText(/已写入 1 \/ 2 项/)).toBeInTheDocument();
+    expect(activeStub.callsOf('POST', /compile-prompts$/)[0].body).toMatchObject({ requirement_ids: ['req-char', 'req-scene'] });
+    await user.click(screen.getByText('查看与微调出图提示词'));
+    const positive = screen.getByLabelText('正向工作流提示词');
+    expect(positive).toHaveValue('A solo performer in a navy cotton robe.');
+    await user.type(positive, ' Worn cuffs.');
+    await user.click(screen.getByRole('button', { name: '保存并锁定提示词' }));
+    expect(await screen.findByText('已手动锁定')).toBeInTheDocument();
+    expect(activeStub.callsOf('PUT', /compiled-prompt$/)[0].body).toMatchObject({ expected_sha256: 'c'.repeat(64) });
 
     // Issue 2: select animation film_type and apply
     await user.selectOptions(screen.getByLabelText('选择影片类型'), 'animation');

@@ -16,6 +16,7 @@ import {
   type ShotPromptView, type ShotSubtitleLine, type SpecWarning,
 } from '../api';
 import type { ImageStyleInput } from '../shared/StyleLoraAssemblyPanel';
+import { MaterialPromptLocks } from '../shared/MaterialPromptLocks';
 
 function describeError(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -447,7 +448,7 @@ export function MaterialPromptModal({ projectId, requirement, imageStyle, onClos
         : requirement.family === 'scene' ? '场景' : '道具'}</span>
       {view?.frozen
         ? <span className="head-chip ok"><Lock size={10} /> 已冻结 {view.frozen.chars} 字</span>
-        : <span className="head-chip">{view?.source === 'composed' ? '模型提示词' : '尚未生成'}</span>}
+        : <span className="head-chip">{view?.reparser_meta ? '已深度解析' : view?.source === 'composed' ? '模型提示词' : '尚未生成'}</span>}
     </>}
     footer={<>
       {view?.frozen && <button type="button" className="btn-text" disabled={busy !== ''}
@@ -462,6 +463,7 @@ export function MaterialPromptModal({ projectId, requirement, imageStyle, onClos
     {problem && <p role="alert" className="form-error">{problem}</p>}
     {result && <p className="run-hint ok-hint"><Check size={12} /> {result}</p>}
     {requirement.description && <p className="run-hint">需求描述：{requirement.description.slice(0, 160)}</p>}
+    {view?.reparser_meta && <MaterialPromptLocks meta={view.reparser_meta} showEvidence />}
     {view?.blocked === 'MATERIAL_BRIEF_NOT_GENERATED' && <div className="blocked-callout">
       <AlertTriangle size={14} />
       <span>这一项还没有模型生成的外观描述。你可以直接写一条英文自然句提示词并冻结，下一次出图就会使用它。</span>

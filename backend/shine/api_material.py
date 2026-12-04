@@ -1,9 +1,8 @@
 """Director AI material-preparation API.
 
-Every mutating route here writes durable rows and returns ``202``.  None of them
-contacts a renderer, calls a model, or waits for an image: the resident Worker
-owns execution.  A route that returned a finished image would be a synchronous
-generator wearing a 202 as a disguise, and it could not survive a restart.
+Image generation routes enqueue durable rows for the resident Worker.
+Explicit prompt compilation is a text-only operation that publishes the
+producer's validated answer before image generation is requested.
 
 ``mode`` on the generate route is an explicit literal ``"real"``.  There is no
 ``auto`` and no fallback: an unconfigured machine gets a named refusal instead of
@@ -63,6 +62,49 @@ class GenerateBody(ImageStyleRequest):
     scene_sheet_mode: bool = False
     image_engine: Literal["qwen_image_2_1", "moss_krea2"] = "qwen_image_2_1"
     engine_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class CompileMaterialPromptsBody(APIModel):
+    requirement_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    force_overwrite_manual: bool = False
+
+
+@router.post("/projects/{project_id}/material-preparation/compile-prompts")
+def compile_material_prompts(
+    project_id: str, body: CompileMaterialPromptsBody, actor: Operator, db: DBSession, request: Request,
+    gateway: Annotated[LLMGateway, Depends(llm_gateway)],
+):
+    from shine.comfyops.models import AssetRequirement
+    from shine.comfyops.preproduction import current_material_plan
+    from shine.llm.base import LLMError
+    from shine.materialprep.brief import BriefError, compile_requirement_prompt
+    from shine.services import require_project
+
+    require_project(db, project_id)
+    plan = current_material_plan(db, project_id)
+    if plan is None:
+        raise HTTPException(409, {"code": "MATERIAL_PLAN_MISSING", "message": "请先提取素材需求。"})
+    rows = db.scalars(select(AssetRequirement).where(
+        AssetRequirement.plan_id == plan.id, AssetRequirement.project_id == project_id,
+        AssetRequirement.payload["family"].as_string().in_(("character", "scene", "prop")),
+    ).order_by(AssetRequirement.id)).all()
+    eligible = {row.id for row in rows if (row.payload or {}).get("strategy") not in {"skip", "omit_prop"}}
+    chosen = list(dict.fromkeys(body.requirement_ids or [row.id for row in rows if row.id in eligible]))
+    if set(chosen) - eligible:
+        raise HTTPException(422, {
+            "code": "MATERIAL_REQUIREMENT_NOT_ELIGIBLE", "message": "所选需求不属于当前素材清单。",
+        })
+    db.rollback()
+    results = []
+    for requirement_id in chosen:
+        try:
+            results.append(compile_requirement_prompt(
+                request.app.state.session_factory, gateway, requirement_id, actor, force=body.force_overwrite_manual,
+            ))
+        except (BriefError, LLMError) as exc:
+            results.append({"requirement_id": requirement_id, "status": "failed", "code": exc.code,
+                            "task_id": exc.details.get("task_id")})
+    return {"items": results, "total": len(results)}
 
 
 class StateVersionBody(APIModel):
