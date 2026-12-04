@@ -722,7 +722,10 @@ function refusalReason(rejection: { code?: string; rejection_reason_code?: strin
   }
   // 超时/流中断且结果未知：用记录自带的死线事实说清「超过 N 秒无回应」，
   // 而不是笼统的「连不上远端模型」（连接其实已建立，是模型迟迟不应答）。
-  if (['LLM_TIMEOUT', 'LLM_CONNECTION', 'LLM_SERVER'].includes(code)
+  if (code === 'LLM_SERVER') {
+    return '模型服务出现错误，结果未知（LLM_SERVER）';
+  }
+  if (['LLM_TIMEOUT', 'LLM_CONNECTION'].includes(code)
       && rejection.external_outcome === 'UNKNOWN'
       && typeof rejection.network_timeout_s === 'number' && rejection.network_timeout_s > 0) {
     return `模型超过 ${Math.round(rejection.network_timeout_s)} 秒无回应，结果未知（${code}）`;

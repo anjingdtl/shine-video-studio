@@ -48,7 +48,7 @@ from shine.asset_identity import (
 from shine.director_styles.service import bind_editing_style, validate_binding
 from shine.h3.rulebook import H3RulebookRegistry, digest
 from shine.h3.spoken_language import DEFAULT_SPOKEN_LANGUAGE, canonical_spoken_language
-from shine.llm.base import LLMError, text_provider_snapshot
+from shine.llm.base import LLMError, classify_external_outcome, text_provider_snapshot
 from shine.llm.context_window import model_context_for_profile
 from shine.llm.gateway import LLMGateway
 from shine.materialprep.pacing import resolve_film_profile
@@ -1045,29 +1045,21 @@ def _continuity_lane_context(
 
 def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -> ValueError:
     """Persist the authoritative failure classification for a crew task and raise its named code."""
-    from shine.agents.execution import UNKNOWN_CODES, AgentRequestBlocked, rejection_reason
+    from shine.agents.execution import AgentRequestBlocked, rejection_reason
 
     db.rollback()
     task = db.get(AgentTaskRecord, task_id)
     if isinstance(exc, ValueError | ValidationError | LLMError):
-        external_outcome = (
-            exc.details.get("external_outcome")
-            if isinstance(exc, LLMError) else None
-        )
         phase = task.trace.get("phase")
-        if (isinstance(exc, LLMError) and exc.code in UNKNOWN_CODES
-                and external_outcome != "NOT_SENT"):
+        if isinstance(exc, LLMError):
+            # A receipt from an earlier sub-call cannot settle this provider failure.
+            external_outcome = classify_external_outcome(exc)
+        elif task.trace.get("received_result_sha256") or phase == "VALIDATING_RESULT":
+            external_outcome = "RESPONSE_RECEIVED"
+        elif phase in {"PREPARING", "WAITING_RESOURCE", "PREPARING_PROVIDER"}:
+            external_outcome = "NOT_SENT"
+        else:
             external_outcome = "UNKNOWN"
-        elif external_outcome not in {"NOT_SENT", "UNKNOWN", "RESPONSE_RECEIVED"}:
-            if (task.trace.get("received_result_sha256")
-                    or phase == "VALIDATING_RESULT"
-                    or isinstance(exc, LLMError) and isinstance(exc.details.get("status"), int)
-                    or isinstance(exc, LLMError) and isinstance(exc.details.get("http_status"), int)):
-                external_outcome = "RESPONSE_RECEIVED"
-            elif phase in {"PREPARING", "WAITING_RESOURCE", "PREPARING_PROVIDER"}:
-                external_outcome = "NOT_SENT"
-            else:
-                external_outcome = "UNKNOWN"
         uncertain = external_outcome == "UNKNOWN" and not task.trace.get("is_mock")
         task.status = "NEEDS_REVIEW" if uncertain else "REJECTED"
         task.state_version += 1
@@ -2752,9 +2744,12 @@ class FilmAgentDispatcher:
                 return json.loads(raw)
             return raw
 
-        def _salvage_format_error(exc: Exception) -> str | None:
+        def _answered_format_error(exc: LLMError) -> bool:
+            return exc.code == "LLM_FORMAT" and classify_external_outcome(exc) == "RESPONSE_RECEIVED"
+
+        def _salvage_format_error(exc: LLMError) -> str | None:
             """Return complete provider_text carried on LLMFormatError so salvage can recover."""
-            if not isinstance(exc, LLMError) or exc.code != "LLM_FORMAT":
+            if not _answered_format_error(exc):
                 return None
             details = getattr(exc, "details", None) or {}
             finish = str(details.get("finish_reason") or details.get("provider_finish_reason") or "").lower()
@@ -2882,7 +2877,7 @@ class FilmAgentDispatcher:
                     skeleton_obj, sk_notes = parse_with_salvage(parsed_raw_a, scene_director.SceneSkeleton)
                     salvage_notes_all.extend(sk_notes)
                 except LLMError as exc:
-                    if exc.code == "LLM_FORMAT" and a_idx < 2:
+                    if _answered_format_error(exc) and a_idx < 2:
                         retry_note_a = (
                             "Previous skeleton JSON failed provider schema/length constraints. "
                             "Keep world_zone/stance concise (<100 chars) and return valid compact SceneSkeleton JSON."
@@ -3132,7 +3127,7 @@ class FilmAgentDispatcher:
             can_parallel = len(stage_b_tasks) > 1 and all(
                 not t["prepared"]["needs_local_gpu"] for t in stage_b_tasks
             )
-            b_raw_results: list[tuple[dict[str, Any], Any, Exception | None]] = []
+            b_raw_results: list[tuple[dict[str, Any], Any, LLMError | None]] = []
             if can_parallel:
                 def _exec_b(prep):
                     return self.gateway.execute_prepared_call(prep)
@@ -3142,7 +3137,9 @@ class FilmAgentDispatcher:
                     for t_item, fut in zip(stage_b_tasks, futs, strict=True):
                         try:
                             b_raw_results.append((t_item, fut.result(), None))
-                        except Exception as exc:  # noqa: BLE001
+                        except LLMError as exc:
+                            if not _answered_format_error(exc):
+                                raise
                             b_raw_results.append((t_item, None, exc))
             else:
                 for t_item in stage_b_tasks:
@@ -3153,7 +3150,9 @@ class FilmAgentDispatcher:
                             budget=t_item["budget"],
                         )
                         b_raw_results.append((t_item, resp, None))
-                    except Exception as exc:  # noqa: BLE001
+                    except LLMError as exc:
+                        if not _answered_format_error(exc):
+                            raise
                         b_raw_results.append((t_item, None, exc))
 
             b1_by_id: dict[str, dict[str, Any]] = {}
@@ -3253,7 +3252,7 @@ class FilmAgentDispatcher:
                         except LLMError as retry_exc:
                             recovered_retry = _salvage_format_error(retry_exc)
                             if recovered_retry is None:
-                                if retry_exc.code == "LLM_FORMAT" and b_try == 0:
+                                if _answered_format_error(retry_exc) and b_try == 0:
                                     leftover = {sid: "LLM_FORMAT" for sid in expected_ids}
                                     continue
                                 raise
@@ -3314,7 +3313,7 @@ class FilmAgentDispatcher:
                     except LLMError as exc:
                         recovered_rep = _salvage_format_error(exc)
                         if recovered_rep is None:
-                            if exc.code == "LLM_FORMAT" and rep_try == 0:
+                            if _answered_format_error(exc) and rep_try == 0:
                                 last_err = "LLM_FORMAT"
                                 continue
                             raise

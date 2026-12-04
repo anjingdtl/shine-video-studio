@@ -1192,7 +1192,7 @@ def test_a_truncated_retry_does_not_drop_the_lesson_it_was_told(api, monkeypatch
             if len(plan_calls) == 1:
                 # A 200 answer that ended mid-object: the same LLM_FORMAT the
                 # live truncated retry produced, and still a received result.
-                raise LLMFormatError("Mock answer truncated", details={"http_status": 200})
+                raise LLMFormatError("Mock answer truncated", details={"status": 200})
         return original(self, messages, schema=schema, json_mode=json_mode)
 
     monkeypatch.setattr(mock_module.MockLLMProvider, "complete", truncated_first_answer)

@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from shine.director import streamline
 from shine.literary.requests import SCHEMA_INSTRUCTION
+from shine.llm.base import LLMFormatError, LLMServerError
 from shine.llm.gateway import LLMGateway
 from shine.llm.secrets import SecretStore
 from shine.models import AgentArtifact, AgentTaskRecord
@@ -397,6 +398,54 @@ def test_chunked_pipeline_runs_stage_a_parallel_stage_b_and_caches_translation(a
         assert t0["json_first_pass_rate"] == 1.0
         # Scene 2 reused cached translations (0 translation calls if locked facts existed).
         assert dir_tasks[1].trace["chunked_shotboard"]["translation_calls"] == 0
+
+
+@pytest.mark.parametrize("http_status", [529, None], ids=["provider-529", "format-without-receipt"])
+def test_stage_b_unknown_does_not_send_a_correction(api, monkeypatch, http_status):
+    monkeypatch.setenv("SHINE_CHUNKED_SHOTBOARD", "on")
+    client, factory, settings, project, masters = _setup_qiannu_project(api)
+    base = _chain_responder({"asset": masters["宁采臣"]})
+    failed_calls = []
+    error_code = "LLM_SERVER" if http_status is not None else "LLM_FORMAT"
+
+    def responder(messages, schema):
+        title = schema["title"]
+        if title == "SeriesArchitecture":
+            result = base(messages, schema)
+            result["locations"][0]["name"] = "兰若寺大殿"
+            result["scene_slots"][0]["location"] = "兰若寺大殿"
+            return result
+        if title == "DramaSceneScript":
+            return _six_beat_drama_script()
+        if title == "PromptStoryFactsTranslation":
+            payload = json.loads(messages[-1].content.split(SCHEMA_INSTRUCTION)[0])
+            return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
+        if title == "SceneSkeleton":
+            return _skeleton_answer()
+        if title == "FoleyScenePatch":
+            failed_calls.append(title)
+            if http_status is not None:
+                raise LLMServerError("Provider returned a server error", details={"status": http_status})
+            raise LLMFormatError("Provider result has no response receipt")
+        if title in {"DPBlockingGroupPatch", "PerformanceGroupPatch"}:
+            payload = json.loads(messages[-1].content.split(SCHEMA_INSTRUCTION)[0])
+            patch_shot = _default_b1_patch if title == "DPBlockingGroupPatch" else _default_b2_patch
+            return {"shots": [patch_shot(shot) for shot in payload["shots"]]}
+        return base(messages, schema)
+
+    gateway = LLMGateway(SecretStore(settings.secret_store_dir), mock_responder=responder)
+    assert streamline.run_pending_director_storyboard(factory, settings, "worker-unknown", gateway=gateway)
+    assert failed_calls == ["FoleyScenePatch"]
+    state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    blocker = state["episodes"][0]["blocker"]
+    assert blocker["uncertain"] is True
+    assert blocker["rejections"][0]["code"] == error_code
+    assert set(blocker["resume_steps"]) == {"series_architecture", "drama_scene"}
+    with factory() as db:
+        task = db.get(AgentTaskRecord, blocker["reconcile_task_id"])
+        assert task.trace["external_outcome"] == "UNKNOWN"
+        assert task.trace["received_result_sha256"], "the earlier skeleton receipt still exists"
+        assert task.trace.get("http_status") == http_status
 
 
 def test_stage_a_refusal_retries_only_stage_a_without_wasting_stage_b(api, monkeypatch):

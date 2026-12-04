@@ -1667,7 +1667,7 @@ _REFUSAL_LABELS = {
 }
 
 
-def _rejection_reason_label(rejection: dict) -> str:
+def _rejection_reason_label(rejection: dict, *, http_status: int | None = None) -> str:
     code = rejection.get("rejection_reason_code") or rejection.get("code") or ""
     if code == "LLM_FORMAT":
         return ("模型输出被截断，格式解析失败（LLM_FORMAT）"
@@ -1682,7 +1682,11 @@ def _rejection_reason_label(rejection: dict) -> str:
         if paths:
             return f"返回结构不符合分镜契约（字段：{', '.join(paths)}）（SCHEMA_VALIDATION_FAILED）"
         return "返回结构不符合分镜契约，缺少必填字段或枚举值不合法（SCHEMA_VALIDATION_FAILED）"
-    if (code in {"LLM_TIMEOUT", "LLM_CONNECTION", "LLM_SERVER"}
+    if code == "LLM_SERVER":
+        if type(http_status) is int and 500 <= http_status < 600:
+            return f"模型服务返回 HTTP {http_status}，结果未知（{code}）"
+        return "模型服务出现错误，结果未知（LLM_SERVER）"
+    if (code in {"LLM_TIMEOUT", "LLM_CONNECTION"}
             and rejection.get("external_outcome") == "UNKNOWN"):
         timeout = rejection.get("network_timeout_s")
         if isinstance(timeout, int | float) and not isinstance(timeout, bool) and timeout > 0:
@@ -1782,8 +1786,12 @@ def _episode_blocker_view(db, project_id: str, episode: dict, entry: dict) -> di
             ).order_by(AgentTaskRecord.created_at.desc())).first()
             holder_id = holder.id if holder else None
     holder = db.get(AgentTaskRecord, holder_id) if holder_id else None
+    http_status = None
+    if holder is not None and holder.project_id == project_id and holder.id == rejection.get("task_id"):
+        http_status = (holder.trace or {}).get("http_status")
+    reason = _rejection_reason_label(rejection, http_status=http_status)
     return {**entry,
-            "summary": f"卡在{where}：{role_label} · {_rejection_reason_label(rejection)}。{tail}",
+            "summary": f"卡在{where}：{role_label} · {reason}。{tail}",
             "uncertain": uncertain,
             "reconcile_task_id": holder.id if holder else None,
             "reconcile_state_version": holder.state_version if holder else 0}

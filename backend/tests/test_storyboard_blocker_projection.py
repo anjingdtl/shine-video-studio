@@ -131,7 +131,7 @@ def test_blocked_projection_one_fact_for_table_rail_and_reconcile(api):
     assert all(row["status"] == "APPLIED" for row in final["episodes"])
 
 
-def _unknown_provider_holder_and_rejection(factory, project, episode_id):
+def _unknown_provider_holder_and_rejection(factory, project, episode_id, *, http_status=None):
     """The live 2026-11-21 incident shape: a settled NEEDS_REVIEW crew call whose
     stream broke mid-answer (LLM_CONNECTION, unknown outcome), and a rejection
     that names the task but is NOT a pre-check reconciliation code."""
@@ -143,16 +143,17 @@ def _unknown_provider_holder_and_rejection(factory, project, episode_id):
         entry = run.trace["blocked_episodes"][episode_id]
         holder_id = entry["failed_task_id"]
         holder = db.get(AgentTaskRecord, holder_id)
+        code = "LLM_SERVER" if http_status is not None else "LLM_CONNECTION"
         holder.status = "NEEDS_REVIEW"
-        holder.error_code = "LLM_CONNECTION"
+        holder.error_code = code
         holder.lease_owner = None
         holder.lease_expires_at = None
         holder.trace = {**holder.trace, "phase": "WAITING_PROVIDER",
                         "external_outcome": "UNKNOWN", "reconciliation": None,
-                        "network_timeout_s": 300.0}
+                        "network_timeout_s": 300.0, "http_status": http_status}
         entry = {**entry, "rejections": [{
-            "role": holder.role_id, "code": "LLM_CONNECTION",
-            "rejection_reason_code": "LLM_CONNECTION", "task_id": holder_id,
+            "role": holder.role_id, "code": code,
+            "rejection_reason_code": code, "task_id": holder_id,
             "state_version": holder.state_version, "external_outcome": "UNKNOWN",
             "network_timeout_s": 300.0, "phase": "WAITING_PROVIDER"}]}
         run.trace = {**run.trace, "blocked_episodes": {
@@ -160,7 +161,8 @@ def _unknown_provider_holder_and_rejection(factory, project, episode_id):
         return holder_id, holder.state_version
 
 
-def test_a_plain_unknown_stream_block_names_its_reconcile_target(api):
+@pytest.mark.parametrize("http_status", [None, 529], ids=["broken-stream", "provider-529"])
+def test_a_plain_unknown_stream_block_names_its_reconcile_target(api, http_status):
     """穿测活缺陷（2026-11-21）：普通断流 UNKNOWN（LLM_CONNECTION，非预检核对码）
     的阻塞集，投影曾把 reconcile_task_id 留空、版本留 0；顶栏「核对并重试被阻塞
     的集」拿 failed_task_id 凑目标却配版本 0，被 reconcile 的版本门拒成
@@ -175,11 +177,18 @@ def test_a_plain_unknown_stream_block_names_its_reconcile_target(api):
     client.post(f"/api/v1/projects/{project}/director/storyboard/generate", json={}, headers=LOCAL)
     _run_storyboard_to_rest(client, settings, project, fail_section=fail_section)
 
-    holder_id, holder_version = _unknown_provider_holder_and_rejection(factory, project, "ep-02")
+    holder_id, holder_version = _unknown_provider_holder_and_rejection(
+        factory, project, "ep-02", http_status=http_status)
     state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
     blocked = next(row for row in state["episodes"] if row["episode_id"] == "ep-02")
     blocker = blocked["blocker"]
     assert blocker["uncertain"] is True
+    if http_status is not None:
+        assert "模型服务返回 HTTP 529" in blocker["summary"]
+        assert "300 秒无回应" not in blocker["summary"]
+        journey = client.get(f"/api/v1/projects/{project}/journey").json()
+        stage = next(item for item in journey["stages"] if item["id"] == "storyboard")
+        assert blocker["summary"] in stage["blockers"][0]["message"]
     # 核对目标与活版本必须被解析出来，顶栏按钮才不会被版本门再拒。
     assert blocker["reconcile_task_id"] == holder_id
     assert blocker["reconcile_state_version"] == holder_version

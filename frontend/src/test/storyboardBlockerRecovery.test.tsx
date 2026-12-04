@@ -195,7 +195,10 @@ describe('镜头拆解被阻塞：哪一场、为什么、能点什么', () => {
     expect(screen.getByRole('button', { name: '重试这一场' })).toBeEnabled();
   });
 
-  it('LLM 超时无回应：报出具体秒数与未知结果，并给出核对重试入口', async () => {
+  it.each([
+    { code: 'LLM_CONNECTION', label: '模型超过 600 秒无回应', waitLabel: true },
+    { code: 'LLM_SERVER', label: '模型服务出现错误', waitLabel: false },
+  ])('根据 $code 展示故障并给出核对重试入口', async ({ code, label, waitLabel }) => {
     // 实障：摄影 streaming 拿到 200 后 600s 无首事件 → LLM_CONNECTION/UNKNOWN。
     // 旧文案「连不上远端模型」与事实不符（连接已建立）；须用记录自带的死线事实
     // 说清「超过 600 秒无回应」，重试仍走唯一的核对+授权重发入口。
@@ -216,8 +219,8 @@ describe('镜头拆解被阻塞：哪一场、为什么、能点什么', () => {
             unit_index: 4, status: 'NEEDS_REVIEW', failed_role: 'cinematographer',
             failed_task_id: FAILED_TASK,
             rejections: [{
-              role: 'cinematographer', code: 'LLM_CONNECTION',
-              rejection_reason_code: 'LLM_CONNECTION', task_id: FAILED_TASK, state_version: 1,
+              role: 'cinematographer', code,
+              rejection_reason_code: code, task_id: FAILED_TASK, state_version: 1,
               external_outcome: 'UNKNOWN', network_timeout_s: 600, phase: 'WAITING_PROVIDER',
             }],
           },
@@ -230,7 +233,8 @@ describe('镜头拆解被阻塞：哪一场、为什么、能点什么', () => {
     render(<EpisodeStoryboardPanel projectId={PROJECT} />);
 
     const callout = await screen.findByText(/第 5 场/);
-    expect(callout.textContent).toContain('模型超过 600 秒无回应');
+    expect(callout.textContent).toContain(label);
+    expect(callout.textContent?.includes('600 秒无回应')).toBe(waitLabel);
     expect(callout.textContent).toContain('结果未知');
     expect(callout.textContent).not.toContain('连不上远端模型');
     expect(screen.getByRole('button', { name: '核对这次请求并重试' })).toBeEnabled();
