@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle, Check, ChevronRight, Copy, Download, FolderOpen, Loader2, RefreshCw, X,
 } from 'lucide-react';
-import { api, json, SETUP_CAPABILITY_LABEL } from '../api';
+import { api, json, setupCapabilityBadge } from '../api';
 import type { SetupCapabilityState, SetupVerdict } from '../api';
 import { describeBlocker } from '../errorActions';
 
@@ -303,15 +303,8 @@ export function SetupEnvironmentStatus({
           if (!cap) return null;
           const chips = factChips(cap);
           const preparingCard = cap.two_step?.run.state === 'PREPARING';
-          const pendingTrialCard = (
-            key === 'moss_krea2' || key === 'moss_fast_lora' || key === 'moss_base' || key === 'image'
-          ) && cap.next_step?.code === 'TRIAL_NOT_RUN' && !preparingCard;
-          const cardStateClass = (preparingCard || pendingTrialCard) ? 'bound' : cap.state.toLowerCase();
-          const stateBadgeLabel = preparingCard
-            ? '整备中'
-            : pendingTrialCard
-              ? '待验证小样'
-              : (SETUP_CAPABILITY_LABEL[cap.state] ?? cap.state);
+          const cardStateClass = preparingCard ? 'bound' : cap.state.toLowerCase();
+          const stateBadgeLabel = setupCapabilityBadge(key, cap);
           return <article key={key} className={`setup-cap-card setup-cap-${cardStateClass}`}>
             <header>
               <b>{cap.label}</b>
@@ -353,14 +346,22 @@ export function SetupEnvironmentStatus({
                 return <p className="run-hint">运行合同已核对，可在作品的「⑥ 视频生产」开始真实试镜。</p>;
               }
               if (cap.two_step.files.state === 'MISSING') {
+                const sizeSuffix = cap.missing_bytes ? `（约 ${gib(cap.missing_bytes)}）` : '';
                 return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy || prepActive}
                   title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Download size={12} /> 下载安装缺文件
+                  <Download size={12} /> 下载安装缺文件{sizeSuffix}
+                </button>;
+              }
+              if (cap.two_step.files.state === 'UNKNOWN' || action?.action === 'SCAN') {
+                return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy || prepActive}
+                  title={prepWaitHint}
+                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
+                  <RefreshCw size={12} /> 重新检索并整备
                 </button>;
               }
               if (key === 'relayvsr') {
-                if (!action || action.action === 'SCAN') return null;
+                if (!action) return null;
                 return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
                   title={prepWaitHint}
                   onClick={() => onPrepare?.(key, summary as SetupSummary)}>
@@ -384,7 +385,7 @@ export function SetupEnvironmentStatus({
                 </button>;
               }
               if (key === 'moss_krea2' || key === 'moss_fast_lora' || key === 'moss_base') {
-                if (!action || action.action === 'SCAN') return null;
+                if (!action) return null;
                 const mossBtnLabel = key === 'moss_fast_lora'
                   ? '一键整备 MOSS 4步加速 LoRA'
                   : key === 'moss_base'
@@ -396,12 +397,11 @@ export function SetupEnvironmentStatus({
                   <Check size={12} /> {mossBtnLabel}
                 </button>;
               }
-              // 文件已齐但运行未核验：交给同一个「一键准备」后台任务核对运行
-              // 合同 / 真实出图小样。首次真实 H3 运行走「开拍」，不在这里空点试镜。
+              // 文件已齐但尚未绑定或核对节点：一键完成配置与核对，不再堆工程黑话。
               return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
                 title={prepWaitHint}
                 onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                <Check size={12} /> 一键绑定渲染器并核对运行合同
+                <Check size={12} /> 一键整备并启用
               </button>;
             })()}
             {cap.missing_files.length > 0 && <button type="button" className="btn-text"
@@ -461,8 +461,8 @@ export function SetupEnvironmentStatus({
               : '正在后台准备（关闭页面也会继续）'}</b>
           <span>{preparation.message ?? ''}</span>
           <div className="setup-two-step">
-            {phaseRow('①', '文件整备：检索复用 · 补齐缺文件', filePhase)}
-            {phaseRow('②', '运行验证：配置绑定 · 真实试跑', runPhase)}
+            {phaseRow('①', '文件整备：查找复用或下载缺失模型', filePhase)}
+            {phaseRow('②', '启用配置：绑定并核对本机可用节点', runPhase)}
           </div>
           <details className="setup-details">
             <summary><ChevronRight size={12} /> 工程明细（{preparation.steps.length} 步）</summary>
@@ -477,9 +477,10 @@ export function SetupEnvironmentStatus({
           {preparation.status === 'FAILED' && (() => {
             // 失败原因挂同一张错误码映射表：裸类名（ValueError）不是原因。
             const fault = describeBlocker(preparation.error ?? undefined, preparation.message ?? '');
+            const reasonText = `${fault.reason.trim().replace(/[。！？.!?]+$/u, '')}。`;
+            const whyText = fault.why ? ` ${fault.why.trim().replace(/[。！？.!?]+$/u, '')}。` : '';
             return <p className="form-error">
-              {fault.reason}{fault.why ? ` ${fault.why}` : ''}
-              已经在前面完成的步骤会保留，不需要从头再来。
+              {reasonText}{whyText} 已完成的步骤会保留，点击对应能力卡片按钮即可继续。
             </p>;
           })()}
         </div>;

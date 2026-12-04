@@ -367,16 +367,35 @@ def check_capability(
             "source_evidence": {},
         }
 
+    if capability == "image":
+        # 唯一裁决：出图环境是否已准备好，只读基础配置那张「素材出图」卡，与素材中心、
+        # 素材准备批次是同一个答案（setup_summary.image_production_verdict）。这里曾经
+        # 只要「文件已核验」就算就绪，卡片却说还没绑定，四阶排进去的任务注定跑不起来。
+        from shine.comfyops.setup_summary import image_production_verdict
+
+        verdict = image_production_verdict(db, settings)
+        ready = bool(verdict["admitted"])
+        step = verdict.get("next_step") or {}
+        return {
+            "capability": "image",
+            "source_line": source_line,
+            "project_id": project_id,
+            "status": "ready" if ready else "missing_required",
+            "blockers": [] if ready else [{
+                "code": "IMAGE_NOT_PREPARED",
+                "message": str(verdict.get("summary") or ""),
+                "next_step": step,
+                "state": verdict.get("state"),
+            }],
+            "optional_gaps": [],
+            "repair_action": None if ready else {"action": "prepare_setup", "capabilities": ["image"]},
+            "source_evidence": {"facts": verdict.get("facts") or {}, "state": verdict.get("state")},
+        }
+
     snap = setup_summary(db, settings, project_id=None)
     cap = (snap.get("capabilities") or {}).get(capability) or {}
     facts = cap.get("facts") or {}
-    ready = bool(facts.get("PRODUCTION_READY")) or (
-        capability == "image"
-        and (
-            bool(facts.get("FILES_VERIFIED") and (facts.get("INSTANCE_BOUND") or facts.get("FILES_FOUND")))
-            or bool(facts.get("RUNTIME_SERVICES_VERIFIED"))
-        )
-    )
+    ready = bool(facts.get("PRODUCTION_READY"))
     status = "ready" if ready else "missing_required"
     return {
         "capability": capability,

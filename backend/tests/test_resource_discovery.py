@@ -304,3 +304,34 @@ def test_depth_limited_and_unreadable_and_capped_scans_never_assert_missing(env,
         assert rep_capped["coverage_complete"] is False
         assert resource_discovery.coverage_gaps_present(rep_capped) is True
         assert rep_capped["capabilities"]["h3"]["missing"] == []
+
+
+def test_completed_drive_scan_with_system_acl_and_depth_limit_does_not_hide_missing_files(env):
+    """固定盘符后台扫描到达 DONE 后，Windows 系统盘权限拒绝与 4 层深度截断不得把真缺件永远锁死成 UNKNOWN。"""
+    _client, factory, _tmp_path, _ = env
+    with factory.begin() as db:
+        state = resource_discovery.read_state(db)
+        state["scan"] = {
+            "status": "DONE",
+            "queue": [],
+            "coverage": {
+                "C:\\": {
+                    "root": "C:\\",
+                    "source": "drive",
+                    "status": "DONE",
+                    "depth_truncated": True,
+                    "candidate_limit_hit": False,
+                    "unreadable": ["C:\\Users\\WsiAccount"],
+                }
+            },
+        }
+        resource_discovery._save(db, state)
+    with factory() as db:
+        rep = resource_discovery.report(db)
+    assert resource_discovery.coverage_gaps_present(rep) is False
+    assert rep["coverage_complete"] is True
+    assert rep["capabilities"]["moss_fast_lora"]["unknown"] == []
+    assert any(
+        row["component_id"] == "moss-fast-lora"
+        for row in rep["capabilities"]["moss_fast_lora"]["missing"]
+    )

@@ -70,7 +70,7 @@ MOSS_ALL_CAPS = moss_krea2.SETUP_CAPABILITIES
 
 def _steps_for(capabilities: list[str], *, verify_runtime: bool,
                deep_scan: bool = False, adopt: bool = True,
-               reconcile_only: bool = False) -> list[str]:
+               reconcile_only: bool = False, run_samples: bool = False) -> list[str]:
     if reconcile_only or not adopt:
         return ["SCAN", "RECONCILE"] if deep_scan else ["RECONCILE"]
     steps = []
@@ -90,12 +90,12 @@ def _steps_for(capabilities: list[str], *, verify_runtime: bool,
             steps.append("VALIDATE")
         if "image" in capabilities:
             steps.append("IMAGE_VERIFY")
-            if verify_runtime:
+            if verify_runtime and run_samples:
                 steps.append("IMAGE_SAMPLES")
                 steps.append("IMAGE_EDIT_SAMPLES")
         if moss_requested:
             steps.append("MOSS_VERIFY")
-            if verify_runtime:
+            if verify_runtime and run_samples:
                 steps.append("MOSS_SAMPLES")
     if "relayvsr" in capabilities:
         steps.append("RELAYVSR")
@@ -106,7 +106,7 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
             port: int | None = None, variant_id: str | None = None,
             verify_runtime: bool = True, actor: str = "local-user",
             settings=None, deep_scan: bool = False, adopt: bool = True,
-            reconcile_only: bool = False) -> dict[str, Any]:
+            reconcile_only: bool = False, run_samples: bool = False) -> dict[str, Any]:
     """Freeze one authorization into a resumable task.
 
     Enqueuing the same request twice returns the running task instead of
@@ -136,12 +136,17 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
     if resumable:
         cur_req = current.get("request") or {}
         cur_reconcile_mode = bool(cur_req.get("reconcile_only", not cur_req.get("adopt", True)))
+        cur_samples = bool(cur_req.get("run_samples", any(
+            step.get("id") in {"IMAGE_SAMPLES", "IMAGE_EDIT_SAMPLES", "MOSS_SAMPLES"}
+            for step in current.get("steps") or []
+        )))
         if (current.get("project_id") == project_id
                 and sorted(cur_req.get("capabilities") or []) == capabilities
                 and cur_req.get("variant_id") == variant_id
                 and cur_req.get("port") == port
                 and cur_req.get("installation_path") == installation_path
                 and cur_req.get("verify_runtime", True) == verify_runtime
+                and cur_samples == run_samples
                 and cur_req.get("deep_scan", False) == deep_scan
                 and cur_req.get("adopt", True) == adopt
                 and cur_reconcile_mode == reconcile_mode
@@ -162,6 +167,7 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
         deep_scan=deep_scan,
         adopt=adopt,
         reconcile_only=reconcile_mode,
+        run_samples=run_samples,
     )
     if settings is not None and "INSTANCE" in steps:
         # Adopted installations are read-only. Managed installations still ask
@@ -188,6 +194,7 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
             "port": port,
             "variant_id": variant_id,
             "verify_runtime": verify_runtime,
+            "run_samples": run_samples,
             "deep_scan": deep_scan,
             "adopt": adopt,
             "reconcile_only": reconcile_mode,
@@ -223,6 +230,16 @@ def _resume_stopped_task(db, existing, current: dict, *, actor: str) -> dict[str
 
     steps = [dict(row) if isinstance(row, dict) else {"id": str(row), "status": "PENDING"}
              for row in (current.get("steps") or [])]
+    # 若停在后续核验阶段的原因是缺模型文件（例如此前扫描截断跳过了下载），恢复时必须
+    # 把核验与下载重新打开，不能从失败步原地打转。
+    if current.get("error") in {"IMAGE_MODEL_FILE_MISSING", "IMAGE_MODEL_FILES_NOT_VERIFIED",
+                                "RELAYVSR_WEIGHTS_UNAVAILABLE"}:
+        reset_from = next((i for i, row in enumerate(steps) if row.get("id") in {"RECONCILE", "DOWNLOAD"}), None)
+        if reset_from is not None:
+            for row in steps[reset_from:]:
+                row["status"] = "PENDING"
+                row["detail"] = None
+                row.pop("code", None)
     unfinished = next((row for row in steps if row.get("status") not in {"DONE", "SKIPPED"}), None)
     if unfinished is None:
         # Nothing is left to continue: the stopped record stays history and the

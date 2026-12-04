@@ -531,7 +531,12 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       onPrepare={(capability) => prepare([capability])}
     />
 
-    <ResourceScanCard />
+    {(!summary?.installation?.selected || CAPABILITY_ORDER.some((k) => summary?.capabilities?.[k]?.state === 'UNKNOWN'))
+      ? <ResourceScanCard />
+      : <details className="setup-details">
+        <summary><ChevronRight size={12} /> 跨盘检索已有模型与目录（已绑定本机 ComfyUI，需要从其他位置找旧模型时展开）</summary>
+        <ResourceScanCard />
+      </details>}
 
     {/* 回执、提交中提示与报错不挂在检测分支下：检测再慢，用户点了什么、
         后台接没接住，都必须立刻可见。整备进度由能力卡的同一份 summary 投影。 */}
@@ -620,7 +625,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                 : h3Complete
                   ? '本机已找到权重'
                   : summary?.capabilities?.h3?.state === 'UNKNOWN'
-                    ? '扫描未完成，待核验'
+                    ? '待确认本机是否已有文件'
                     : summary ? `需要下载 ${gib(h3Bytes)}` : '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
@@ -635,7 +640,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                 : imagePresent
                   ? '本机已找到权重'
                   : summary?.capabilities?.image?.state === 'UNKNOWN'
-                    ? '扫描未完成，待核验'
+                    ? '待确认本机是否已有文件'
                     : summary ? `需要下载 ${gib(imageBytes)}` : '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
@@ -643,16 +648,14 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             onChange={(event) => toggleCap('moss_krea2', event.target.checked)} />
           <Sparkles size={14} /><span><b>MOSS + Krea 2 电影质感出图（可选引擎 · SFT 50步 + Krea 2 精修）</b>
             <em className={mossPresent ? 'cap-found-warn' : undefined}>
-              {capFacts('moss_krea2')?.RENDER_VERIFIED
-                ? '权重、原生节点与验证小样均已通过'
+              {capFacts('moss_krea2')?.WORKFLOW_VALIDATED || capFacts('moss_krea2')?.RENDER_VERIFIED
+                ? '已就绪，可直接在素材中心与作品中使用'
                 : capFacts('moss_krea2')?.FILES_VERIFIED
-                  ? (capFacts('moss_krea2')?.WORKFLOW_VALIDATED
-                    ? '权重与原生节点已核验，待验证小样'
-                    : '权重已逐字节核验，待核对原生节点与小样')
+                  ? '文件已核验，点击下方即可绑定并核对节点'
                   : mossPresent
                     ? '本机已找到 6 项默认权重，待核验与节点核对'
                     : summary?.capabilities?.moss_krea2?.state === 'UNKNOWN'
-                      ? '扫描未完成，待核验'
+                      ? '待确认本机是否已有文件'
                       : summary?.capabilities?.moss_krea2
                         ? `需要下载 ${gib(capDownloadBytes('moss_krea2', MOSS_KREA2_BYTES))}`
                         : '正在读取本机文件状态'}</em></span>
@@ -662,16 +665,14 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             onChange={(event) => toggleCap('moss_fast_lora', event.target.checked)} />
           <Sparkles size={14} /><span><b>MOSS 4步加速 LoRA（SFT 4 步极速起底，可选，约 1.1 GiB）</b>
             <em className={mossFastPresent ? 'cap-found-warn' : undefined}>
-              {capFacts('moss_fast_lora')?.RENDER_VERIFIED
-                ? 'LoRA 权重、节点与 4 步验证小样均已通过'
+              {capFacts('moss_fast_lora')?.WORKFLOW_VALIDATED || capFacts('moss_fast_lora')?.RENDER_VERIFIED
+                ? '已就绪，可直接在素材中心与作品中使用'
                 : capFacts('moss_fast_lora')?.FILES_VERIFIED
-                  ? (capFacts('moss_fast_lora')?.WORKFLOW_VALIDATED
-                    ? '权重与原生节点已核验，待验证小样'
-                    : '权重已逐字节核验，待核对原生节点与小样')
+                  ? '权重已核验，点击下方即可核对节点并启用'
                   : mossFastPresent
                     ? '本机已找到 LoRA 权重，待核验与节点核对'
                     : summary?.capabilities?.moss_fast_lora?.state === 'UNKNOWN'
-                      ? '扫描未完成，待核验'
+                      ? '待确认本机是否已有文件'
                       : summary?.capabilities?.moss_fast_lora
                         ? `需要下载 ${gib(capDownloadBytes('moss_fast_lora', MOSS_FAST_LORA_BYTES))}`
                         : '正在读取本机文件状态'}</em></span>
@@ -681,16 +682,14 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             onChange={(event) => toggleCap('moss_base', event.target.checked)} />
           <Sparkles size={14} /><span><b>MOSS Base 底座模式（生图可选底座，约 5.0 GiB）</b>
             <em className={mossBasePresent ? 'cap-found-warn' : undefined}>
-              {capFacts('moss_base')?.RENDER_VERIFIED
-                ? 'Base 权重、节点与验证小样均已通过'
+              {capFacts('moss_base')?.WORKFLOW_VALIDATED || capFacts('moss_base')?.RENDER_VERIFIED
+                ? '已就绪，可直接在素材中心与作品中使用'
                 : capFacts('moss_base')?.FILES_VERIFIED
-                  ? (capFacts('moss_base')?.WORKFLOW_VALIDATED
-                    ? '权重与原生节点已核验，待验证小样'
-                    : '权重已逐字节核验，待核对原生节点与小样')
+                  ? '权重已核验，点击下方即可核对节点并启用'
                   : mossBasePresent
                     ? '本机已找到 Base 权重，待核验与节点核对'
                     : summary?.capabilities?.moss_base?.state === 'UNKNOWN'
-                      ? '扫描未完成，待核验'
+                      ? '待确认本机是否已有文件'
                       : summary?.capabilities?.moss_base
                         ? `需要下载 ${gib(capDownloadBytes('moss_base', MOSS_BASE_BYTES))}`
                         : '正在读取本机文件状态'}</em></span>
@@ -719,7 +718,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                 : relayvsrPresent
                   ? '本机已找到权重'
                   : summary?.capabilities?.relayvsr?.state === 'UNKNOWN'
-                    ? '扫描未完成，待核验'
+                    ? '待确认本机是否已有文件'
                     : summary ? `需要下载 ${gib(RELAYVSR_BYTES)}` : '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">

@@ -70,7 +70,14 @@ def test_setup_summary_and_preparation_include_moss_krea2_capability(api, tmp_pa
         assert "DOWNLOAD" in step_ids
         assert "IMAGE_BIND" in step_ids
         assert "MOSS_VERIFY" in step_ids
-        assert "MOSS_SAMPLES" in step_ids
+        assert "MOSS_SAMPLES" not in step_ids
+
+        samples_task = setup_preparation.enqueue(
+            db, project_id=None, capabilities=["moss_krea2"],
+            installation_path=str(comfy_root), port=8188, verify_runtime=True, run_samples=True,
+            settings=settings,
+        )
+        assert "MOSS_SAMPLES" in [s["id"] for s in samples_task["steps"]]
 
 
 def test_manual4_enqueue_supports_moss_krea2_gate_and_payload(api, monkeypatch):

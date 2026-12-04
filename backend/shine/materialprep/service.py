@@ -632,21 +632,26 @@ def create_batch(
         require_rights(db, project_id, rights_id)
 
     generate_ids = _select_generable(db, plan, requirement_ids)
-    # Single pre-queue adjudicator for MOSS + Krea 2: verify the selected engine
-    # and its weights/samples are ready before queuing a production batch.
+    # Single pre-queue adjudicator for MOSS + Krea 2: read the basic-config card
+    # verdict once (via _capabilities) and check each distinct requirement shape.
     if is_moss and kind == "production" and settings is not None:
         from shine.api_asset_center import _capabilities, _moss_request_capability
 
         cap_report = _capabilities(db, settings, engine_params=norm_params)
+        checked_shapes: set[tuple[str, bool, bool]] = set()
         for rid in generate_ids:
             req_row = db.get(AssetRequirement, rid)
             fam = str((req_row.payload or {}).get("family") or "character") if req_row else "character"
+            shape = (fam, use_character_sheet and fam == "character", use_scene_sheet and fam == "scene")
+            if shape in checked_shapes:
+                continue
+            checked_shapes.add(shape)
             probe_payload = {
                 "mode": "T2I",
                 "category": fam,
                 "output": {"width": 1024, "height": 1024},
-                "character_sheet_mode": use_character_sheet and fam == "character",
-                "scene_sheet_mode": use_scene_sheet and fam == "scene",
+                "character_sheet_mode": shape[1],
+                "scene_sheet_mode": shape[2],
                 "validation_only": False,
             }
             moss_cap, can_queue = _moss_request_capability(cap_report, probe_payload)
@@ -656,7 +661,7 @@ def create_batch(
                     detail={
                         "code": "MOSS_KREA2_NOT_READY",
                         "message": moss_cap.get("reason")
-                        or "MOSS + Krea 2 尚未完成本机整备，请前往「设置 → 制作环境」完成整备，或切回 Qwen-Image 2.1。",
+                        or "MOSS + Krea 2 尚未完成本机整备，请前往「基础配置」完成整备，或切回 Qwen-Image 2.1。",
                         "capability": moss_cap,
                     },
                 )

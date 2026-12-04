@@ -539,13 +539,17 @@ def enqueue_library_image_generation(
             project_id=project_id,
         )
         if cap["status"] != "ready":
+            # 拒绝的话就是基础配置那张卡的话（同一句结论、同一个下一步），这里不另写一套。
+            blocker = (cap.get("blockers") or [{}])[0]
+            step = blocker.get("next_step") or {}
             raise HTTPException(
                 409,
                 {
                     "code": "M4_QWEN_IMAGE_NOT_READY",
                     "message": (
-                        "本机 Qwen 出图能力尚未准备就绪；你仍可直接上传图片完成 H3 制作，"
-                        "或在「基础配置」补齐出图能力。"
+                        f"{blocker.get('message') or '本机 Qwen 出图环境尚未准备好。'}"
+                        + (f"下一步：{step['label']}（基础配置）。" if step.get("label") else "")
+                        + "你仍可直接上传图片完成 H3 制作。"
                     ),
                     "capability": cap,
                 },

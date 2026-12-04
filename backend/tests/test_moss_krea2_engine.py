@@ -18,7 +18,7 @@ from shine.comfyops.models import ComfyInstance, ResourceLease
 from shine.materialprep import execution as image_execution
 from shine.materialprep import qwen_workflow, runtime
 from shine.materialprep.engines import moss_krea2, qwen21
-from shine.models import AppSetting, AuditEvent
+from shine.models import AuditEvent
 from tests.test_asset_center import _rights_upload
 
 pytestmark = pytest.mark.integration
@@ -123,6 +123,10 @@ def engine(monkeypatch, api, tmp_path):
         "lora_ready": lora_ready["ready"], "display_name": "test angles", "lora_status": "test",
         "setup_hint": "test", "lora_id": "test", "lora_sha256": "test",
     })
+    monkeypatch.setattr(scene_sheet, "project_scene_sheet_lora", lambda *_args, **_kwargs: {
+        "lora_ready": lora_ready["ready"], "display_name": "test angles", "lora_status": "test",
+        "setup_hint": "test", "lora_id": "test", "lora_sha256": "test",
+    })
     monkeypatch.setattr(api_asset_center, "_validated_library_task", lambda _db, mode, *a, **k: (
         object() if mode == "I2I" and lora_ready["ready"] else None
     ))
@@ -132,7 +136,7 @@ def engine(monkeypatch, api, tmp_path):
     fake = FakeComfy(factory, config.base_url, [edit, *(
         graph for _, graph in moss_krea2.contract_graphs("T2I", names, moss_krea2.DEFAULT_PARAMS)
     )])
-    for module in (api_asset_center, execution, image_execution):
+    for module in (execution, image_execution):
         monkeypatch.setattr(module, "ComfyUIClient", lambda *_args, **_kwargs: fake)
     monkeypatch.setattr(image_execution, "_ensure_renderer", lambda *_args: {
         "renderer_owned": True, "renderer_instance_id": config.instance_id,
@@ -144,6 +148,36 @@ def engine(monkeypatch, api, tmp_path):
         if hasattr(module, "freeze_scene_sheet_lora"):
             monkeypatch.setattr(module, "freeze_scene_sheet_lora", lambda *_args: {"style_loras": [{}]})
     monkeypatch.setattr(execution, "resolve_live_image_loras", lambda *_a, **_k: (lora,))
+    # 基础配置卡片在这个夹具的世界里如实求值。夹具伪造了 MOSS 清单与字节，真实卡片读的
+    # 核验回执这里没有；于是卡片按它由以构成的两件事实作答——权重核验通过、图与渲染器
+    # 相符——并且只对着被问到的那份参数问。这里不绕过裁决，只是让裁决看得见夹具。
+    from shine.comfyops import setup_summary
+
+    def fixture_card(_db, _settings, *, engine_params=None, mode=None):
+        with factory() as db:
+            reports = runtime.moss_runtime_evidence(
+                db, settings, config, params={**moss_krea2.DEFAULT_PARAMS, **(engine_params or {})},
+                object_info=fake.object_info(),
+            )
+            db.commit()
+
+        def answer(name: str) -> dict:
+            admitted = reports[name]["layer"] == runtime.LAYER_GRAPH_VERIFIED
+            return {
+                "key": "moss_krea2", "label": "MOSS + Krea 2 电影质感出图",
+                "state": "READY" if admitted else "BOUND",
+                "summary": "MOSS + Krea 2 权重与节点已核对。" if admitted else "MOSS + Krea 2 尚未准备好。",
+                "next_step": None if admitted else {
+                    "code": "WORKFLOW_NOT_VALIDATED", "label": "核对运行合同", "action": "PREPARE_ENVIRONMENT",
+                },
+                "optional": True, "verified": admitted, "admitted": admitted, "facts": {},
+            }
+
+        card = answer("T2I")
+        card["modes"] = {"T2I": card, "I2I": answer("I2I")}
+        return card
+
+    monkeypatch.setattr(setup_summary, "image_production_verdict", fixture_card)
     return SimpleNamespace(client=client, factory=factory, settings=settings, fake=fake, names=names,
                            catalog=catalog, root=model_root, config=config, lora_ready=lora_ready)
 
@@ -229,7 +263,8 @@ def test_t2i_runs_two_stages_on_one_lease_and_only_final_image_can_be_reviewed(e
         media_id = intermediate.id
         assert len(db.scalars(select(LibraryVersion)).all()) == 1
     assert _cap(client, "MOSS_KREA2_T2I")["verified_families"] == ["character"]
-    assert _cap(client, "MOSS_KREA2_T2I")["state"] != "READY"
+    # 只有一类留证是事实，随报告给出；它不再是门票——能不能生成由基础配置卡片决定。
+    assert _cap(client, "MOSS_KREA2_T2I")["can_generate"] is True
     response = client.post(f"{ROOT}/assets", json={
         "title": "Cannot promote intermediate", "kind": "image", "category": "character", "media_id": media_id,
     })
@@ -237,16 +272,17 @@ def test_t2i_runs_two_stages_on_one_lease_and_only_final_image_can_be_reviewed(e
     assert response.json()["detail"]["code"] == "INTERMEDIATE_MEDIA_NOT_PROMOTABLE"
 
 
-def test_i2i_runs_only_krea_refine_and_requires_a_real_validation_receipt(engine):
+def test_i2i_runs_only_krea_refine_without_a_prior_validation_receipt(engine):
+    """质感精修只跑 Krea 2 一个阶段；正式请求不再要求先有一份验证回执。
+
+    卡片说这份参数的环境已准备好，请求就可以排队——它本身就是一次真实渲染。
+    此前正式请求被挡到用户先手动跑一次「验证小样」为止，那是与卡片并列的第二套裁决。"""
     client, fake = engine.client, engine.fake
     source = _rights_upload(client, _solid_png(256, 256, (10, 100, 220))).json()
     refs = [{"media_id": source["id"], "order": 0, "role": "canvas"}]
-    assert _enqueue(client, mode="I2I", references=refs).json()["items"][0]["status"] == "BLOCKED_CAPABILITY"
-    _run(engine, _enqueue(client, mode="I2I", references=refs, validation_only=True))
+    _run(engine, _enqueue(client, mode="I2I", references=refs))
     assert fake.events == ["upload", "submit:661", "harvest", "free"]
     assert fake.submissions[0]["658"]["inputs"]["denoise"] == 0.35
-    assert _cap(client, "MOSS_KREA2_I2I_REFINE")["state"] == "READY"
-    assert _cap(client, "MOSS_KREA2_T2I")["state"] != "READY"
     with engine.factory() as db:
         assert db.scalar(select(LibraryMedia).where(LibraryMedia.purpose == "intermediate_stage1")) is None
 
@@ -255,20 +291,17 @@ def test_i2i_runs_only_krea_refine_and_requires_a_real_validation_receipt(engine
     ("character", "character_sheet_mode", len(character_sheet.STEP_SPECS)),
     ("scene", "scene_sheet_mode", len(scene_sheet.EDIT_STEP_SPECS)),
 ])
-def test_hybrid_uses_both_gates_and_keeps_existing_qwen_view_order(engine, family, pipeline_flag, edits):
+def test_hybrid_needs_only_the_multiview_lora_and_keeps_existing_qwen_view_order(engine, family, pipeline_flag, edits):
+    """多视图（MOSS 主图 + Qwen 多视角）只比普通文生图多问一件事：那枚 LoRA 在不在。
+
+    不再要求先跑完三类 MOSS 小样，也不再要求 Qwen 图生图的小样——出图环境是否
+    已准备好只由基础配置卡片裁决一次，生产阶段不再层层加门。"""
     client, fake = engine.client, engine.fake
-    engine.lora_ready["ready"] = True
-    blocked = _enqueue(client, category=family, **{pipeline_flag: True}).json()["items"][0]
-    assert blocked["status"] == "BLOCKED_CAPABILITY"
-    for category in ("character", "scene", "prop"):
-        _run(engine, _enqueue(client, category=category, validation_only=True))
-    assert _cap(client, "MOSS_KREA2_T2I")["state"] == "READY"
     engine.lora_ready["ready"] = False
     blocked = _enqueue(client, category=family, **{pipeline_flag: True}).json()["items"][0]
     assert blocked["status"] == "BLOCKED_CAPABILITY"
+    assert "LoRA" in blocked["capability"]["reason"]
     engine.lora_ready["ready"] = True
-    fake.events.clear()
-    fake.leases.clear()
     row = _run(engine, _enqueue(client, category=family, **{pipeline_flag: True}))
     submissions = [item for item in fake.events if item.startswith("submit:")]
     assert submissions == ["submit:561", "submit:661", *["submit:461"] * edits]
@@ -279,16 +312,27 @@ def test_hybrid_uses_both_gates_and_keeps_existing_qwen_view_order(engine, famil
         assert fake.submissions[-edits - 2]["556"]["inputs"]["width"] == 1344
 
 
-def test_corrupt_weight_and_node_schema_do_not_open_the_gate(engine):
+def test_setup_inspection_still_catches_corrupt_weight_and_node_schema_gaps(engine):
+    """损坏权重与节点枚举缺失的体检保留在基础配置专用体检口（moss_runtime_evidence），
+    不再由素材中心生产入口重复拦截。"""
     clip = engine.root / "text_encoders" / engine.names["moss_clip"]
     clip.write_bytes(b"x" * len(b"moss_clip"))
-    assert not _cap(engine.client, "MOSS_KREA2_T2I")["can_validate"]
-    assert _cap(engine.client, "MOSS_KREA2_I2I_REFINE")["can_validate"]
+    with engine.factory() as db:
+        reports = runtime.moss_runtime_evidence(
+            db, engine.settings, engine.config, params=moss_krea2.DEFAULT_PARAMS,
+            object_info=engine.fake.object_info(),
+        )
+    assert reports["T2I"]["layer"] != runtime.LAYER_GRAPH_VERIFIED
+    assert reports["I2I"]["layer"] == runtime.LAYER_GRAPH_VERIFIED
     clip.write_bytes(b"moss_clip")
     engine.fake.infos["CLIPLoader"]["input"]["required"]["type"] = [["krea2", "qwen_image"]]
-    cap = _cap(engine.client, "MOSS_KREA2_T2I")
-    assert not cap["can_validate"]
-    assert cap["graph_report"]["stages"]["moss_stage1"]["invalid_options"]
+    with engine.factory() as db:
+        reports = runtime.moss_runtime_evidence(
+            db, engine.settings, engine.config, params=moss_krea2.DEFAULT_PARAMS,
+            object_info=engine.fake.object_info(),
+        )
+    assert reports["T2I"]["layer"] != runtime.LAYER_GRAPH_VERIFIED
+    assert reports["T2I"]["graph_report"]["stages"]["moss_stage1"]["invalid_options"]
 
 
 def test_unconfirmed_release_cannot_start_stage2_or_release_the_gpu_lease(engine):
@@ -302,51 +346,35 @@ def test_unconfirmed_release_cannot_start_stage2_or_release_the_gpu_lease(engine
         assert db.scalar(select(LibraryVersion)) is None
 
 
-def test_moss_resolve_runtime_survives_inner_qwen_graph_commit(engine, monkeypatch):
-    def readiness_with_commit(db, settings, *, object_info=None):
-        if object_info is not None:
-            runtime.record_graph_verification(
-                db, settings, engine.config, {"complete": True}, source="live_probe",
-            )
-        return {
-            "layer": runtime.LAYER_GRAPH_VERIFIED,
-            "fingerprint": runtime.current_fingerprint(engine.config),
-            "families": {},
-            "renderer": {"state": "RUNNING"},
-            "scene_sheet_lora": {"lora_ready": False},
-        }
-
-    monkeypatch.setattr(runtime, "readiness", readiness_with_commit)
+def test_moss_resolve_runtime_executes_without_duplicate_preflight_graph_audit(engine):
     row = _run(engine, _enqueue(engine.client, validation_only=True))
     with engine.factory() as db:
-        assert db.get(AppSetting, runtime.GRAPH_EVIDENCE_KEY) is not None
         task = db.get(LibraryRenderTask, row["id"])
-        assert db.get(AppSetting, f"image-graph:{task.runtime_fingerprint}") is not None
+        assert task is not None
+        assert task.status == "CANDIDATE_READY"
+        assert task.runtime_fingerprint
 
 
-def test_moss_2k_gate_blocks_character_sheet_bypass_and_i2i_2k_validation(engine):
+def test_large_sizes_queue_on_the_same_card_without_a_separate_2k_sample(engine):
+    """2K 不是另一张门票。
+
+    尺寸只要在请求合同内（≤2048），能不能排队由基础配置卡片对这份引擎参数的结论
+    决定。此前这里另设一道「先出一份 2K 小样」的门，而整备排的样片都是 512，
+    那道门在任何机器上都只能靠人手动再验证一次才过得去。"""
     client = engine.client
     engine.lora_ready["ready"] = True
-    for category in ("character", "scene", "prop"):
-        _run(engine, _enqueue(client, category=category, validation_only=True))
+    big = {"width": 2048, "height": 1152}
     source = _rights_upload(client, _solid_png(256, 256, (10, 100, 220))).json()
     refs = [{"media_id": source["id"], "order": 0, "role": "canvas"}]
-    blocked_i2i_2k = _enqueue(
-        client, mode="I2I", references=refs, validation_only=True, output={"width": 2048, "height": 1152},
-    ).json()["items"][0]
-    assert blocked_i2i_2k["status"] == "BLOCKED_CAPABILITY"
-    with engine.factory() as db:
-        assert db.get(LibraryRenderTask, blocked_i2i_2k["id"]).workflow_revision_hash is None
-    blocked_sheet_2k = _enqueue(
+    refine_2k = _enqueue(client, mode="I2I", references=refs, output=big).json()["items"][0]
+    assert refine_2k["status"] == "QUEUED"
+    sheet_2k = _enqueue(
         client, category="character", character_sheet_mode=True, output={"width": 2048, "height": 2048},
     ).json()["items"][0]
-    assert blocked_sheet_2k["status"] == "BLOCKED_CAPABILITY"
-    _run(engine, _enqueue(client, validation_only=True, output={"width": 2048, "height": 1152}))
-    assert _cap(client, "MOSS_KREA2_2K")["state"] == "READY"
-    queued_sheet_2k = _enqueue(
-        client, category="character", character_sheet_mode=True, output={"width": 2048, "height": 2048},
-    ).json()["items"][0]
-    assert queued_sheet_2k["status"] == "QUEUED"
+    assert sheet_2k["status"] == "QUEUED"
+    row = _run(engine, _enqueue(client, validation_only=True, output=big))
+    assert row["status"] == "CANDIDATE_READY"
+    assert "MOSS_KREA2_2K" not in client.get(f"{ROOT}/capabilities").json()["image_capabilities"]
 
 
 def test_moss_single_image_audit_new_attempt_and_reconcile(engine, monkeypatch):

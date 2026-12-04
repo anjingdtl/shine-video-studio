@@ -62,6 +62,32 @@ def _install_multiple_angles_lora(factory, settings, tmp_path) -> StyleLoraAsset
     return row
 
 
+def _stub_image_card_ready(monkeypatch) -> None:
+    """基础配置「素材出图」卡片替身：让定妆照用例专注于 LoRA 门禁与 5 步执行，不依赖真实 20 GiB 权重。"""
+    from shine.comfyops import setup_summary
+
+    monkeypatch.setattr(
+        setup_summary,
+        "image_production_verdict",
+        lambda _db, _settings, *, engine_params=None, mode=None: {
+            "key": "moss_krea2" if engine_params is not None else "image",
+            "label": "MOSS + Krea 2 电影质感出图" if engine_params is not None else "素材出图（Qwen-Image 2.1）",
+            "state": "VERIFIED_RENDER",
+            "summary": "已经在本机真实生成并留证。",
+            "next_step": None,
+            "optional": engine_params is not None,
+            "verified": True,
+            "admitted": True,
+            "facts": {
+                "FILES_VERIFIED": True,
+                "INSTANCE_BOUND": True,
+                "WORKFLOW_VALIDATED": True,
+                "RENDER_VERIFIED": True,
+            },
+        },
+    )
+
+
 def _seed_i2i_validated(factory, fingerprint: str) -> None:
     from shine.asset_center.contracts import qwen_edit_adapter_hash
 
@@ -289,6 +315,7 @@ def test_missing_lora_blocks_without_degradation_and_rejects_conflicts(tmp_path,
     client = TestClient(app)
     fingerprint = "fp-char-sheet-test"
     _seed_i2i_validated(factory, fingerprint)
+    _stub_image_card_ready(monkeypatch)
     monkeypatch.setattr(
         image_runtime,
         "load_config",
@@ -359,6 +386,7 @@ def test_character_sheet_e2e_single_lease_4_steps_rights_and_delete_protection(t
     client = TestClient(app)
     fingerprint = "fp-char-sheet-e2e"
     _seed_i2i_validated(factory, fingerprint)
+    _stub_image_card_ready(monkeypatch)
     lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
     monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
     monkeypatch.setattr(
@@ -553,6 +581,7 @@ def test_character_sheet_failure_does_not_replay_and_reconcile_refuses_partial_a
     client = TestClient(app)
     fingerprint = "fp-char-sheet-fail"
     _seed_i2i_validated(factory, fingerprint)
+    _stub_image_card_ready(monkeypatch)
     lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
     monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
     monkeypatch.setattr(
@@ -684,6 +713,7 @@ def test_character_sheet_blocks_revoked_rights_and_supports_promoted_version_ref
     client = TestClient(app)
     fingerprint = "fp-char-sheet-rights"
     _seed_i2i_validated(factory, fingerprint)
+    _stub_image_card_ready(monkeypatch)
     lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
     monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
     monkeypatch.setattr(

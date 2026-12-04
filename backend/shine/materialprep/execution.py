@@ -260,86 +260,53 @@ def resolve_runtime(
     settings,
     family: str,
     *,
-    kind: str,
     object_info: dict[str, Any] | None = None,
     engine_id: str = ENGINE_QWEN_2_1,
     engine_payload: dict | None = None,
     renderer_owned: bool = False,
 ) -> dict[str, Any]:
-    """Prove the runtime may really render this family, or refuse by name.
+    """Resolve the bound ComfyUI endpoint and model paths for direct execution.
 
-    A validation run is allowed one layer lower (``GRAPH_VERIFIED``) because
-    requiring a real sample before the first real sample could never be
-    satisfied.  A production batch is not: it needs a current real sample for its
-    own family.
+    Environment readiness (files, downloads, node checks) belongs exclusively to
+    basic setup.  Once basic setup has bound the local image runtime, execution
+    only verifies the loopback/ownership safety boundary and resolves loader
+    filenames, then submits directly to ComfyUI so any genuinely missing weight
+    or node is reported verbatim by ComfyUI instead of blocked by duplicate
+    pre-flight audits.
     """
+    _ = factory
     config = runtime.load_config(settings)
     if not config.base_url or not config.instance_id:
         raise ImageExecutionError("IMAGE_RUNTIME_NOT_READY", code_detail="IMAGE_RUNTIME_NOT_BOUND", family=family)
     base_url = require_loopback_url(
         config.base_url, allow_remote=bool(getattr(settings, "allow_remote_comfyui", False))
     )
+    qwen_fingerprint = runtime.current_fingerprint(config)
     if engine_id == ENGINE_MOSS_KREA2:
-        from shine.api_asset_center import _capabilities, _moss_request_capability
-
         if not renderer_owned or engine_payload is None:
             raise ImageExecutionError("IMAGE_RUNTIME_NOT_READY", code_detail="IMAGE_MANAGED_RENDERER_REQUIRED")
         require_loopback_url(base_url, allow_remote=False)
-        if object_info is None:
-            object_info = ComfyUIClient(base_url, max_retries=0).object_info()
-        with factory() as db:
-            report = _capabilities(db, settings, engine_params=engine_payload["engine_params"],
-                                   object_info=object_info, renderer_owned=True)
-            capability, can_queue = _moss_request_capability(report, engine_payload)
-            db.commit()
-        engine = report["image_engines"]["engines"][engine_id]
-        evidence = engine["mode_runtimes"][engine_payload["mode"]]
-        if not can_queue or evidence["layer"] != runtime.LAYER_GRAPH_VERIFIED:
-            blockers = evidence["blockers"]
-            raise ImageExecutionError(
-                "IMAGE_RUNTIME_NOT_READY",
-                code_detail=blockers[0]["code"] if blockers else "IMAGE_CAPABILITY_NOT_READY",
-                problems=blockers, reason=capability["reason"], family=family,
-            )
-        sealed = (engine_payload.get("capability") or {}).get("runtime_fingerprint")
-        if sealed and sealed != evidence["fingerprint"]:
-            raise ImageExecutionError("IMAGE_RUNTIME_NOT_READY", code_detail="IMAGE_RUNTIME_FINGERPRINT_CHANGED")
-        return {**evidence, "config": config, "base_url": base_url, "object_info": object_info,
-                "qwen_fingerprint": report["t2i_runtime"]["fingerprint"]}
-    files = runtime.verify_model_files(config, settings=settings)
-    runtime.persist_verification(settings, config, files)
-    if not files["complete"]:
-        raise ImageExecutionError(
-            "IMAGE_RUNTIME_NOT_READY",
-            code_detail="IMAGE_MODEL_FILES_NOT_VERIFIED",
-            problems=files["problems"],
-            family=family,
-        )
-    if object_info is None:
-        client = ComfyUIClient(base_url, max_retries=0)
-        object_info = client.object_info()
-    graph_report = runtime.verify_graph_against_object_info(object_info)
-    fingerprint = runtime.current_fingerprint(config, graph_report=graph_report)
-    if not graph_report["complete"]:
-        raise ImageExecutionError(
-            "IMAGE_RUNTIME_NOT_READY",
-            code_detail="IMAGE_GRAPH_NOT_VERIFIED",
-            missing_nodes=graph_report["missing_nodes"],
-            missing_inputs=graph_report["missing_inputs"],
-            family=family,
-        )
-    if kind != "validation":
-        with factory() as db:
-            verified = runtime.render_verified_families(db, fingerprint)
-        if family not in verified:
-            raise ImageExecutionError(
-                "IMAGE_RUNTIME_NOT_READY",
-                code_detail="IMAGE_FAMILY_NOT_RENDER_VERIFIED",
-                family=family,
-                remediation="Run the three small-sample validation tasks for this family first.",
-            )
-    return {"config": config, "base_url": base_url, "fingerprint": fingerprint, "graph_report": graph_report,
-            "object_info": object_info}
+        params = engine_payload.get("engine_params") or moss_krea2.DEFAULT_PARAMS
+        mode = str(engine_payload.get("mode") or "T2I")
+        names, fingerprint = runtime.moss_model_names(settings, config, mode, params)
+        return {
+            "layer": runtime.LAYER_GRAPH_VERIFIED,
+            "fingerprint": fingerprint,
+            "names": names,
+            "blockers": [],
+            "graph_report": None,
+            "config": config,
+            "base_url": base_url,
+            "object_info": object_info,
+            "qwen_fingerprint": qwen_fingerprint,
+        }
+    return {
+        "config": config,
+        "base_url": base_url,
+        "fingerprint": qwen_fingerprint,
+        "graph_report": None,
+        "object_info": object_info,
+    }
 
 
 # --- submission ------------------------------------------------------------
@@ -754,7 +721,7 @@ def execute_item(factory, settings, item_id: str, worker_id: str) -> dict[str, A
                     "validation_only": kind == "validation",
                 }
                 resolved = resolve_runtime(
-                    factory, settings, family, kind=kind,
+                    factory, settings, family,
                     engine_id=ENGINE_MOSS_KREA2, engine_payload=engine_payload,
                     renderer_owned=bool(renderer.get("renderer_owned")),
                 )
@@ -777,7 +744,7 @@ def execute_item(factory, settings, item_id: str, worker_id: str) -> dict[str, A
                     factory, settings, context, version, client, lease_id, resolved,
                     fingerprint, family, prompt, renderer, width=width, height=height, seed=seed,
                 )
-            resolved = resolve_runtime(factory, settings, family, kind=kind)
+            resolved = resolve_runtime(factory, settings, family)
             config = resolved["config"]
             fingerprint = resolved["fingerprint"]
             if not use_scene_sheet:
@@ -979,15 +946,12 @@ def _run_moss_t2i_seed_inside_lease(
     import hashlib
 
     params = {**moss_krea2.DEFAULT_PARAMS, **(context["item_payload"].get("engine_params") or {})}
-    object_info = resolved["object_info"]
     common = dict(names=resolved["names"], params=params, width=width, height=height, seed=seed)
 
     stage1_prompt = moss_krea2.adapt_prompt(prompt.prompt, family, refine=False)
     stage1_graph = moss_krea2.moss_stage1_graph(
         **common, prompt=stage1_prompt, negative_prompt=prompt.negative_prompt,
     )
-    if not moss_krea2.verify_graph(moss_krea2.STAGE1, stage1_graph, object_info)["complete"]:
-        raise ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=moss_krea2.STAGE1.key)
     stage1_sha = graph_hash(stage1_graph)
     ok, s1 = _execute_step_attempt(
         factory, settings, context,
@@ -1025,8 +989,6 @@ def _run_moss_t2i_seed_inside_lease(
     stage2_graph = moss_krea2.krea2_refine_graph(
         **common, prompt=stage2_prompt, negative_prompt=prompt.negative_prompt, uploaded_name=uploaded_name,
     )
-    if not moss_krea2.verify_graph(moss_krea2.STAGE2, stage2_graph, object_info)["complete"]:
-        raise ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=moss_krea2.STAGE2.key)
     stage2_sha = graph_hash(stage2_graph)
     ok, s2 = _execute_step_attempt(
         factory, settings, context,

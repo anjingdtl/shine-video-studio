@@ -473,8 +473,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
           if (settled) {
             if (failedCode) {
               const readable =
-                failedCode === 'IMAGE_FAMILY_NOT_RENDER_VERIFIED'
-                  ? '本机出图工作流尚未完成该分类本地小样验证（IMAGE_FAMILY_NOT_RENDER_VERIFIED），请先在「设置 → 制作环境」完成小样验证'
+                failedCode === 'BLOCKED_CAPABILITY'
+                  ? '本机尚未在基础配置中完成出图环境绑定，请先前往「基础配置」完成整备'
                   : failedCode;
               onMessage?.(`部分素材生成未通过（${readable}），请检查并重试。`, 'error');
             } else if (!(latest.requirements ?? []).some((r) => r.pending_task_id)) {

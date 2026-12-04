@@ -707,14 +707,9 @@ def _edit_graph(
         style_loras=style_loras,
         **(payload.get("style_sampling") or {}),
     )
-    if object_info is None:
-        object_info = client.object_info()
-    from shine.comfy.workflow import validate_against_object_info, validate_graph
+    from shine.comfy.workflow import validate_graph
 
     validate_graph(graph, required_nodes=[str(node["class_type"]) for node in graph.values()])
-    report = validate_against_object_info(graph, {}, object_info)
-    if report["missing_nodes"] or report["missing_inputs"]:
-        raise RuntimeError("QWEN_EDIT_WORKFLOW_CONTRACT_CHANGED")
     if mode == "INPAINT":
         # The pinned official edit graph has no mask input. The actual mask is
         # applied after harvest, with exact-pixel preservation enforced below.
@@ -782,13 +777,12 @@ def _new_image_output_rights(db, payload: dict[str, Any]) -> LibraryRights:
 
 
 def _resolve_image_engine(factory, settings, payload: dict, family: str, renderer: dict) -> dict:
-    kind = "validation" if payload.get("validation_only") else "production"
     if payload.get("image_engine") == ENGINE_MOSS_KREA2:
         return image_execution.resolve_runtime(
-            factory, settings, family, kind=kind, engine_id=ENGINE_MOSS_KREA2, engine_payload=payload,
+            factory, settings, family, engine_id=ENGINE_MOSS_KREA2, engine_payload=payload,
             renderer_owned=bool(renderer.get("renderer_owned")),
         )
-    return image_execution.resolve_runtime(factory, settings, family, kind=kind)
+    return image_execution.resolve_runtime(factory, settings, family)
 
 
 def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
@@ -816,22 +810,15 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
     if mode == "T2I" and family == "scene" and bool(payload.get("scene_sheet_mode")):
         _execute_t2i_scene_sheet(factory, settings, task_id, worker_id, payload, expected_state)
         return
-    if mode == "T2I" and category not in {"character", "costume", "scene", "prop"}:
-        _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "IMAGE_FAMILY_NOT_VERIFIED")
-        return
     width = int((payload.get("output") or {}).get("width", 1024))
     height = int((payload.get("output") or {}).get("height", 1024))
     seed = payload.get("seed")
     if seed is None:
         seed = int.from_bytes(hashlib.sha256(task_id.encode()).digest()[:8], "big")
-    has_2k_capability = bool((payload.get("capability") or {}).get("can_generate"))
-    if (
-        width > 2048
-        or height > 2048
-        or (not is_moss and (width > 1024 or height > 1024)
-            and not payload.get("validation_only") and not has_2k_capability)
-    ):
-        _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "IMAGE_2K_NOT_LOCALLY_VERIFIED")
+    # 尺寸上限是请求合同（256–2048），不是一张需要先出小样才能通过的门票：出图环境
+    # 是否已准备好由基础配置那张卡在排队时裁决过，这里不再按尺寸第二次审核。
+    if width > 2048 or height > 2048:
+        _finish_without_submit(factory, task_id, "BLOCKED_CAPABILITY", "IMAGE_SIZE_OUT_OF_RANGE")
         return
     clients: dict[str, Any] = {}
 
@@ -850,9 +837,8 @@ def _execute_one(factory, settings, task_id: str, worker_id: str) -> None:
             factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
         ) as lease_id:
             renderer = image_execution._ensure_renderer(factory, settings, family)
-            # A validation-only task is the evidence that clears the production
-            # family gate. Sending it through the production resolver would
-            # make first validation impossible (a circular readiness check).
+            # The basic-config card already admitted this task when it was queued;
+            # the resolver only re-proves files and graph against the live renderer.
             resolved = _resolve_image_engine(factory, settings, payload, family, renderer)
             config = resolved["config"]
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
@@ -1574,7 +1560,7 @@ def _execute_character_sheet(
             factory, "IMAGE", _IMAGE_BUDGET_MB, release_models=release_models, wait_seconds=0
         ) as lease_id:
             renderer = image_execution._ensure_renderer(factory, settings, "character")
-            resolved = image_execution.resolve_runtime(factory, settings, "character", kind="production")
+            resolved = image_execution.resolve_runtime(factory, settings, "character")
             client = ComfyUIClient(resolved["base_url"], max_retries=0)
             clients["client"] = client
             object_info = resolved.get("object_info")
@@ -1988,13 +1974,14 @@ def _run_moss_stages(
     params = payload["engine_params"]
     negative_prompt = str(payload.get("negative_prompt") or "")
     common = dict(names=resolved["names"], params=params, width=width, height=height, seed=seed)
-    style_loras = resolve_live_image_loras(factory, settings, payload, object_info=resolved["object_info"],
-                                         base_model=KREA_IMAGE_LORA_BASE) if payload.get("style_loras") else ()
+    style_loras = resolve_live_image_loras(
+        factory, settings, payload,
+        object_info=resolved["object_info"] if resolved.get("object_info") is not None else client.object_info(),
+        base_model=KREA_IMAGE_LORA_BASE,
+    ) if payload.get("style_loras") else ()
     completed = []
 
     def run(stage: GraphStage, graph: dict, label: str) -> dict | None:
-        if not moss_krea2.verify_graph(stage, graph, resolved["object_info"])["complete"]:
-            raise image_execution.ImageExecutionError("IMAGE_GRAPH_NOT_VERIFIED", stage=stage.key)
         ok, step = _run_sheet_step(
             factory=factory, settings=settings, task_id=task_id, worker_id=worker_id,
             payload={**payload, "style_loras": []} if stage == moss_krea2.STAGE1 and style_loras else payload,

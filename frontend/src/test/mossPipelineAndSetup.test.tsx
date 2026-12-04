@@ -117,7 +117,7 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
     expect(onGoSetup).toHaveBeenCalledTimes(1);
   });
 
-  it('shows 整备中 or 待验证小样 badge instead of 已就绪 before MOSS sample verification completes', async () => {
+  it('shows 整备中 while preparing and 已就绪 without forcing sample badge once READY', async () => {
     const summary = {
       snapshot_version: 2,
       computed_at: '2026-12-03T12:00:00Z',
@@ -131,11 +131,11 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
         moss_krea2: {
           key: 'moss_krea2',
           label: 'MOSS + Krea 2 电影质感出图',
-          state: 'BOUND',
+          state: 'READY',
           optional: true,
-          facts: { FILES_FOUND: true, FILES_VERIFIED: true, WORKFLOW_VALIDATED: true, RENDER_VERIFIED: false },
-          summary: 'MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。',
-          next_step: { code: 'TRIAL_NOT_RUN', label: '生成 MOSS + Krea 2 验证样片', reason: '待验证小样', action: 'TRIAL' },
+          facts: { FILES_FOUND: true, FILES_VERIFIED: true, INSTANCE_BOUND: true, WORKFLOW_VALIDATED: true, RENDER_VERIFIED: false },
+          summary: '权重与本机 ComfyUI 节点已就绪，可直接在素材中心与作品中使用。',
+          next_step: null,
           missing_files: [],
           two_step: {
             files: { state: 'READY', label: '文件已就绪并核验' },
@@ -147,7 +147,7 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
       primary_capability: 'moss_krea2',
       action_required: null,
       blockers: [],
-      preparation: { status: 'RUNNING', task_id: 't1', current: 'MOSS_SAMPLES', steps: [] },
+      preparation: { status: 'RUNNING', task_id: 't1', current: 'MOSS_VERIFY', steps: [] },
       manual_download_root: 'D:/Shine/data/comfyops/manual-downloads',
     };
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -155,7 +155,25 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
     );
     render(<SetupEnvironmentStatus projectId="" />);
     expect(await screen.findByText('整备中')).toBeInTheDocument();
-    expect(screen.queryByText('已就绪')).not.toBeInTheDocument();
+    expect(screen.queryByText('待验证小样')).not.toBeInTheDocument();
+
+    // 整备完成且节点核对通过，直接显示「已就绪」，不再显示「待验证小样」卡住用户。
+    cleanup();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({
+        ...summary,
+        capabilities: {
+          moss_krea2: {
+            ...summary.capabilities.moss_krea2,
+            two_step: { files: { state: 'READY', label: '文件已就绪并核验' }, run: { state: 'READY', label: '已验证可运行' } },
+          },
+        },
+        preparation: { status: 'DONE', task_id: 't1', current: null, steps: [] },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    render(<SetupEnvironmentStatus projectId="" />);
+    expect(await screen.findByText('已就绪')).toBeInTheDocument();
+    expect(screen.queryByText('待验证小样')).not.toBeInTheDocument();
   });
 
   it('persists image engine and forwards engine + consented LLM on custom-prompt regeneration in M4', async () => {

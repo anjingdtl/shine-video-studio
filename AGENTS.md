@@ -38,6 +38,10 @@
 先例：2026-11-16 素材准备→导演包唯一链路轮（`docs/ACCEPTANCE_20261116_MATERIAL_TO_PACKAGE_UNIQUENESS.md`）——
 晋升/确认/上传/合并共用一个采纳执行者，journey/overview/导演包/素材清单读同一份 `shot.bindings` 事实。
 
+**防叠床架屋补则（2026-12-04 修订）：**
+- **基础配置是唯一环境整备与检查口，离开基础配置不得再埋审核门。** 只要基础配置已绑定可用运行时（`binding_state == "READY"`），素材中心、四阶/七阶生产入口与 Worker 直接放行并交给实际执行器（ComfyUI）运行；真实缺件、缺节点或显存不足由执行器报错并如实呈现，严禁在下游各环节再叠加验证小样门票、分族/尺寸预审、重复哈希复扫或二次节点合同审计。
+- **一次整备一步到位，禁止强塞耗时小样与假未完成死锁。** 基础配置能力卡以「文件核验 + 实例绑定 + 节点存在核对」达到 `READY`（已就绪），不得把「生成多张验证小样」作为 `READY` 前提或默认强绑进整备流程；全盘后台兜底扫描（`source="drive"`）到达 `DONE` 后，系统盘固有权限受限目录与盘符扫描深度截断不得把真缺件锁死为 `UNKNOWN` 而跳过下载。
+
 ## 2. 一套事实：唯一落点表
 
 任何东西只有一个合法落点。下表只写角色和解析规则，实际路径由当前机器的配置解析（见 §0）。
@@ -148,6 +152,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 外部结果必须经 `agent_call.classify_external_outcome()` 分为 `NOT_SENT` / `RESPONSE_RECEIVED` / `UNKNOWN`，依据 Provider 层已记录的 HTTP 状态，不猜测；流式响应「headers 未到不等于请求未送达」。被服务端确认过的流绝不静默重发。
 - 已落盘产物在整条身份链吻合时是权威：从已存字节续跑质检，不联系渲染器、不重提；记录采纳前先核验磁盘字节。
 - 一次授权只买一次新尝试（`start_pipeline_new_attempt` 在同一事务里消费授权）；429 按 `Retry-After` / 指数退避重试，它是「拒绝且没有答案」，5xx 与超时仍是未知结论、不重放。「这一镜归谁」只由 `comfyops/ownership.py` 回答。
+- 基础配置与出图准入以唯一绑定态为准：`setup_summary.image_production_verdict` 只认基础配置绑定态（`binding_state == "READY"`），Qwen 全模式、2K 尺寸与 MOSS 全变体不再设分族小样、2K 小样或 Worker 提交前节点二次重审，真缺件或显存不足交由 ComfyUI 原样报错；默认一键整备（`run_samples=False`）完成文件核验、绑定与节点核对即达 `READY`，不再强制生成验证小样；固定盘符后台扫描（`source="drive"`）到达 `DONE` 后，系统盘权限受限目录与深度截断不再阻断缺件判定与下载，缺件失败任务恢复时重开核验与下载（2026-12-04 修订）。
 
 **质量门与校准**
 
@@ -159,6 +164,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 
 - 导演模式的页面保持挂载、只切 `hidden`；面板必须承受数据未到或字段缺失（不得出现让整棵树崩溃的取值），缺失字段给可读值。用户必须做的动作统一用 `.required-action` / `.must-button` 并带简短说明，不得只显示裸错误码。
 - 完成态与进度只来自服务端（journey、台账）：前端不得另算就绪、不得累计自己的进度。三处配置入口同读 `GET /api/v1/setup/verdict`。
+- 素材中心去审核化：创作首页与图片工坊只保留创作、任务、素材与统一晋升链（`reviewAndPromoteVersion`），不在基础配置之外展示分项「本机能力」审核表、工坊机器码阻塞清单、侧栏能力审核卡或因环境状态提前禁用的灰按钮；基础配置卡在 `UNKNOWN` 时不得隐藏操作按钮，停步错误提示须带规范标点断句，跨盘检索区在已绑定可用安装且无 `UNKNOWN` 项时默认折叠（2026-12-04 修订）。
 - ⑦后期成片是单一选集链路；字幕的生成、批准、应用只在⑦；字幕事实读 `shot.spec.dialogue`，时码与装配同源。每集秒数的唯一裁决是 `episode_video_seconds`；画幅只在⑤一个控制节点。
 - 成片库是既有台账的只读视图；成片删除是墓碑，不改写历史；「当前采用版本」只在用户显式选中时改变（`media/video_layout.py`）。全机只有一个输出根目录（`media/output_layout.py::output_root`），变更只走 `PUT /api/v1/settings/output-directory`：保存即迁移，逐字节核验通过才在一个事务里切换。
 - 删除作品不可逆、没有回收站，只能由用户在项目管理页勾选后经清单式确认触发（连文件一并删除，2026-11-30 用户裁定；2026-12-02 用户裁定解除项目级待核对/死锁拦截并新增批量「释放项目进程锁定」）：`project_deletion.project_locks` 是项目级锁定的唯一清点，`project_deletion.release_project_locks` 是释放项目进程锁定的唯一执行者（解除待核对/排队/运行任务以解禁 LLM 重配置、撤销 AI 管家授权、定向关闭受管后台并释放显卡租约，保留作品与素材），`project_deletion.deletion_blockers` 仅拦截系统/物理级障碍（输出目录迁移中、四阶库未开、归属不明或无法关闭的后台进程），`delete_project` 在删库删文件前先复用同一锁释放执行者，预览同源回滚。后台栈只经 `release_managed_processes_guarded(only=…)` 定向关闭，归属不明进程绝不盲杀。文件归属只看台账（`output_layout._referenced_paths`）：只删不再被任何台账行引用的文件，绝不整棵删除作品文件夹。审计、支持台账与安装历史保留；删除与锁释放能力均不声明给 Copilot。（2026-12-02 修订）
@@ -219,6 +225,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 影片类型 / 代理环境规则 / 长文本切分与预算 | `h3/film_type.py` / `http_env.py` / `segment_document` 与 `budget_report` |
 | 提交是否已结清 / 审片身份 | `production/runner._job_submission_settled` / `client_review_identity`（输入经 `TrackedProvider`） |
 | 审片就绪 / 缺件分类 / 基础配置执行 | `advisory_review_readiness` / `capability_report` / 「一键准备」`/setup/prepare/execute` |
+| 出图准入裁决 / 全盘扫描缺口判定 | `setup_summary.image_production_verdict`（只认绑定态）/ `resource_discovery.coverage_gaps_present` |
 | 配置是否同一 / 配方读取 / 配置结论 | `runtime_configuration.same_configuration` / `load_runtime_recipe` / `GET /api/v1/setup/verdict` |
 | 环境就绪与能力标签 / 运行身份 | `foundation/environment.py` / `source_identity.py` |
 | 页面步骤完成态 / 排产镜头范围 | `GET /projects/{id}/journey` / 其 storyboard `planned_shot_ids` |

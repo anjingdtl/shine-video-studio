@@ -163,7 +163,8 @@ def test_validation_pngs_are_valid_and_aligned():
     assert corner == b"\x00\x00\x00\xff"
 
 
-def test_image_capability_requires_all_three_families_and_exposes_trial_without_project(studio, monkeypatch):
+def test_image_capability_is_ready_once_files_bound_and_nodes_verified(studio, monkeypatch):
+    """出图能力一旦文件核验、绑定并核对节点通过，即直接 READY 可用，不再拿小样当作未完成待办。"""
     from shine.comfyops import setup_summary
     from shine.comfyops.setup_summary import _next_action
     from shine.materialprep import runtime as image_runtime
@@ -207,22 +208,60 @@ def test_image_capability_requires_all_three_families_and_exposes_trial_without_
         partial_report = capability_report(db, settings, "image", installation={"root": "r"}, project_id=None)
     assert partial_report["facts"]["WORKFLOW_VALIDATED"] is True
     assert partial_report["facts"]["RENDER_VERIFIED"] is False
-    assert partial_report["facts"]["PRODUCTION_READY"] is False
-    assert partial_report["two_step"]["run"]["state"] == "UNVERIFIED"
-    action = _next_action(
-        {"choice_required": False},
-        {"image": partial_report},
-        project_id=None,
-    )
-    assert action is not None
-    assert action["code"] == "TRIAL_NOT_RUN"
-    assert action["action"] == "TRIAL"
-    assert action["capability"] == "image"
+    assert partial_report["state"] == "READY"
+    assert partial_report["next_step"] is None
+    assert partial_report["two_step"]["run"]["state"] == "READY"
+    assert _next_action({"choice_required": False}, {"image": partial_report}, project_id=None) is None
 
     verified_families.update({"scene": "att-2", "prop": "att-3"})
     with factory() as db:
         full_report = capability_report(db, settings, "image", installation={"root": "r"}, project_id=None)
     assert full_report["facts"]["RENDER_VERIFIED"] is True
     assert full_report["facts"]["PRODUCTION_READY"] is True
+    assert full_report["state"] == "VERIFIED_RENDER"
     assert full_report["two_step"]["run"]["state"] == "READY"
     assert _next_action({"choice_required": False}, {"image": full_report}, project_id=None) is None
+
+def test_image_production_verdict_is_single_binding_gate_without_re_auditing(studio, monkeypatch):
+    """生产的唯一准入事实就是基础配置是否已绑定出图运行时（binding_state == READY）。
+
+    不再在生产阶段重扫磁盘文件、重审工作流合同或要求验证样片：基础配置绑定好后，
+    Qwen 与 MOSS 各模式/变体一律直通；未绑定或未生成运行配置时只指向基础配置。"""
+    from shine.comfyops import setup_summary
+    from shine.comfyops.setup_summary import image_production_verdict, refuse_unprepared_image
+
+    _, factory, _tmp, settings = studio
+    binding = {"state": "READY"}
+    monkeypatch.setattr(
+        setup_summary,
+        "_image_binding_state",
+        lambda st: {"binding_state": binding["state"], "recipe": {"state": "READY"}},
+    )
+
+    with factory() as db:
+        ready = image_production_verdict(db, settings)
+        assert ready["admitted"] is True
+        assert ready["state"] == "READY"
+        assert ready["next_step"] is None
+
+        moss_ready = image_production_verdict(
+            db, settings, engine_params={"moss_variant": "base", "use_moss_fast_lora": False},
+        )
+        assert moss_ready["admitted"] is True
+        assert moss_ready["key"] == "moss_base"
+        assert moss_ready["modes"]["T2I"]["admitted"] is True
+        assert moss_ready["modes"]["I2I"]["admitted"] is True
+
+        binding["state"] = "PENDING_RECIPE"
+        pending = image_production_verdict(db, settings)
+        assert pending["admitted"] is False
+        assert pending["next_step"]["label"] == "完善本机运行配置"
+        assert refuse_unprepared_image(pending) == (
+            "出图运行时已绑定，尚需在基础配置完善本机运行配置。下一步：完善本机运行配置（基础配置）。"
+        )
+
+        binding["state"] = "NOT_BOUND"
+        missing = image_production_verdict(db, settings)
+        assert missing["admitted"] is False
+        assert missing["state"] == "MISSING"
+        assert missing["next_step"]["label"] == "前往基础配置"

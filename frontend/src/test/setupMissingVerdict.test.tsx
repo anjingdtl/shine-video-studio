@@ -105,4 +105,49 @@ describe('能力卡缺件入口与文件裁决同源', () => {
     expect(screen.getByText(/再点一次「一键准备」会重新批准同一份计划/)).toBeTruthy();
     expect(screen.queryByText(/ValueError/)).toBeNull();
   });
+
+  it('状态未知卡片仍提供补扫整备按钮，且缺件停步文案有清晰标点断句', async () => {
+    const base = setupSummary();
+    stub = new StudioStub(baseRoutes());
+    stub.add({
+      method: 'GET', pattern: /setup\/summary/,
+      respond: () => jsonResponse(setupSummary({
+        capabilities: {
+          ...base.capabilities,
+          moss_fast_lora: {
+            ...base.capabilities.image,
+            key: 'moss_fast_lora',
+            label: 'MOSS 4步加速 LoRA',
+            optional: true,
+            state: 'UNKNOWN',
+            summary: '本机资源检索未完成，暂无法断言缺件。',
+            next_step: { code: 'SCAN_INCOMPLETE', label: '完成本机检索', reason: '等待扫描', action: 'SCAN' },
+            missing_files: [],
+            two_step: {
+              files: { state: 'UNKNOWN', label: '本机检索未完成（1 个文件待确认）' },
+              run: { state: 'BLOCKED', label: '等待文件确认', reason: '先点击按钮补扫确认本机文件，再核对可用节点' },
+            },
+          },
+        },
+        preparation: {
+          status: 'FAILED', task_id: 'setup-t', current: 'MOSS_VERIFY',
+          steps: [
+            { id: 'MOSS_VERIFY', label: '核对节点', status: 'FAILED', code: 'IMAGE_MODEL_FILE_MISSING',
+              detail: 'MOSS + Krea 2 权重或原生节点未通过核对：moss_image_sft_4step_v2.0.safetensors' },
+          ],
+          done: 0, total: 1,
+          message: 'MOSS + Krea 2 权重或原生节点未通过核对：moss_image_sft_4step_v2.0.safetensors',
+          error: 'IMAGE_MODEL_FILE_MISSING',
+        },
+      })),
+    });
+    const prepare = vi.fn();
+    render(<SetupEnvironmentStatus projectId="proj-1" onPrepare={prepare} />);
+    const rescanBtn = await screen.findByRole('button', { name: /重新检索并整备/ }, { timeout: 20000 });
+    await userEvent.click(rescanBtn);
+    expect(prepare).toHaveBeenCalledWith('moss_fast_lora', expect.anything());
+    // 不再无标点粘字（...safetensors已经在前面...）
+    expect(screen.queryByText(/safetensors已经/)).toBeNull();
+    expect(screen.getByText(/safetensors。/)).toBeTruthy();
+  });
 });

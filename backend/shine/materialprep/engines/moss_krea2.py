@@ -28,7 +28,6 @@ SETUP_VARIANT_PARAMS = {
 }
 SETUP_CAPABILITIES = frozenset(SETUP_VARIANT_PARAMS)
 CAPABILITY_KEYS = {"T2I": "MOSS_KREA2_T2I", "I2I": "MOSS_KREA2_I2I_REFINE"}
-CAPABILITY_2K = "MOSS_KREA2_2K"
 REQUIRED_NODES = {
     STAGE1.key: ("UNETLoader", "ModelSamplingAuraFlow", "CLIPLoader", "VAELoader", "CLIPTextEncode",
                  "EmptyFlux2LatentImage", "KSampler", "VAEDecode", OUTPUT_CLASS_TYPE),
@@ -55,9 +54,26 @@ def required_components(catalog: dict, mode: str, params: dict) -> list[dict]:
     return [by_role[role] for role in sorted(_required_roles(mode, params))]
 
 
-def setup_component_ids(catalog: dict, capability: str) -> set[str]:
-    roles = _required_roles("T2I", SETUP_VARIANT_PARAMS[capability])
+def component_ids_for_params(catalog: dict, params: dict[str, Any]) -> set[str]:
+    """The catalog components one MOSS parameter set really loads."""
+    roles = _required_roles("T2I", {**DEFAULT_PARAMS, **params})
     return {row["component_id"] for row in catalog["components"] if row.get("role") in roles}
+
+
+def setup_component_ids(catalog: dict, capability: str) -> set[str]:
+    return component_ids_for_params(catalog, SETUP_VARIANT_PARAMS[capability])
+
+
+def setup_capability_for_params(params: dict[str, Any]) -> str:
+    """The setup card that owns one MOSS parameter set.
+
+    The basic-config cards are the only readiness verdict, so a request is
+    answered by its own card - never by a second ladder computed elsewhere.
+    """
+    merged = {**DEFAULT_PARAMS, **params}
+    if merged["moss_variant"] == "base":
+        return "moss_base"
+    return "moss_fast_lora" if merged["use_moss_fast_lora"] else "moss_krea2"
 
 
 def adapt_prompt(prompt: str, family: str, *, refine: bool) -> str:

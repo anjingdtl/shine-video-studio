@@ -269,7 +269,7 @@ describe('页面直连执行旁路已收掉', () => {
     render(<SetupCenter projectId="proj-1" />);
     await detect();
     expect(screen.queryByText(/真实试镜一次/)).toBeNull();
-    expect(screen.getByRole('button', { name: /一键绑定渲染器并核对运行合同/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /一键整备并启用/ })).toBeTruthy();
   });
 
   it('出图验证通过上方唯一能力卡交给后台一键准备，不在页面重复显示或直连启动渲染器', async () => {
@@ -294,7 +294,7 @@ describe('页面直连执行旁路已收掉', () => {
     render(<SetupCenter projectId="proj-1" />);
     await detect();
     expect(screen.queryByText('素材出图能力')).toBeNull();
-    const fixButtons = screen.getAllByRole('button', { name: /一键绑定渲染器并核对运行合同/ });
+    const fixButtons = screen.getAllByRole('button', { name: /一键整备并启用/ });
     await user.click(fixButtons[fixButtons.length - 1]);
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[]; variant_id?: string };
@@ -330,7 +330,7 @@ describe('页面直连执行旁路已收掉', () => {
     stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(unknownSummary) });
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    expect(screen.getAllByText('扫描未完成，待核验')).toHaveLength(3);
+    expect(screen.getAllByText('待确认本机是否已有文件')).toHaveLength(3);
     expect(screen.queryByText(/需要下载/)).toBeNull();
   });
 });

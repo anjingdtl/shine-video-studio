@@ -675,6 +675,17 @@ export const SETUP_CAPABILITY_LABEL: Record<SetupCapabilityState, string> = {
   UNKNOWN: '状态未知',
 };
 
+/** 一张能力卡的状态角标。基础配置页与素材中心共用这一处实现，不会各写一套词：
+ *  整备任务正在推进这张卡 →「整备中」；其余直接读状态词表（文件与节点过关即「已就绪」）。 */
+export function setupCapabilityBadge(
+  _key: string,
+  cap: { state: SetupCapabilityState; next_step?: { code?: string | null } | null;
+    two_step?: { run?: { state?: string } } | null },
+): string {
+  if (cap.two_step?.run?.state === 'PREPARING') return '整备中';
+  return SETUP_CAPABILITY_LABEL[cap.state] ?? cap.state;
+}
+
 export type EnvironmentSnapshot = {
   schema: 'shine.environment.v1';
   comfyui_root: string | null;

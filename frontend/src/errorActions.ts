@@ -164,6 +164,12 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
     serverMessage: true,
   },
   IMAGE_RUNTIME_NOT_READY: { reason: '本机出图环境还没就绪', action: { label: '去基础配置', target: 'setup-env' } },
+  IMAGE_MODEL_FILE_MISSING: {
+    reason: '缺少所需的模型文件',
+    why: '点击上方对应能力卡片的「下载安装缺文件」，系统会自动下载缺件并完成配置',
+    action: { label: '去基础配置下载', target: 'setup-env' },
+    serverMessage: true,
+  },
   IMAGE_FAMILY_NOT_RENDER_VERIFIED: {
     reason: '这一类素材还没有在本机真实出过验证样片',
     why: '正式出图前需要先在制作环境完成一次三类真实样片验证，验证通过后会自动放行。',

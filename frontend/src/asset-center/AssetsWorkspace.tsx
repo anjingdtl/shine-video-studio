@@ -1,22 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Archive, ArrowLeft, ArrowRight, AudioLines, BadgeCheck, Brush, Check, ChevronDown, CircleHelp,
+  Archive, ArrowLeft, ArrowRight, AudioLines, BadgeCheck, Brush, Check, ChevronDown,
   Copy, Eraser, FileAudio2, FileImage, ImagePlus, LibraryBig, LoaderCircle, Mic2,
   RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { ApiError } from '../api';
 import { formatElapsedSeconds } from '../shared/formatElapsed';
+import { ImagePreview } from '../shared/ImagePreview';
 import type { Asset, Project } from '../api';
 import {
   archiveLibraryAsset, assignLibraryVersion, createImageJobs, createLibraryAsset,
   createVoiceFreezeGrant, createVoiceJob, freezeLibraryVoice, getCapabilities, getLibraryAsset,
-  getLibraryTask, getVisualFacts, grantVersionPromotion, listAssignments, listLibraryAssets, listLibraryVoices,
+  getLibraryTask, getSetupCapabilities, getVisualFacts, listAssignments, listLibraryAssets, listLibraryVoices,
   newLibraryImageAttempt,
-  patchLibraryAsset, promoteLibraryVersion, qcLibraryVersion, reconcileLibraryImageTask,
+  patchLibraryAsset, reconcileLibraryImageTask,
+  reviewAndPromoteVersion,
   saveProjectAssetToLibrary,
   uploadLibraryMedia,
 } from './api';
-import type { CapabilityReport, ImageEngine, ImageGraphReport, LibraryAsset, LibraryTask, LibraryVersion } from './api';
+import type {
+  CapabilityReport, ImageEngine, LibraryAsset, LibraryTask, LibraryVersion,
+  SetupCapabilityVerdict,
+} from './api';
 import { MaterialGenerationProgress } from '../components/MaterialGenerationProgress';
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
 import { PlaqueHeader, ThemeWatermark } from '../components/ornaments/GuofengOrnaments';
@@ -39,7 +44,7 @@ const PAGES: Array<{ id: AssetCenterPage; label: string; icon: typeof Sparkles }
 ];
 
 const LABELS: Record<string, string> = {
-  BLOCKED_CAPABILITY: '等待本机能力验证', QUEUED: '排队中', WAITING_GPU: '等待显卡资源', RUNNING: '生成中',
+  BLOCKED_CAPABILITY: '未完成基础配置', QUEUED: '排队中', WAITING_GPU: '等待显卡资源', RUNNING: '生成中',
   CANDIDATE_READY: '候选已生成', READY_FOR_REVIEW: '等待人工审核', PROMOTED: '已晋升', UNKNOWN: '结果待核对',
   RECONCILE_REQUIRED: '需要核对', FAILED: '未完成', CANCELLED: '已取消', CANCEL_REQUESTED: '正在安全取消',
   CANDIDATE: '待技术检查', QC_FAILED: '技术检查未通过', FROZEN: '已试听冻结', PREVIEW: '试听审核中',
@@ -116,59 +121,10 @@ function useFreshList(query = '') {
   return { assets, setAssets, loading, error, refresh };
 }
 
-function capabilityLabel(capability: { state: string; reason: string; can_generate?: boolean; can_queue?: boolean }) {
-  if (capability.can_generate) return '本机已验证';
-  if (capability.can_queue) return '可提交 · 生成后试听';
-  if (capability.can_queue === false && capability.state !== 'READY') return '本机声音运行时未就绪';
-  if (capability.state === 'PENDING_LOCAL_VALIDATION') return '待本机验证';
-  return capability.state;
-}
-
-/** 服务端真实报告的出图阻塞码 → 中文原因与下一步。未登记的码只展示码本身，不编造解释。 */
-const IMAGE_BLOCKER_LABELS: Record<string, { text: string; next: string }> = {
-  IMAGE_RUNTIME_NOT_BOUND: { text: '还没有绑定本机出图运行时（ComfyUI 实例与模型目录）。', next: '打开本机出图配置，完成绑定。' },
-  IMAGE_RENDERER_RECIPE_MISSING: { text: '受管渲染器的运行配方缺失，或与当前绑定的实例不一致。', next: '打开本机出图配置，重新准备运行环境。' },
-  IMAGE_RENDERER_RECIPE_MISMATCH: { text: '出图运行时绑定的实例与本机运行配置不是同一个实例。', next: '打开本机出图配置重新检查对齐。' },
-  IMAGE_RENDERER_MEMORY_INSUFFICIENT: { text: '本机显存或内存不够运行出图渲染器。', next: '先关闭占显存的其它进程或等待 H3 任务释放后重试。' },
-  IMAGE_MODEL_ROOT_NOT_CONFIGURED: { text: '出图模型目录还没有配置。', next: '打开本机出图配置，指定模型目录。' },
-  IMAGE_MODEL_FILE_MISSING: { text: '固定清单里的模型权重文件在本机缺失。', next: '在基础配置安装或导入对应权重。' },
-  IMAGE_MODEL_SIZE_MISMATCH: { text: '模型权重文件大小与固定清单不一致。', next: '重新下载或导入该权重；核验通过前不会使用它。' },
-  IMAGE_MODEL_HASH_MISMATCH: { text: '模型权重文件没有通过逐字节哈希核验。', next: '重新下载或导入该权重；核验通过前不会使用它。' },
-  IMAGE_MODEL_PIN_PENDING_LOCAL_VERIFICATION: { text: '此权重清单等待实机校验。', next: '完成受管 ComfyUI 与权重整备。' },
-  IMAGE_MODEL_BYTES_NOT_VERIFIED: { text: '权重大小或 SHA256 与清单不符。', next: '核对受管模型目录中的权重。' },
-  IMAGE_MODEL_PATH_AMBIGUOUS: { text: '多个模型目录中有同名文件。', next: '核对 ComfyUI 的模型路径。' },
-  IMAGE_GRAPH_NOT_VERIFIED: { text: '出图工作流还没有在本机渲染器上验证。', next: '打开本机出图配置，运行一次工作流验证。' },
-  IMAGE_RENDERER_GONE: { text: '本机出图渲染器已经退出，端口不再监听；崩溃证据（启动参数与退出码）在出图配置里可查。', next: '打开本机出图配置，按崩溃证据核对渲染器的解释器与原生库，再重新启动渲染器。' },
-  IMAGE_RENDERER_EXITED_DURING_STARTUP: { text: '出图渲染器在启动过程中自己退出了，没有开始监听端口。', next: '打开本机出图配置查看渲染器启动日志与退出码，修复后重新启动渲染器。' },
-};
-
-type ImageBlockerRow = { code: string; text: string; next: string };
-
-/** 只把服务端已经报告的阻塞具名化：T2I/RGBA 读 t2i_runtime.blockers；
- *  编辑类模式另读 graph_report 的真实节点差异。不发明服务端没有的结论。 */
-function imageBlockerRows(capabilities: CapabilityReport | null, mode: string,
-  capability: { graph_report?: ImageGraphReport | null } | undefined): ImageBlockerRow[] {
-  const rows: ImageBlockerRow[] = [];
-  const runtime = capabilities?.t2i_runtime ?? {};
-  const blockers = Array.isArray(runtime.blockers) ? runtime.blockers as Array<{ code?: string }> : [];
-  for (const blocker of blockers) {
-    const code = String(blocker?.code ?? '');
-    if (!code) continue;
-    const known = IMAGE_BLOCKER_LABELS[code];
-    rows.push(known ? { code, ...known } : { code, text: '服务端报告了这一阻塞项。', next: '打开本机出图配置查看详情。' });
-  }
-  if (mode !== 'T2I' && mode !== 'RGBA') {
-    const report = capability?.graph_report;
-    if (report && report.complete === false) {
-      const missing = [...(report.missing_nodes ?? []), ...(report.missing_inputs ?? [])];
-      if (report.error_code) {
-        rows.push({ code: report.error_code, text: '编辑工作流检查没有完成。', next: '打开本机出图配置，确认渲染器可达后重试。' });
-      } else if (missing.length) {
-        rows.push({ code: 'IMAGE_EDIT_GRAPH_INCOMPLETE', text: `本机渲染器缺少编辑工作流需要的节点或输入：${missing.join('、')}。`, next: '安装或更新对应节点包后重新验证。' });
-      }
-    }
-  }
-  return rows;
+/** 一项素材的封面版本：有采用版本就用采用版本，否则用最新的候选。
+ *  采用版本只在人工晋升时写入，所以「还没有采用版本」不等于「没有图」。 */
+function coverVersion(asset: LibraryAsset): LibraryVersion | null {
+  return asset.current_version ?? asset.latest_version ?? null;
 }
 
 export function AssetsWorkspace({
@@ -180,13 +136,21 @@ export function AssetsWorkspace({
   onOpenImageSetup?: () => void;
 }) {
   const [capabilities, setCapabilities] = useState<CapabilityReport | null>(null);
-  const [capabilityError, setCapabilityError] = useState('');
   const [capabilityRevision, setCapabilityRevision] = useState(0);
   const refreshCapabilities = useCallback(() => setCapabilityRevision((revision) => revision + 1), []);
   useEffect(() => {
     let alive = true;
-    getCapabilities().then((row) => { if (alive) { setCapabilities(row); setCapabilityError(''); } })
-      .catch((error) => { if (alive) setCapabilityError(errorText(error)); });
+    getCapabilities().then((row) => { if (alive) setCapabilities(row); })
+      .catch(() => { /* 创作页不因只读能力接口失败而阻塞创作 */ });
+    return () => { alive = false; };
+  }, [capabilityRevision]);
+  // 只在首页判断基础配置是否已完成出图整备；具体环境体检与修复统一在「基础配置」页。
+  const [setupCapabilities, setSetupCapabilities] = useState<Record<string, SetupCapabilityVerdict> | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setSetupCapabilities(null);
+    getSetupCapabilities().then((rows) => { if (alive) setSetupCapabilities(rows); })
+      .catch(() => { /* 读取失败不弹出审核告警 */ });
     return () => { alive = false; };
   }, [capabilityRevision]);
   const title = PAGES.find((item) => item.id === page)?.label ?? '创作首页';
@@ -227,12 +191,12 @@ export function AssetsWorkspace({
           <div className="asset-center-header-actions">
             <span className="asset-local-badge"><i />本机素材库</span>
             <ThemeSwitcher />
-            <button className="asset-icon-button" aria-label="重新读取能力状态" onClick={refreshCapabilities}><RefreshCw size={15} /></button>
+            <button className="asset-icon-button" aria-label="刷新页面状态" onClick={refreshCapabilities}><RefreshCw size={15} /></button>
           </div>
         </header>
-        {capabilityError && <div className="asset-inline-error" role="alert">暂时无法读取本机能力状态：{capabilityError}</div>}
         <div className="asset-center-page">
-          {page === 'home' && <HomePage capabilities={capabilities} onNavigate={navigate} projectId={projectId} />}
+          {page === 'home' && <HomePage capabilities={capabilities} onNavigate={navigate} projectId={projectId}
+            setupCapabilities={setupCapabilities} onOpenImageSetup={onOpenImageSetup} />}
           {page === 'images' && <ImageWorkshop capabilities={capabilities} onNavigate={navigate}
             onValidated={refreshCapabilities} onOpenImageSetup={onOpenImageSetup} projectId={projectId} />}
           {page === 'voices' && <VoiceWorkshop capabilities={capabilities} onNavigate={navigate} />}
@@ -244,7 +208,21 @@ export function AssetsWorkspace({
   );
 }
 
-function HomePage({ capabilities, onNavigate, projectId }: { capabilities: CapabilityReport | null; onNavigate: (page: AssetCenterPage) => void; projectId: string }) {
+/** 唯一环境整备与检查口在「基础配置」：创作首页只在基础配置尚未完成出图绑定时显示一条轻量引导，
+ *  不再在基础配置之外重复列出分项能力审核表。 */
+function setupCardBlocked(card: SetupCapabilityVerdict | null | undefined): boolean {
+  if (!card) return false;
+  const run = card.two_step?.run;
+  if (run) return run.state === 'BLOCKED';
+  if (card.state === 'BOUND') return card.next_step?.code !== 'TRIAL_NOT_RUN';
+  return !['READY', 'VERIFIED_RENDER'].includes(card.state);
+}
+
+function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOpenImageSetup }: {
+  capabilities: CapabilityReport | null; onNavigate: (page: AssetCenterPage) => void; projectId: string;
+  setupCapabilities: Record<string, SetupCapabilityVerdict> | null;
+  onOpenImageSetup?: () => void;
+}) {
   const { assets, loading, error } = useFreshList();
   const [tasks, setTasks] = useState<LibraryTask[]>([]);
   const [taskError, setTaskError] = useState('');
@@ -264,6 +242,8 @@ function HomePage({ capabilities, onNavigate, projectId }: { capabilities: Capab
     { icon: Brush, title: '局部修订', description: '用画布涂出要修改的像素区域。', page: 'images' as const, mode: 'INPAINT' },
     { icon: AudioLines, title: '整理声音', description: '导入对白、音色、音效或音乐。', page: 'voices' as const, mode: '' },
   ];
+  const imageCard = setupCapabilities?.image;
+  const imageBlocked = setupCardBlocked(imageCard);
   return <>
     <section className="asset-welcome">
       <ThemeWatermark placement="hero" />
@@ -271,6 +251,10 @@ function HomePage({ capabilities, onNavigate, projectId }: { capabilities: Capab
         <p>导入、创作、审核并整理图片与声音。需要时再把选定版本分配给导演工作台中的作品。</p></div>
       <div className="asset-welcome-art"><div className="asset-art-card art-one"><FileImage size={23} /></div><div className="asset-art-card art-two"><AudioLines size={22} /></div><div className="asset-art-orbit" /></div>
     </section>
+    {imageCard && imageBlocked && <div className="required-action asset-capability-next" role="status">
+      <p>本机尚未在「基础配置」完成出图环境整备，完成一次整备即可在工坊直接生成。</p>
+      {onOpenImageSetup && <button type="button" className="must-button" onClick={onOpenImageSetup}>前往基础配置</button>}
+    </div>}
     {projectId && <MaterialGenerationProgress projectId={projectId} onOpenLibrary={() => onNavigate('library')} />}
     <section className="asset-section">
       <div className="asset-section-heading"><div><h2>开始创作</h2><p>选择一种常见操作。</p></div></div>
@@ -281,35 +265,15 @@ function HomePage({ capabilities, onNavigate, projectId }: { capabilities: Capab
       </div>
     </section>
     <section className="asset-home-grid">
-      <div className="asset-card asset-status-card"><div className="asset-card-heading"><div><h2>本机能力</h2><p>模型能力和真实推理状态分开显示。</p></div><CircleHelp size={17} /></div>
-        <CapabilityRows capabilities={capabilities} />
-      </div>
       <div className="asset-card"><div className="asset-card-heading"><div><h2>最近任务</h2><p>刷新页面后仍可继续查看任务状态。</p></div><button className="btn-text" onClick={() => onNavigate('images')}>打开工坊</button></div>
         {taskError && <p className="asset-error-text">{taskError}</p>}
         {tasks.length ? <div className="asset-task-list">{tasks.slice(0, 5).map((task) => <TaskRow key={task.id} task={task} />)}</div> : <div className="asset-empty-small">{capabilities ? '还没有任务。' : '正在读取任务状态…'}</div>}
       </div>
-    </section>
-    <section className="asset-card asset-recent-card"><div className="asset-card-heading"><div><h2>最近素材</h2><p>全局库中的素材及版本，不依赖任何影视项目。</p></div><button className="btn-text" onClick={() => onNavigate('library')}>查看全部 <ArrowRight size={14} /></button></div>
-      {loading ? <p className="asset-muted">正在读取素材…</p> : error ? <p className="asset-error-text">{error}</p> : assets.length ? <div className="asset-compact-grid">{assets.slice(0, 6).map((asset) => <MiniAsset key={asset.id} asset={asset} />)}</div> : <div className="asset-empty-small">素材库是空的。可以先在图片工坊导入一张图片。</div>}
+      <div className="asset-card asset-recent-card"><div className="asset-card-heading"><div><h2>最近素材</h2><p>全局库中的素材及版本，不依赖任何影视项目。</p></div><button className="btn-text" onClick={() => onNavigate('library')}>查看全部 <ArrowRight size={14} /></button></div>
+        {loading ? <p className="asset-muted">正在读取素材…</p> : error ? <p className="asset-error-text">{error}</p> : assets.length ? <div className="asset-compact-grid">{assets.slice(0, 6).map((asset) => <MiniAsset key={asset.id} asset={asset} />)}</div> : <div className="asset-empty-small">素材库是空的。可以先在图片工坊导入一张图片。</div>}
+      </div>
     </section>
   </>;
-}
-
-function CapabilityRows({ capabilities, engine }: { capabilities: CapabilityReport | null; engine?: ImageEngine }) {
-  const rows = engine === 'moss_krea2' ? [
-    ['文生图', capabilities?.image_capabilities.MOSS_KREA2_T2I],
-    ['单图质感精修', capabilities?.image_capabilities.MOSS_KREA2_I2I_REFINE],
-    ['2K 输出', capabilities?.image_capabilities.MOSS_KREA2_2K],
-  ] as const : [
-    ['文生图', capabilities?.image_capabilities.QWEN_IMAGE_T2I],
-    ['图生图与多图合成', capabilities?.image_capabilities.QWEN_IMAGE_I2I],
-    ['局部修订遮罩', capabilities?.image_capabilities.QWEN_IMAGE_INPAINT],
-    ['透明 PNG 与 2K', capabilities?.image_capabilities.QWEN_IMAGE_RGBA],
-    ['声音设计与普通话对白', capabilities?.voice_capabilities.TTS_MANDARIN],
-  ] as const;
-  return <div className="asset-capability-list">{rows.map(([label, capability]) => <div key={label} className="asset-capability-row">
-    <span>{label}</span><b className={capability?.can_generate ? 'ready' : 'pending'}><i />{capability ? capabilityLabel(capability) : '读取中'}</b>
-  </div>)}</div>;
 }
 
 function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup, projectId }: {
@@ -320,47 +284,48 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   projectId: string;
 }) {
   const draftStorageKey = 'shine-assets-image-draft-v1';
-  const restoredDraft = storedObject(draftStorageKey);
+  const base = storedObject(draftStorageKey);
   const pendingIntentStorageKey = 'shine-assets-pending-image-intent-v1';
-  const [imageEngine, setImageEngine] = useState<ImageEngine>(restoredDraft.imageEngine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1');
-  const [refinerDenoise, setRefinerDenoise] = useState(Number(restoredDraft.refinerDenoise) || 0.35);
-  const [mossVariant, setMossVariant] = useState<'sft' | 'base'>(restoredDraft.mossVariant === 'base' ? 'base' : 'sft');
-  const [mossFast, setMossFast] = useState(mossVariant === 'sft' && Boolean(restoredDraft.mossFast));
-  const [mossSheet, setMossSheet] = useState(Boolean(restoredDraft.mossSheet));
-  const [variantReport, setVariantReport] = useState<{ key: string; report: CapabilityReport } | null>(null);
-  const [mode, setMode] = useState(typeof restoredDraft.mode === 'string' ? restoredDraft.mode : 'T2I');
-  const [title, setTitle] = useState(typeof restoredDraft.title === 'string' ? restoredDraft.title : '');
-  const [prompt, setPrompt] = useState(typeof restoredDraft.prompt === 'string' ? restoredDraft.prompt : '');
-  const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(Array.isArray(restoredDraft.styleLoras) ? restoredDraft.styleLoras : []);
-  const [stylePreset, setStylePreset] = useState<string | null>(typeof restoredDraft.stylePreset === 'string' ? restoredDraft.stylePreset : null);
-  const [category, setCategory] = useState(typeof restoredDraft.category === 'string' ? restoredDraft.category : 'character');
-  const [width, setWidth] = useState(Number(restoredDraft.width) || 1024);
-  const [height, setHeight] = useState(Number(restoredDraft.height) || 1024);
-  const [candidateCount, setCandidateCount] = useState(Number(restoredDraft.candidateCount) || 1);
-  const [transparent, setTransparent] = useState(Boolean(restoredDraft.transparent));
-  const [characterSheet, setCharacterSheet] = useState(Boolean(restoredDraft.characterSheet));
+  const [imageEngine, setImageEngine] = useState<ImageEngine>(base.imageEngine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1');
+  const [refinerDenoise, setRefinerDenoise] = useState(Number(base.refinerDenoise) || 0.35);
+  const [mossVariant, setMossVariant] = useState<'sft' | 'base'>(base.mossVariant === 'base' ? 'base' : 'sft');
+  const [mossFast, setMossFast] = useState(mossVariant === 'sft' && Boolean(base.mossFast));
+  const [mossSheet, setMossSheet] = useState(Boolean(base.mossSheet));
+  const [mode, setMode] = useState(typeof base.mode === 'string' ? base.mode : 'T2I');
+  const [title, setTitle] = useState(typeof base.title === 'string' ? base.title : '');
+  const [prompt, setPrompt] = useState(typeof base.prompt === 'string' ? base.prompt : '');
+  const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(Array.isArray(base.styleLoras) ? base.styleLoras : []);
+  const [stylePreset, setStylePreset] = useState<string | null>(typeof base.stylePreset === 'string' ? base.stylePreset : null);
+  const [category, setCategory] = useState(typeof base.category === 'string' ? base.category : 'character');
+  const [width, setWidth] = useState(Number(base.width) || 1024);
+  const [height, setHeight] = useState(Number(base.height) || 1024);
+  const [candidateCount, setCandidateCount] = useState(Number(base.candidateCount) || 1);
+  const [transparent, setTransparent] = useState(Boolean(base.transparent));
+  const [characterSheet, setCharacterSheet] = useState(Boolean(base.characterSheet));
   const [characterSheetNote, setCharacterSheetNote] = useState(
-    typeof restoredDraft.characterSheetNote === 'string' ? restoredDraft.characterSheetNote : '',
+    typeof base.characterSheetNote === 'string' ? base.characterSheetNote : '',
   );
-  const [references, setReferences] = useState<ReferenceMedia[]>(Array.isArray(restoredDraft.references) ? restoredDraft.references : []);
-  const [maskMedia, setMaskMedia] = useState<ReferenceMedia | null>(restoredDraft.maskMedia ?? null);
-  const [targetAssetId, setTargetAssetId] = useState<string>(restoredDraft.targetAssetId ?? '');
+  const [references, setReferences] = useState<ReferenceMedia[]>(Array.isArray(base.references) ? base.references : []);
+  const [maskMedia, setMaskMedia] = useState<ReferenceMedia | null>(base.maskMedia ?? null);
+  const [targetAssetId, setTargetAssetId] = useState<string>(base.targetAssetId ?? '');
   const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(() => readPendingIntent(pendingIntentStorageKey));
   const [reusableAssets, setReusableAssets] = useState<LibraryAsset[]>([]);
   const [tasks, setTasks] = useState<LibraryTask[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [savedMask, setSavedMask] = useState(Boolean(restoredDraft.maskMedia));
+  const [savedMask, setSavedMask] = useState(Boolean(base.maskMedia));
   const fileInput = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLElement>(null);
   const taskStorageKey = 'shine-assets-recent-tasks';
-  useEffect(() => {
+  const loadReusableAssets = useCallback(() => {
     let alive = true;
     listLibraryAssets('', '').then((result) => {
       if (alive) setReusableAssets(result.items.filter((asset) => asset.kind === 'image' && asset.current_version?.status === 'PROMOTED'));
     }).catch(() => { if (alive) setReusableAssets([]); });
     return () => { alive = false; };
   }, []);
+  useEffect(() => loadReusableAssets(), [loadReusableAssets]);
   const [visualFacts, setVisualFacts] = useState<null | { film_type: string | null; world: string; project_title: string }>(null);
   const isMoss = imageEngine === 'moss_krea2';
   const isCharacterSheet = !isMoss && mode === 'I2I' && characterSheet;
@@ -374,29 +339,9 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     getVisualFacts(projectId).then((facts) => { if (alive) setVisualFacts(facts); }).catch(() => { if (alive) setVisualFacts(null); });
     return () => { alive = false; };
   }, [projectId, inheritsProject]);
-  const t2iCapability = capabilities?.image_capabilities.QWEN_IMAGE_T2I;
   const characterSheetCapability = capabilities?.image_capabilities.QWEN_IMAGE_CHARACTER_SHEET;
   const readyTaskIds = tasks.filter((task) => task.status === 'CANDIDATE_READY').map((task) => task.id).join('|');
-  const variantKey = isMoss && mode === 'T2I' && (mossFast || mossVariant !== 'sft') ? `${mossVariant}/${mossFast}` : '';
-  useEffect(() => {
-    if (!variantKey) return;
-    let alive = true;
-    getCapabilities({ moss_variant: mossVariant, use_moss_fast_lora: mossFast })
-      .then((report) => { if (alive) setVariantReport({ key: variantKey, report }); })
-      .catch(() => { if (alive) setVariantReport(null); });
-    return () => { alive = false; };
-  }, [variantKey, mossVariant, mossFast, readyTaskIds]);
-  const mossReport = variantKey ? variantReport?.key === variantKey ? variantReport.report : null : capabilities;
-  const mossProjection = mossReport?.image_engines?.engines.moss_krea2;
-  const moss2k = hybridFamily !== 'scene' && Math.max(width, height) >= 2048 ? mossReport?.image_capabilities.MOSS_KREA2_2K : undefined;
-  const selectedCapability = isMoss
-    ? hybridFamily ? mossProjection?.sheet_capabilities?.[hybridFamily]
-      : mossReport?.image_capabilities[isMossRefine ? 'MOSS_KREA2_I2I_REFINE' : 'MOSS_KREA2_T2I']
-    : isCharacterSheet
-    ? characterSheetCapability
-    : mode === 'T2I'
-      ? (transparent ? capabilities?.image_capabilities.QWEN_IMAGE_RGBA : t2iCapability)
-      : capabilities?.image_capabilities[`QWEN_IMAGE_${mode}`];
+  const mossProjection = capabilities?.image_engines?.engines.moss_krea2;
   useEffect(() => {
     if (readyTaskIds) onValidated();
   }, [readyTaskIds, onValidated]);
@@ -504,7 +449,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
       const image: ReferenceMedia = { id: media.id, media_id: media.id, filename: media.filename, sha256: media.sha256,
         width: media.width, height: media.height, media_url: media.media_url, rights_id: media.rights_id,
         role: purpose === 'mask' ? 'mask' : references.length ? 'garment' : 'canvas', order: purpose === 'mask' ? 0 : references.length };
-      if (purpose === 'mask') { setMaskMedia(image); setSavedMask(true); setNotice('遮罩已上传并校验尺寸；正式图工作流仍需本机 mask 能力验证。'); }
+      if (purpose === 'mask') { setMaskMedia(image); setSavedMask(true); setNotice('遮罩已上传并校验尺寸。'); }
       else {
         if (references.length === 0 && image.width && image.height) {
           if (mode === 'INPAINT' || mode === 'RGBA') {
@@ -535,9 +480,25 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     await uploadFile(file, 'mask');
   }
 
-  async function submit(validationOnly = false) {
+  /** 唯一的请求执行者：意图先落盘再发送，收到确认才清除。表单提交和「重新生成」
+   *  都走这里，所以断网后的「核对并恢复」对两者是同一条路，不会多出一条提交路径。 */
+  async function sendRequest(body: Record<string, unknown>) {
+    const intent = preparePendingIntent(pendingIntentStorageKey, body);
+    setPendingIntent(intent);
+    try {
+      const response = await createImageJobs({ ...body, idempotency_key: intent.idempotency_key });
+      setTasks((rows) => [...response.items, ...rows].slice(0, 8));
+      saveTaskIds(response.items);
+      clearPendingIntent(pendingIntentStorageKey, intent, setPendingIntent);
+      setNotice(response.notice);
+    } catch (reason) {
+      if (isDefinitiveRejection(reason)) clearPendingIntent(pendingIntentStorageKey, intent, setPendingIntent);
+      throw reason;
+    }
+  }
+
+  async function submit() {
     setBusy(true); setError(''); setNotice('');
-    let intent: PendingIntent | null = null;
     try {
       if (isCharacterSheet) {
         if (references.length !== 1) throw new Error('角色定妆照需要且只需要一张角色参考图。');
@@ -582,7 +543,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         references: references.map(({ id, media_id, version_id, order, role }) => ({ media_id: media_id ?? (version_id ? undefined : id), version_id, order, role })),
         mask_media_id: mode === 'INPAINT' || manualCutout ? maskMedia?.id : null,
         output: hybridFamily === 'scene' ? { width: 1344, height: 768 } : { width, height }, seed: null,
-        candidate_count: validationOnly || hybridFamily ? 1 : candidateCount, validation_only: validationOnly,
+        candidate_count: hybridFamily ? 1 : candidateCount, validation_only: false,
         transparent: !isMoss && (transparent || mode === 'RGBA'),
         ...(isMoss ? {
           image_engine: imageEngine,
@@ -594,18 +555,72 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         parent_version_id: targetParentVersionId,
         expected_asset_state_version: targetStateVersion,
       };
-      intent = preparePendingIntent(pendingIntentStorageKey, body);
-      setPendingIntent(intent);
-      const response = await createImageJobs({ ...body, idempotency_key: intent.idempotency_key });
-      setTasks((rows) => [...response.items, ...rows].slice(0, 8));
-      saveTaskIds(response.items);
-      clearPendingIntent(pendingIntentStorageKey, intent, setPendingIntent);
-      setNotice(response.notice);
+      await sendRequest(body);
     } catch (reason) {
-      if (intent && isDefinitiveRejection(reason)) clearPendingIntent(pendingIntentStorageKey, intent, setPendingIntent);
       setError(errorText(reason));
     }
     finally { setBusy(false); }
+  }
+
+  /** 结果卡上的「重新生成」：按这个任务当初的要求再请求一次。它是一个新的用户决定，
+   *  所以带新的请求编号走同一个入口；结果不确定的任务不会走到这里（那种任务只对账）。 */
+  async function regenerate(task: LibraryTask) {
+    if (!task.request || busy) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      await sendRequest(task.request);
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+    finally { setBusy(false); }
+  }
+
+  /** 结果卡上的「确认入库」：与素材库详情同一条「检查 → 授权 → 人工晋升」链路。 */
+  async function admitResult(task: LibraryTask) {
+    const result = task.result_version;
+    if (!result || busy) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const version = await reviewAndPromoteVersion(result);
+      setTasks((rows) => rows.map((row) => row.id === task.id
+        ? { ...row, result_version: { ...result, status: version.status } } : row));
+      setNotice(`「${result.asset_title ?? '这张图'}」V${result.ordinal} 已通过检查并入库，成为正式版本。`);
+      loadReusableAssets();
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+    finally { setBusy(false); }
+  }
+
+  /** 结果卡上的「继续修改」：把这张图载入为底图，交给表单去写修改指令。
+   *  这张图已经入库时新候选成为它所在素材的下一个版本，否则只是一次新的独立尝试——
+   *  哪种情况由「它是不是当前采用版本」这一份台账事实决定，这里不另作判断。 */
+  function editResult(task: LibraryTask) {
+    const result = task.result_version;
+    if (!result || busy) return;
+    if (!result.media_id || !result.width || !result.height) {
+      setError('这张图没有可用的底图记录，无法载入为底图。可以到全局素材库下载后再导入。');
+      return;
+    }
+    setError(''); setNotice('');
+    const engine: ImageEngine = task.image_engine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1';
+    setImageEngine(engine);
+    setCharacterSheet(false); setMossSheet(false); setTransparent(false);
+    setMode('I2I');
+    setReferences([{
+      id: `media:${result.media_id}`, media_id: result.media_id, filename: result.filename,
+      sha256: result.sha256, width: result.width, height: result.height,
+      media_url: result.media_url, rights_id: '', role: 'canvas', order: 0,
+    }]);
+    setMaskMedia(null); setSavedMask(false);
+    setTitle(result.asset_title ?? '');
+    if (result.asset_category) setCategory(result.asset_category);
+    setWidth(result.width); setHeight(result.height);
+    setTargetAssetId(reusableAssets.some((asset) => asset.id === result.asset_id && asset.current_version?.id === result.id)
+      ? result.asset_id : '');
+    setPrompt('');
+    setNotice(`已把「${result.asset_title ?? '这张图'}」V${result.ordinal} 载入为底图：写下修改指令后生成新的候选，原图保留不动。`);
+    formRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   }
 
   async function recoverPendingIntent() {
@@ -631,15 +646,10 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const manualCutoutReady = mode === 'RGBA' && references.length === 1 && Boolean(maskMedia)
     && references[0].filename.toLowerCase().endsWith('.png')
     && references[0].width === width && references[0].height === height;
-  const canGenerate = isCharacterSheet
-    ? Boolean(characterSheetCapability?.can_generate && characterSheetCapability?.lora_ready)
-    : Boolean((selectedCapability?.can_generate && (!moss2k || moss2k.can_generate)) || manualCutoutReady);
-  const canValidate = !isCharacterSheet && Boolean(selectedCapability?.can_validate && (!moss2k || !isMossRefine && moss2k.can_validate));
-  const blockerRows = !isMoss && selectedCapability && !selectedCapability.can_generate && !manualCutoutReady
-    ? imageBlockerRows(capabilities, mode, selectedCapability) : [];
   const csLoraMissing = Boolean(characterSheetCapability && !characterSheetCapability.lora_ready);
+  const noticeNeedsSetup = Boolean(notice && notice.includes('基础配置'));
   return <div className="asset-workshop-layout">
-    <section className="asset-card asset-workshop-form">
+    <section className="asset-card asset-workshop-form" ref={formRef} aria-label="图片创作表单">
       <div className="asset-card-heading"><div><div className="asset-eyebrow">图片工坊</div><h2>创作一组可审核的图片候选</h2><p>原图和参考图会保留来源，生成任务刷新后仍可查看。</p></div></div>
       <div className="asset-mode-grid asset-engine-picker" role="group" aria-label="图像引擎">
         <button type="button" className={!isMoss ? 'active' : ''} aria-pressed={!isMoss} disabled={busy}
@@ -656,7 +666,6 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           return <button key={value} type="button" className={mode === value ? 'active' : ''} aria-pressed={mode === value}
             disabled={unsupported} title={unsupported ? '该模式由 Qwen-Image 2.1 提供' : undefined} onClick={() => selectMode(value)}>
             {isMoss && value === 'I2I' ? '质感精修' : label}
-            {!isMoss && value === 'INPAINT' && !capabilities?.image_capabilities?.QWEN_IMAGE_INPAINT?.can_generate && <span className="pending-dot">待本机验证</span>}
           </button>;
         })}
       </div>
@@ -701,7 +710,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
               <span>{characterSheet ? '已启用定妆照' : '启用'}</span>
             </label>
           </div>
-          {csLoraMissing && (
+          {isCharacterSheet && csLoraMissing && (
             <div className="asset-cs-lora-warn" role="status">
               <b>缺少「Qwen 多视角镜头」LoRA（{characterSheetCapability?.lora_status ?? 'NOT_INSTALLED'}）</b>
               <p>{characterSheetCapability?.setup_hint || '请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载并完成纳管；角色定妆照不会静默降级为无 LoRA 生图。'}</p>
@@ -796,50 +805,22 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
         <p>刷新或断网后可以用原请求编号核对并恢复；恢复不会再次提交同一任务。</p>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void recoverPendingIntent()}>核对并恢复上次请求</button>
       </div>}
-      {manualCutoutReady ? <div className="asset-capability-notice ready"><span><i />遮罩去背景可用</span><p>白色区域保留主体，黑色区域生成透明像素；这是确定性本机像素处理，不依赖或冒充 Qwen 分割模型。</p></div>
-        : selectedCapability && <div className={`asset-capability-notice ${canGenerate ? 'ready' : 'pending'}`}>
-          <span><i />{capabilityLabel(moss2k && !moss2k.can_generate ? moss2k : selectedCapability)}</span>
-          <p>{moss2k && !moss2k.can_generate ? moss2k.reason : selectedCapability.reason}</p>
-          {isMoss && selectedCapability.blockers?.length ? <ul className="asset-blocker-list">
-            {selectedCapability.blockers.map((blocker, i) => <li key={`${blocker.code}-${blocker.filename ?? i}`}>
-              <b>{blocker.filename ?? blocker.code}</b><span>{IMAGE_BLOCKER_LABELS[blocker.code]?.text ?? '查看本机出图配置。'}</span>
-              {blocker.stages && (() => {
-                const detail = Object.values(blocker.stages).flatMap((stage) => [
-                  ...(stage.missing_nodes ?? []),
-                  ...(stage.missing_inputs ?? []).map((item) => typeof item === 'string' ? item : `${item.class_type ?? ''}.${item.input ?? ''}`),
-                  ...(stage.invalid_options ?? []).map((item) => `${item.input ?? ''}=${String(item.value ?? '')}`),
-                ]).filter(Boolean);
-                return detail.length ? <small>{detail.join('、')}</small> : null;
-              })()}
-            </li>)}
-          </ul> : null}
-          {blockerRows.length > 0 && <ul className="asset-blocker-list">
-            {blockerRows.map((row) => (
-              <li key={row.code}><b>{row.code}</b><span>{row.text}</span><em>下一步：{row.next}</em></li>
-            ))}
-          </ul>}
-          {!selectedCapability.can_generate && requiresReferences && references.length === 0 && (
-            <p className="asset-blocker-reference">这一模式还需要至少一张底图或参考图：请先在上方导入图片。这是请求本身的前置条件，与本机能力验证是两件事。</p>
-          )}
-        </div>}
-      {canValidate && !canGenerate && <div className="asset-validation-note">{isMoss
-        ? '本机验证会生成待审核候选。文生图需分别验证人物、场景、道具，才会开放正式生成。'
-        : '本机验证会真实提交一张样例到当前 ComfyUI，并生成待审核候选；不会自动晋升或开放正式生成。'}</div>}
+      {manualCutoutReady && <div className="asset-capability-notice ready"><span><i />遮罩去背景可用</span><p>白色区域保留主体，黑色区域生成透明像素；这是确定性本机像素处理，不依赖或冒充 Qwen 分割模型。</p></div>}
       {error && <div className="asset-inline-error" role="alert">{error}</div>}
-      {notice && <div className="asset-success-note" role="status"><Check size={15} />{notice}</div>}
-      <button className="btn-primary btn-wide" disabled={busy || (isMossRefine && references.length !== 1) || (isCharacterSheet ? (!canGenerate || references.length !== 1) : ((mode === 'T2I' && references.length > 0) || (!canGenerate && !canValidate) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit(!isCharacterSheet && !manualCutoutReady && !canGenerate && canValidate)}>
-        {busy ? <><LoaderCircle className="asset-spin" size={16} />正在保存请求…</> : isCharacterSheet ? (canGenerate ? <><WandSparkles size={16} />生成 16:9 角色定妆照（双肩上 + 三视图）</> : <><ShieldCheck size={16} />等待多视角 LoRA / I2I 就绪</>) : manualCutoutReady ? <><Eraser size={16} />生成透明 PNG 候选</> : canGenerate ? <><WandSparkles size={16} />生成图片候选</> : canValidate ? <><ShieldCheck size={16} />运行一次本机验证样例</> : <><ShieldCheck size={16} />等待本机能力验证</>}
+      {notice && <div className="asset-success-note" role="status">
+        <Check size={15} /><span>{notice}</span>
+        {noticeNeedsSetup && onOpenImageSetup && (
+          <button type="button" className="btn-text" onClick={onOpenImageSetup}>前往基础配置</button>
+        )}
+      </div>}
+      <button className="btn-primary btn-wide" disabled={busy || (isMossRefine && references.length !== 1) || (isCharacterSheet ? (csLoraMissing || references.length !== 1) : ((mode === 'T2I' && references.length > 0) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit()}>
+        {busy ? <><LoaderCircle className="asset-spin" size={16} />正在保存请求…</> : isCharacterSheet ? (csLoraMissing ? <><ShieldCheck size={16} />定妆照暂不可用</> : <><WandSparkles size={16} />生成 16:9 角色定妆照（双肩上 + 三视图）</>) : manualCutoutReady ? <><Eraser size={16} />生成透明 PNG 候选</> : <><WandSparkles size={16} />生成图片候选</>}
       </button>
-      {capabilities && !canGenerate && !canValidate && !manualCutoutReady && onOpenImageSetup && (
-        <button type="button" className="btn-secondary" onClick={onOpenImageSetup}>打开本机出图配置</button>
-      )}
     </section>
     <aside className="asset-workshop-side">
-      {isMoss && <div className="asset-card"><div className="asset-card-heading"><h2>MOSS + Krea 2 本机能力</h2></div>
-        <CapabilityRows capabilities={mossReport} engine={imageEngine} />
-      </div>}
       <div className="asset-card"><div className="asset-card-heading"><div><h2>任务记录</h2><p>页面不会自动重提任何任务。</p></div><RefreshCw size={15} /></div>
-        {tasks.length ? <div className="asset-task-list">{tasks.map((task) => <TaskRow key={task.id} task={task} onLibrary={() => onNavigate('library')} />)}</div>
+        {tasks.length ? <div className="asset-task-list">{tasks.map((task) => <TaskRow key={task.id} task={task} onLibrary={() => onNavigate('library')}
+          onEdit={editResult} onRegenerate={regenerate} onAdmit={admitResult} actionBusy={busy} />)}</div>
           : <div className="asset-empty-small">保存任务后，状态会出现在这里。</div>}
       </div>
     </aside>
@@ -1136,7 +1117,7 @@ function VoiceWorkshop({ capabilities, onNavigate }: { capabilities: CapabilityR
       <div className="asset-mode-grid voice-mode-grid">
         {([['DESIGN', '音色设计'], ['AUTHORIZED_CLONE', '声音克隆'], ['TTS', '普通话对白']] as const).map(([value, label]) => <button key={value} className={mode === value ? 'active' : ''} onClick={() => setMode(value)}>{label}</button>)}
       </div>
-      <div className="asset-capability-notice pending"><span><i />{cap ? capabilityLabel(cap) : '读取中'}</span><p>{cap?.reason ?? '正在读取声音能力。'}</p></div>
+      <div className={`asset-capability-notice ${cap?.can_queue ? 'ready' : 'pending'}`}><span><i />{!cap ? '读取中' : cap.can_queue ? '可提交' : '未就绪'}</span><p>{cap?.reason ?? '正在读取声音能力。'}</p></div>
       {mode !== 'TTS' && <label className="asset-field"><span>{mode === 'DESIGN' ? '声音特征描述' : '角色或说话人'}</span><input value={mode === 'DESIGN' ? description : character} onChange={(event) => mode === 'DESIGN' ? setDescription(event.target.value) : setCharacter(event.target.value)} placeholder={mode === 'DESIGN' ? '例如：温和、清晰、略带沙哑的中年男声' : '例如：林岚'} /></label>}
       {mode === 'AUTHORIZED_CLONE' && <label className="asset-field"><span>选择声音样本</span><select value={sample?.id ?? ''} onChange={(event) => {
         const selected = sampleOptions.find((item) => item.id === event.target.value);
@@ -1220,14 +1201,11 @@ function LibraryPage() {
     finally { setBusy(false); }
   }
 
+  /** 与图片工坊结果卡同一条链路（`reviewAndPromoteVersion`），这里不再自己拼三步。 */
   async function reviewVersion(version: LibraryVersion) {
     setBusy(true); setError('');
     try {
-      let current = version;
-      if (current.status === 'CANDIDATE' || current.status === 'QC_FAILED') current = await qcLibraryVersion(current.id);
-      if (current.status !== 'READY_FOR_REVIEW') throw new Error(`该版本状态为${current.status}，不能晋升。`);
-      const { grant_id, snapshot } = await grantVersionPromotion(current.id);
-      await promoteLibraryVersion(current.id, { grant_id, snapshot, evidence: '已检查内容和技术质量，确认晋升为全局正式版本。' });
+      await reviewAndPromoteVersion(version);
       setRefreshKey((n) => n + 1);
       if (selected) setSelected(await getLibraryAsset(selected.id));
     } catch (reason) { setError(errorText(reason)); }
@@ -1282,14 +1260,21 @@ function LibraryPage() {
         </select>
       </div>
         {error && <div className="asset-inline-error" role="alert">{error}</div>}
-        {loading ? <div className="asset-empty-small">正在读取素材…</div> : assets.length ? <div className="asset-library-grid">{assets.map((asset) => <button key={asset.id} className={`asset-library-item ${selected?.id === asset.id ? 'selected' : ''}`} onClick={() => { setSelected(asset); void getLibraryAsset(asset.id).then(setSelected); }}>
-          <AssetPreview asset={asset} /><span className="asset-library-item-copy"><b>{asset.title}</b><small>{asset.category} · {asset.version_count} 个版本</small><em>{LABELS[asset.current_version?.status ?? 'CANDIDATE'] ?? asset.current_version?.status ?? '待审核'}</em></span><Star size={15} fill={asset.favorite ? 'currentColor' : 'none'} />
-        </button>)}</div> : <div className="asset-empty"><LibraryBig size={28} /><b>还没有全局素材</b><span>导入图片或音频后，就能在没有影视项目的情况下整理和复用。</span></div>}
+        {loading ? <div className="asset-empty-small">正在读取素材…</div> : assets.length ? <div className="asset-library-grid">{assets.map((asset) => {
+          const cover = coverVersion(asset);
+          return <button key={asset.id} type="button" className={`asset-library-item ${selected?.id === asset.id ? 'selected' : ''}`} onClick={() => { setSelected(asset); void getLibraryAsset(asset.id).then(setSelected); }}>
+            <AssetPreview asset={asset} /><span className="asset-library-item-copy"><b>{asset.title}</b><small>{asset.category} · {asset.version_count} 个版本</small><em>{LABELS[cover?.status ?? ''] ?? cover?.status ?? '还没有版本'}</em></span><Star size={15} fill={asset.favorite ? 'currentColor' : 'none'} />
+          </button>;
+        })}</div> : <div className="asset-empty"><LibraryBig size={28} /><b>还没有全局素材</b><span>导入图片或音频后，就能在没有影视项目的情况下整理和复用。</span></div>}
       </div>
     </section>
     <aside className="asset-library-detail">
-      {selected ? <div className="asset-card asset-detail-card">
+      {selected ? (() => {
+        // 封面（顶部大图）已经显示的那个版本，版本卡里不再重复贴一遍。
+        const cover = coverVersion(selected);
+        return <div className="asset-card asset-detail-card">
         <div className="asset-detail-actions"><button className="asset-icon-button" aria-label="收藏素材" onClick={() => void toggleFavorite(selected)}><Star size={16} fill={selected.favorite ? 'currentColor' : 'none'} /></button><button className="asset-icon-button" aria-label="归档素材" onClick={() => void archive(selected)}><Archive size={15} /></button></div>
+        <div className="asset-detail-scroll">
         <AssetPreview asset={selected} large />
         <div className="asset-detail-title"><div className="asset-eyebrow">{selected.category} · {selected.kind}</div><h2>{selected.title}</h2><span>{selected.version_count} 个不可覆盖的版本</span></div>
         <details className="asset-metadata-editor"><summary>整理素材信息</summary>
@@ -1308,17 +1293,19 @@ function LibraryPage() {
               {version.provenance.character_sheet.layout_version && <small>{version.provenance.character_sheet.layout_version}</small>}
             </div>
           )}
-          {version.kind === 'image' && version.id !== selected.current_version?.id
-            && <img className="asset-preview-image large asset-version-image" src={version.media_url}
-              alt={`${selected.title} V${version.ordinal} 预览`} loading="lazy" />}
+          {version.kind === 'image' && version.id !== cover?.id && (
+            <ImagePreview thumbnail={version.media_url} original={version.media_url} label={`${selected.title} V${version.ordinal} 预览`}
+              buttonClassName="media-preview-button asset-preview-button" imgClassName="asset-preview-image large asset-version-image" />
+          )}
           {version.prompt && <p className="asset-prompt-preview">{version.prompt}</p>}
           {version.kind === 'audio' && <audio className="asset-version-audio" controls preload="none" src={version.media_url}>当前浏览器不支持音频播放。</audio>}
           {version.qc && <details className="asset-diagnostics"><summary>技术检查详情</summary><pre>{JSON.stringify(version.qc, null, 2)}</pre></details>}
-          {version.status !== 'PROMOTED' && !version.is_mock && <button className="btn-secondary btn-wide" disabled={busy} onClick={() => void reviewVersion(version)}><BadgeCheck size={14} />检查并人工晋升</button>}
+          {version.status !== 'PROMOTED' && !version.is_mock && <button className="btn-secondary btn-wide" disabled={busy} title="技术检查通过后人工晋升为正式版本，与图片工坊结果卡是同一条链路" onClick={() => void reviewVersion(version)}><BadgeCheck size={14} />检查并确认入库</button>}
           {version.status === 'PROMOTED' && <div className="asset-promoted-note"><Check size={13} />已人工晋升；项目版本引用不会随全局升级而改变。</div>}
         </div>)}
         <div className="asset-use-list"><b>项目使用记录</b>{selected.usage?.length ? selected.usage.map((use) => <small key={use.project_asset_id}>{use.project_id.slice(0, 8)} · {use.role} · {use.entity_id || '未指定身份'} · V{selected.versions?.find((v) => v.id === use.version_id)?.ordinal}</small>) : <small>尚未分配给影视项目。</small>}</div>
-      </div> : <div className="asset-card asset-empty"><LibraryBig size={24} /><b>选择一项素材查看详情</b><span>可以审核候选、查看版本来源和项目使用情况。</span></div>}
+        </div>
+      </div>; })() : <div className="asset-card asset-empty"><LibraryBig size={24} /><b>选择一项素材查看详情</b><span>可以审核候选、查看版本来源和项目使用情况。</span></div>}
     </aside>
   </div>;
 }
@@ -1414,7 +1401,11 @@ function AssignmentsPage({ projects, projectId, projectAssets }: { projects: Pro
   </div>;
 }
 
-function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => void }) {
+function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, actionBusy }: {
+  task: LibraryTask; onLibrary?: () => void;
+  onEdit?: (task: LibraryTask) => void; onRegenerate?: (task: LibraryTask) => void;
+  onAdmit?: (task: LibraryTask) => void; actionBusy?: boolean;
+}) {
   const [reconciling, setReconciling] = useState(false);
   const [reconcileMessage, setReconcileMessage] = useState('');
   async function reconcile() {
@@ -1439,6 +1430,10 @@ function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => voi
   const csInfo = task.character_sheet;
   const csProgress = csInfo?.progress;
   const csOutputs = csInfo?.outputs;
+  const result = task.result_version?.kind === 'image' ? task.result_version : undefined;
+  // 定妆照 / 多视图是一个专门的多步产物，已有自己的预览与各视角入口；它不是一张可以
+  // 「继续修改」的底图，所以只给重新生成与入库。
+  const sheetMode = Boolean(csInfo?.enabled || task.request?.character_sheet_mode || task.request?.scene_sheet_mode);
   const csStepText = csInfo?.enabled && task.status === 'RUNNING' && csProgress?.current_step_label
     ? ` · 步骤 ${Math.min((csProgress.completed_steps?.length ?? 0) + 1, csProgress.total_steps || 5)}/${csProgress.total_steps || 5}：${csProgress.current_step_label}`
     : '';
@@ -1457,6 +1452,26 @@ function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => voi
           ? <button className="btn-text" onClick={onLibrary}>审核候选</button>
           : <span className={`asset-task-status ${task.status === 'BLOCKED_CAPABILITY' ? 'pending' : ''}`}>{LABELS[task.status] ?? task.status}</span>}
     </div>
+    {result && <div className="asset-result-card" data-testid="image-task-result">
+      {!sheetMode && <ImagePreview thumbnail={result.media_url} original={result.media_url}
+        label={`${result.asset_title ?? '生成结果'} V${result.ordinal}`}
+        buttonClassName="asset-result-preview" imgClassName="asset-result-image" />}
+      <div className="asset-result-meta">
+        <b>{sheetMode ? '整体定妆照' : '生成结果'} · V{result.ordinal} · {LABELS[result.status] ?? result.status}</b>
+        <small>{result.asset_title ?? '未命名素材'}{result.width && result.height ? ` · ${result.width} × ${result.height}` : ''}
+          {result.is_mock ? ' · 模拟结果' : ''}</small>
+      </div>
+      {(onEdit || onRegenerate || onAdmit) && <div className="asset-button-row asset-result-actions">
+        {onEdit && !sheetMode && <button type="button" className="btn-secondary" disabled={actionBusy}
+          onClick={() => onEdit(task)}>继续修改</button>}
+        {onRegenerate && task.request && <button type="button" className="btn-secondary" disabled={actionBusy}
+          onClick={() => onRegenerate(task)}>重新生成</button>}
+        {onAdmit && !result.is_mock && result.status !== 'PROMOTED'
+          && <button type="button" className="btn-secondary" disabled={actionBusy}
+            title="技术检查通过后人工晋升为正式版本，与全局素材库里的入口是同一条链路"
+            onClick={() => onAdmit(task)}>检查并确认入库</button>}
+      </div>}
+    </div>}
     {csInfo?.enabled && csOutputs?.composite_sheet && (
       <div className="asset-cs-task-outputs" data-testid="character-sheet-task-outputs">
         <img src={csOutputs.composite_sheet.media_url} alt="整体角色定妆照预览" className="asset-cs-task-preview" loading="lazy" />
@@ -1486,13 +1501,19 @@ function TaskRow({ task, onLibrary }: { task: LibraryTask; onLibrary?: () => voi
 }
 
 function AssetPreview({ asset, large = false }: { asset: LibraryAsset; large?: boolean }) {
-  const current = asset.current_version;
-  if (current?.kind === 'image') return <img className={`asset-preview-image ${large ? 'large' : ''}`} src={current.media_url} alt={asset.title} loading="lazy" />;
-  if (current?.kind === 'audio') return <div className={`asset-preview-audio ${large ? 'large' : ''}`}><AudioLines size={large ? 28 : 20} /><span>音频素材</span></div>;
-  return <div className={`asset-preview-empty ${large ? 'large' : ''}`}><FileImage size={large ? 26 : 19} /><span>候选素材</span></div>;
+  const version = coverVersion(asset);
+  if (version?.kind === 'image') {
+    // 详情里的大图完整显示、可点击放大；放大走七阶与四阶素材卡共用的那个预览组件。
+    if (large) return <ImagePreview thumbnail={version.media_url} original={version.media_url} label={asset.title}
+      buttonClassName="media-preview-button asset-preview-button" imgClassName="asset-preview-image large" />;
+    return <img className="asset-preview-image" src={version.media_url} alt={asset.title} loading="lazy" />;
+  }
+  if (version?.kind === 'audio') return <div className={`asset-preview-audio ${large ? 'large' : ''}`}><AudioLines size={large ? 28 : 20} /><span>音频素材</span></div>;
+  return <div className={`asset-preview-empty ${large ? 'large' : ''}`}><FileImage size={large ? 26 : 19} /><span>还没有版本</span></div>;
 }
 
 function MiniAsset({ asset }: { asset: LibraryAsset }) {
-  const elapsed = asset.current_version?.elapsed_seconds;
-  return <div className="asset-mini-item"><AssetPreview asset={asset} /><div><b>{asset.title}</b><small>{asset.current_version ? `V${asset.current_version.ordinal} · ${LABELS[asset.current_version.status] ?? asset.current_version.status}${typeof elapsed === 'number' ? ` · 耗时 ${formatElapsedSeconds(elapsed)}` : ''}` : '待审核'}</small></div></div>;
+  const version = coverVersion(asset);
+  const elapsed = version?.elapsed_seconds;
+  return <div className="asset-mini-item"><AssetPreview asset={asset} /><div><b>{asset.title}</b><small>{version ? `V${version.ordinal} · ${LABELS[version.status] ?? version.status}${typeof elapsed === 'number' ? ` · 耗时 ${formatElapsedSeconds(elapsed)}` : ''}` : '还没有版本'}</small></div></div>;
 }

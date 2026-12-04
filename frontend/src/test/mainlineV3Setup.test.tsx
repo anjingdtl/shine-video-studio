@@ -144,8 +144,8 @@ describe('C-03：文件已核验不冒充能力就绪', () => {
     await detect();
     expect(await screen.findByText('文件已就绪并核验')).toBeTruthy();
     expect(screen.getByText(/跑不通/)).toBeTruthy();
-    // 文件已核验 ≠ 运行已就绪：运行行明确未就绪，并提供一键修复。
-    expect(screen.getByRole('button', { name: /一键绑定渲染器并核对运行合同/ })).toBeTruthy();
+    // 文件已核验 ≠ 运行已就绪：运行行明确未就绪，并提供一键整备。
+    expect(screen.getByRole('button', { name: /一键整备并启用/ })).toBeTruthy();
     expect(screen.queryByText('已验证可运行')).toBeNull();
   });
 });

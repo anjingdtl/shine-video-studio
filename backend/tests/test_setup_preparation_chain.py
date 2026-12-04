@@ -67,7 +67,13 @@ def test_machine_level_prepare_needs_no_project(env):
     assert task["project_id"] is None
     ids = [row["id"] for row in task["steps"]]
     assert ids[:3] == ["TOOL_REPAIR", "RECONCILE", "DOWNLOAD"]
-    assert "IMAGE_SAMPLES" in ids
+    assert "IMAGE_VERIFY" in ids
+    assert "IMAGE_SAMPLES" not in ids
+    with factory() as db:
+        with_samples = setup_preparation.enqueue(
+            db, project_id=None, capabilities=["image"], verify_runtime=True, run_samples=True,
+        )
+    assert "IMAGE_SAMPLES" in [row["id"] for row in with_samples["steps"]]
 
 
 def test_project_scoped_steps_skip_on_machine_level(env):
@@ -398,8 +404,75 @@ def test_an_identical_request_after_failure_resumes_from_the_first_unfinished_st
         statuses = {row["id"]: row["status"] for row in task["steps"]}
         assert all(status == "DONE" for step_id, status in statuses.items() if step_id != "RECIPE"), statuses
         assert statuses["RECIPE"] == "PENDING", statuses
-        assert task.get("claim_token") is None
-        assert task.get("lease_owner") is None
+
+
+def test_resuming_image_model_file_missing_failure_reopens_download_and_drops_old_samples(env):
+    """此前因扫描误判跳过下载、停在 MOSS_VERIFY 报 IMAGE_MODEL_FILE_MISSING 的任务，
+    再次请求时不得把 DOWNLOAD 继续当作 DONE 跳过，必须重开核验与下载，且默认不强跑小样。"""
+    client, factory, _, _ = env
+    with factory.begin() as db:
+        db.add(AppSetting(key=setup_preparation.TASK_KEY, value={
+            "version": 1,
+            "task_id": "setup-old-missing",
+            "project_id": None,
+            "status": "FAILED",
+            "current": "MOSS_VERIFY",
+            "error": "IMAGE_MODEL_FILE_MISSING",
+            "message": "MOSS + Krea 2 权重或原生节点未通过核对",
+            "request": {
+                "capabilities": ["moss_fast_lora"],
+                "installation_path": None,
+                "port": None,
+                "variant_id": None,
+                "verify_runtime": True,
+                "deep_scan": False,
+                "adopt": True,
+                "reconcile_only": False,
+            },
+            "target": {},
+            "downloads": {},
+            "steps": [
+                {"id": "TOOL_REPAIR", "label": "补装缺失基础工具", "status": "SKIPPED"},
+                {"id": "RECONCILE", "label": "核验并登记已有字节", "status": "DONE"},
+                {"id": "DOWNLOAD", "label": "下载并安装缺失文件", "status": "DONE"},
+                {"id": "MOSS_VERIFY", "label": "核对 MOSS + Krea 2 原生节点", "status": "FAILED"},
+                {"id": "MOSS_SAMPLES", "label": "生成 MOSS + Krea 2 验证小样", "status": "PENDING"},
+            ],
+            "result": {},
+        }))
+    resp = client.post(
+        "/api/v1/setup/prepare/execute",
+        json={"capabilities": ["moss_fast_lora"], "verify_runtime": True},
+        headers=LOCAL,
+    )
+    assert resp.status_code == 200, resp.text
+    assert "MOSS_SAMPLES" not in resp.json()["steps"]
+    with factory() as db:
+        # 旧的同名失败任务内部直接恢复路径也必须复位 DOWNLOAD
+        current = setup_preparation.read_task(db)
+        assert current["status"] == "QUEUED"
+        resumed = setup_preparation._resume_stopped_task(
+            db,
+            db.get(AppSetting, setup_preparation.TASK_KEY),
+            {
+                **current,
+                "status": "FAILED",
+                "error": "IMAGE_MODEL_FILE_MISSING",
+                "steps": [
+                    {"id": "TOOL_REPAIR", "label": "补装", "status": "SKIPPED"},
+                    {"id": "RECONCILE", "label": "核验", "status": "DONE"},
+                    {"id": "DOWNLOAD", "label": "下载", "status": "DONE"},
+                    {"id": "MOSS_VERIFY", "label": "核对", "status": "FAILED"},
+                ],
+            },
+            actor="local-user",
+        )
+        statuses = {row["id"]: row["status"] for row in resumed["steps"]}
+        assert statuses["RECONCILE"] == "PENDING"
+        assert statuses["DOWNLOAD"] == "PENDING"
+        assert resumed["current"] == "RECONCILE"
+        assert resumed.get("claim_token") is None
+        assert resumed.get("lease_owner") is None
 
 
 def test_recipe_waits_for_a_live_lease_and_continues_without_another_click(env, monkeypatch):
@@ -458,12 +531,33 @@ def test_image_samples_runs_at_machine_level_without_project(env, monkeypatch):
     from sqlalchemy import select
 
     from shine.asset_center.models import LibraryRenderTask
+    from shine.comfyops import setup_summary
     from shine.materialprep import runtime as image_runtime
     from shine.models import Project
 
     _, factory, _, settings = env
     verified_families: dict[str, str] = {}
 
+    monkeypatch.setattr(
+        setup_summary,
+        "image_production_verdict",
+        lambda _db, _settings, *, engine_params=None, mode=None: {
+            "key": "image",
+            "label": "素材出图（Qwen-Image 2.1）",
+            "state": "READY",
+            "summary": "出图环境已准备好，尚需生成一次验证样片。",
+            "next_step": None,
+            "optional": False,
+            "verified": False,
+            "admitted": True,
+            "facts": {
+                "FILES_VERIFIED": True,
+                "INSTANCE_BOUND": True,
+                "WORKFLOW_VALIDATED": True,
+                "RENDER_VERIFIED": False,
+            },
+        },
+    )
     monkeypatch.setattr(
         image_runtime,
         "readiness",

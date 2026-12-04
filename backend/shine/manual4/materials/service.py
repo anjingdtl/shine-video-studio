@@ -1525,9 +1525,9 @@ def select_or_generate_material(
                 {
                     "code": err_code,
                     "message": (
-                        f"本机 {engine_display} 出图尚未完成该分类本地小样验证（{err_code}），"
-                        "请先在「设置 → 制作环境」完成小样验证。"
-                        if err_code in {"IMAGE_FAMILY_NOT_RENDER_VERIFIED", "M4_MOSS_KREA2_NOT_READY"}
+                        f"本机 {engine_display} 出图环境尚未准备好（{err_code}），"
+                        "请先在「基础配置」完成出图整备。"
+                        if err_code in {"M4_MOSS_KREA2_NOT_READY", "M4_QWEN_IMAGE_NOT_READY", "BLOCKED_CAPABILITY"}
                         else f"素材生图任务未能启动或已失败（{err_code}）。"
                     ),
                 },

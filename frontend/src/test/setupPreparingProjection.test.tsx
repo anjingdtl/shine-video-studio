@@ -49,7 +49,7 @@ describe('整备进行中的能力卡投影', () => {
     render(<SetupEnvironmentStatus projectId="proj-1" />);
     expect(await screen.findByText(/后台整备中，完成后自动可用/, undefined, { timeout: 20000 })).toBeTruthy();
     expect(screen.queryByText(/跑不通/)).toBeNull();
-    expect(screen.queryByRole('button', { name: /一键绑定渲染器并核对运行合同/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /一键整备并启用/ })).toBeNull();
   });
 
   it('整备结束仍未就绪时回到具名阻塞与恢复按钮', async () => {
@@ -67,6 +67,6 @@ describe('整备进行中的能力卡投影', () => {
     });
     render(<SetupEnvironmentStatus projectId="proj-1" />);
     expect(await screen.findByText(/跑不通/, undefined, { timeout: 20000 })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /一键绑定渲染器并核对运行合同/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /一键整备并启用/ })).toBeTruthy();
   });
 });

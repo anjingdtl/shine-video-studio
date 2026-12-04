@@ -50,6 +50,7 @@ const apiMock = vi.hoisted(() => ({
 
 vi.mock('../asset-center/api', () => ({
   getCapabilities: apiMock.getCapabilities,
+  getSetupCapabilities: vi.fn(async () => ({})),
   createImageJobs: apiMock.createImageJobs,
   uploadLibraryMedia: apiMock.uploadLibraryMedia,
   listLibraryAssets: apiMock.listLibraryAssets,
@@ -118,14 +119,16 @@ it('缺少多视角 LoRA 时展示制作环境引导且禁止提交定妆照任�
 
   await user.click(screen.getByRole('button', { name: '图生图' }));
   expect(await screen.findByTestId('character-sheet-card')).toBeInTheDocument();
-  expect(screen.getByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeInTheDocument();
-  expect(screen.getByText(/设置 → 制作环境 → 角色五视图定妆照/)).toBeInTheDocument();
+  // 未开启定妆照开关时，普通图生图不打扰、不显示 LoRA 警告；开启开关后再具名提示。
+  expect(screen.queryByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeNull();
 
   await user.click(screen.getByRole('switch', { name: '启用角色定妆照生成' }));
+  expect(screen.getByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeInTheDocument();
+  expect(screen.getByText(/设置 → 制作环境 → 角色五视图定妆照/)).toBeInTheDocument();
   expect(screen.getByLabelText(/补充描述/)).toBeInTheDocument();
   expect(screen.queryByLabelText(/修改指令/)).not.toBeInTheDocument();
 
-  const submitBtn = screen.getByRole('button', { name: /等待多视角 LoRA/ });
+  const submitBtn = screen.getByRole('button', { name: /定妆照暂不可用/ });
   expect(submitBtn).toBeDisabled();
 
   await user.click(screen.getByRole('button', { name: /前往设置 → 制作环境/ }));

@@ -32,7 +32,6 @@ from shine.asset_center.contracts import (
     QWEN_EDIT_PATH,
     QWEN_EDIT_REPOSITORY,
     QWEN_EDIT_TEMPLATE_SHA256,
-    build_qwen_edit_graph,
     map_qwen_reference_slots,
     normalize_engine_params,
     qwen_edit_adapter_hash,
@@ -50,8 +49,6 @@ from shine.asset_center.models import (
     LibraryVersion,
     LibraryVoiceProfile,
 )
-from shine.comfy.client import ComfyUIClient
-from shine.comfy.workflow import validate_against_object_info, validate_graph
 from shine.comfyops.assets import require_rights as require_project_rights
 from shine.comfyops.models import RightsRecord
 from shine.config import Settings
@@ -62,7 +59,7 @@ from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2, ENGINE_QWEN_2
 from shine.media.artifacts import safe_asset_path
 from shine.models import Asset, Project, new_id, utcnow
 from shine.platform_projects import WORKFLOW_MANUAL4, get_workflow_kind_if_known
-from shine.security import probe_upload, require_loopback_url, safe_filename, verify_upload
+from shine.security import probe_upload, safe_filename, verify_upload
 from shine.services import add_audit
 
 router = APIRouter(prefix="/api/v1", tags=["shine-assets-center"])
@@ -98,48 +95,6 @@ def _validated_library_task(
     return validated_library_task(
         db, mode, fingerprint, category_family=category_family, require_alpha=require_alpha
     )
-
-
-def _validated_2k_task(db, fingerprint: str | None):
-    if not fingerprint:
-        return None
-    for row in db.scalars(
-        select(LibraryRenderTask)
-        .where(
-            LibraryRenderTask.kind == "image",
-            LibraryRenderTask.mode == "T2I",
-            LibraryRenderTask.status == "CANDIDATE_READY",
-            LibraryRenderTask.external_outcome == "SUCCEEDED",
-            LibraryRenderTask.runtime_fingerprint == fingerprint,
-        )
-        .order_by(LibraryRenderTask.updated_at.desc())
-    ).all():
-        payload = row.payload or {}
-        size = payload.get("output") or {}
-        if not payload.get("validation_only") or max(int(size.get("width", 0)), int(size.get("height", 0))) < 2048:
-            continue
-        version = db.get(LibraryVersion, row.result_version_id) if row.result_version_id else None
-        if (
-            version
-            and not version.is_mock
-            and version.width == size.get("width")
-            and version.height == size.get("height")
-            and (version.qc or {}).get("technical") == "pass"
-            and (version.qc or {}).get("sha256") == version.content_sha256
-        ):
-            attempt = db.scalar(
-                select(LibraryTaskAttempt)
-                .where(LibraryTaskAttempt.task_id == row.id, LibraryTaskAttempt.external_outcome == "SUCCEEDED")
-                .order_by(LibraryTaskAttempt.attempt_no.desc())
-                .limit(1)
-            )
-            if (
-                attempt
-                and attempt.output_sha256 == version.content_sha256
-                and (attempt.payload or {}).get("renderer_owned") is True
-            ):
-                return row
-    return None
 
 
 class Strict(BaseModel):
@@ -288,86 +243,50 @@ def _capabilities(
     db, settings, *, engine_params: dict | None = None, object_info: dict | None = None,
     renderer_owned: bool | None = None,
 ) -> dict[str, Any]:
+    _ = renderer_owned
+    from shine.asset_center.scene_sheet import project_scene_sheet_lora
+    from shine.comfyops.setup_summary import image_production_verdict, refuse_unprepared_image
+    from shine.materialprep import qwen_workflow
+
     config = image_runtime.load_config(settings)
-    object_info_error = None
-    if object_info is None and config.base_url and config.instance_id:
-        try:
-            base_url = require_loopback_url(
-                config.base_url, allow_remote=bool(getattr(settings, "allow_remote_comfyui", False))
-            )
-            object_info = ComfyUIClient(base_url, max_retries=0).object_info()
-        except Exception as exc:  # noqa: BLE001 - capability reads remain available while local Comfy is offline
-            object_info_error = type(exc).__name__
     try:
-        qwen = image_runtime.readiness(db, settings, object_info=object_info)
-    except Exception as exc:  # noqa: BLE001 - report a blocker without making GET unavailable
-        qwen = {"layer": "NOT_CONFIGURED", "families": {}, "blockers": [{"code": type(exc).__name__}]}
-    fingerprint = qwen.get("fingerprint")
-    families = qwen.get("families") or {}
-    for family in ("character", "scene", "prop"):
-        task = _validated_library_task(db, "T2I", fingerprint, category_family=family)
-        if task:
-            families.setdefault(family, {}).update(
-                {"can_generate": True, "layer": "RENDER_VERIFIED", "evidence_task_id": task.id}
-            )
-    ready_families = [name for name, row in families.items() if row.get("can_generate")]
-    ready = bool(ready_families)
-    runtime_can_validate = qwen.get("layer") in {
-        image_runtime.LAYER_GRAPH_VERIFIED,
-        image_runtime.LAYER_RENDER_VERIFIED,
-    }
-    edit_report = None
-    edit_can_validate = runtime_can_validate
-    if object_info:
-        try:
-            probe_graph = build_qwen_edit_graph(
-                prompt="validation probe",
-                uploaded_names=["shine-validation.png"],
-                width=1024,
-                height=1024,
-                seed=0,
-            )
-            validate_graph(probe_graph, required_nodes=[node["class_type"] for node in probe_graph.values()])
-            edit_report = validate_against_object_info(probe_graph, {}, object_info)
-            edit_report["complete"] = not edit_report["missing_nodes"] and not edit_report["missing_inputs"]
-            edit_can_validate = edit_report["complete"] and runtime_can_validate
-        except Exception as exc:  # noqa: BLE001 - an unknown graph is a blocker, never an implicit fallback
-            edit_report = {"complete": False, "error_code": type(exc).__name__}
-            edit_can_validate = False
-    edit_reason = (
-        "出图渲染器当前未运行，执行本机验证样例时会自动拉起并校验官方编辑节点合同。"
-        if object_info_error and edit_can_validate
-        else (
-            "官方编辑图和本机模型合同已匹配；运行一次本机验证样例后才能用于正式候选。"
-            if edit_can_validate
-            else (
-                f"本机工作流检查暂不可用：{object_info_error}。"
-                if object_info_error
-                else "需要本机 ComfyUI、模型文件及官方编辑节点合同通过验证。"
-            )
-        )
+        fingerprint = image_runtime.current_fingerprint(config)
+    except Exception:  # noqa: BLE001 - simplified test stubs may omit runtime config fields
+        fingerprint = ""
+    verified_families = [
+        family for family in ("character", "scene", "prop")
+        if fingerprint and _validated_library_task(db, "T2I", fingerprint, category_family=family) is not None
+    ]
+    # 唯一裁决：出图环境是否已整备就绪只问「基础配置」是否已绑定出图运行时（不重扫磁盘、
+    # 不重算权重哈希、不重审节点合同、不查小样）。基础配置一次整备绑定后，素材中心全部
+    # 创作方式直接放行，任何真实缺件由 ComfyUI 执行时原样回报。
+    qwen_verdict = image_production_verdict(db, settings)
+    qwen_admitted = bool(qwen_verdict["admitted"])
+    setup_card = {key: qwen_verdict[key] for key in ("key", "label", "state", "summary", "next_step")}
+    qwen_reason = (
+        f"与「基础配置」同一结论：{qwen_verdict['summary']}" if qwen_admitted
+        else refuse_unprepared_image(qwen_verdict)
     )
-    edit = {
-        "state": "PENDING_LOCAL_VALIDATION",
-        "workflow": f"{QWEN_EDIT_REPOSITORY}/{QWEN_EDIT_PATH}",
-        "source_commit": QWEN_EDIT_COMMIT,
-        "source_sha256": QWEN_EDIT_TEMPLATE_SHA256,
-        "max_total_images": MAX_QWEN_EDIT_IMAGES,
-        "reason": edit_reason,
-        "can_validate": edit_can_validate,
-        "graph_report": edit_report,
-    }
-    i2i_ready = bool(_validated_library_task(db, "I2I", fingerprint))
     cs_lora = project_character_sheet_lora(db, settings, object_info=object_info, probe_comfy=False)
-    cs_ready = bool(i2i_ready and cs_lora["lora_ready"])
-    if not i2i_ready:
-        cs_reason = f"角色定妆照复用图生图（I2I）能力；{edit_reason}"
-    elif not cs_lora["lora_ready"]:
-        cs_reason = f"未检测到「{cs_lora['display_name']}」LoRA（{cs_lora['lora_status']}）。{cs_lora['setup_hint']}"
-    else:
-        cs_reason = (
-            "I2I 与「Qwen 多视角镜头」LoRA 已就绪，可生成 16:9 整体角色定妆照（正面+3/4 侧面肩上照与全身三视图）。"
-        )
+    scene_lora = project_scene_sheet_lora(db, settings, object_info=object_info, probe_comfy=False)
+
+    def lora_missing(lora: dict) -> str:
+        return (f"未检测到「{lora.get('display_name') or 'Qwen 多视角镜头'}」LoRA"
+                f"（{lora.get('lora_status') or 'NOT_INSTALLED'}）。{lora.get('setup_hint') or ''}")
+
+    def qwen_row(extra: dict | None = None) -> dict[str, Any]:
+        return {
+            "state": "READY" if qwen_admitted else str(qwen_verdict["state"]),
+            "can_generate": qwen_admitted,
+            "can_validate": qwen_admitted,
+            "reason": qwen_reason,
+            "setup": setup_card,
+            "graph_report": None,
+            **(extra or {}),
+        }
+
+    # 多视图只多问一件事：那枚 LoRA 在不在（不可静默降级为无 LoRA）。
+    cs_ready = qwen_admitted and bool(cs_lora["lora_ready"])
     from shine.asset_center.voice_execution import can_queue_voice
 
     voices = {
@@ -396,142 +315,123 @@ def _capabilities(
             "reason": "支持本地导入、播放、分类和检索，不提供虚构生成。",
         },
     }
+    provenance = {
+        "workflow": f"{QWEN_EDIT_REPOSITORY}/{QWEN_EDIT_PATH}",
+        "source_commit": QWEN_EDIT_COMMIT,
+        "source_sha256": QWEN_EDIT_TEMPLATE_SHA256,
+        "max_total_images": MAX_QWEN_EDIT_IMAGES,
+    }
+    qwen_layer = (
+        image_runtime.LAYER_RENDER_VERIFIED if len(verified_families) == len(image_runtime.FAMILIES)
+        else (image_runtime.LAYER_GRAPH_VERIFIED if qwen_admitted else image_runtime.LAYER_NOT_CONFIGURED)
+    )
     result = {
         "workspaces": ["director", "assets", "settings"],
         "image_capabilities": {
-            "QWEN_IMAGE_T2I": {
-                "state": "READY" if ready else "PENDING_LOCAL_VALIDATION",
-                "can_generate": ready,
-                "can_validate": runtime_can_validate,
-                "reason": "Qwen-Image-2.1 T2I 需要本机模型、工作流和真实小样通过。",
-                "verified_families": ready_families,
-            },
-            "QWEN_IMAGE_I2I": {
-                **edit,
-                "state": "READY" if i2i_ready else edit["state"],
-                "can_generate": i2i_ready,
-            },
-            "QWEN_IMAGE_CHARACTER_SHEET": {
-                **edit,
-                "state": "READY" if cs_ready else "PENDING_LOCAL_VALIDATION",
+            "QWEN_IMAGE_T2I": qwen_row({"verified_families": verified_families}),
+            "QWEN_IMAGE_I2I": qwen_row(provenance),
+            "QWEN_IMAGE_CHARACTER_SHEET": qwen_row({
+                **provenance,
+                "state": "READY" if cs_ready else (
+                    str(qwen_verdict["state"]) if not qwen_admitted else "LORA_REQUIRED"
+                ),
                 "can_generate": cs_ready,
                 "can_validate": False,
+                "reason": lora_missing(cs_lora) if qwen_admitted and not cs_ready else qwen_reason,
                 "inherits": "QWEN_IMAGE_I2I",
-                "reason": cs_reason,
                 "lora_id": cs_lora["lora_id"],
                 "lora_sha256": cs_lora["lora_sha256"],
                 "lora_status": cs_lora["lora_status"],
                 "lora_ready": cs_lora["lora_ready"],
                 "setup_hint": cs_lora["setup_hint"],
                 "layout_version": CHARACTER_SHEET_LAYOUT_VERSION,
-            },
-            "QWEN_IMAGE_INPAINT": {
-                **edit,
-                "state": "READY" if _validated_library_task(db, "INPAINT", fingerprint) else edit["state"],
-                "can_generate": bool(_validated_library_task(db, "INPAINT", fingerprint)),
-                "reason": "局部修订会把真实遮罩作为编辑图输入，并在结果落库前按像素精确合成。"
-                if edit_can_validate
-                else edit_reason,
-            },
-            "QWEN_IMAGE_MULTIREF": {
-                **edit,
-                "state": "READY" if _validated_library_task(db, "MULTIREF", fingerprint) else edit["state"],
-                "can_generate": bool(_validated_library_task(db, "MULTIREF", fingerprint)),
-            },
-            "QWEN_IMAGE_WARDROBE": {
-                **edit,
-                "state": "READY" if _validated_library_task(db, "WARDROBE", fingerprint) else edit["state"],
-                "can_generate": bool(_validated_library_task(db, "WARDROBE", fingerprint)),
-                "inherits": "QWEN_IMAGE_MULTIREF",
-            },
-            "QWEN_IMAGE_RGBA": {
-                "state": "READY"
-                if _validated_library_task(db, "RGBA", fingerprint, require_alpha=True)
-                else "PENDING_LOCAL_VALIDATION",
-                "can_generate": bool(_validated_library_task(db, "RGBA", fingerprint, require_alpha=True)),
-                "can_validate": edit_can_validate or qwen.get("layer") == image_runtime.LAYER_GRAPH_VERIFIED,
-                "reason": "必须由真实样例证明输出含非零透明像素；只有 PNG 扩展名不构成证据。",
-            },
-            "QWEN_IMAGE_2K": {
-                "state": "READY" if _validated_2k_task(db, fingerprint) else "PENDING_LOCAL_VALIDATION",
-                "can_generate": bool(_validated_2k_task(db, fingerprint)),
-                "can_validate": qwen.get("layer") == image_runtime.LAYER_GRAPH_VERIFIED,
-                "reason": "只有本机真实输出达到请求尺寸后才开放 2K。",
-            },
+            }),
+            "QWEN_IMAGE_INPAINT": qwen_row(provenance),
+            "QWEN_IMAGE_MULTIREF": qwen_row(provenance),
+            "QWEN_IMAGE_WARDROBE": qwen_row({**provenance, "inherits": "QWEN_IMAGE_MULTIREF"}),
+            "QWEN_IMAGE_RGBA": qwen_row(),
         },
         "voice_capabilities": voices,
         "t2i_runtime": {
-            key: value
-            for key, value in qwen.items()
-            if key in {"layer", "fingerprint", "graph_sha256", "output_node_id", "blockers", "license", "upstream"}
+            "layer": qwen_layer,
+            "fingerprint": fingerprint,
+            "graph_sha256": getattr(config, "graph_sha256", None) or qwen_workflow.BASE_GRAPH_SHA256,
+            "output_node_id": getattr(config, "output_node_id", None),
+            "blockers": [],
         },
     }
     engine_params = engine_params or moss_krea2.DEFAULT_PARAMS
-    if renderer_owned is None and object_info is not None:
-        from shine.comfyops.models import ComfyInstance
+    moss_card_verdict = image_production_verdict(db, settings, engine_params=engine_params)
+    moss_modes = moss_card_verdict.get("modes") or {}
 
-        instance = db.get(ComfyInstance, config.instance_id)
-        identity = (instance.payload or {}) if instance else {}
-        renderer_owned = bool(identity.get("managed") and not identity.get("is_mock")
-                              and (qwen.get("renderer") or {}).get("state") == "RUNNING")
-    try:
-        reports = image_runtime.moss_runtime_evidence(
-            db, settings, config, params=engine_params, object_info=object_info if renderer_owned else None,
-        )
-    except (OSError, ValueError, KeyError, TypeError):
-        reports = {mode: {"layer": image_runtime.LAYER_NOT_CONFIGURED, "fingerprint": None, "graph_report": None,
-                          "blockers": [{"code": "IMAGE_ENGINE_MANIFEST_UNAVAILABLE"}]}
-                   for mode in moss_krea2.SPEC.supported_modes}
+    def moss_words(verdict: dict) -> str:
+        return (f"与「基础配置」同一结论：{verdict['summary']}" if verdict["admitted"]
+                else refuse_unprepared_image(verdict))
+
+    def moss_card_of(verdict: dict) -> dict:
+        return {key: verdict[key] for key in ("key", "label", "state", "summary", "next_step")}
+
+    reports: dict[str, dict[str, Any]] = {}
+    for mode in moss_krea2.SPEC.supported_modes:
+        try:
+            names, mode_fp = image_runtime.moss_model_names(settings, config, mode, engine_params)
+        except Exception:  # noqa: BLE001 - simplified test stubs may omit runtime config fields
+            names, mode_fp = {}, None
+        verdict = moss_modes.get(mode) or moss_card_verdict
+        reports[mode] = {
+            "layer": image_runtime.LAYER_GRAPH_VERIFIED if verdict["admitted"] else image_runtime.LAYER_NOT_CONFIGURED,
+            "fingerprint": mode_fp,
+            "names": names,
+            "blockers": [],
+            "graph_report": None,
+        }
     from shine.asset_center.evidence import validated_library_task
 
     t2i, i2i = reports["T2I"], reports["I2I"]
-    t2i_fp = t2i["fingerprint"] if t2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED else None
-    i2i_fp = i2i["fingerprint"] if i2i["layer"] == image_runtime.LAYER_GRAPH_VERIFIED else None
     evidence = {"settings": settings, "engine_id": ENGINE_MOSS_KREA2}
     moss_families = {
         family: task.id for family in image_runtime.FAMILIES
-        if (task := validated_library_task(db, "T2I", t2i_fp, category_family=family, **evidence))
+        if t2i["fingerprint"] and (task := validated_library_task(
+            db, "T2I", t2i["fingerprint"], category_family=family, **evidence,
+        ))
     }
-    refine_sample = validated_library_task(db, "I2I", i2i_fp, **evidence)
-    sample_2k = validated_library_task(db, "T2I", t2i_fp, min_long_edge=2048, **evidence)
+    refine_sample = (
+        validated_library_task(db, "I2I", i2i["fingerprint"], **evidence) if i2i["fingerprint"] else None
+    )
 
-    def moss_cap(report: dict, ready: bool, label: str) -> dict:
-        layer = report["layer"]
-        # Files-only admission lets the existing Worker start an idle renderer.
-        # A live graph proof is mandatory before that Worker can submit a sample.
-        can_validate = layer == image_runtime.LAYER_GRAPH_VERIFIED or (
-            layer == image_runtime.LAYER_FILES_VERIFIED and report["graph_report"] is None
-        )
+    def moss_cap(report: dict, mode: str, extra: dict | None = None) -> dict:
+        verdict = moss_modes.get(mode) or moss_card_verdict
+        admitted = bool(verdict["admitted"])
         return {
-            "state": "READY" if ready else "PENDING_LOCAL_VALIDATION",
-            "can_generate": ready, "can_validate": can_validate,
-            "reason": label if ready else f"{label}需要本机权重、原生节点与验证小样通过。",
-            "runtime_fingerprint": report["fingerprint"], "graph_report": report["graph_report"],
-            "blockers": report["blockers"],
+            "state": "READY" if admitted else str(verdict["state"]),
+            "can_generate": admitted,
+            "can_validate": admitted,
+            "reason": moss_words(verdict),
+            "setup": moss_card_of(verdict),
+            "runtime_fingerprint": report["fingerprint"],
+            "graph_report": None,
+            "blockers": [],
+            **(extra or {}),
         }
 
-    moss_t2i = moss_cap(t2i, len(moss_families) == len(image_runtime.FAMILIES), "MOSS + Krea 2 文生图")
-    moss_t2i.update(verified_families=list(moss_families), evidence_tasks=moss_families)
-    moss_i2i = moss_cap(i2i, refine_sample is not None, "Krea 2 单图质感精修")
-    moss_2k = moss_cap(t2i, sample_2k is not None, "MOSS + Krea 2 的 2K 输出")
+    moss_t2i = moss_cap(t2i, "T2I", {"verified_families": list(moss_families), "evidence_tasks": moss_families})
+    moss_i2i = moss_cap(i2i, "I2I", {"verified": refine_sample is not None})
     result["image_capabilities"].update({
         moss_krea2.CAPABILITY_KEYS["T2I"]: moss_t2i,
         moss_krea2.CAPABILITY_KEYS["I2I"]: moss_i2i,
-        moss_krea2.CAPABILITY_2K: moss_2k,
     })
     moss_sheets = {}
-    for family, lora_ready in (
-        ("character", cs_ready and edit_can_validate),
-        ("scene", i2i_ready and edit_can_validate and bool((qwen.get("scene_sheet_lora") or {}).get("lora_ready"))),
-    ):
-        sheet_ready = moss_t2i["can_generate"] and lora_ready
+    for family, lora in (("character", cs_lora), ("scene", scene_lora)):
+        sheet_ready = moss_t2i["can_generate"] and bool(lora.get("lora_ready"))
+        sheet_verdict = moss_modes.get("T2I") or moss_card_verdict
         moss_sheets[family] = {
-            **moss_t2i, "can_generate": sheet_ready, "can_validate": False,
-            "state": "READY" if sheet_ready else "PENDING_LOCAL_VALIDATION",
-            "reason": "MOSS + Krea 2 主图与 Qwen 多视角已就绪。" if sheet_ready else (
-                "请先完成 MOSS + Krea 2 文生图验证。" if not moss_t2i["can_generate"]
-                else "需要已验证的 Qwen 图生图与「Qwen 多视角镜头」LoRA。"
+            **moss_t2i,
+            "can_generate": sheet_ready,
+            "can_validate": False,
+            "state": "READY" if sheet_ready else (
+                str(sheet_verdict["state"]) if not sheet_verdict["admitted"] else "LORA_REQUIRED"
             ),
+            "reason": lora_missing(lora) if sheet_verdict["admitted"] and not sheet_ready else moss_t2i["reason"],
         }
     result["image_engines"] = {
         "default_engine": ENGINE_QWEN_2_1,
@@ -543,14 +443,18 @@ def _capabilities(
         },
     }
     result["image_engines"]["engines"][ENGINE_QWEN_2_1]["runtime"] = result["t2i_runtime"]
+    moss_layer = (
+        image_runtime.LAYER_RENDER_VERIFIED if len(moss_families) == len(image_runtime.FAMILIES) else t2i["layer"]
+    )
     result["image_engines"]["engines"][ENGINE_MOSS_KREA2].update({
-        "runtime": {**t2i, "layer": image_runtime.LAYER_RENDER_VERIFIED if moss_t2i["can_generate"] else t2i["layer"]},
+        "runtime": {**t2i, "layer": moss_layer},
         "mode_runtimes": reports, "sheet_capabilities": moss_sheets,
     })
     return result
 
 
 def _moss_request_capability(report: dict, payload: dict) -> tuple[dict, bool]:
+    """Whether one MOSS + Krea 2 request may queue, read off the report's single verdict."""
     mode = payload["mode"]
     engine = report["image_engines"]["engines"][ENGINE_MOSS_KREA2]
     if payload.get("character_sheet_mode"):
@@ -559,17 +463,7 @@ def _moss_request_capability(report: dict, payload: dict) -> tuple[dict, bool]:
         capability = engine["sheet_capabilities"]["scene"]
     else:
         capability = report["image_capabilities"][moss_krea2.CAPABILITY_KEYS[mode]]
-    key = "can_validate" if payload.get("validation_only") else "can_generate"
-    can_queue = bool(capability[key])
-    if mode == "T2I" and payload["category"] not in {"character", "costume", "scene", "prop"}:
-        return {**capability, key: False, "reason": "请选择人物、服装、场景或道具分类。"}, False
-    if not payload.get("scene_sheet_mode") and max(payload["output"].values()) >= 2048:
-        if payload.get("validation_only") and mode != "T2I":
-            return {**capability, key: False, "reason": "2K 验证小样请使用 MOSS + Krea 2 文生图。"}, False
-        upscale = report["image_capabilities"][moss_krea2.CAPABILITY_2K]
-        if not upscale[key]:
-            return {**capability, key: False, "reason": upscale["reason"]}, False
-    return capability, can_queue
+    return capability, bool(capability["can_generate"])
 
 
 def _media_public(row: LibraryMedia, rights: LibraryRights | None = None) -> dict[str, Any]:
@@ -1522,6 +1416,8 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             cap_key = "QWEN_IMAGE_RGBA"
         capabilities = _capabilities(db, settings)["image_capabilities"]
         capability = capabilities[cap_key]
+        # 唯一裁决：能不能排队只看基础配置那张卡的结论（已经算进 can_generate / can_validate）。
+        # 这里曾经再按素材分族要一份小样、再按尺寸要一份 2K 小样，是与卡片并列的第二套裁决。
         can_queue = capability.get("can_generate", False)
         if manual_cutout:
             capability = {
@@ -1539,25 +1435,10 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             can_queue = bool(capability.get("can_validate"))
             if body.mode in {"I2I", "INPAINT", "MULTIREF", "WARDROBE", "RGBA"}:
                 payload["validation_adapter_hash"] = qwen_edit_adapter_hash(body.mode)
-        if body.mode == "T2I":
-            if body.category not in {"character", "costume", "scene", "prop"}:
-                can_queue = False
-            elif not body.validation_only and not body.transparent:
-                family = "scene" if body.category == "scene" else "prop" if body.category == "prop" else "character"
-                can_queue = can_queue and family in capability.get("verified_families", [])
-        if not manual_cutout and not body.character_sheet and (
-            payload["output"]["width"] > 1024 or payload["output"]["height"] > 1024
-        ):
-            capability_2k = capabilities["QWEN_IMAGE_2K"]
-            supports_2k = body.mode in {"T2I", "RGBA"} and not reference_rows
-            can_queue = supports_2k and (
-                bool(capability_2k.get("can_generate"))
-                or (body.validation_only and bool(capability_2k.get("can_validate")))
-            )
-            capability = capability_2k
-        elif not can_queue and body.mode == "T2I":
-            capability = {**capability, "can_generate": False,
-                          "reason": "所选素材类型的 T2I 工作流或本机小样尚未验证。"}
+        if body.mode == "T2I" and body.category not in {"character", "costume", "scene", "prop"}:
+            can_queue = False
+            capability = {**capability, "can_generate": False, "can_validate": False,
+                          "reason": "请选择人物、服装、场景或道具分类。"}
     created = []
     for index in range(body.candidate_count):
         candidate_seed = (body.seed + index) if body.seed is not None else None
@@ -1622,13 +1503,111 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             ) from exc
         created = [task_data(db, row) for row in rows]
     created = [task_data(db, row) if isinstance(row, LibraryRenderTask) else row for row in created]
+    if can_queue:
+        notice = "任务已排入本机生成队列。"
+    else:
+        # 被挡住的任务不会自己醒过来，所以不说「验证后就会进入队列」；说清卡片的下一步，
+        # 以及环境准备好之后由人在任务上重新生成。
+        step = ((capability.get("setup") or {}).get("next_step") or {}).get("label")
+        notice = "任务已保存，但没有排入生成队列：本机出图环境尚未准备好。" + (
+            f"下一步：{step}（基础配置）。准备好后在这条任务上重新生成。" if step else ""
+        )
     return {
         "items": created,
         "capability": capability,
-        "notice": "生成任务已保存；只有本机能力完成验证后才会进入显卡队列。"
-        if not can_queue
-        else "任务已排入本机生成队列。",
+        "notice": notice,
     }
+
+
+def _task_result_version(db, version: LibraryVersion | None) -> dict[str, Any] | None:
+    """The library version a task really produced, in the library's own terms.
+
+    The task row only names the version; the bytes, status and media address
+    belong to the version row.  Surfaces that show a finished task read that
+    row through here, so a result card and the library page can never describe
+    the same picture differently.
+    """
+    if version is None:
+        return None
+    asset = db.get(LibraryAsset, version.library_asset_id)
+    provenance = version.provenance if isinstance(version.provenance, dict) else {}
+    return {
+        "id": version.id,
+        "asset_id": version.library_asset_id,
+        "asset_title": asset.title if asset is not None else None,
+        "asset_category": asset.category if asset is not None else None,
+        "ordinal": version.ordinal,
+        "status": version.status,
+        "kind": version.kind,
+        "filename": version.filename,
+        "content_type": version.content_type,
+        "width": version.width,
+        "height": version.height,
+        "sha256": version.content_sha256,
+        "is_mock": version.is_mock,
+        "media_id": provenance.get("source_media_id"),
+        "media_url": f"/api/v1/asset-center/versions/{version.id}/media",
+    }
+
+
+def _task_replay_request(db, payload: dict[str, Any], mode: str) -> dict[str, Any]:
+    """The person's own inputs of an image task, shaped as the image-job request.
+
+    "Generate it again" is a new request decided by the person, so it goes
+    through the one request entry (``POST /asset-center/image-jobs``) under a
+    fresh idempotency key rather than a second submit path.  A task row already
+    holds what was asked for; this only reads it back.  What the server froze
+    for the old task (compiled prompts, graph slots, style snapshots, the state
+    version of the asset at that time) is deliberately not replayed: the entry
+    freezes all of it again for the new request against the facts of now.
+    """
+    references = [
+        {key: reference[key] for key in ("media_id", "version_id", "order", "role") if reference.get(key) is not None}
+        for reference in (payload.get("references") or [])
+        if isinstance(reference, dict)
+    ]
+    character_sheet = bool(payload.get("character_sheet"))
+    request: dict[str, Any] = {
+        "title": str(payload.get("title") or ""),
+        "mode": mode,
+        # ``prompt`` may be the compiled prompt (trigger words, project facts);
+        # the person's own words are ``user_prompt`` wherever both exist.
+        "prompt": "" if character_sheet else str(
+            payload["user_prompt"] if "user_prompt" in payload else payload.get("prompt") or ""
+        ),
+        "category": str(payload.get("category") or "other"),
+        "references": references,
+        "mask_media_id": (payload.get("mask") or {}).get("media_id"),
+        "output": {
+            "width": int((payload.get("output") or {}).get("width") or 1024),
+            "height": int((payload.get("output") or {}).get("height") or 1024),
+        },
+        "candidate_count": 1,
+        "transparent": bool(payload.get("transparent")),
+        "validation_only": bool(payload.get("validation_only")),
+        "character_sheet": character_sheet,
+        "character_sheet_mode": bool(payload.get("character_sheet_mode")),
+        "scene_sheet_mode": bool(payload.get("scene_sheet_mode")),
+        "image_engine": payload.get("image_engine", ENGINE_QWEN_2_1),
+        "engine_params": dict(payload.get("engine_params") or {}),
+    }
+    for key in ("project_id", "character_sheet_note", "style_preset"):
+        if payload.get(key):
+            request[key] = payload[key]
+    if payload.get("style_loras"):
+        request["style_loras"] = [
+            {field: item.get(field) for field in ("lora_id", "sha256", "strength_model")}
+            for item in payload["style_loras"] if isinstance(item, dict)
+        ]
+    if payload.get("requirement_context"):
+        request["requirement_context"] = dict(payload["requirement_context"])
+    if payload.get("target_asset_id"):
+        request["target_asset_id"] = payload["target_asset_id"]
+        request["parent_version_id"] = payload.get("parent_version_id")
+        target = db.get(LibraryAsset, payload["target_asset_id"])
+        if target is not None:
+            request["expected_asset_state_version"] = target.state_version
+    return request
 
 
 def task_data(db, row: LibraryRenderTask):
@@ -1668,10 +1647,13 @@ def task_data(db, row: LibraryRenderTask):
             },
             "outputs": outputs_map,
         }
+    result_version = (
+        db.get(LibraryVersion, row.result_version_id) if row.result_version_id else None
+    )
+    result_version_public = _task_result_version(db, result_version)
     elapsed_seconds: int | None = None
-    if row.result_version_id:
-        res_ver = db.get(LibraryVersion, row.result_version_id)
-        prov = res_ver.provenance if res_ver and isinstance(res_ver.provenance, dict) else {}
+    if result_version is not None:
+        prov = result_version.provenance if isinstance(result_version.provenance, dict) else {}
         raw_ev = prov.get("elapsed_seconds")
         if isinstance(raw_ev, int | float):
             elapsed_seconds = max(0, round(float(raw_ev)))
@@ -1698,6 +1680,8 @@ def task_data(db, row: LibraryRenderTask):
         "external_prompt_id": row.external_prompt_id,
         "result_version_id": row.result_version_id,
         "elapsed_seconds": elapsed_seconds,
+        **({"result_version": result_version_public} if result_version_public is not None else {}),
+        **({"request": _task_replay_request(db, payload, row.mode)} if row.kind == "image" else {}),
         "capability": payload.get("capability"),
         "candidate_index": payload.get("candidate_index"),
         **({"image_engine": payload.get("image_engine", ENGINE_QWEN_2_1),

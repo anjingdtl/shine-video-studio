@@ -435,20 +435,34 @@ def advance_scan(db, *, budget_s: float = SCAN_BATCH_TIME_BUDGET_S) -> dict:
             "coverage": coverage}
 
 
+def _gap_in_coverage_row(row: dict) -> bool:
+    """Whether one scan coverage record still cannot rule out missing files.
+
+    Active or budget-truncated seeds always count as incomplete.  For user-added
+    or explicit probe directories, unreadable folders or depth truncation keep
+    unknown files out of download plans.  For background fixed-drive sweeps
+    (``source == "drive"``) that already reached ``DONE``, Windows system-drive
+    ACLs (e.g. ``C:\\Users\\WsiAccount``) and ``DRIVE_SCAN_DEPTH`` are normal
+    and must not permanently trap genuinely missing optional models in
+    ``UNKNOWN`` (skipping downloads and crashing later at verify time).
+    """
+    if row.get("status") == "TRUNCATED":
+        return True
+    if row.get("candidate_limit_hit"):
+        return True
+    if row.get("source") == "drive" and row.get("status") == "DONE":
+        return False
+    return bool(row.get("unreadable")) or bool(row.get("depth_truncated"))
+
+
 def coverage_gaps_present(scan_report: dict) -> bool:
-    """True when an active, truncated, unreadable, depth-limited or capped scan cannot rule out files."""
+    """True when an active, truncated or incomplete user-directory scan cannot rule out files."""
     coverage = scan_report.get("coverage") or {}
     if scan_report.get("status") in {"QUEUED", "RUNNING"}:
         return True
     if scan_report.get("queue_remaining"):
         return True
-    return any(
-        row.get("status") == "TRUNCATED"
-        or bool(row.get("unreadable"))
-        or bool(row.get("depth_truncated"))
-        or bool(row.get("candidate_limit_hit"))
-        for row in coverage.values()
-    )
+    return any(_gap_in_coverage_row(row) for row in coverage.values())
 
 
 def report(db) -> dict:
@@ -466,14 +480,10 @@ def report(db) -> dict:
     coverage_complete = (
         bool(coverage)
         and scan.get("status") not in {"QUEUED", "RUNNING"}
-        and all(row.get("status") == "DONE" for row in coverage.values())
-        and not any(row.get("depth_truncated") or row.get("candidate_limit_hit") for row in coverage.values())
+        and all(row.get("status") == "DONE" and not _gap_in_coverage_row(row) for row in coverage.values())
         and not (scan.get("queue") or [])
     )
-    # R5 B5/INV-14：只有覆盖完整且没有读不到的区域/深度截断/候选上限，「没找到」才是 MISSING；
-    # 截断/不可访问/受限深度时未找到的文件只能是 UNKNOWN—— absence of evidence 不是证据。
-    can_assert_missing = coverage_complete and not any(
-        row.get("unreadable") for row in coverage.values())
+    can_assert_missing = coverage_complete
     per_capability: dict[str, dict] = {}
     for catalog in _catalogues():
         catalog_id = str(catalog.get("catalog_id") or "")

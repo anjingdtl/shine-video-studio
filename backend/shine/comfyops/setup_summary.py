@@ -487,10 +487,12 @@ def _catalog_for(capability: str) -> dict | None:
         return None
 
 
-def _component_ids_for(capability: str, catalog: dict) -> set[str]:
+def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, Any] | None = None) -> set[str]:
     if capability == "image":
         return set(IMAGE_COMPONENTS)
     if capability in moss_krea2.SETUP_CAPABILITIES:
+        if engine_params:
+            return moss_krea2.component_ids_for_params(catalog, engine_params)
         return moss_krea2.setup_component_ids(catalog, capability)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
@@ -533,8 +535,9 @@ def _effective_models_root(settings, capability: str, installation: dict | None)
         from shine.materialprep import runtime
 
         config = runtime.load_config(settings)
-        if config.model_root and Path(config.model_root).is_dir():
-            return config.model_root
+        model_root = getattr(config, "model_root", None)
+        if model_root and Path(model_root).is_dir():
+            return model_root
     root = (installation or {}).get("root")
     return str(Path(root) / "models") if root else None
 
@@ -607,7 +610,8 @@ def relayvsr_machine_readiness(db, settings=None, *,
 
 def capability_report(db, settings, capability: str, *, installation: dict | None,
                       project_id: str | None, variant_id: str | None = None,
-                      runtime_verified: bool = False, preparing: bool = False) -> dict[str, Any]:
+                      runtime_verified: bool = False, preparing: bool = False,
+                      engine_params: dict[str, Any] | None = None) -> dict[str, Any]:
     """One capability, as a ladder of facts that never impersonate each other.
 
     ``variant_id`` names the H3 stack the person actually chose.  Without it
@@ -615,6 +619,10 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     it, both the filesystem facts and the ledger facts follow that variant's
     own catalog — a machine that has the INT8 bytes must not be told the
     candidate it selected is already prepared.
+
+    ``engine_params`` (MOSS cards only) evaluates the card for the parameters a
+    request really carries instead of the card's own variant.  The production
+    gate reads the card through this door, so it never builds a second ladder.
     """
     binding = None
     if capability == "h3":
@@ -639,7 +647,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         component_ids = {row["component_id"] for row in required_h3_components(catalog, profiles=binding.profiles)}
     else:
         catalog = _catalog_for(capability)
-        component_ids = _component_ids_for(capability, catalog) if catalog is not None else set()
+        component_ids = _component_ids_for(capability, catalog, engine_params) if catalog is not None else set()
     if catalog is None:
         return {
             "key": capability, "label": CAPABILITY_LABELS[capability], "state": "UNKNOWN",
@@ -735,6 +743,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     if capability in IMAGE_LORA_PACK_CAPABILITIES:
         facts["RESOURCE_REGISTERED"] = files_verified and component_ids <= evidence["in_place"]
     advisories: list[dict[str, Any]] = []
+    mode_facts: dict[str, dict[str, Any]] = {}
     try:
         if capability == "h3":
             from shine.comfyops.variant_binding import load_binding
@@ -800,7 +809,10 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             from shine.materialprep import runtime
             from shine.materialprep.engines.registry import ENGINE_MOSS_KREA2
 
-            variant_params = moss_krea2.SETUP_VARIANT_PARAMS[capability]
+            variant_params = (
+                {**moss_krea2.DEFAULT_PARAMS, **engine_params} if engine_params
+                else moss_krea2.SETUP_VARIANT_PARAMS[capability]
+            )
             binding = _image_binding_state(settings)
             config = runtime.load_config(settings)
             facts["BINDING_STATE"] = binding["binding_state"]
@@ -820,6 +832,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                 ))
             }
             all_families_verified = len(moss_families) == len(runtime.FAMILIES)
+            refine_sample = None
             if capability == "moss_krea2":
                 refine_sample = validated_library_task(
                     db, "I2I", i2i_fp, settings=settings, engine_id=ENGINE_MOSS_KREA2,
@@ -844,6 +857,26 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                 if code and code not in seen_codes:
                     seen_codes.add(code)
                     advisories.append(row)
+            # 每种模式各自的事实：同一架梯子，只问这一种模式真用到的那部分资源与图。
+            # 质感精修只加载 Krea 2，不该因为 MOSS 文生图那一侧缺件而被拒。绑定缺失时
+            # 文件根本没被检查，那时沿用卡片级的文件事实，不凭空断言。
+            for mode, mode_report, rendered in (
+                ("T2I", t2i, all_families_verified), ("I2I", i2i, refine_sample is not None),
+            ):
+                problems = mode_report.get("blockers") or []
+                files_unexamined = any(
+                    row.get("code") in {"IMAGE_RUNTIME_NOT_BOUND", "IMAGE_RENDERER_RECIPE_MISSING"}
+                    for row in problems
+                )
+                files_ok = not any(row.get("role") for row in problems)
+                mode_facts[mode] = {
+                    "BINDING_STATE": facts["BINDING_STATE"],
+                    "FILES_FOUND": bool(files_found) if files_unexamined else files_ok,
+                    "FILES_VERIFIED": bool(files_verified) if files_unexamined else files_ok,
+                    "INSTANCE_BOUND": facts["INSTANCE_BOUND"],
+                    "WORKFLOW_VALIDATED": mode_report["layer"] == runtime.LAYER_GRAPH_VERIFIED,
+                    "RENDER_VERIFIED": bool(rendered),
+                }
         elif capability == "relayvsr":
             report = relayvsr_machine_readiness(db, settings, installation=installation, file_evidence=evidence)
             available = bool(report.get("available", False))
@@ -902,6 +935,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         "advisories": advisories,
         "required_components": sorted(component_ids),
         "required_files": sum(len(row.get("files") or []) for row in required),
+        **({"engine_modes": mode_facts} if capability in moss_krea2.SETUP_CAPABILITIES else {}),
         "two_step": _two_step_projection(capability, facts, missing_bytes=missing_bytes,
                                          missing_files=missing, advisories=advisories,
                                          unknown_files=unknown_files,
@@ -941,8 +975,24 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
             "missing_count": len(missing_files), "missing_bytes": missing_bytes,
             **({"unknown_count": len(unknown_list), "unknown_bytes": unknown_bytes} if unknown_list else {}),
         }
-    reason = next((str(a.get("message") or a.get("detail")) for a in advisories
-                   if a.get("message") or a.get("detail")), None)
+    advisory_reason = next(
+        (
+            str(a.get("message") or a.get("detail"))
+            for a in advisories
+            if a.get("message") or a.get("detail")
+        ),
+        None,
+    )
+    if advisory_reason is None:
+        missing_names = [
+            str(a.get("filename"))
+            for a in advisories
+            if isinstance(a, dict) and a.get("code") == "IMAGE_MODEL_FILE_MISSING" and a.get("filename")
+        ]
+        if missing_names:
+            advisory_reason = f"缺少模型文件：{'、'.join(missing_names[:3])}"
+    reason = advisory_reason
+    image_or_moss = capability in {"image", *moss_krea2.SETUP_CAPABILITIES}
     if capability in IMAGE_LORA_PACK_CAPABILITIES and facts.get("RESOURCE_REGISTERED"):
         run = {
             "state": "READY",
@@ -950,21 +1000,35 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
             if capability == "character_sheet"
             else "权重已核验，由素材生图加载",
         }
-    elif facts.get("RENDER_VERIFIED") or facts.get("PRODUCTION_READY") or facts.get("RUNTIME_SERVICES_VERIFIED"):
+    elif (
+        facts.get("RENDER_VERIFIED")
+        or facts.get("PRODUCTION_READY")
+        or facts.get("RUNTIME_SERVICES_VERIFIED")
+        or (image_or_moss and facts.get("FILES_VERIFIED") and facts.get("INSTANCE_BOUND")
+            and facts.get("WORKFLOW_VALIDATED"))
+    ):
         run = {"state": "READY", "label": "已验证可运行"}
     elif facts.get("WORKFLOW_VALIDATED"):
         run = {"state": "UNVERIFIED", "label": "运行合同已核对，待真实试镜"}
     else:
         if files["state"] == "MISSING":
             reason = "文件未就绪，先补齐文件"
+        elif files["state"] == "UNKNOWN":
+            reason = "先点击按钮补扫确认本机文件，再核对可用节点"
+        elif files["state"] == "UNVERIFIED":
+            reason = reason or "已找到文件，点一键整备即可完成核验并启用"
         elif (
             capability in IMAGE_LORA_PACK_CAPABILITIES
             and facts.get("FILES_VERIFIED")
             and not facts.get("RESOURCE_REGISTERED")
         ):
             reason = reason or "已核验字节尚未放入受管目录，点击整备即可复用落位（无需重新下载）"
-        run = {"state": "BLOCKED", "label": "跑不通",
-               "reason": reason or "资源尚未绑定到本机渲染器或运行合同未核对"}
+        elif not reason:
+            if not facts.get("INSTANCE_BOUND"):
+                reason = "文件已齐，点击一键整备即可完成配置并绑定 ComfyUI"
+            else:
+                reason = "已绑定 ComfyUI，点击一键整备核对节点即可使用"
+        run = {"state": "BLOCKED", "label": "待整备" if files["state"] != "READY" else "待核对", "reason": reason}
     if preparing and run["state"] != "READY":
         # The single preparation task is actively working on this capability:
         # the honest projection is "in progress", not a dead-end "cannot run"
@@ -1047,31 +1111,84 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "READY", "可在拍摄设置启用 2X 超分，后期成片时自动精修。", None
         if capability in {"vlm", "asr"}:
             return "READY", "审片资源已就绪，将在出片质检时自动提供建议。", None
-        if capability == "image":
-            return "READY", "出图环境已准备好，尚需生成一次验证样片。", {
-                "code": "TRIAL_NOT_RUN", "label": "生成一次验证样片",
-                "reason": "真实小样会占用显存和几分钟时间。", "action": "TRIAL",
-            }
-        if capability == "moss_krea2":
-            return "BOUND", "MOSS + Krea 2 权重与节点已核对，尚需生成验证样片（三类文生图 + 质感精修）。", {
-                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS + Krea 2 验证样片",
-                "reason": "真实小样会占用显存并验证 MOSS + Krea 2 文生图与精修。", "action": "TRIAL",
-            }
-        if capability == "moss_fast_lora":
-            return "BOUND", "MOSS 4步加速 LoRA 与节点已核对，尚需生成验证样片（三类文生图）。", {
-                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS 4步加速 LoRA 验证样片",
-                "reason": "真实小样会占用显存并验证 4 步加速出图。", "action": "TRIAL",
-            }
-        if capability == "moss_base":
-            return "BOUND", "MOSS Base 底座权重与节点已核对，尚需生成验证样片（三类文生图）。", {
-                "code": "TRIAL_NOT_RUN", "label": "生成 MOSS Base 验证样片",
-                "reason": "真实小样会占用显存并验证 Base 底座出图。", "action": "TRIAL",
-            }
+        if capability in {"image", *moss_krea2.SETUP_CAPABILITIES}:
+            return "READY", "权重与本机 ComfyUI 节点已就绪，可直接在素材中心与作品中使用。", None
         return "READY", "视频制作环境已就绪，可在作品「⑥ 视频生产」正式出片。", {
             "code": "TRIAL_NOT_RUN", "label": "去作品正式出片",
             "reason": "运行合同已核对，首次真实出片在作品「⑥ 视频生产」进行。", "action": "TRIAL",
         }
     return "VERIFIED_RENDER", "已经在本机真实生成并留证。", None
+
+
+# --- production admission ---------------------------------------------------
+
+
+def image_production_verdict(
+    db, settings, *, engine_params: dict[str, Any] | None = None, mode: str | None = None,
+) -> dict[str, Any]:
+    """The one admission answer for image production: has basic setup bound the renderer?
+
+    Basic setup (``capability_report``) owns the full environment inspection
+    (missing files, downloads, verification receipts, graph probe, samples).
+    Once basic setup has bound a ready local image runtime
+    (``binding_state == "READY"``), every image production door (asset centre,
+    7-stage and 4-stage material prep, all Qwen modes and all MOSS variants)
+    queues directly to ComfyUI without re-auditing files, samples or schemas.
+    Any genuinely missing weight or node is surfaced verbatim from ComfyUI.
+    """
+    _ = db
+    card = moss_krea2.setup_capability_for_params(engine_params) if engine_params is not None else "image"
+    label = CAPABILITY_LABELS[card]
+    optional = card in OPTIONAL_CAPABILITIES
+    binding = _image_binding_state(settings)
+    binding_state = binding["binding_state"]
+    if binding_state == "READY":
+        state, summary, next_step = "READY", "基础配置已绑定本机出图运行时，可直接生成。", None
+        admitted = True
+    elif binding_state == "PENDING_RECIPE":
+        state = "FOUND"
+        summary = "出图运行时已绑定，尚需在基础配置完善本机运行配置。"
+        next_step = {
+            "code": "PENDING_RECIPE",
+            "label": "完善本机运行配置",
+            "reason": "出图运行时已绑定，本机还缺一份可启动的运行配置。",
+            "action": "PREPARE_ENVIRONMENT",
+        }
+        admitted = False
+    else:
+        state = "MISSING"
+        summary = "本机尚未在基础配置中完成出图环境整备。"
+        next_step = {
+            "code": "IMAGE_RUNTIME_NOT_BOUND",
+            "label": "前往基础配置",
+            "reason": "请在基础配置完成本机 ComfyUI 整备与绑定。",
+            "action": "PREPARE_ENVIRONMENT",
+        }
+        admitted = False
+
+    verdict: dict[str, Any] = {
+        "key": card,
+        "label": label,
+        "state": state,
+        "summary": summary,
+        "next_step": next_step,
+        "optional": optional,
+        "verified": admitted,
+        "admitted": admitted,
+        "facts": {"INSTANCE_BOUND": admitted},
+    }
+    if engine_params is not None:
+        verdict["modes"] = {"T2I": dict(verdict), "I2I": dict(verdict)}
+        if mode in verdict["modes"]:
+            verdict = {**verdict["modes"][mode], "modes": verdict["modes"]}
+    return verdict
+
+
+def refuse_unprepared_image(verdict: dict[str, Any]) -> str:
+    """The sentence a refused image request carries: the card's own words and its own next step."""
+    step = verdict.get("next_step") or {}
+    text = str(verdict.get("summary") or "")
+    return f"{text}下一步：{step['label']}（基础配置）。" if step.get("label") else text
 
 
 # --- summary ----------------------------------------------------------------

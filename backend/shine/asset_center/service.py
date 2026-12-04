@@ -521,6 +521,12 @@ def asset_data(db: Session, row: LibraryAsset, *, include_versions: bool = False
         "created_at": row.created_at,
         "version_count": len(versions),
         "current_version": version_data(db, current) if current else None,
+        # ``current_version`` is the adopted version and is only written by a
+        # promotion or an explicit selection.  A brand-new candidate therefore
+        # has none, which is not the same fact as "this asset has no picture":
+        # every surface that shows a cover reads the newest version from here
+        # instead of concluding anything from a missing adopted version.
+        "latest_version": version_data(db, versions[0]) if versions else None,
     }
     if include_versions:
         result["versions"] = [version_data(db, version) for version in versions]

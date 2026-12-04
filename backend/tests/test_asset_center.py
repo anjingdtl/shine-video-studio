@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from shine import api_asset_center
 from shine.asset_center import execution as asset_execution
 from shine.asset_center import service
 from shine.asset_center.contracts import (
@@ -670,6 +671,92 @@ def test_projectless_image_job_is_persisted_but_never_claimed_as_ready(api):
         assert db.scalar(select(Project.id).limit(1)) is None
 
 
+def test_every_image_mode_queues_once_the_card_says_the_environment_is_prepared(api, monkeypatch):
+    """基础配置说环境已准备好，每一种创作方式就都能排队——不需要先各自出一份小样。
+
+    卡住用户的正是这里：卡片写着「已经在本机真实生成并留证」，图生图、局部修订、
+    多图合成、人物穿戴、透明背景、超过 1024 的尺寸却各要一份自己的验证小样，
+    一次整备跑通过的机器也过不完。"""
+    client, _factory, _settings = api
+    _stub_image_card(monkeypatch)
+    first = _rights_upload(client, _png(8, [[(20, 40, 60, 255)] * 8], rgba=False)).json()
+    second = _rights_upload(client, _png(8, [[(90, 70, 50, 255)] * 8], rgba=False)).json()
+    report = client.get("/api/v1/asset-center/capabilities").json()["image_capabilities"]
+    for key in ("QWEN_IMAGE_T2I", "QWEN_IMAGE_I2I", "QWEN_IMAGE_INPAINT", "QWEN_IMAGE_MULTIREF",
+                "QWEN_IMAGE_WARDROBE", "QWEN_IMAGE_RGBA"):
+        assert report[key]["can_generate"] is True, key
+        assert report[key]["can_validate"] is True, key
+        # 每一行带的都是卡片原话，不是素材中心自己另写的一套状态词。
+        assert report[key]["setup"]["state"] == "READY", key
+        assert report[key]["setup"]["summary"] == "出图环境已准备好，尚需生成一次验证样片。", key
+    assert "QWEN_IMAGE_2K" not in report
+
+    canvas = {"media_id": first["id"], "order": 0, "role": "canvas"}
+    requests = [
+        {"idempotency_key": "card-admits-t2i-2k-scene", "mode": "T2I", "prompt": "a paper lantern",
+         "category": "scene", "output": {"width": 2048, "height": 2048}},
+        {"idempotency_key": "card-admits-i2i-large", "mode": "I2I", "prompt": "warmer light",
+         "references": [canvas], "output": {"width": 1344, "height": 768}},
+        {"idempotency_key": "card-admits-multiref", "mode": "MULTIREF", "prompt": "combine",
+         "references": [canvas, {"media_id": second["id"], "order": 1, "role": "scene"}]},
+        {"idempotency_key": "card-admits-wardrobe", "mode": "WARDROBE", "prompt": "wear it",
+         "references": [{"media_id": first["id"], "order": 0, "role": "subject"},
+                        {"media_id": second["id"], "order": 1, "role": "garment"}]},
+        {"idempotency_key": "card-admits-rgba", "mode": "RGBA", "prompt": "a red apple cutout", "transparent": True},
+    ]
+    for body in requests:
+        response = client.post("/api/v1/asset-center/image-jobs", json=body)
+        assert response.status_code == 202, response.text
+        assert response.json()["items"][0]["status"] == "QUEUED", body["mode"]
+        assert response.json()["notice"] == "任务已排入本机生成队列。"
+
+
+def test_a_refusal_carries_the_card_s_own_words_and_next_step(api, monkeypatch):
+    """卡片说没准备好，素材中心就说卡片的那句话、给卡片的那个下一步，不另写一套。"""
+    client, _factory, _settings = api
+    _stub_image_card(monkeypatch, admitted=False)
+    report = client.get("/api/v1/asset-center/capabilities").json()["image_capabilities"]
+    for key in ("QWEN_IMAGE_T2I", "QWEN_IMAGE_I2I", "QWEN_IMAGE_INPAINT", "QWEN_IMAGE_MULTIREF",
+                "QWEN_IMAGE_WARDROBE", "QWEN_IMAGE_RGBA", "QWEN_IMAGE_CHARACTER_SHEET"):
+        assert report[key]["can_generate"] is False, key
+        assert report[key]["state"] == "MISSING", key
+        assert report[key]["reason"] == "本机还没有这套资源。下一步：准备环境（基础配置）。", key
+        assert report[key]["setup"]["next_step"]["label"] == "准备环境", key
+    response = client.post("/api/v1/asset-center/image-jobs", json={
+        "idempotency_key": "card-refuses-t2i", "mode": "T2I", "prompt": "a paper lantern", "category": "scene",
+    })
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["items"][0]["status"] == "BLOCKED_CAPABILITY"
+    assert body["notice"] == (
+        "任务已保存，但没有排入生成队列：本机出图环境尚未准备好。"
+        "下一步：准备环境（基础配置）。准备好后在这条任务上重新生成。"
+    )
+
+
+def test_character_sheet_needs_the_multiview_lora_and_nothing_else(api, monkeypatch):
+    """定妆照只比图生图多问一件事：那枚 LoRA 在不在。不再要求先有一份图生图小样。"""
+    client, _factory, _settings = api
+    _stub_image_card(monkeypatch)
+    lora = {"ready": False}
+
+    def listed(*_args, **_kwargs):
+        return {"lora_ready": lora["ready"], "display_name": "Qwen 多视角镜头", "lora_status": "NOT_INSTALLED",
+                "setup_hint": "请前往基础配置安装。", "lora_id": "mva", "lora_sha256": "0" * 64}
+
+    monkeypatch.setattr(api_asset_center, "project_character_sheet_lora", listed)
+    key = "QWEN_IMAGE_CHARACTER_SHEET"
+
+    def sheet():
+        return client.get("/api/v1/asset-center/capabilities").json()["image_capabilities"][key]
+
+    assert sheet()["can_generate"] is False
+    assert "LoRA" in sheet()["reason"]
+    lora["ready"] = True
+    assert sheet()["can_generate"] is True
+    assert sheet()["reason"] == "与「基础配置」同一结论：出图环境已准备好，尚需生成一次验证样片。"
+
+
 def test_image_and_voice_request_retries_with_same_idempotency_key_reuse_task(api):
     client, factory, _settings = api
     image_body = {
@@ -898,10 +985,40 @@ def test_authorized_voice_sample_can_be_reviewed_frozen_and_assigned_with_new_pr
         assert task.payload["voice_profile_id"] == voice["id"]
 
 
-def test_runtime_fingerprint_drift_invalidates_previously_verified_t2i(monkeypatch, api):
+def _stub_image_card(monkeypatch, *, admitted: bool = True) -> dict:
+    """基础配置卡片在此替身上如实作答；卡片自己的阶梯由 test_two_step_and_edit_validation 等覆盖。
+
+    返回的字典是测试的开关：拨 ``admitted`` 就是拨卡片的结论。"""
+    from shine.comfyops import setup_summary
+
+    switch = {"admitted": admitted}
+
+    def verdict(_db, _settings, *, engine_params=None, mode=None):
+        ready = switch["admitted"]
+        return {
+            "key": "moss_krea2" if engine_params is not None else "image",
+            "label": "MOSS + Krea 2 电影质感出图" if engine_params is not None else "素材出图（Qwen-Image 2.1）",
+            "state": "READY" if ready else "MISSING",
+            "summary": "出图环境已准备好，尚需生成一次验证样片。" if ready else "本机还没有这套资源。",
+            "next_step": None if ready else {
+                "code": "FILES_MISSING", "label": "准备环境", "action": "PREPARE_ENVIRONMENT",
+            },
+            "optional": engine_params is not None, "verified": False, "admitted": ready, "facts": {},
+        }
+
+    monkeypatch.setattr(setup_summary, "image_production_verdict", verdict)
+    return switch
+
+
+def test_runtime_fingerprint_drift_retires_old_sample_evidence_but_not_the_card_verdict(monkeypatch, api):
+    """指纹变了，旧小样不再是留证（verified_families 清空）；但生产不因此被挡。
+
+    能不能生成只由基础配置卡片裁决一次。此前一次漂移就让素材中心整页退回
+    「待本机验证」，而用户早已一次整备把全部方式跑通过。"""
     from types import SimpleNamespace
 
     client, factory, _settings = api
+    _stub_image_card(monkeypatch)
     old_fingerprint = "a" * 64
     graph_sha = "b" * 64
     digest = "c" * 64
@@ -973,58 +1090,47 @@ def test_runtime_fingerprint_drift_invalidates_previously_verified_t2i(monkeypat
         "load_config",
         lambda _settings: SimpleNamespace(base_url="", instance_id=None),
     )
-    monkeypatch.setattr(
-        image_runtime,
-        "readiness",
-        lambda *_args, **_kwargs: {
-            "layer": image_runtime.LAYER_RENDER_VERIFIED,
-            "fingerprint": old_fingerprint,
-            "graph_sha256": graph_sha,
-            "output_node_id": "461",
-            "families": {},
-            "blockers": [],
-        },
-    )
+    monkeypatch.setattr(image_runtime, "current_fingerprint", lambda *_args, **_kwargs: old_fingerprint)
     valid = client.get("/api/v1/asset-center/capabilities").json()
     assert valid["image_capabilities"]["QWEN_IMAGE_T2I"]["can_generate"] is True
+    assert valid["image_capabilities"]["QWEN_IMAGE_T2I"]["verified_families"] == ["prop"]
 
-    monkeypatch.setattr(
-        image_runtime,
-        "readiness",
-        lambda *_args, **_kwargs: {
-            "layer": image_runtime.LAYER_RENDER_VERIFIED,
-            "fingerprint": "f" * 64,
-            "graph_sha256": graph_sha,
-            "output_node_id": "461",
-            "families": {},
-            "blockers": [],
-        },
-    )
+    monkeypatch.setattr(image_runtime, "current_fingerprint", lambda *_args, **_kwargs: "f" * 64)
     drifted = client.get("/api/v1/asset-center/capabilities").json()
-    assert drifted["image_capabilities"]["QWEN_IMAGE_T2I"]["state"] == "PENDING_LOCAL_VALIDATION"
-    assert drifted["image_capabilities"]["QWEN_IMAGE_T2I"]["can_generate"] is False
+    # 指纹变了，旧小样不再是留证——这是事实，随报告给出。
+    assert drifted["image_capabilities"]["QWEN_IMAGE_T2I"]["verified_families"] == []
+    # 但生产不因此被挡：能不能生成由基础配置卡片决定，卡片在这里仍说环境已准备好。
+    # 此前一次漂移就让素材中心整页退回「待本机验证」，而用户早已一次整备跑通过全部方式。
+    assert drifted["image_capabilities"]["QWEN_IMAGE_T2I"]["can_generate"] is True
+    assert drifted["image_capabilities"]["QWEN_IMAGE_T2I"]["state"] == "READY"
 
 
-def test_validation_only_worker_request_uses_validation_runtime_gate(monkeypatch, api):
+def test_worker_request_reaches_the_runtime_resolver_whatever_produced_its_evidence(monkeypatch, api):
+    """验证样片与正式请求走同一个运行时解析入口，不再各走一道门。
+
+    此前验证任务被放低一层，正式任务则要求「这一分族先有真实小样」，否则在 Worker 里
+    被拒（IMAGE_FAMILY_NOT_RENDER_VERIFIED）。现在能不能排队由基础配置卡片裁决一次，
+    Worker 只保留对着活体渲染器才能做的复核，两类任务一视同仁。"""
     _client, factory, settings = api
-    with factory.begin() as db:
-        db.add(
-            LibraryRenderTask(
-                idempotency_key="validation-resolver-path-0001",
-                request_hash="v" * 64,
-                kind="image",
-                mode="T2I",
-                payload={
-                    "mode": "T2I",
-                    "category": "prop",
-                    "output": {"width": 1024, "height": 1024},
-                    "validation_only": True,
-                    "capability": {"can_generate": False},
-                },
-                status="QUEUED",
-                external_outcome="NOT_SENT",
+    for index, validation_only in enumerate((True, False), start=1):
+        with factory.begin() as db:
+            db.add(
+                LibraryRenderTask(
+                    idempotency_key=f"resolver-path-{index:04d}",
+                    request_hash="v" * 64,
+                    kind="image",
+                    mode="T2I",
+                    payload={
+                        "mode": "T2I",
+                        "category": "prop",
+                        "output": {"width": 1024, "height": 1024},
+                        "validation_only": validation_only,
+                        "capability": {"can_generate": not validation_only},
+                    },
+                    status="QUEUED",
+                    external_outcome="NOT_SENT",
+                )
             )
-        )
 
     @contextmanager
     def fake_resource_slot(*_args, **_kwargs):
@@ -1038,22 +1144,50 @@ def test_validation_only_worker_request_uses_validation_runtime_gate(monkeypatch
         lambda *_args, **_kwargs: {"renderer_owned": True, "renderer_instance_id": "test"},
     )
 
-    def stop_after_resolver(*_args, kind="production", **_kwargs):
-        observed.append(kind)
+    def stop_after_resolver(*_args, **_kwargs):
+        observed.append(_kwargs)
         raise RuntimeError("stop before external submission")
 
     monkeypatch.setattr(asset_execution.image_execution, "resolve_runtime", stop_after_resolver)
     assert asset_execution.run_one_pending_job(factory, settings, "test-worker") == 1
-    assert observed == ["validation"]
+    assert asset_execution.run_one_pending_job(factory, settings, "test-worker") == 1
+    assert observed == [{}, {}]
     with factory() as db:
-        task = db.scalar(
-            select(LibraryRenderTask).where(
-                LibraryRenderTask.idempotency_key == "validation-resolver-path-0001"
-            )
-        )
-        assert task.status == "FAILED"
-        assert task.external_outcome == "NOT_SENT"
-        assert task.submit_intent_at is None
+        tasks = db.scalars(select(LibraryRenderTask)).all()
+        assert len(tasks) == 2
+        for task in tasks:
+            assert task.status == "FAILED"
+            assert task.external_outcome == "NOT_SENT"
+            assert task.submit_intent_at is None
+
+
+def test_runtime_resolver_admits_bound_runtime_without_duplicate_preflight_audits(monkeypatch, api):
+    """基础配置绑定后，运行时解析器只检查绑定与环回安全边界，不再在生产阶段重审文件与节点合同。"""
+    from types import SimpleNamespace
+
+    _client, factory, settings = api
+    from shine.materialprep import execution as material_execution
+
+    fingerprint = "f" * 64
+    monkeypatch.setattr(
+        image_runtime, "load_config", lambda _settings: SimpleNamespace(
+            base_url="http://127.0.0.1:8189", instance_id="fixture-image",
+        ),
+    )
+    monkeypatch.setattr(image_runtime, "current_fingerprint", lambda *_args, **_kwargs: fingerprint)
+
+    for family in ("character", "scene", "prop"):
+        resolved = material_execution.resolve_runtime(factory, settings, family)
+        assert resolved["fingerprint"] == fingerprint
+        assert resolved["base_url"] == "http://127.0.0.1:8189"
+
+    # 未在基础配置绑定运行时仍具名拒绝。
+    monkeypatch.setattr(
+        image_runtime, "load_config", lambda _settings: SimpleNamespace(base_url="", instance_id=""),
+    )
+    with pytest.raises(material_execution.ImageExecutionError) as refused:
+        material_execution.resolve_runtime(factory, settings, "scene")
+    assert refused.value.details["code_detail"] == "IMAGE_RUNTIME_NOT_BOUND"
 
 
 def test_projectless_image_and_voice_jobs_share_worker_in_creation_order(monkeypatch, api):
@@ -1702,3 +1836,217 @@ def test_a_validation_sample_in_the_library_clears_the_material_family_gate(api)
     # ... and it must not leak into a different runtime identity.
     with factory() as db:
         assert image_runtime.render_verified_families(db, "4" * 64) == {}
+
+
+def test_unpromoted_candidate_is_the_cover_until_a_version_is_adopted(api):
+    """An asset with no adopted version still has a picture.
+
+    ``current_version`` is only written by a promotion, so a freshly generated
+    candidate used to reach the list as "no version" and every surface drew a
+    placeholder for a picture that existed.  The list and the detail must both
+    carry the newest version, and the adopted version must not move on its own.
+    """
+    client, _factory, _settings = api
+    local_action = {"X-Shine-Local-Action": "1"}
+    first_bytes = _png(2, [[(25, 35, 45, 255), (55, 65, 75, 255)]])
+    first = _rights_upload(client, first_bytes).json()
+    asset = client.post(
+        "/api/v1/asset-center/assets",
+        json={"title": "白玉京", "kind": "image", "category": "scene", "media_id": first["id"]},
+    ).json()
+    version_id = asset["versions"][0]["id"]
+
+    for row in (
+        client.get("/api/v1/asset-center/assets?q=白玉京").json()["items"][0],
+        client.get(f"/api/v1/asset-center/assets/{asset['id']}").json(),
+    ):
+        assert row["current_version"] is None
+        assert row["latest_version"]["id"] == version_id
+        assert row["latest_version"]["status"] == "CANDIDATE"
+        assert row["latest_version"]["media_url"] == f"/api/v1/asset-center/versions/{version_id}/media"
+    # The address the list hands out really serves the candidate's bytes.
+    served = client.get(f"/api/v1/asset-center/versions/{version_id}/media")
+    assert served.status_code == 200 and served.content == first_bytes
+
+    assert client.post(f"/api/v1/asset-center/versions/{version_id}/qc").json()["status"] == "READY_FOR_REVIEW"
+    grant = client.post(f"/api/v1/asset-center/versions/{version_id}/grant", headers=local_action).json()
+    promoted = client.post(
+        f"/api/v1/asset-center/versions/{version_id}/promote",
+        headers=local_action,
+        json={"grant_id": grant["grant_id"], "snapshot": grant["snapshot"], "evidence": "reviewed fixture"},
+    )
+    assert promoted.status_code == 200 and promoted.json()["status"] == "PROMOTED"
+    adopted = client.get(f"/api/v1/asset-center/assets/{asset['id']}").json()
+    assert adopted["current_version"]["id"] == adopted["latest_version"]["id"] == version_id
+
+    # A newer candidate joins the asset; the adopted version does not move.
+    second = _rights_upload(client, _png(2, [[(90, 90, 90, 255), (120, 120, 120, 255)]])).json()
+    newer = client.post(
+        f"/api/v1/asset-center/assets/{asset['id']}/versions",
+        json={"media_id": second["id"], "parent_version_id": version_id, "source_mode": "I2I"},
+    )
+    assert newer.status_code == 201, newer.text
+    grown = client.get(f"/api/v1/asset-center/assets/{asset['id']}").json()
+    assert grown["current_version"]["id"] == version_id
+    assert grown["latest_version"]["id"] == newer.json()["id"]
+    assert grown["latest_version"]["status"] == "CANDIDATE"
+
+
+def test_finished_task_reports_its_result_version_and_the_persons_own_request(api):
+    """A finished task shows the picture it produced and can be asked for again.
+
+    The task row already names its result version and stores what was asked
+    for.  Both are projected from that one row: the result in the library's own
+    terms, the request as the image-job entry accepts it - with the person's
+    words rather than the compiled prompt, and nothing the entry freezes again.
+    """
+    client, factory, _settings = api
+    with factory.begin() as db:
+        rights = LibraryRights(
+            source_type="authorized_local_upload",
+            license_kind="USER_OWNED_FIXTURE",
+            scope="asset",
+            statement="Synthetic test fixture owned by the test author.",
+            allowed_project_ids=["*"],
+            permitted_uses=["research"],
+            status="APPROVED",
+            recorded_actor="test-user",
+            approved_by="test-user",
+        )
+        target = LibraryAsset(
+            title="灯笼", kind="image", category="prop", state_version=3, created_by="test-user"
+        )
+        db.add_all([rights, target])
+        db.flush()
+        media = LibraryMedia(
+            kind="image",
+            purpose="generated",
+            filename="lantern.png",
+            content_type="image/png",
+            sha256="b" * 64,
+            storage_path="unused-lantern.png",
+            byte_size=64,
+            width=768,
+            height=1024,
+            rights_id=rights.id,
+            created_by="shine-worker",
+        )
+        db.add(media)
+        db.flush()
+        version = LibraryVersion(
+            library_asset_id=target.id,
+            ordinal=2,
+            filename="lantern.png",
+            kind="image",
+            content_type="image/png",
+            content_sha256="b" * 64,
+            storage_path="unused-lantern.png",
+            byte_size=64,
+            width=768,
+            height=1024,
+            source_mode="I2I",
+            rights_id=rights.id,
+            provenance={"source_media_id": media.id, "elapsed_seconds": 41.6},
+            qc={"technical": "pass", "sha256": "b" * 64},
+            status="READY_FOR_REVIEW",
+            is_mock=False,
+            created_by="shine-worker",
+        )
+        db.add(version)
+        db.flush()
+        task = LibraryRenderTask(
+            idempotency_key="result-card-replay:1",
+            request_hash="c" * 64,
+            kind="image",
+            mode="I2I",
+            payload={
+                "title": "灯笼",
+                "user_prompt": "把灯笼改成蓝色",
+                "prompt": "<style trigger word>, 把灯笼改成蓝色",
+                "negative_prompt": "compiled negative prompt",
+                "category": "prop",
+                "references": [
+                    {"media_id": "media-ref-1", "order": 0, "role": "canvas", "sha256": "d" * 64,
+                     "rights_snapshot": {"id": "frozen"}, "width": 768, "height": 1024},
+                    {"version_id": "version-ref-2", "order": 1, "role": "style"},
+                ],
+                "mask": {"media_id": "media-mask-1", "sha256": "e" * 64},
+                "output": {"width": 768, "height": 1024},
+                "transparent": False,
+                "validation_only": True,
+                "image_engine": "moss_krea2",
+                "engine_params": {"refiner_denoise": 0.35, "moss_variant": "sft", "use_moss_fast_lora": False},
+                "style_preset": "preset-ink",
+                "style_loras": [
+                    {"lora_id": "lora-1", "sha256": "a" * 64, "strength_model": 0.8,
+                     "trigger_word": "<style>", "negative_trigger_word": "blurry"},
+                ],
+                "style_sampling": {"steps": 8},
+                "target_asset_id": target.id,
+                "parent_version_id": "version-parent-1",
+                "expected_asset_state_version": 1,
+                "graph_references": [{"media_id": "media-ref-1"}],
+                "reference_slot_map": {"LoadImage.image": {"media_id": "media-ref-1", "slot": 1}},
+            },
+            runtime_fingerprint="9" * 64,
+            status="CANDIDATE_READY",
+            external_outcome="SUCCEEDED",
+            result_version_id=version.id,
+        )
+        db.add(task)
+        db.flush()
+        task_id, version_id, media_id, target_id = task.id, version.id, media.id, target.id
+
+    task = client.get(f"/api/v1/asset-center/image-jobs/{task_id}").json()
+    assert task["result_version"] == {
+        "id": version_id, "asset_id": target_id, "asset_title": "灯笼", "asset_category": "prop",
+        "ordinal": 2, "status": "READY_FOR_REVIEW", "kind": "image", "filename": "lantern.png",
+        "content_type": "image/png", "width": 768, "height": 1024, "sha256": "b" * 64, "is_mock": False,
+        "media_id": media_id, "media_url": f"/api/v1/asset-center/versions/{version_id}/media",
+    }
+    assert task["elapsed_seconds"] == 42
+    assert task["request"] == {
+        "title": "灯笼",
+        "mode": "I2I",
+        "prompt": "把灯笼改成蓝色",
+        "category": "prop",
+        "references": [
+            {"media_id": "media-ref-1", "order": 0, "role": "canvas"},
+            {"version_id": "version-ref-2", "order": 1, "role": "style"},
+        ],
+        "mask_media_id": "media-mask-1",
+        "output": {"width": 768, "height": 1024},
+        "candidate_count": 1,
+        "transparent": False,
+        "validation_only": True,
+        "character_sheet": False,
+        "character_sheet_mode": False,
+        "scene_sheet_mode": False,
+        "image_engine": "moss_krea2",
+        "engine_params": {"refiner_denoise": 0.35, "moss_variant": "sft", "use_moss_fast_lora": False},
+        "style_preset": "preset-ink",
+        "style_loras": [{"lora_id": "lora-1", "sha256": "a" * 64, "strength_model": 0.8}],
+        "target_asset_id": target_id,
+        "parent_version_id": "version-parent-1",
+        # The state version of the asset as it is now, not as it was then.
+        "expected_asset_state_version": 3,
+    }
+    for server_frozen in ("negative_prompt", "graph_references", "reference_slot_map", "style_sampling", "seed"):
+        assert server_frozen not in task["request"]
+
+    # Reading the task re-submits nothing: the finished row is exactly as left.
+    with factory() as db:
+        row = db.get(LibraryRenderTask, task_id)
+        assert row.status == "CANDIDATE_READY" and row.external_outcome == "SUCCEEDED"
+
+    # A task that has not produced anything yet reports no result at all, and
+    # an unset project stays unset rather than becoming a null the entry rejects.
+    pending = client.post(
+        "/api/v1/asset-center/image-jobs",
+        json={"idempotency_key": "result-card-pending-01", "mode": "T2I", "prompt": "a lantern",
+              "category": "prop"},
+    ).json()["items"][0]
+    assert "result_version" not in pending
+    assert pending["request"]["prompt"] == "a lantern"
+    assert "project_id" not in pending["request"]
+    assert "target_asset_id" not in pending["request"]

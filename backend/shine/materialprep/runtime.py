@@ -453,6 +453,49 @@ def align_bound_recipe(
     return True
 
 
+def moss_model_names(
+    settings, config: ImageRuntimeConfig, mode: str, params: dict,
+) -> tuple[dict[str, str], str]:
+    """Resolve ComfyUI loader relative filenames for one MOSS/Krea2 mode without re-auditing hashes.
+
+    Checks declared model directories only to discover subfolder placement (for
+    example ``Qwen/qwen_image_vae.safetensors``); falls back to the pinned
+    filename and lets ComfyUI report any genuinely missing weight at run time.
+    """
+    from shine.comfyops.adoption import runtime_root
+    from shine.comfyops.existing_installation import declared_model_family_roots, model_sources
+
+    catalog = moss_krea2.manifest()
+    components = moss_krea2.required_components(catalog, mode, params)
+    model_root = getattr(config, "model_root", "")
+    root = Path(model_root) if model_root else None
+    declared: dict[str, list[Path]] = {}
+    if root is not None and getattr(config, "instance_id", None):
+        try:
+            declared = declared_model_family_roots(
+                root.parent,
+                extra_config=runtime_root(settings, root.parent, config.instance_id) / "shine-node-paths.yaml",
+            )
+        except Exception:  # noqa: BLE001 - path lookup falls back to catalog defaults
+            declared = {}
+    names: dict[str, str] = {}
+    for comp in components:
+        role = comp["role"]
+        folder = comp["destination_family"]
+        filename = comp["files"][0]["relative_path"]
+        chosen = filename
+        if root is not None:
+            candidates = [filename, f"Qwen/{filename}"] if role == "krea_vae" else [filename]
+            for cand in candidates:
+                if model_sources(root, folder, Path(cand), declared):
+                    chosen = str(Path(cand))
+                    break
+        names[role] = chosen
+    graphs = moss_krea2.contract_graphs(mode, names, params)
+    fingerprint = moss_krea2.runtime_fingerprint(config, catalog, components, graphs)
+    return names, fingerprint
+
+
 def moss_runtime_evidence(
     db, settings, config: ImageRuntimeConfig, *, params: dict, object_info: dict | None,
 ) -> dict[str, dict[str, Any]]:

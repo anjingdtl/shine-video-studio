@@ -1,4 +1,4 @@
-import { api, json } from '../api';
+import { api, json, type SetupCapabilityState } from '../api';
 
 export type LibraryRights = {
   id: string; source_type: string; license_kind: string; scope: string; statement?: string;
@@ -16,8 +16,24 @@ export type LibraryVersion = {
 export type LibraryAsset = {
   id: string; title: string; kind: string; category: string; tags: string[]; collection: string | null;
   favorite: boolean; status: string; state_version: number; version_count: number;
-  current_version: LibraryVersion | null; versions?: LibraryVersion[]; usage?: Array<Record<string, any>>;
+  /** 采用版本：只在人工晋升或显式选中时写入，所以新素材这里是空的。 */
+  current_version: LibraryVersion | null;
+  /** 最新版本（可能尚未晋升）。封面与状态读它，见 `coverVersion`。 */
+  latest_version?: LibraryVersion | null;
+  versions?: LibraryVersion[]; usage?: Array<Record<string, any>>;
 };
+/** 任务真正产出的那个版本，用素材库自己的口径描述（状态、尺寸、媒体地址）。
+ *  任务行只记版本编号；结果卡与素材库详情读同一行，不会把同一张图说成两个样子。 */
+export type TaskResultVersion = {
+  id: string; asset_id: string; asset_title: string | null; asset_category: string | null;
+  ordinal: number; status: string; kind: string; filename: string; content_type: string;
+  width: number | null; height: number | null; sha256: string; is_mock: boolean;
+  /** 产出这张图的库内媒体；继续修改时用它作底图。 */
+  media_id: string | null; media_url: string;
+};
+/** 任务当初被要求的内容，即图片任务入口接受的请求体（不含幂等键）。
+ *  「重新生成」带上新的幂等键原样走同一个入口，不另开提交路径。 */
+export type ImageJobReplayRequest = Record<string, unknown> & { mode: string };
 export type CharacterSheetOutputRef = {
   version_id: string;
   asset_id: string;
@@ -53,6 +69,10 @@ export type LibraryTask = {
   image_engine_progress?: CharacterSheetTaskInfo['progress'] | null;
   sheet_progress?: CharacterSheetTaskInfo['progress'] | null;
   attempts: Array<Record<string, any>>; created_at: string; updated_at: string;
+  /** 仅当任务已经产出版本时存在。 */
+  result_version?: TaskResultVersion;
+  /** 仅图片任务有。 */
+  request?: ImageJobReplayRequest;
 };
 export type ImageGraphReport = {
   complete?: boolean;
@@ -74,6 +94,11 @@ export type ImageCapability = {
   lora_id?: string; lora_sha256?: string; lora_status?: string; lora_ready?: boolean;
   setup_hint?: string; layout_version?: string;
   blockers?: Array<{ code: string; filename?: string; stages?: Record<string, ImageGraphReport> }>;
+  /** 基础配置那张卡对这份请求的结论，原样带来。能不能生成（`can_generate`）就是它的答案，
+   *  页面只读不算。 */
+  setup?: SetupCapabilityVerdict;
+  /** 这一种方式是否已经在本机留过证。只是事实，不是生产的前提。 */
+  verified?: boolean;
 };
 
 export type CapabilityReport = {
@@ -95,6 +120,24 @@ export function getCapabilities(options?: Pick<MossEngineParams, 'moss_variant' 
     moss_variant: options.moss_variant, use_moss_fast_lora: String(options.use_moss_fast_lora),
   }) : '';
   return api<CapabilityReport>(`/asset-center/capabilities${query}`);
+}
+/** 基础配置里一张能力卡的结论：状态词、一句话说明和下一步，逐字来自
+ *  `GET /api/v1/setup/summary`——基础配置页、导演基础配置面板与机器进度条读的同一个
+ *  端点、同一个裁决（环境就绪与能力标签的唯一位置）。素材中心只读这份结论，
+ *  不再从出图能力报告里另算一套「已验证 / 待验证」。 */
+export type SetupCapabilityVerdict = {
+  key: string; label: string; state: SetupCapabilityState; summary: string | null;
+  optional?: boolean;
+  next_step: { code: string; label: string; reason?: string | null; action: string } | null;
+  /** 用户视角的两行：① 文件齐不齐、② 跑不跑得通。`run.state` 为 `BLOCKED` 才是真的还不能用。 */
+  two_step?: {
+    files: { state: string; label: string };
+    run: { state: string; label: string; reason?: string | null };
+  } | null;
+};
+export function getSetupCapabilities() {
+  return api<{ capabilities: Record<string, SetupCapabilityVerdict> }>('/setup/summary')
+    .then((snapshot) => snapshot.capabilities);
 }
 export function listLibraryAssets(q = '', category = '') {
   const params = new URLSearchParams({ q, limit: '100' });
@@ -146,6 +189,18 @@ export function grantVersionPromotion(id: string) {
 }
 export function promoteLibraryVersion(id: string, body: { grant_id: string; snapshot: string; evidence: string }) {
   return api<LibraryVersion>(`/asset-center/versions/${id}/promote`, json('POST', body));
+}
+const PROMOTION_EVIDENCE = '已检查内容和技术质量，确认晋升为全局正式版本。';
+/** 技术检查 → 一次性授权 → 人工晋升，一条链路。
+ *
+ *  素材库详情和图片工坊的结果卡都走它：「确认入库」在任何入口都是同一个用户动作、
+ *  同一个执行者，不会因为换了页面就少一道检查或多一个后门。 */
+export async function reviewAndPromoteVersion(version: { id: string; status: string }): Promise<LibraryVersion> {
+  let current = version;
+  if (current.status === 'CANDIDATE' || current.status === 'QC_FAILED') current = await qcLibraryVersion(current.id);
+  if (current.status !== 'READY_FOR_REVIEW') throw new Error(`该版本状态为${current.status}，不能晋升。`);
+  const { grant_id, snapshot } = await grantVersionPromotion(current.id);
+  return promoteLibraryVersion(current.id, { grant_id, snapshot, evidence: PROMOTION_EVIDENCE });
 }
 export function listLibraryVoices() {
   return api<{ items: Array<Record<string, any>> }>('/asset-center/voice-profiles');

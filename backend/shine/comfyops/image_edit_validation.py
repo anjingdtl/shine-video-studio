@@ -6,8 +6,12 @@ edit target (and a pixel-aligned mask for INPAINT). This module generates an
 isolated test base image and mask, registers them as library media, and queues
 one real validation sample per mode through the same ``create_image_jobs`` path
 the workshop uses. The basic-config preparation therefore verifies every image
-mode in one place, and the asset center consumes the same evidence — nobody has
-to run a separate manual validation per mode.
+mode in one place, and nobody has to run a separate manual validation per mode.
+
+These samples are evidence, not a ticket: they are what lets the basic-config
+card say the capability was really rendered on this machine. Whether a request
+may produce at all is answered by that card alone
+(``setup_summary.image_production_verdict``), which every door reads.
 
 Nothing here promotes a candidate or opens formal generation: a validation
 sample only proves the mode can render on this machine.
@@ -139,6 +143,22 @@ def t2i_validation_state(db, settings, task_ids: dict[str, Any]) -> dict[str, st
     return state
 
 
+EDIT_SAMPLE_MODES = ("I2I", "INPAINT", "MULTIREF", "WARDROBE", "RGBA")
+
+
+def _runtime_fingerprint(db, settings) -> str:
+    from shine.materialprep import runtime as image_runtime
+
+    return str(image_runtime.readiness(db, settings, object_info=None).get("fingerprint") or "")
+
+
+def _edit_sample_verified(db, fingerprint: str, mode: str) -> bool:
+    """Whether this edit mode already left a qualifying real sample (the evidence rule only)."""
+    from shine.asset_center.evidence import validated_library_task
+
+    return validated_library_task(db, mode, fingerprint, require_alpha=mode == "RGBA") is not None
+
+
 def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup",
                                 size: int = 512) -> dict[str, Any]:
     """Register isolated test images and queue every edit-mode validation.
@@ -147,28 +167,18 @@ def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup
     materialprep family samples already prove): I2I, INPAINT, MULTIREF,
     WARDROBE and RGBA. Each mode gets one real validation sample through the
     same ``create_image_jobs`` ledger the workshop uses, so the basic config
-    verifies every mode in one place and the asset center consumes the same
-    evidence. Returns ``{mode: [task_id...]}``.
+    verifies every mode in one place. Returns ``{mode: [task_id...]}``.
 
     ``create_image_jobs`` commits its own transaction, so this function manages
     short sessions itself rather than running inside an outer ``begin()`` block
     (which would double-commit and raise "closed transaction").
     """
-    from shine.api_asset_center import ImageJobRequest, ImageReference, _capabilities, create_image_jobs
+    from shine.api_asset_center import ImageJobRequest, ImageReference, create_image_jobs
     from shine.asset_center import service
 
-    cap_key = {
-        "I2I": "QWEN_IMAGE_I2I",
-        "INPAINT": "QWEN_IMAGE_INPAINT",
-        "MULTIREF": "QWEN_IMAGE_MULTIREF",
-        "WARDROBE": "QWEN_IMAGE_WARDROBE",
-        "RGBA": "QWEN_IMAGE_RGBA",
-    }
     with factory() as db:
-        capabilities = _capabilities(db, settings)["image_capabilities"]
-    pending_modes = [
-        mode for mode, key in cap_key.items() if not (capabilities.get(key) or {}).get("can_generate")
-    ]
+        fingerprint = _runtime_fingerprint(db, settings)
+        pending_modes = [mode for mode in EDIT_SAMPLE_MODES if not _edit_sample_verified(db, fingerprint, mode)]
     if not pending_modes:
         return {}
 
@@ -232,28 +242,21 @@ def queue_image_edit_validation(factory, settings, *, actor: str = "worker:setup
 
 
 def edit_validation_state(db, settings, task_ids: dict[str, Any]) -> dict[str, Any]:
-    """Read the authoritative capability state for each queued edit mode.
+    """Read the authoritative state of each queued edit-mode sample.
 
-    Uses the same rule the asset center uses (``_capabilities``), so a mode only
-    counts as READY when its real evidence qualifies — e.g. RGBA must actually
-    output transparent pixels, not merely render an opaque candidate. A task
-    that finished but did not satisfy the mode's evidence rule stays pending.
+    A mode counts as READY only when its real evidence qualifies - the same
+    evidence rule the setup card's ``RENDER_VERIFIED`` reads - e.g. RGBA must
+    actually output transparent pixels, not merely render an opaque candidate.
+    A task that finished but did not satisfy the mode's evidence rule stays
+    failed, because no sample of that mode has been proven.
     """
-    from shine.api_asset_center import _capabilities
-
-    cap_key = {
-        "I2I": "QWEN_IMAGE_I2I", "INPAINT": "QWEN_IMAGE_INPAINT",
-        "MULTIREF": "QWEN_IMAGE_MULTIREF", "WARDROBE": "QWEN_IMAGE_WARDROBE",
-        "RGBA": "QWEN_IMAGE_RGBA",
-    }
-    capabilities = _capabilities(db, settings)["image_capabilities"]
+    fingerprint = _runtime_fingerprint(db, settings)
     state: dict[str, Any] = {}
     for mode in (task_ids or {}):
-        cap = capabilities.get(cap_key.get(mode, ""), {})
-        if cap.get("can_generate"):
+        if mode in EDIT_SAMPLE_MODES and _edit_sample_verified(db, fingerprint, mode):
             state[mode] = "READY"
-        elif cap.get("can_validate"):
-            state[mode] = "RUNNING" if _task_pending(db, task_ids[mode]) else "FAILED"
+        elif _task_pending(db, task_ids[mode]):
+            state[mode] = "RUNNING"
         else:
             state[mode] = "FAILED"
     return state
@@ -298,9 +301,11 @@ def queue_moss_validation(
         caps = _capabilities(db, settings, engine_params=params)["image_capabilities"]
     t2i_cap = caps.get("MOSS_KREA2_T2I") or {}
     i2i_cap = caps.get("MOSS_KREA2_I2I_REFINE") or {}
+    # Which samples already exist is an evidence question; whether they may be
+    # queued at all is the basic-config card's answer for exactly these parameters.
     verified_families = set(t2i_cap.get("verified_families") or [])
     pending_families = [family for family in families if family not in verified_families]
-    need_refine = bool(include_refine and not bool(i2i_cap.get("can_generate")))
+    need_refine = bool(include_refine and not i2i_cap.get("verified"))
     if not pending_families and not need_refine:
         return {}
     if pending_families and not t2i_cap.get("can_validate"):
@@ -308,7 +313,7 @@ def queue_moss_validation(
             409,
             {
                 "code": "MOSS_KREA2_NOT_VALIDATABLE",
-                "message": "MOSS + Krea 2 权重或原生节点尚未就绪，无法排队文生图验证小样。",
+                "message": t2i_cap.get("reason") or "MOSS + Krea 2 尚未准备好，无法排队文生图验证小样。",
             },
         )
     if need_refine and not i2i_cap.get("can_validate"):
@@ -316,7 +321,7 @@ def queue_moss_validation(
             409,
             {
                 "code": "MOSS_KREA2_NOT_VALIDATABLE",
-                "message": "Krea 2 质感精修权重或原生节点尚未就绪，无法排队精修验证小样。",
+                "message": i2i_cap.get("reason") or "Krea 2 质感精修尚未准备好，无法排队精修验证小样。",
             },
         )
 
@@ -407,12 +412,12 @@ def moss_validation_state(
     *,
     engine_params: dict[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Read authoritative MOSS + Krea 2 sample validation status from _capabilities."""
+    """Read authoritative MOSS + Krea 2 sample status: which samples really exist."""
     from shine.api_asset_center import _capabilities
 
     caps = _capabilities(db, settings, engine_params=engine_params)["image_capabilities"]
     verified_families = set((caps.get("MOSS_KREA2_T2I") or {}).get("verified_families") or [])
-    refine_ready = bool((caps.get("MOSS_KREA2_I2I_REFINE") or {}).get("can_generate"))
+    refine_ready = bool((caps.get("MOSS_KREA2_I2I_REFINE") or {}).get("verified"))
     state: dict[str, str] = {}
     for key in (task_ids or {}):
         done = refine_ready if key == "I2I_REFINE" else (key in verified_families)
