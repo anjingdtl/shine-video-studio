@@ -27,6 +27,7 @@ export type CapabilityKey =
   | 'vlm'
   | 'asr'
   | 'relayvsr'
+  | 'h3_lms'
   | 'image_loras'
   | 'character_sheet';
 
@@ -139,7 +140,7 @@ export type MachineProgress = {
 };
 
 export const CAPABILITY_ORDER: CapabilityKey[] = [
-  'h3', 'image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'vlm', 'asr', 'relayvsr', 'image_loras', 'character_sheet',
+  'h3', 'image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'vlm', 'asr', 'relayvsr', 'h3_lms', 'image_loras', 'character_sheet',
 ];
 
 function gib(bytes?: number | null): string {

@@ -33,6 +33,8 @@ CAPABILITY_H3 = "h3"
 CAPABILITY_IMAGE = "image"
 CAPABILITY_REVIEW = "review"
 CAPABILITY_RELAYVSR = "relayvsr"
+CAPABILITY_H3_LMS = "h3_lms"
+LMS_CATALOG = "h3-lms-sharpness-windows-x64"
 CAPABILITY_IMAGE_LORAS = "image_loras"
 CAPABILITY_CHARACTER_SHEET = "character_sheet"
 CAPABILITY_MOSS_KREA2 = "moss_krea2"
@@ -42,7 +44,7 @@ CAPABILITY_MOSS_BASE = "moss_base"
 #: Every capability a plan may carry.  A capability outside this set is
 #: refused by name instead of silently falling back to a default.
 CAPABILITIES = (CAPABILITY_BASE_TOOLS, CAPABILITY_H3, CAPABILITY_IMAGE, CAPABILITY_REVIEW,
-                CAPABILITY_RELAYVSR, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
+                CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
                 CAPABILITY_MOSS_KREA2, CAPABILITY_MOSS_FAST_LORA, CAPABILITY_MOSS_BASE)
 
 #: Catalog file name -> (capability, expected catalog id).
@@ -57,6 +59,7 @@ CATALOG_CAPABILITIES: dict[str, tuple[str, str]] = {
     "h3-ref2va-nvfp4-lowend-windows-x64": (CAPABILITY_H3, "shine-h3-ref2va-nvfp4-lowend-windows-x64"),
     "qwen-image-2.1-windows-x64": (CAPABILITY_IMAGE, "shine-qwen-image-21-windows-x64"),
     "relayvsr-x2-windows-x64": (CAPABILITY_RELAYVSR, "shine-relayvsr-x2-windows-x64"),
+    LMS_CATALOG: (CAPABILITY_H3_LMS, f"shine-{LMS_CATALOG}"),
     "qwen-image-loras-windows-x64": (CAPABILITY_IMAGE_LORAS, "shine-qwen-image-loras-windows-x64"),
     "qwen-character-sheet-windows-x64": (CAPABILITY_CHARACTER_SHEET, "shine-qwen-character-sheet-windows-x64"),
     "moss-krea2-windows-x64": (CAPABILITY_MOSS_KREA2, "shine-moss-krea2-windows-x64"),

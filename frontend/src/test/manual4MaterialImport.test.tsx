@@ -692,7 +692,7 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
   expect(screen.getByLabelText(/Ref2VA 采样/)).toHaveValue('pdd8');
   expect(screen.getByLabelText(/分辨率档位/)).toHaveValue('1');
   expect(screen.getByLabelText(/随机种子/)).toHaveValue(123);
-  expect(screen.getByLabelText(/二次精修/)).toBeChecked();
+  expect(screen.getByLabelText(/二次精修/)).toHaveValue('h3-tail-refine-v1');
   expect(screen.getByLabelText(/RelayVSR 2 倍超分/)).toBeChecked();
   expect(screen.queryByLabelText(/放大倍率/)).not.toBeInTheDocument();
 
@@ -714,7 +714,7 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
   expect(screen.getByLabelText(/随机种子/)).toHaveValue(888);
   expect(screen.getByLabelText(/Ref2VA 采样/)).toHaveValue('pdd8');
   expect(screen.getByLabelText(/分辨率档位/)).toHaveValue('1');
-  expect(screen.getByLabelText(/二次精修/)).toBeChecked();
+  expect(screen.getByLabelText(/二次精修/)).toHaveValue('h3-tail-refine-v1');
   expect(screen.getByLabelText(/RelayVSR 2 倍超分/)).toBeChecked();
 });
 

@@ -3991,7 +3991,7 @@
       "body": {
         "fields": {
           "capabilities": {
-            "maxItems": 10,
+            "maxItems": 11,
             "minItems": 1,
             "type": "array"
           },
@@ -4034,12 +4034,13 @@
                   "vlm",
                   "asr",
                   "relayvsr",
+                  "h3_lms",
                   "image_loras",
                   "character_sheet"
                 ],
                 "type": "string"
               },
-              "maxItems": 10,
+              "maxItems": 11,
               "minItems": 1,
               "type": "array"
             },
@@ -4101,7 +4102,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "c842d0e8b8d9634c8a1542a889ea38abcbbf74bf0cd68db87c0fa043c9dd1c17"
+        "schema_digest": "55d4fd8c5ef4e3331f0fe14e9c49b64bb25f3f7067478eecbd1bd2d3410c7bcc"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4812,7 +4813,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "528da1188e8954951adf85884041a756aaf4efd200b57e088e8fdf89cdb30abb",
+      "api_contract_digest": "af5d2b3e61a079d669c52dc1edfc3d38c712850abcdf359e184085210d755e29",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4821,9 +4822,9 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "75046af5e45b4b6e0462ed4fedd3a15a9b5ae7ddd40967ef68df8616941224f2",
-      "contract_revision": 6,
-      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照按用户选择单独整备。",
+      "contract_digest": "3ad8691eda5352480aaefb6b283743cd02d8f5081f47dc95a3cfb5c5e8b51e9b",
+      "contract_revision": 7,
+      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
         "把 H3 需要的模型文件补齐"
@@ -4854,11 +4855,12 @@
             "vlm",
             "asr",
             "relayvsr",
+            "h3_lms",
             "image_loras",
             "character_sheet"
           ],
           "has_default": false,
-          "max_length": 10,
+          "max_length": 11,
           "min_length": 1,
           "name": "capabilities",
           "nullable": false,
@@ -4970,7 +4972,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "528da1188e8954951adf85884041a756aaf4efd200b57e088e8fdf89cdb30abb",
+      "api_contract_digest": "af5d2b3e61a079d669c52dc1edfc3d38c712850abcdf359e184085210d755e29",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -9379,9 +9381,9 @@
     }
   ],
   "digests": {
-    "api_contract": "e237a77cd0df3ece85ccfe35bec38c3d358a3c9705cc34f15ddbc482ca5c03be",
-    "api_schema": "dddd5038da24b766560ecb967fb660cdb94744441028eefc29e38d9d57f3b9b4",
-    "contracts": "e944c03d31e88806d3305db1103a967ff980ad746371034e88346d7f3b9761a9"
+    "api_contract": "f5aa53a0c67496a80c5d8a792a5a1c47390ac459f5d4d81116c3d5c863abd19a",
+    "api_schema": "4c3c1d7adefa074e0ed9233828dace9dc4a4ad3097830515671a2f02f2cddceb",
+    "contracts": "8c57575d509e5e82dd9a078de3869a6ab3c8b7c5fa7a38796e9822bbdd85126f"
   },
   "discovered": [
     {

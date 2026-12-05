@@ -35,7 +35,7 @@ from shine.foundation.h3 import (
     H3ExecutionError,
     H3ExecutionRequest,
     H3ReferenceInput,
-    SecondPassSpec,
+    SecondPassConfig,
     StyleLoraError,
     StyleLoraSpec,
     apply_style_lora_triggers,
@@ -689,16 +689,15 @@ def _execute_single_job(
                 )
 
         cfg = run_info["config"]
-        sp_cfg = cfg.get("second_pass")
-        sp_spec = (
-            SecondPassSpec(
-                denoise=float(sp_cfg.get("denoise", 0.25)),
-                latent_scale=float(sp_cfg.get("latent_scale", 1.0)),
-                nfe=str(sp_cfg.get("nfe", "8")),
-            )
-            if isinstance(sp_cfg, dict) and sp_cfg.get("enabled")
-            else None
-        )
+        try:
+            sp_spec = SecondPassConfig.model_validate(cfg.get("second_pass") or {}).to_spec()
+        except ValueError as exc:
+            job.status = "BLOCKED"
+            job.failure_code = "STRATEGY_CONTRACT_INVALID"
+            job.failure_detail = str(exc)[:400]
+            job.state_version += 1
+            job.updated_at = m4_utcnow()
+            return "BLOCKED"
         ref_items = list(snap_item.get("reference_manifest") or [])
         img_items = [r for r in ref_items if r["use_as"] == "image" and not r.get("is_continuity_slot")]
         aud_items = [r for r in ref_items if r["use_as"] == "audio"]

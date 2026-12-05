@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.delivery.assembler import (
     SUBTITLE_FONT_SIZE_DEFAULT,
     M4ClipSpec,
@@ -167,7 +168,9 @@ def _sanitize_run_config(raw: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     sp_raw = raw.get("second_pass")
     second_pass: dict[str, Any] | None = None
-    if isinstance(sp_raw, dict) and sp_raw.get("enabled"):
+    if isinstance(sp_raw, dict) and sp_raw.get("enabled") and sp_raw.get("recipe_id") == LMS_SECOND_PASS_RECIPE:
+        second_pass = SecondPassConfig.model_validate(sp_raw).model_dump(mode="json")
+    elif isinstance(sp_raw, dict) and sp_raw.get("enabled"):
         second_pass = {
             "enabled": True,
             "denoise": float(sp_raw.get("denoise", 0.25)),

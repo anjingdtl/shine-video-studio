@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from shine.comfyops import deployment, verification_receipts
+from shine.comfyops.capability import CAPABILITY_H3_LMS, CAPABILITY_RELAYVSR, LMS_CATALOG
 from shine.materialprep.engines import moss_krea2
 
 logger = logging.getLogger(__name__)
@@ -53,6 +56,8 @@ def _capability_catalog(capability: str) -> dict:
         return deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
     if capability == "relayvsr":
         return deployment.load_deployment_catalog(deployment.RELAYVSR_CATALOG)
+    if capability == CAPABILITY_H3_LMS:
+        return deployment.load_deployment_catalog(LMS_CATALOG)
     if capability == "image_loras":
         return deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG)
     if capability == "character_sheet":
@@ -180,10 +185,9 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
 
     ``adopt`` is the single authorization this function can consume.  Without
     it the installation is only *read*: discovered, hashed, registered.  Nothing
-    about the user's own ComfyUI tree is written, moved or terminated — the one
-    additive exception is RelayVSR's pinned weights (user ruling 2026-11-17):
-    the upscale runs on that core, so they are placed into its models directory;
-    existing files are never overwritten or deleted.
+    about the user's own ComfyUI tree is written, moved or terminated, except
+    for additive placement of explicitly prepared RelayVSR or LMS weights into
+    its models directory. Existing files are never overwritten or deleted.
 
     ``variant_id`` names the H3 stack the person chose: the bytes are then
     verified against that variant's own catalog, never the default one.
@@ -223,12 +227,14 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
                 "components": [row for row in catalog["components"] if row["component_id"] in component_ids],
             }
         served_placed: list[str] = []
-        if capability == "relayvsr" and path:
+        if capability in {CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS} and path:
             # Place verified bytes before inspection so the receipt binds the
             # exact file the renderer will load, including freshly downloaded weights.
             if claim_guard is not None:
                 claim_guard(db)
-            served_placed = _place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor)
+            served_placed = _place_pinned_served_models(
+                db, settings, catalog, Path(path) / "models", actor=actor, capability=capability,
+            )
         elif capability in moss_krea2.SETUP_CAPABILITIES and path:
             if claim_guard is not None:
                 claim_guard(db)
@@ -305,9 +311,11 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         reconciled_attempts = reconcile_stopped_isolated_attempts(
             db, settings, actor=actor, evidence=f"setup-reconcile:{capability}"
         )
-        if capability == "relayvsr" and path:
+        if capability in {CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS} and path:
             # Manual intake may have filled the cache during this reconciliation.
-            served_placed.extend(_place_relayvsr_served(db, settings, catalog, Path(path) / "models", actor=actor))
+            served_placed.extend(_place_pinned_served_models(
+                db, settings, catalog, Path(path) / "models", actor=actor, capability=capability,
+            ))
         elif capability in moss_krea2.SETUP_CAPABILITIES and path:
             served_placed.extend(_place_moss_served(
                 db, settings, catalog, Path(path) / "models",
@@ -369,7 +377,8 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
             row for row in verified
             if Path(row["source"]).parent != cache_root
             and Path(row["source"]).resolve() not in served_path_set
-            and ((not adopted and row["source"] in candidate_paths)
+            and (capability == CAPABILITY_H3_LMS
+                 or (not adopted and row["source"] in candidate_paths)
                  or (adoption is not None and not adopted and _verified_key(row) in required))
         ]
         imported = import_models(settings, {"matches": to_cache, "snapshot": report["snapshot"]},
@@ -528,8 +537,9 @@ def manual_files_reconcile(db, settings, *, capability: str = "h3",
     }
 
 
-def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, actor: str) -> list[str]:
-    """Additively place verified RelayVSR bytes where the executing ComfyUI loads.
+def _place_pinned_served_models(db, settings, catalog: dict, served_root: Path, *, actor: str,
+                               capability: str) -> list[str]:
+    """Additively place pinned optional weights where the executing ComfyUI loads.
 
     User ruling 2026-11-17: RelayVSR post-production runs on the existing ComfyUI
     core, so its install target is that core's models directory — the same root
@@ -537,6 +547,7 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
     added: identical bytes skip, different bytes are refused by name and never
     overwritten or deleted.
     """
+    from shine.comfyops.installer import safe_target
     from shine.services import add_audit
 
     cache = Path(settings.comfyops_dir) / "isolated-packages" / ".cache"
@@ -548,7 +559,7 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
         for item in component.get("files") or []:
             sha = str(item.get("sha256") or "")
             source = cache / sha
-            target = served_root / str(item["relative_path"])
+            target = safe_target(served_root, str(item["relative_path"]))
             if not source.is_file():
                 continue
             if target.is_file():
@@ -559,18 +570,38 @@ def _place_relayvsr_served(db, settings, catalog: dict, served_root: Path, *, ac
                     refused.append({"path": str(target), "code": "SERVED_TARGET_BYTES_DIFFER"})
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            partial = target.with_name(target.name + ".shine-partial")
-            shutil.copyfile(source, partial)
-            if _hash_file(partial) != sha:
+            with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".shine-partial", delete=False) as staging:
+                partial = Path(staging.name)
+            try:
+                shutil.copyfile(source, partial)
+                if _hash_file(partial) != sha:
+                    refused.append({"path": str(target), "code": "SERVED_COPY_HASH_MISMATCH"})
+                    continue
+                try:
+                    if os.name == "nt":
+                        partial.rename(target)  # Windows rename refuses an existing destination.
+                    else:
+                        target.hardlink_to(partial)
+                except FileExistsError:
+                    same = verification_receipts.file_digest(
+                        target, sha, int(item["size"]), cache_dir=cache)["verified"]
+                    if not same:
+                        refused.append({"path": str(target), "code": "SERVED_TARGET_BYTES_DIFFER"})
+                    continue
+                placed.append(str(item["relative_path"]))
+            finally:
                 partial.unlink(missing_ok=True)
-                refused.append({"path": str(target), "code": "SERVED_COPY_HASH_MISMATCH"})
-                continue
-            partial.replace(target)
-            placed.append(str(item["relative_path"]))
     if placed or refused:
-        add_audit(db, actor, "SETUP_RELAYVSR_SERVED_ROOT_PLACED", "deployment",
-                  catalog.get("catalog_id") or "relayvsr",
-                  {"served_root": str(served_root), "placed": placed, "refused": refused})
+        # The event code stays a pair of literals: the frontend's auditEventCodes.json
+        # is kept exact by a static scan of what the backend writes.
+        add_audit(
+            db, actor,
+            "SETUP_RELAYVSR_SERVED_ROOT_PLACED" if capability == CAPABILITY_RELAYVSR
+            else "SETUP_H3_LMS_SERVED_ROOT_PLACED",
+            "deployment",
+            catalog.get("catalog_id") or capability,
+            {"served_root": str(served_root), "placed": placed, "refused": refused},
+        )
         db.commit()
     return placed
 

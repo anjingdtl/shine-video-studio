@@ -32,6 +32,11 @@ def resolve_resources(db, settings, strategy: GenerationStrategy) -> dict[str, A
                 "trial_ready": False, "production_ready": False}
 
     names = _graph_model_files(compiled.graph)
+    lms = compiled.model_identity.get("second_pass_contract")
+    # Resource plan v2 binds a single variant catalog. Its existing setup
+    # companion prepares LMS independently, with the same install worker.
+    if lms:
+        names.difference_update(_file_name(weight["name"]) for weight in lms["weights"].values())
     matches: dict[str, list[dict]] = {name: [] for name in names}
     for component in binding.catalog.get("components", []):
         if component.get("kind") != "model":
@@ -114,6 +119,11 @@ def resolve_resources(db, settings, strategy: GenerationStrategy) -> dict[str, A
         "download_eligible": not blockers and len(components) == len(names),
         "trial_ready": False, "production_ready": False,
     }
+    if lms:
+        from shine.comfyops.capability import CAPABILITY_H3_LMS, LMS_CATALOG
+
+        result["optional_setup"] = {"capability": CAPABILITY_H3_LMS, "catalog": LMS_CATALOG,
+                                    "weights": lms["weights"]}
     result["snapshot_sha256"] = graph_hash(result)
     return result
 

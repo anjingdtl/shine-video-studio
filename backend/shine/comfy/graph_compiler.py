@@ -76,6 +76,37 @@ LEGACY_REALISM_LORA = "MiniMax-H3\\h3-realism-people-t2v-i2v-r2v.safetensors"
 LEGACY_REALISM_LORA_STRENGTH = 0.65
 PDD_FILE = "MiniMax-H3-Ref2VA-Acc-8Step.safetensors"
 LATENT_UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+STANDARD_SECOND_PASS_RECIPE = "h3-tail-refine-v1"
+LMS_SECOND_PASS_RECIPE = "h3-lms-sharpness-v1"
+LMS_REQUIRED_NODES = frozenset({
+    "BasicScheduler", "CFGGuider", "CLIPTextEncode", "EmptyMiniMaxH3LatentAV",
+    "GetImageSize", "LoraLoaderModelOnly", "MiniMaxH3AddGuide", "MiniMaxLowVRAMAttention",
+    "ModelAttentionBackend", "VRAM_Debug",
+})
+
+
+def lms_recipe_identity() -> dict[str, Any]:
+    """Read the pinned sampling parameters and filenames from the optional catalog."""
+    from pathlib import PureWindowsPath
+
+    from shine.comfyops.capability import LMS_CATALOG
+    from shine.comfyops.deployment import load_deployment_catalog
+
+    catalog = load_deployment_catalog(LMS_CATALOG)
+    return {
+        "revision": catalog["catalog_version"],
+        "sampling": catalog["dependency_policy"],
+        "weights": {
+            component["role"]: {
+                "component_id": component["component_id"],
+                "revision": component["origin_revision"],
+                "name": str(PureWindowsPath(*PureWindowsPath(item["relative_path"]).parts[1:])),
+                "sha256": item["sha256"],
+            }
+            for component in catalog["components"]
+            for item in component["files"]
+        },
+    }
 
 IMAGE_TRANSFER = {
     "upload_path": "/upload/image",
@@ -410,18 +441,29 @@ class SecondPassSpec:
     patch - never a renamed step count.
     """
 
-    recipe_id: str = "h3-tail-refine-v1"
+    recipe_id: str = STANDARD_SECOND_PASS_RECIPE
     denoise: float = 0.25
     latent_scale: float = 1.0
     nfe: str = "8"
+    lms_strength: float | None = None
 
-    def recipe_hash(self) -> str:
-        return graph_hash({
+    def canonical_dict(self) -> dict[str, Any]:
+        if self.recipe_id == LMS_SECOND_PASS_RECIPE:
+            return {
+                "recipe_id": self.recipe_id,
+                "latent_scale": 1.0,
+                "lms_strength": 1.0 if self.lms_strength is None else self.lms_strength,
+                **lms_recipe_identity(),
+            }
+        return {
             "recipe_id": self.recipe_id,
             "denoise": self.denoise,
             "latent_scale": self.latent_scale,
             "nfe": self.nfe,
-        })
+        }
+
+    def recipe_hash(self) -> str:
+        return graph_hash(self.canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -461,6 +503,8 @@ class CompiledWorkflow:
         }
         if self.motion_loras:
             payload["motion_loras"] = [spec.canonical_dict() for spec in self.motion_loras]
+        if self.second_pass and self.second_pass.recipe_id == LMS_SECOND_PASS_RECIPE:
+            payload["second_pass_contract"] = self.second_pass.canonical_dict()
         return payload
 
 
@@ -651,6 +695,71 @@ def _sampling_stack(
     return nodes, list(out_ref), ["17", 0]
 
 
+def _lms_second_pass_nodes(spec: SecondPassSpec) -> dict[str, Any]:
+    """Translate the author's guide-only sampler into the per-shot graph.
+
+    First-pass frames are already on the H3 lattice. Read their actual shape
+    directly, which removes the author's input resize and time-grid snapping.
+    The native AddGuide ABI returns conditioning only. Both the guide and the
+    second sampler take the same empty AV latent from a separate node.
+    """
+    recipe = spec.canonical_dict()
+    params = recipe["sampling"]
+    weights = recipe["weights"]
+    return {
+        "70": {"class_type": "VRAM_Debug", "inputs": {
+            "image_pass": ["54", 0], "model_pass": ["10", 0],
+            "empty_cache": True, "gc_collect": True, "unload_all_models": True,
+        }},
+        "71": {"class_type": "GetImageSize", "inputs": {"image": ["70", 1]}},
+        "72": {"class_type": "EmptyMiniMaxH3LatentAV", "inputs": {
+            "width": ["71", 0], "height": ["71", 1], "length": ["71", 2],
+        }},
+        "73": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["20", 0], "text": params["caption"]}},
+        "74": {"class_type": "MiniMaxH3AddGuide", "inputs": {
+            "positive": ["73", 0], "latent": ["72", 0], "vae": ["21", 0],
+            "image": ["70", 1], "frame_idx": params["guide_frame_index"],
+        }},
+        "75": {"class_type": "MiniMaxH3SigmaShift", "inputs": {
+            "model": ["70", 2], "shift_video": params["shift_video"], "shift_audio": params["shift_audio"],
+        }},
+        "76": {"class_type": "ModelAttentionBackend", "inputs": {
+            "model": ["75", 0], "attention": "comfy kitchen attention",
+        }},
+        # A full-length guide adds another video's worth of attention tokens.
+        # Keep it chunked independently of the first pass's LowVRAM decision.
+        "77": {"class_type": "MiniMaxLowVRAMAttention", "inputs": {"model": ["76", 0], "head_chunks": 4}},
+        "78": {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["77", 0], "lora_name": weights["h3_lms_accelerator"]["name"], "strength_model": 1.0,
+        }},
+        "79": {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["78", 0], "lora_name": weights["h3_lms_sharpness"]["name"],
+            "strength_model": recipe["lms_strength"],
+        }},
+        "80": {"class_type": "BasicScheduler", "inputs": {
+            "model": ["79", 0], "scheduler": params["scheduler"], "steps": params["steps"],
+            "denoise": params["denoise"],
+        }},
+        "81": {"class_type": "CFGGuider", "inputs": {
+            "model": ["79", 0], "positive": ["74", 0], "negative": ["74", 0], "cfg": params["cfg"],
+        }},
+        "82": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["51", 0], "guider": ["81", 0], "sampler": ["86", 0], "sigmas": ["80", 0],
+            "latent_image": ["72", 0],
+        }},
+        "83": {"class_type": "VAEDecode", "inputs": {"samples": ["82", 0], "vae": ["21", 0]}},
+        "84": {"class_type": "CreateVideo", "inputs": {
+            "images": ["83", 0], "audio": ["55", 0], "fps": FPS,
+            "bit_depth": "auto", "color_space": "sRGB", "codec": "h264",
+        }},
+        "85": {"class_type": "SaveVideo", "inputs": {
+            "video": ["84", 0], "filename_prefix": "shine/ref2va-dynamic-lms", "format": "mp4",
+            "codec": {"codec": "h264"},
+        }},
+        "86": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": params["sampler"]}},
+    }
+
+
 def compile_ref2va_workflow(
     *,
     variant_id: str = INT8_VARIANT_ID,
@@ -725,7 +834,14 @@ def compile_ref2va_workflow(
                 f"连续性首帧引导槽位 {guide_slot} 超出图片参考范围 1..{image_count}。",
                 {"first_frame_guide_slot": guide_slot, "image_count": image_count},
             )
-    if second_pass is not None:
+    lms = second_pass is not None and second_pass.recipe_id == LMS_SECOND_PASS_RECIPE
+    if lms:
+        strength = 1.0 if second_pass.lms_strength is None else second_pass.lms_strength
+        if not 0 < strength <= 1.0 or second_pass.latent_scale != 1.0:
+            raise GraphCompileError("LMS_PARAMETERS_INVALID", "LMS 强度须在 (0, 1] 内，且保持首采分辨率。")
+    elif second_pass is not None:
+        if second_pass.recipe_id != STANDARD_SECOND_PASS_RECIPE:
+            raise GraphCompileError("SECOND_PASS_RECIPE_UNKNOWN", "未登记的二采配方不能编译。")
         if not 0.0 < float(second_pass.denoise) <= 1.0:
             raise GraphCompileError(
                 "SECOND_PASS_DENOISE_OUT_OF_RANGE",
@@ -883,7 +999,13 @@ def compile_ref2va_workflow(
         },
     })
 
-    if second_pass is None:
+    if lms:
+        graph.update({
+            "54": {"class_type": "VAEDecode", "inputs": {"samples": ["53", 0], "vae": ["21", 0]}},
+            "55": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["53", 0], "vae": ["22", 0]}},
+        })
+        graph.update(_lms_second_pass_nodes(second_pass))
+    elif second_pass is None:
         graph.update({
             "54": {"class_type": "VAEDecode", "inputs": {"samples": ["53", 0], "vae": ["21", 0]}},
             "55": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["53", 0], "vae": ["22", 0]}},
@@ -991,7 +1113,9 @@ def compile_ref2va_workflow(
     if video_count:
         media_transfers["video"] = dict(VIDEO_TRANSFER)
 
-    compiler_version = _recipe_version(variant, legacy_realism_lora=_legacy_realism_lora)
+    compiler_version = "shine.graph_compiler.v4-lms" if lms else _recipe_version(
+        variant, legacy_realism_lora=_legacy_realism_lora,
+    )
     recipe_payload: dict[str, Any] = {
         "compiler": compiler_version,
         "variant_id": variant_id,
@@ -1038,7 +1162,7 @@ def compile_ref2va_workflow(
         validated_against = validate_against_object_info(graph, parameter_map, object_info)
 
     graph_version = (
-        "dynamic-compiler-v2"
+        "dynamic-compiler-v4-lms" if lms else "dynamic-compiler-v2"
         if candidate
         else ("dynamic-compiler-v1" if _legacy_realism_lora else "dynamic-compiler-v3")
     )
@@ -1054,6 +1178,7 @@ def compile_ref2va_workflow(
         "variant_verified": variant_id in (None, "", "h3-ref2va-int8-convrot"),
         "accelerator_id": accelerator_id,
         "second_pass": bool(second_pass),
+        **({"second_pass_contract": second_pass.canonical_dict()} if lms else {}),
         "graph_version": graph_version,
         "source": "per_shot_compiled_recipe",
         "continuity_modes": continuity_modes,

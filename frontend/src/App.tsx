@@ -910,6 +910,7 @@ function App() {
                 projectId={projectId}
                 initialStage={m4Stage}
                 onBackToProjects={() => goToDirectorPage('projects')}
+                onGoSetup={() => goToDirectorSetup('env')}
                 onMessage={report}
               />
             )}
@@ -1147,7 +1148,7 @@ function App() {
                 onMessage={report}
                 onRefresh={() => refreshAll().catch(() => undefined)}
                 onNavigate={(page) => goToDirectorPage(page)}
-                onGoSetup={() => goToDirectorSetup('models')}
+                onGoSetup={() => goToDirectorSetup('env')}
                 onGoStage={(target) => { resolveBlockerTarget(target)(); }}
               />}
               {directorPage === 'package' && <StageDock id="preproduction" title="制片准备与语义审片校准(高级)">
@@ -1180,7 +1181,7 @@ function App() {
                   goToDirectorPage(page);
                   setRetakeFocus(retake);
                 }}
-                onGoSetup={() => goToDirectorSetup('models')}
+                onGoSetup={() => goToDirectorSetup('env')}
                 onAbandon={abandonJob}
               />}
               <details className="stage-dock" id="production-monitor" open={false}>

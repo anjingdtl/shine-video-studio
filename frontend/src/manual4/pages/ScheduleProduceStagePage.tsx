@@ -38,6 +38,7 @@ import {
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
+import { buildSecondPass, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
 
 type Props = {
@@ -47,6 +48,7 @@ type Props = {
   onRefresh: () => Promise<void>;
   onNextStage: () => void;
   onGoToStoryboard?: () => void;
+  onGoSetup?: () => void;
   onMessage?: (msg: string, kind?: 'success' | 'error') => void;
 };
 
@@ -67,8 +69,9 @@ type M4ScheduleConfigSnapshot = {
   acceleratorId: string;
   resolutionScale: number;
   seed: number;
-  secondPassEnabled: boolean;
+  secondPassMode: SecondPassMode;
   secondPassScale: number;
+  lmsStrength: number;
   upscaleEnabled: boolean;
   styleLoras: StyleLoraConfig[];
 };
@@ -110,7 +113,7 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
   try {
     const raw = window.localStorage.getItem(scheduleSnapshotKey(projectId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<M4ScheduleConfigSnapshot>;
+    const parsed = JSON.parse(raw) as Partial<M4ScheduleConfigSnapshot> & { secondPassEnabled?: boolean };
     if (!parsed || typeof parsed !== 'object') return null;
     return {
       scopeKind: parsed.scopeKind === 'episode' || parsed.scopeKind === 'shot' ? parsed.scopeKind : 'project',
@@ -122,9 +125,11 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
       acceleratorId: typeof parsed.acceleratorId === 'string' && parsed.acceleratorId ? parsed.acceleratorId : 'native20',
       resolutionScale: typeof parsed.resolutionScale === 'number' && parsed.resolutionScale > 0 ? parsed.resolutionScale : 0.5,
       seed: typeof parsed.seed === 'number' && Number.isFinite(parsed.seed) ? parsed.seed : 77,
-      secondPassEnabled: Boolean(parsed.secondPassEnabled),
+      secondPassMode: readSecondPassMode(parsed.secondPassMode, parsed.secondPassEnabled === true),
       secondPassScale: typeof parsed.secondPassScale === 'number' && parsed.secondPassScale >= 1 && parsed.secondPassScale <= 2
         ? parsed.secondPassScale : 1,
+      lmsStrength: typeof parsed.lmsStrength === 'number' && parsed.lmsStrength > 0 && parsed.lmsStrength <= 1
+        ? parsed.lmsStrength : 1,
       upscaleEnabled: Boolean(parsed.upscaleEnabled),
       styleLoras: sanitizeM4Loras(parsed.styleLoras),
     };
@@ -176,7 +181,7 @@ function quickBindCandidatesForUnresolved(
   return promotedAssets.filter((a) => !boundAssetIds.has(a.id) && families.has(a.family));
 }
 
-export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRefresh, onNextStage, onGoToStoryboard, onMessage }: Props) {
+export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRefresh, onNextStage, onGoToStoryboard, onGoSetup, onMessage }: Props) {
   const projectId = overview.project.id;
   const initialSnapshotRef = useRef<M4ScheduleConfigSnapshot | null>(readScheduleSnapshot(projectId));
   const hasPersistedOrEditedRef = useRef<boolean>(initialSnapshotRef.current !== null);
@@ -219,8 +224,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   const [acceleratorId, setAcceleratorId] = useState(initialSnapshotRef.current?.acceleratorId ?? 'native20');
   const [resolutionScale, setResolutionScale] = useState(initialSnapshotRef.current?.resolutionScale ?? 0.5);
   const [seed, setSeed] = useState(initialSnapshotRef.current?.seed ?? 77);
-  const [secondPassEnabled, setSecondPassEnabled] = useState(initialSnapshotRef.current?.secondPassEnabled ?? false);
+  const [secondPassMode, setSecondPassMode] = useState<SecondPassMode>(initialSnapshotRef.current?.secondPassMode ?? 'off');
   const [secondPassScale, setSecondPassScale] = useState(initialSnapshotRef.current?.secondPassScale ?? 1);
+  const [lmsStrength, setLmsStrength] = useState(initialSnapshotRef.current?.lmsStrength ?? 1);
   const [upscaleEnabled, setUpscaleEnabled] = useState(initialSnapshotRef.current?.upscaleEnabled ?? false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(initialSnapshotRef.current?.styleLoras ?? []);
   const [snapshotPreview, setSnapshotPreview] = useState<{
@@ -244,12 +250,13 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       acceleratorId,
       resolutionScale,
       seed,
-      secondPassEnabled,
+      secondPassMode,
       secondPassScale,
+      lmsStrength,
       upscaleEnabled,
       styleLoras,
     });
-  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassEnabled, secondPassScale, upscaleEnabled, styleLoras]);
+  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassMode, secondPassScale, lmsStrength, upscaleEnabled, styleLoras]);
 
   const markEdited = () => {
     hasPersistedOrEditedRef.current = true;
@@ -280,11 +287,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           if (cfg.accelerator_id) setAcceleratorId(cfg.accelerator_id);
           if (typeof cfg.resolution_scale === 'number') setResolutionScale(cfg.resolution_scale);
           if (typeof cfg.seed === 'number') setSeed(cfg.seed);
-          if (cfg.second_pass && cfg.second_pass.enabled) {
-            setSecondPassEnabled(true);
+          setSecondPassMode(readSecondPassMode(cfg.second_pass?.enabled ? cfg.second_pass.recipe_id : 'off',
+            cfg.second_pass?.enabled));
+          if (cfg.second_pass?.enabled) {
             setSecondPassScale(cfg.second_pass.latent_scale ?? 1);
-          } else {
-            setSecondPassEnabled(false);
+            setLmsStrength(cfg.second_pass.lms_strength ?? 1);
           }
           setUpscaleEnabled(Boolean(cfg.upscale && cfg.upscale.enabled));
           setStyleLoras(sanitizeM4Loras(cfg.style_loras));
@@ -316,11 +323,10 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     void load();
   }, [load]);
 
-  const hasActiveRun = Boolean(
-    state?.runs.some((r) =>
-      ['PENDING', 'CLAIMED', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED'].includes(r.status),
-    ),
-  );
+  const activeRun = state?.runs.find((r) =>
+    ['PENDING', 'CLAIMED', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED'].includes(r.status));
+  const hasActiveRun = Boolean(activeRun);
+  const frozenSecondPass = activeRun?.config?.second_pass;
   const prevHasActiveRunRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -366,7 +372,6 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   };
 
   const upscaleReady = (state?.options.upscale ?? []).some((row) => row.enabled);
-  const secondPassReady = state?.options.second_pass ? state.options.second_pass.supported : true;
   const upscaleOption = (state?.options.upscale ?? [])[0];
   const buildConfig = useCallback(
     (overrideScopeKind?: string, overrideTargets?: string[]): M4RunConfigInput => ({
@@ -381,9 +386,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       variant_id: variantId,
       accelerator_id: acceleratorId,
       resolution_scale: resolutionScale,
-      second_pass: secondPassEnabled
-        ? { enabled: true, denoise: 0.25, latent_scale: secondPassScale, nfe: '8' }
-        : null,
+      second_pass: secondPassMode === 'off' ? null : buildSecondPass(secondPassMode, lmsStrength, secondPassScale),
       upscale: upscaleEnabled
         ? { enabled: true, engine: 'relayvsr', variant: 'x2', quality_preset: 'balanced' }
         : null,
@@ -391,7 +394,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       provider: 'comfyui',
       style_loras: styleLoras,
     }),
-    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassEnabled, secondPassScale, upscaleEnabled, seed, styleLoras],
+    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassMode, secondPassScale, lmsStrength, upscaleEnabled, seed, styleLoras],
   );
 
   const applyState = async (next: M4ProductionState) => {
@@ -1201,24 +1204,18 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           </label>
           <div className="m4-toolbar" role="group" aria-label="画质增强（与七阶统一）">
             <span className="m4-footer-note">画质增强：</span>
-            <label className="m4-toolbar">
-              <input
-                type="checkbox"
-                checked={secondPassEnabled}
-                disabled={!secondPassReady && !secondPassEnabled}
-                title={
-                  state?.options.second_pass && !state.options.second_pass.supported
-                    ? (state.options.second_pass.blockers?.[0]?.detail || state.options.second_pass.blockers?.[0]?.code || '本机还没就绪')
-                    : undefined
-                }
-                onChange={(e) => { markEdited(); setSecondPassEnabled(e.target.checked); }}
-              />
-              二次精修（第二次采样精修画面）
-              {state?.options.second_pass && !state.options.second_pass.supported ? '（本机还没就绪）' : ''}
-            </label>
-            {secondPassEnabled && secondPassScale !== 1 && (
-              <span className="m4-footer-note">沿用原排片精修倍率 {secondPassScale}×</span>
-            )}
+            <SecondPassSelector
+              mode={activeRun?.config
+                ? readSecondPassMode(frozenSecondPass?.enabled ? frozenSecondPass.recipe_id : 'off', frozenSecondPass?.enabled)
+                : secondPassMode}
+              strength={activeRun?.config ? frozenSecondPass?.lms_strength ?? 1 : lmsStrength}
+              standardScale={activeRun?.config ? frozenSecondPass?.latent_scale ?? 1 : secondPassScale}
+              variantId={activeRun?.config?.variant_id ?? variantId} options={state?.options.second_pass}
+              disabled={hasActiveRun || Boolean(busyKey)}
+              onMode={(mode) => { markEdited(); setSecondPassMode(mode); }}
+              onStrength={(strength) => { markEdited(); setLmsStrength(strength); }}
+              onGoSetup={onGoSetup}
+            />
             <label className="m4-toolbar">
               <input
                 type="checkbox"
@@ -2355,7 +2352,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                 <div className="m4-toolbar">
                   <span>
                     批次 {r.id.slice(0, 8)} · 范围 {r.scope_kind} · 状态 <strong>{r.status}</strong> · 镜头数 {r.jobs.length}
-                    {r.config?.second_pass?.enabled ? ' · 二次精修' : ''}
+                    {r.config?.second_pass?.enabled ? ` · ${secondPassLabel(r.config.second_pass)}` : ''}
                     {r.config?.upscale?.enabled ? ' · RelayVSR 2X' : ''}
                     {r.config?.style_loras?.length
                       ? ` · LoRA(${r.config.style_loras.map((l) => `${l.lora_name}@${l.strength_model}`).join('+')})`

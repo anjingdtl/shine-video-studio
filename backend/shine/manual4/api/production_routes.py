@@ -8,7 +8,12 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
-from shine.foundation.h3 import MAX_STYLE_LORAS, StyleLoraConfig
+from shine.foundation.h3 import (
+    MAX_STYLE_LORAS,
+    STANDARD_SECOND_PASS_RECIPE,
+    SecondPassConfig,
+    StyleLoraConfig,
+)
 from shine.manual4.api.deps import (
     M4DB,
     M4Operator,
@@ -94,13 +99,12 @@ class M4BulkPromptApplyBody(BaseModel):
     extractor: str | None = None
 
 
-class M4SecondPassBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enabled: bool = False
-    denoise: float = Field(default=0.25, gt=0.0, le=1.0)
-    latent_scale: float = Field(default=1.0, ge=1.0, le=2.0)
+class M4SecondPassBody(SecondPassConfig):
     nfe: str = "8"
+
+    def snapshot_payload(self) -> dict:
+        # The original API did not serialize recipe_id for the standard pass.
+        return self.model_dump(exclude={"recipe_id"} if self.recipe_id == STANDARD_SECOND_PASS_RECIPE else None)
 
 
 class M4UpscaleBody(BaseModel):
@@ -336,7 +340,7 @@ def m4_preview_snapshot(
         variant_id=body.variant_id,
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
-        second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        second_pass=body.second_pass.snapshot_payload() if body.second_pass else None,
         upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,
@@ -366,7 +370,7 @@ def m4_create_run(
         variant_id=body.variant_id,
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
-        second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        second_pass=body.second_pass.snapshot_payload() if body.second_pass else None,
         upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,
@@ -416,7 +420,7 @@ def m4_retake_shot(
         variant_id=body.variant_id,
         accelerator_id=body.accelerator_id,
         resolution_scale=body.resolution_scale,
-        second_pass=body.second_pass.model_dump() if body.second_pass else None,
+        second_pass=body.second_pass.snapshot_payload() if body.second_pass else None,
         upscale=body.upscale.model_dump() if body.upscale else None,
         seed=body.seed,
         provider=body.provider,

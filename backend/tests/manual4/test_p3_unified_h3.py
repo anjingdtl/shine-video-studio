@@ -35,6 +35,7 @@ from shine.manual4.storage.models import (
     m4_utcnow,
 )
 from shine.manual4.worker import _claim_next_run, _execute_single_job, reconcile_stalled_m4_runs
+from shine.strategy import LMS_SECOND_PASS_RECIPE, GenerationStrategy
 
 pytestmark = pytest.mark.integration
 
@@ -247,6 +248,26 @@ def test_p3_a13_a18_cross_episode_continuity_and_run_idempotency(tmp_path: Path)
         )
         assert retake.status_code == 409
         assert retake.json()["detail"]["code"] == "M4_CONTINUITY_SOURCE_MISSING"
+
+
+def test_m4_lms_snapshot_freezes_the_shared_recipe(tmp_path: Path):
+    app, _ = _setup_app(tmp_path)
+    with TestClient(app) as client:
+        project_id, shots = _seed_two_episode_project(client)
+        second_pass = {"enabled": True, "recipe_id": LMS_SECOND_PASS_RECIPE, "lms_strength": 0.6}
+        shared = GenerationStrategy(second_pass=second_pass).second_pass_spec()
+        body = {"scope_kind": "shot", "scope_target_ids": [shots[0]["id"]], "provider": "mock",
+                "idempotency_key": "freeze-lms", "second_pass": {**second_pass, "nfe": "12"}}
+        response = client.post(f"/api/v1/manual4/projects/{project_id}/production/runs",
+                               headers=LOCAL_ACTION_HEADERS, json=body)
+        assert response.status_code == 201, response.text
+        run = response.json()["run"]
+        state = client.get(f"/api/v1/manual4/projects/{project_id}/production/state").json()
+        run = next(row for row in state["runs"] if row["id"] == run["id"])
+        assert run["config"]["second_pass"]["lms_strength"] == 0.6
+        assert "nfe" not in run["config"]["second_pass"]
+        assert run["config"]["second_pass_contract"] == shared.canonical_dict()
+        assert len(run["jobs"]) == 1
 
 
 def test_p3_a11_a17_utf8_prompt_pre_submit_sha_list_history_reconcile(tmp_path: Path):

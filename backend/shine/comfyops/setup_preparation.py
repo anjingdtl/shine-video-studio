@@ -36,6 +36,7 @@ from uuid import uuid4
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 
+from shine.comfyops.capability import CAPABILITY_H3_LMS
 from shine.materialprep.engines import moss_krea2
 from shine.models import AppSetting, utcnow
 
@@ -86,7 +87,7 @@ def _steps_for(capabilities: list[str], *, verify_runtime: bool,
         steps.extend(["INSTANCE", "TARGET", "RECIPE"])
         if "image" in capabilities or moss_requested:
             steps.append("IMAGE_BIND")
-        if "h3" in capabilities and verify_runtime:
+        if ("h3" in capabilities or CAPABILITY_H3_LMS in capabilities) and verify_runtime:
             steps.append("VALIDATE")
         if "image" in capabilities:
             steps.append("IMAGE_VERIFY")
@@ -97,6 +98,10 @@ def _steps_for(capabilities: list[str], *, verify_runtime: bool,
             steps.append("MOSS_VERIFY")
             if verify_runtime and run_samples:
                 steps.append("MOSS_SAMPLES")
+    elif CAPABILITY_H3_LMS in capabilities:
+        steps.append("TARGET")
+        if verify_runtime:
+            steps.append("VALIDATE")
     if "relayvsr" in capabilities:
         steps.append("RELAYVSR")
     return steps
@@ -687,7 +692,8 @@ def _step_reconcile(factory, settings, task) -> dict[str, Any]:
 
     request = task.get("request") or {}
     capabilities = [row for row in request.get("capabilities") or []
-                    if row in {"h3", "image", *MOSS_ALL_CAPS, "relayvsr", "image_loras", "character_sheet"}]
+                    if row in {"h3", "image", *MOSS_ALL_CAPS, "relayvsr", CAPABILITY_H3_LMS,
+                               "image_loras", "character_sheet"}]
     if not capabilities:
         from shine.comfyops.local import reconcile_stopped_isolated_attempts
 
@@ -1388,6 +1394,21 @@ def _step_target(factory, settings, task) -> dict[str, Any]:
             "port": int(port) if port else None,
             "adopted": bool(payload.get("adopted")),
         }
+    if CAPABILITY_H3_LMS in (request.get("capabilities") or []):
+        from shine.comfyops.setup_reconcile import reconcile_installation
+        from shine.comfyops.setup_summary import capability_report
+
+        with factory() as db:
+            result = reconcile_installation(
+                db, settings, path=task["target"]["root"], capability=CAPABILITY_H3_LMS,
+                actor="worker:setup", claim_guard=_claim_guard_for(task),
+            )
+            if result.get("status") == "IN_PROGRESS":
+                return {"status": "PENDING", "detail": "正在核验 LMS 已下载的权重。"}
+            report = capability_report(db, settings, CAPABILITY_H3_LMS, installation=selected, project_id=None)
+        if not report["facts"].get("INSTANCE_BOUND"):
+            detail = (report.get("next_step") or {}).get("reason") or report["summary"]
+            return {"status": "FAILED", "code": "LMS_FILES_UNVERIFIED", "detail": detail}
     return {"status": "DONE",
             "detail": f"使用 {task['target']['root']}（端口 {task['target']['port']}）"}
 
@@ -1542,11 +1563,16 @@ def _step_validate(factory, settings, task) -> dict[str, Any]:
         require_idle_configuration,
         runtime_report,
     )
+    from shine.comfyops.setup_summary import sealed_optional_capabilities
+
+    wants_lms = CAPABILITY_H3_LMS in (task.get("request", {}).get("capabilities") or [])
     with factory() as db:
         _assert_claim_in_tx(db, task)
         report = runtime_report(db, settings)
         if report.get("status") == "ACTIVE" and report.get("services_verified"):
-            return {"status": "DONE", "detail": "本机 Ref2VA 运行合同已核验，无需重复启动。"}
+            if not wants_lms or ((sealed_optional_capabilities(db, settings) or {}).get(CAPABILITY_H3_LMS)
+                                 or {}).get("available"):
+                return {"status": "DONE", "detail": "本机 Ref2VA 运行合同已核验，无需重复启动。"}
         try:
             require_idle_configuration(db)
         except RuntimeConfigurationBusy as exc:

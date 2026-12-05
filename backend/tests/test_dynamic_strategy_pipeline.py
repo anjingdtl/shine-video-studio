@@ -19,7 +19,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from shine.comfy.graph_compiler import compile_ref2va_workflow
+from shine.comfy.graph_compiler import LMS_SECOND_PASS_RECIPE, compile_ref2va_workflow
 from shine.strategy import DEFAULT_STRATEGY, GenerationStrategy, SecondPassConfig, UpscaleConfig
 from tests.conftest import (
     create_project,
@@ -56,6 +56,40 @@ def _shot_with_references(client: TestClient, project_id: str, style_id: str,
 def test_partial_historical_strategy_keeps_its_sampler_default():
     assert GenerationStrategy.model_validate({"schema_version": "1"}).accelerator_id == "pdd8"
     assert DEFAULT_STRATEGY.accelerator_id == "native20"
+
+
+def test_strategy_series_freezes_lms_and_refuses_missing_lms_without_falling_back(studio, monkeypatch):
+    client, factory, _ = studio
+    project_id, style_id, _shots = _project_with_shots(client, shot_count=1)
+    shot = _shot_with_references(client, project_id, style_id)
+    strategy = GenerationStrategy(accelerator_id="native20", second_pass={"enabled": True,
+                                 "recipe_id": LMS_SECOND_PASS_RECIPE, "lms_strength": 0.8})
+    endpoint = f"/api/v1/projects/{project_id}/production-series"
+    body = {"shot_ids": [shot["id"]], "provider": "comfyui", "strategy": strategy.model_dump(mode="json")}
+    refused = client.post(endpoint, json=body)
+    assert refused.status_code == 409, refused.text
+    assert "LMS_BACKEND_UNAVAILABLE" in refused.text
+    from shine.comfyops import setup_summary
+
+    report = setup_summary.capability_report
+
+    def prepared(db, settings, capability, **kwargs):
+        if capability == "h3_lms":
+            return {"state": "READY"}
+        return report(db, settings, capability, **kwargs)
+
+    monkeypatch.setattr(setup_summary, "capability_report", prepared)
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 201, response.text
+    from shine.models import Job, ProductionSeries
+
+    with factory() as db:
+        series = db.get(ProductionSeries, response.json()["id"])
+        request = db.get(Job, series.current_job_id).request
+        expected = compile_ref2va_workflow(accelerator_id="native20", image_count=1,
+                                           second_pass=strategy.second_pass_spec())
+        assert request["strategy"]["second_pass"] == strategy.second_pass.model_dump()
+        assert request["workflow_profile_hash"] == expected.graph_sha256
 
 
 @pytest.mark.parametrize("explicit_strategy", [True, False])

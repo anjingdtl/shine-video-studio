@@ -1,7 +1,7 @@
 /** Isolated API client for Manual4 (`/api/v1/manual4/*` only).
  *  Never calls seven-stage endpoints. */
 
-import type { MaterialPromptCompileResult, MaterialReparserMeta } from '../../api';
+import type { MaterialPromptCompileResult, MaterialReparserMeta, SecondPassConfig, SecondPassOptions } from '../../api';
 
 const M4_API_BASE = '/api/v1';
 
@@ -725,7 +725,7 @@ export type M4ProductionRun = {
     variant_id?: string;
     accelerator_id?: string;
     resolution_scale?: number;
-    second_pass?: { enabled?: boolean; denoise?: number; latent_scale?: number; nfe?: string } | null;
+    second_pass?: SecondPassConfig | null;
     upscale?: { enabled?: boolean; engine?: string; variant?: string; quality_preset?: string } | null;
     seed?: number;
     provider?: string;
@@ -816,11 +816,7 @@ export type M4ProductionState = {
       unverified_reason?: string | null;
       blockers?: Array<{ code?: string; detail?: string }>;
     }>;
-    second_pass?: {
-      supported: boolean;
-      recipes?: string[];
-      blockers?: Array<{ code?: string; detail?: string }>;
-    };
+    second_pass?: SecondPassOptions;
     upscale?: Array<{
       engine: string;
       variant?: string;
@@ -840,7 +836,7 @@ export type M4RunConfigInput = {
   variant_id: string;
   accelerator_id: string;
   resolution_scale: number;
-  second_pass?: { enabled: boolean; denoise: number; latent_scale: number; nfe: string } | null;
+  second_pass?: SecondPassConfig | null;
   upscale?: { enabled: boolean; engine?: 'relayvsr'; variant?: 'x2'; quality_preset?: 'balanced' | 'quality' | 'fast' } | null;
   seed: number;
   provider?: string;

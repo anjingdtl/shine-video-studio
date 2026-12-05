@@ -31,7 +31,9 @@ from shine.comfy.graph_compiler import (
     AUDIO_REFERENCE_LIMIT,
     IMAGE_REFERENCE_LIMIT,
     INT8_VARIANT_ID,
+    LMS_SECOND_PASS_RECIPE,
     MAX_STYLE_LORAS,
+    STANDARD_SECOND_PASS_RECIPE,
     TOTAL_REFERENCE_LIMIT,
     VARIANT_ACCELERATORS,
     VIDEO_REFERENCE_LIMIT,
@@ -83,7 +85,7 @@ from shine.foundation.h3_audio import (
     sanitize_h3_dialogue_text,
 )
 from shine.quality.technical import TechnicalExpectations, TechnicalQC
-from shine.strategy import StyleLoraConfig
+from shine.strategy import SecondPassConfig, StyleLoraConfig  # the contract both lines reach via this facade
 
 MAX_IMAGE_SLOTS = IMAGE_REFERENCE_LIMIT
 MAX_AUDIO_SLOTS = AUDIO_REFERENCE_LIMIT
@@ -1024,15 +1026,18 @@ __all__ = [
     "H3ReferenceInput",
     "H3TokenEstimate",
     "LowVramAttentionDecision",
+    "LMS_SECOND_PASS_RECIPE",
     "MAX_AUDIO_SLOTS",
     "MAX_IMAGE_SLOTS",
     "MAX_STYLE_LORAS",
     "MAX_TOTAL_SLOTS",
     "MAX_VIDEO_SLOTS",
+    "SecondPassConfig",
     "SecondPassSpec",
     "StyleLoraConfig",
     "StyleLoraError",
     "StyleLoraSpec",
+    "STANDARD_SECOND_PASS_RECIPE",
     "align_h3_frame_count",
     "apply_parameters",
     "apply_style_lora_triggers",

@@ -114,6 +114,7 @@ const CAP_LABELS: Record<CapabilityKey, string> = {
   h3: 'H3 视频生成', image: '素材出图（Qwen-Image 2.1）', moss_krea2: 'MOSS + Krea 2 电影质感出图',
   moss_fast_lora: 'MOSS 4步加速 LoRA', moss_base: 'MOSS Base 底座模式',
   vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
+  h3_lms: 'H3 LMS 细节精修',
   image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照',
 };
 
@@ -158,7 +159,7 @@ type DetectionSnapshot = {
 
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
   h3: false, image: false, moss_krea2: false, moss_fast_lora: false, moss_base: false,
-  vlm: false, asr: false, relayvsr: false, image_loras: false, character_sheet: false,
+  vlm: false, asr: false, relayvsr: false, h3_lms: false, image_loras: false, character_sheet: false,
 };
 
 function readSnapshot(): DetectionSnapshot | null {
@@ -370,6 +371,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const asrWant = caps.asr && !asrReady;
   const relayvsrPresent = !!summary?.capabilities?.relayvsr?.facts?.FILES_FOUND;
   const relayvsrWant = caps.relayvsr && !relayvsrPresent;
+  const lms = summary?.capabilities?.h3_lms;
+  const lmsWant = caps.h3_lms && lms?.state !== 'READY';
+  const lmsBytes = lms?.missing_bytes ?? null;
   const imageLoraPack = summary?.capabilities?.image_loras;
   const imageLorasWant = caps.image_loras && !imageLoraPack?.facts?.RESOURCE_REGISTERED;
   const imageLoraBytes = imageLoraPack?.missing_bytes ?? null;
@@ -391,6 +395,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     + (vlmWant ? capDownloadBytes('vlm', REVIEW_BYTES.vlm) ?? 0 : 0)
     + (asrWant ? capDownloadBytes('asr', REVIEW_BYTES.asr) ?? 0 : 0)
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
+    + (lmsWant ? lmsBytes ?? 0 : 0)
     + (imageLorasWant ? imageLoraBytes ?? 0 : 0)
     + (characterSheetWant ? characterSheetBytes ?? 0 : 0);
 
@@ -405,10 +410,11 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (vlmWant) rows.push({ key: 'vlm', label: '画面审片权重', bytes: capDownloadBytes('vlm', REVIEW_BYTES.vlm) });
     if (asrWant) rows.push({ key: 'asr', label: '语音核对权重', bytes: capDownloadBytes('asr', REVIEW_BYTES.asr) });
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 精修权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
+    if (lmsWant) rows.push({ key: 'h3_lms', label: CAP_LABELS.h3_lms, bytes: lmsBytes });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -428,7 +434,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       return pendingRepair ? '自动补装缺失基础工具' : '勾选上方能力后开始准备';
     }
     if (!capabilityRows.length) {
-      if (caps.relayvsr || caps.image_loras || caps.character_sheet || caps.moss_fast_lora || caps.moss_base) {
+      if (caps.relayvsr || caps.h3_lms || caps.image_loras || caps.character_sheet || caps.moss_fast_lora || caps.moss_base) {
         return '确认整备所选能力';
       }
       return pendingRepair ? '自动补装缺失基础工具' : '确认并完成配置（不下载）';
@@ -442,10 +448,10 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (row.key === 'vlm') return `确认下载画面审片权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'asr') return `确认下载语音核对权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 精修权重（约 ${gib(row.bytes)}）`;
-    if (row.key === 'image_loras' || row.key === 'character_sheet') return '确认整备所选能力';
+    if (row.key === 'image_loras' || row.key === 'character_sheet' || row.key === 'h3_lms') return '确认整备所选能力';
     if (selectedVariant && !selectedVariant.auto_download_allowed) return '确认准备 H3 候选模型';
     return `确认准备 H3 权重（约 ${gib(row.bytes)}）`;
-  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.image_loras, caps.character_sheet, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
+  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.h3_lms, caps.image_loras, caps.character_sheet, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
 
   // The H3 scheme is a condition of the H3 capability alone: preparing only
   // image or review weights must not wait for an H3 variant that was never
@@ -720,6 +726,13 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
                   : summary?.capabilities?.relayvsr?.state === 'UNKNOWN'
                     ? '待确认本机是否已有文件'
                     : summary ? `需要下载 ${gib(RELAYVSR_BYTES)}` : '正在读取本机文件状态'}</em></span>
+        </label>
+        <label className="setup-cap">
+          <input type="checkbox" checked={caps.h3_lms} disabled={!!running}
+            onChange={(event) => toggleCap('h3_lms', event.target.checked)} />
+          <Sparkles size={14} /><span><b>H3 LMS 细节精修（实验性，可选）</b>
+            <em>{lms?.summary ?? '正在读取本机文件状态'}</em>
+            <em>LMS v1.0 权重约 1.24 GB，复用同版本 Turbo 权重。</em></span>
         </label>
         <label className="setup-cap">
           <input type="checkbox" checked={caps.image_loras} disabled={!!running}

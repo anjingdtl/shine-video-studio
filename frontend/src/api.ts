@@ -2181,13 +2181,34 @@ export type StyleLoraConfig = {
   trigger_word: string;
 };
 
+export type SecondPassConfig = {
+  enabled: boolean;
+  recipe_id?: string;
+  denoise?: number;
+  latent_scale?: number;
+  nfe?: string;
+  lms_strength?: number;
+};
+
+export type SecondPassOptions = {
+  supported: boolean;
+  recipes?: string[];
+  blockers?: Array<{ code?: string; detail?: string; message?: string }>;
+  recipe_options?: Record<string, {
+    supported: boolean;
+    variant_ids: string[];
+    blockers?: Array<{ code?: string; detail?: string; message?: string }>;
+    lms_strength?: { min_exclusive: number; max: number; default: number };
+  }>;
+};
+
 /** 用户可选的生产策略：量化模型 + 加速 + 二次精修 + 高清视频 + 可选风格 LoRA。 */
 export type ProductionStrategy = {
   schema_version: '1';
   generation_mode: 'Ref2VA';
   model_variant_id: string;
   accelerator_id: string;
-  second_pass: { enabled: boolean; recipe_id?: string; denoise?: number; latent_scale?: number };
+  second_pass: SecondPassConfig;
   upscale: { enabled: boolean; engine?: string; variant?: string; quality_preset?: string };
   style_loras?: StyleLoraConfig[];
 };
@@ -2209,11 +2230,7 @@ export type StrategyOptions = {
     unverified_reason?: string | null;
     blockers?: Array<{ code: string; detail?: string }>;
   }>;
-  second_pass: {
-    supported: boolean;
-    recipes: string[];
-    blockers?: Array<{ code: string; detail?: string }>;
-  };
+  second_pass: SecondPassOptions;
   upscale: Array<{
     engine: string;
     variant: string;

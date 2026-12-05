@@ -18,15 +18,17 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from shine.comfy.graph_compiler import (
     ACCELERATORS,
     BASELINE_ACCELERATOR_ID,
     INT8_VARIANT_ID,
     LATENT_UPSCALER,
+    LMS_SECOND_PASS_RECIPE,
     MAX_STYLE_LORAS,
     PDD_FILE,
+    STANDARD_SECOND_PASS_RECIPE,
     STYLE_LORA_STRENGTH_MAX,
     STYLE_LORA_STRENGTH_MIN,
     STYLE_LORA_TRIGGER_MAX_LENGTH,
@@ -44,9 +46,31 @@ class SecondPassConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
-    recipe_id: str = Field(default="h3-tail-refine-v1", max_length=64)
+    recipe_id: str = Field(default=STANDARD_SECOND_PASS_RECIPE, max_length=64)
     denoise: float = Field(default=0.25, gt=0.0, le=1.0)
     latent_scale: float = Field(default=1.0, ge=1.0, le=2.0)
+    lms_strength: float | None = Field(default=None, gt=0.0, le=1.0)
+    nfe: str | None = None  # legacy Manual4 standard-refine scheduler option
+
+    @model_validator(mode="after")
+    def _validate_recipe(self) -> SecondPassConfig:
+        if self.enabled and self.recipe_id not in {STANDARD_SECOND_PASS_RECIPE, LMS_SECOND_PASS_RECIPE}:
+            raise ValueError("SECOND_PASS_RECIPE_UNKNOWN: 请选择已登记的二采配方。")
+        if self.enabled and self.recipe_id == LMS_SECOND_PASS_RECIPE:
+            if self.latent_scale != 1.0:
+                raise ValueError("LMS_SCALE_MUST_BE_ONE: LMS 保持首采分辨率，请将倍率设为 1.0。")
+            self.lms_strength = 1.0 if self.lms_strength is None else self.lms_strength
+            self.denoise = 0.25  # historical standard default, unused by the LMS sampler
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        payload = handler(self)
+        if not self.enabled or self.recipe_id != LMS_SECOND_PASS_RECIPE:
+            payload.pop("lms_strength", None)
+        if self.nfe is None or (self.enabled and self.recipe_id == LMS_SECOND_PASS_RECIPE):
+            payload.pop("nfe", None)
+        return payload
 
     def to_spec(self) -> SecondPassSpec | None:
         if not self.enabled:
@@ -55,6 +79,8 @@ class SecondPassConfig(BaseModel):
             recipe_id=self.recipe_id,
             denoise=self.denoise,
             latent_scale=self.latent_scale,
+            nfe="8" if self.recipe_id == LMS_SECOND_PASS_RECIPE or self.nfe is None else self.nfe,
+            lms_strength=self.lms_strength if self.recipe_id == LMS_SECOND_PASS_RECIPE else None,
         )
 
 
@@ -141,6 +167,8 @@ class GenerationStrategy(BaseModel):
             payload.pop("style_loras", None)
         else:
             payload["style_loras"] = [item.canonical_dict() for item in self.style_loras]
+        if self.second_pass.enabled and self.second_pass.recipe_id == LMS_SECOND_PASS_RECIPE:
+            payload["second_pass"] = self.second_pass.to_spec().canonical_dict()
         return _dict_hash(payload)
 
     def second_pass_spec(self) -> SecondPassSpec | None:
@@ -422,13 +450,25 @@ def strategy_options(db, settings=None) -> dict:
     sp_blockers = _optional_capability_blockers(db, settings, "second_pass")
     vid_blockers = _optional_capability_blockers(db, settings, "video_reference")
     aud_blockers = _optional_capability_blockers(db, settings, "audio_reference")
+    lms_blockers = second_pass_blockers(LMS_SECOND_PASS_RECIPE, INT8_VARIANT_ID, db, settings)
     return {
         "model_variants": model_variant_options(),
         "accelerators": accelerator_options(db, settings),
         "second_pass": {
             "supported": not sp_blockers,
-            "recipes": ["h3-tail-refine-v1"],
+            "recipes": [STANDARD_SECOND_PASS_RECIPE, LMS_SECOND_PASS_RECIPE],
             "blockers": sp_blockers,
+            "recipe_options": {
+                STANDARD_SECOND_PASS_RECIPE: {
+                    "supported": not sp_blockers, "blockers": sp_blockers,
+                    "variant_ids": [INT8_VARIANT_ID],
+                },
+                LMS_SECOND_PASS_RECIPE: {
+                    "supported": not lms_blockers, "blockers": lms_blockers,
+                    "variant_ids": [INT8_VARIANT_ID],
+                    "experimental": True, "lms_strength": {"min_exclusive": 0.0, "max": 1.0, "default": 1.0},
+                },
+            },
         },
         "reference_loaders": {
             "video_reference": {"supported": not vid_blockers, "blockers": vid_blockers},
@@ -437,6 +477,30 @@ def strategy_options(db, settings=None) -> dict:
         "upscale": upscale_options(db, settings),
         "optional_capabilities": optional_capabilities_overview(db, settings),
     }
+
+
+def second_pass_blockers(recipe_id: str, variant_id: str, db, settings=None) -> list[dict]:
+    """Project the selected second-pass recipe through the existing setup facts."""
+    if variant_id != INT8_VARIANT_ID:
+        return [{"code": "VARIANT_RECIPE_UNVERIFIED", "variant_id": variant_id,
+                 "message": "该模型变体尚未验证所选的二采配方。"}]
+    if recipe_id == STANDARD_SECOND_PASS_RECIPE:
+        return _optional_capability_blockers(db, settings, "second_pass")
+
+    from shine.comfyops.capability import CAPABILITY_H3_LMS
+    from shine.comfyops.setup_summary import capability_report, resolve_installation
+
+    if db is not None:
+        report = capability_report(db, settings, CAPABILITY_H3_LMS, project_id=None,
+                                   installation=resolve_installation(db, settings)["selected"])
+        if report["state"] in {"READY", "VERIFIED_RENDER"}:
+            return []
+        step = report.get("next_step") or {}
+        return [{"code": "LMS_BACKEND_UNAVAILABLE", "capability": CAPABILITY_H3_LMS,
+                 "message": step.get("reason") or report["summary"], "state": report["state"],
+                 "causes": report.get("advisories") or []}]
+    return [{"code": "LMS_BACKEND_UNAVAILABLE", "capability": CAPABILITY_H3_LMS,
+             "message": "请在基础配置核验 H3 LMS 细节精修。"}]
 
 
 def strategy_blockers(strategy: GenerationStrategy, db, settings=None) -> list[dict]:
@@ -474,7 +538,7 @@ def strategy_blockers(strategy: GenerationStrategy, db, settings=None) -> list[d
     elif spec["requires_pdd"]:
         blockers.extend(_optional_capability_blockers(db, settings, "pdd"))
     if strategy.second_pass.enabled:
-        blockers.extend(_optional_capability_blockers(db, settings, "second_pass"))
+        blockers.extend(second_pass_blockers(strategy.second_pass.recipe_id, strategy.model_variant_id, db, settings))
     if strategy.upscale.enabled:
         from shine.comfyops.setup_summary import relayvsr_machine_readiness
 
@@ -512,6 +576,9 @@ def strategy_summary(strategy: GenerationStrategy) -> dict:
         "model_variant_id": strategy.model_variant_id,
         "accelerator_id": strategy.accelerator_id,
         "second_pass_enabled": strategy.second_pass.enabled,
+        **({"second_pass_recipe_id": strategy.second_pass.recipe_id,
+            "lms_strength": strategy.second_pass.lms_strength}
+           if strategy.second_pass.enabled and strategy.second_pass.recipe_id == LMS_SECOND_PASS_RECIPE else {}),
         "upscale_enabled": strategy.upscale.enabled,
         "style_loras": [item.canonical_dict() for item in strategy.style_loras],
         "strategy_sha256": strategy.strategy_sha256(),

@@ -20,6 +20,7 @@ import { fetchProfileGates, gateReason, type ProfileGate } from './variantGate';
 import { useStageRail, useRailPresent, type StageRegistration } from './StageRail';
 import type { RailAction } from './ActionRail';
 import { ArmedButton } from './ArmedButton';
+import { secondPassLabel } from '../shared/SecondPassSelector';
 
 type Mode = 'plan' | 'package' | 'run' | 'post';
 
@@ -200,6 +201,8 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
     ? packages.find((row) => row.id === selectedPackageId)
     : null) ?? packages[0] ?? null;
   const activeRun = run;
+  const runPackage = packages.find((row) => row.id === activeRun?.package_id);
+  const runSecondPass = secondPassLabel(runPackage?.binding?.strategy?.second_pass);
 
   const load = useCallback(async () => {
     // 快切包、作品或整片运行时丢弃旧异步结果：只有最后一次读取算数。
@@ -744,7 +747,8 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
             <div><dt>风格</dt><dd>{latestPackage.style
               ? `第 ${latestPackage.style.version} 版 · 已冻结` : '未冻结'}</dd></div>
             <div><dt>生成方案</dt><dd>{latestPackage.binding
-              ? latestPackage.binding.mode : '未绑定'}</dd></div>
+              ? [latestPackage.binding.mode, secondPassLabel(latestPackage.binding.strategy?.second_pass)]
+                  .filter(Boolean).join(' · ') : '未绑定'}</dd></div>
             <div><dt>画幅</dt><dd>{latestPackage.binding?.output?.width && latestPackage.binding?.output?.height
               ? `${latestPackage.binding.output.width}×${latestPackage.binding.output.height}` : '沿用生成方案'}</dd></div>
             <div><dt>自动返工</dt><dd>{String(latestPackage.policy?.max_repairs_per_shot ?? '—')} 次/镜（有界）</dd></div>
@@ -808,6 +812,8 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
             <span>批次 {activeRun.progress.passed_batch_count} / {activeRun.progress.batch_count}</span>
             <span><Clock3 size={11} /> 最近进展 {since(activeRun.last_progress_at)}</span>
             <span>成片 {seconds(activeRun.progress.delivered_seconds)}</span>
+            {runSecondPass && <span>{runSecondPass}</span>}
+            {runPackage?.binding?.strategy?.upscale?.enabled && <span>RelayVSR 2X</span>}
           </div>
           <div className="run-controls">
             {['QUEUED', 'RUNNING'].includes(activeRun.status) && <button className="btn-secondary"

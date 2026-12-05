@@ -592,7 +592,9 @@ describe('四阶流水线 7 项修复前端回归', () => {
     render(<ScheduleProduceStagePage overview={BASE_OVERVIEW} onRefresh={async () => {}} onNextStage={() => {}} />);
 
     expect(await screen.findByRole('checkbox', { name: /RelayVSR 2 倍超分.*本机还没就绪/ })).toBeChecked();
-    expect(screen.getByText('沿用原排片精修倍率 1.5×')).toBeInTheDocument();
+    expect(screen.getByLabelText(/二次精修/)).toHaveValue('h3-tail-refine-v1');
+    expect(screen.getByText('沿用精修倍率 1.5×')).toBeInTheDocument();
+    expect(screen.getByText('本机还未准备此精修配方。')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '预览提交快照' }));
     await waitFor(() => expect(activeStub?.callsOf('POST', /snapshot\/preview$/)).toHaveLength(1));
     expect(activeStub.callsOf('POST', /snapshot\/preview$/)[0].body).toMatchObject({

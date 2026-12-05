@@ -3,7 +3,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from shine.comfy.graph_compiler import INT8_VARIANT_ID, LATENT_UPSCALER, PDD_FILE, VARIANT_ACCELERATORS
+from shine.comfy.graph_compiler import (
+    INT8_VARIANT_ID,
+    LATENT_UPSCALER,
+    LMS_REQUIRED_NODES,
+    PDD_FILE,
+    VARIANT_ACCELERATORS,
+)
+from shine.comfyops.capability import CAPABILITY_H3_LMS
 from shine.foundation.h3 import CompiledWorkflow, compile_h3_ref2va_graph
 
 # Approved catalog mappings for the custom node classes in the minimum graph.
@@ -114,6 +121,7 @@ def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
         sp_missing_weights.append(PDD_FILE)
 
     relay = relayvsr.relayvsr_readiness(object_info=object_info)
+    lms_missing_nodes = sorted(LMS_REQUIRED_NODES.difference(object_info))
     return {
         "pdd": {
             "available": not pdd_missing_nodes and not pdd_missing_weights,
@@ -124,6 +132,10 @@ def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
             "available": not sp_missing_nodes and not sp_missing_weights,
             "missing_nodes": sp_missing_nodes,
             "missing_weights": sp_missing_weights,
+        },
+        CAPABILITY_H3_LMS: {
+            "available": not lms_missing_nodes,
+            "missing_nodes": lms_missing_nodes,
         },
         "video_reference": {
             "available": "VHS_LoadVideo" in object_info,

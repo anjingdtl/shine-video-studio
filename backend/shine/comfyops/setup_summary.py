@@ -27,6 +27,7 @@ from typing import Any
 from sqlalchemy import select
 
 from shine.comfyops import deployment
+from shine.comfyops.capability import CAPABILITY_H3_LMS, LMS_CATALOG
 from shine.comfyops.instances import instance_identity, instance_root
 from shine.comfyops.models import ComfyInstance
 from shine.materialprep.engines import moss_krea2
@@ -49,6 +50,7 @@ CATALOG_FILE_BY_CAPABILITY = {
     "moss_fast_lora": deployment.MOSS_KREA2_CATALOG,
     "moss_base": deployment.MOSS_KREA2_CATALOG,
     "relayvsr": RELAYVSR_CATALOG,
+    CAPABILITY_H3_LMS: LMS_CATALOG,
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
 }
@@ -63,13 +65,14 @@ CAPABILITY_LABELS = {
     "vlm": "画面审片",
     "asr": "语音核对",
     "relayvsr": "RelayVSR 2X 精修",
+    CAPABILITY_H3_LMS: "H3 LMS 细节精修（实验性）",
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色五视图定妆照",
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
-    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", "image_loras", "character_sheet",
+    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, "image_loras", "character_sheet",
 })
 IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
 
@@ -233,7 +236,8 @@ def _receipt_in_place(receipt: dict, roots: list[str]) -> bool:
 
 
 def _verified_components(db, settings, catalog: dict, component_ids,
-                        *, served_roots: list[str] | None = None) -> dict[str, set[str]]:
+                        *, served_roots: list[str] | None = None,
+                        served_files: dict[str, set[Path]] | None = None) -> dict[str, set[str]]:
     """Components whose pinned bytes are provably here *now*.
 
     A package row is a claim about the past: a file that was moved or
@@ -268,7 +272,13 @@ def _verified_components(db, settings, catalog: dict, component_ids,
                 cache_dir=cache, read_only=True)
             if receipt.get("verified"):
                 verified.add(component_id)
-                if _receipt_in_place(receipt.get("receipt") or {}, served_roots or []):
+                recorded = receipt.get("receipt") or {}
+                if served_files is not None:
+                    expected = served_files.get(component_id) or set()
+                    paths = {Path(row["path"]).resolve() for row in recorded.get("files") or [] if row.get("path")}
+                    if expected and paths == expected:
+                        in_place.add(component_id)
+                elif _receipt_in_place(recorded, served_roots or []):
                     in_place.add(component_id)
                 continue
             if cache_candidates(cache, component, read_only=True).get("verified"):
@@ -496,6 +506,8 @@ def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, 
         return moss_krea2.setup_component_ids(catalog, capability)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
+    if capability == CAPABILITY_H3_LMS:
+        return set(_catalog_components(catalog))
     if capability == "image_loras":
         return set(_catalog_components(catalog)).intersection(deployment.IMAGE_LORA_COMPONENTS)
     if capability == "character_sheet":
@@ -673,11 +685,25 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     from shine.comfyops.adoption import runtime_root
     from shine.comfyops.existing_installation import declared_model_family_roots
 
-    extra = (runtime_root(settings, Path(installation["root"]), installation["instance_id"])
-             / "shine-node-paths.yaml" if installation and installation.get("adopted") else None)
+    extra = None
+    if installation and installation.get("adopted"):
+        if settings is not None:
+            overlay = runtime_root(settings, Path(installation["root"]), installation["instance_id"])
+            extra = overlay / "shine-node-paths.yaml"
+        elif db is not None:
+            # Package and journey projections can read the pinned runtime from
+            # their own ledger without resolving the host's default settings.
+            from shine.comfyops.runtime_configuration import ACTIVE_KEY
+            from shine.models import AppSetting
+
+            active = db.get(AppSetting, ACTIVE_KEY)
+            identity = active.value.get("identity") if active and isinstance(active.value, dict) else None
+            if isinstance(identity, dict) and identity.get("instance_id") == installation["instance_id"]:
+                extra = next((path for path in map(Path, identity.get("files") or {})
+                              if path.name == "shine-node-paths.yaml"), None)
     declared = (declared_model_family_roots(Path(installation["root"]), extra_config=extra)
                 if installation and installation.get("root")
-                and capability in {"h3", "image", *moss_krea2.SETUP_CAPABILITIES}
+                and capability in {"h3", "image", CAPABILITY_H3_LMS, *moss_krea2.SETUP_CAPABILITIES}
                 else {})
     presence = model_file_presence(served_root, catalog, component_ids, package_root=package_root,
                                    declared=declared)
@@ -687,8 +713,21 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         served_roots.extend(str(package_root / cid) for cid in sorted(component_ids))
     if capability in IMAGE_LORA_PACK_CAPABILITIES and settings is not None:
         served_roots.append(str(Path(settings.comfyops_dir) / "models" / "loras"))
+    served_files = None
+    if capability == CAPABILITY_H3_LMS and served_root:
+        from shine.comfyops.existing_installation import component_model_sources
+
+        # Pin the exact ComfyUI filenames; an installed package or a different
+        # alias with identical bytes does not prove which file the graph reads.
+        served_files = {
+            component["component_id"]: {
+                path.resolve() for item in component["files"]
+                for path in component_model_sources(Path(served_root), component, Path(item["relative_path"]), declared)
+            }
+            for component in catalog["components"]
+        }
     evidence = _verified_components(
-        db, settings, catalog, component_ids, served_roots=served_roots)
+        db, settings, catalog, component_ids, served_roots=served_roots, served_files=served_files)
     verified_now = evidence["verified"]
     # One classification per file, shared across discovery, summary and prepare-plan.
     # Unverified SHA-named cache bytes without a valid sidecar receipt never count
@@ -707,7 +746,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             }
     unplaced = [item for item in presence["missing"]
                 if item["component_id"] not in evidence["in_place"]]
-    if capability in IMAGE_LORA_PACK_CAPABILITIES:
+    if capability in IMAGE_LORA_PACK_CAPABILITIES or capability == CAPABILITY_H3_LMS:
         # Sizes alone do not clear the optional pack. A stale or corrupt placed file
         # remains a candidate for the installer to restore from verified bytes.
         catalog_components = _catalog_components(catalog)
@@ -885,6 +924,21 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             facts["WORKFLOW_VALIDATED"] = available
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and available)
             advisories.extend(report.get("blockers") or [])
+        elif capability == CAPABILITY_H3_LMS:
+            facts["INSTANCE_BOUND"] = bool(
+                component_ids and component_ids <= evidence["in_place"] and (installation or {}).get("instance_id")
+            )
+            sealed = (sealed_optional_capabilities(db, settings) or {}).get(CAPABILITY_H3_LMS) if (
+                facts["INSTANCE_BOUND"] and db is not None
+                and installation["instance_id"] == _runtime_instance_id(db, settings)
+            ) else None
+            facts["WORKFLOW_VALIDATED"] = bool(sealed and sealed.get("available"))
+            if sealed and not sealed.get("available"):
+                advisories.append({
+                    "code": "LMS_NODES_UNAVAILABLE",
+                    "message": "当前 ComfyUI 缺少 LMS 节点或有效输入，请在基础配置中核对。",
+                    "missing_nodes": sealed.get("missing_nodes") or [],
+                })
         elif capability in REVIEW_COMPONENTS:
             from shine.comfyops.deployment import advisory_review_readiness
 
@@ -1109,6 +1163,8 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
     if not facts.get("RENDER_VERIFIED"):
         if capability == "relayvsr":
             return "READY", "可在拍摄设置启用 2X 超分，后期成片时自动精修。", None
+        if capability == CAPABILITY_H3_LMS:
+            return "READY", "LMS 文件与节点已核验，可选作同分辨率实验性精修。", None
         if capability in {"vlm", "asr"}:
             return "READY", "审片资源已就绪，将在出片质检时自动提供建议。", None
         if capability in {"image", *moss_krea2.SETUP_CAPABILITIES}:

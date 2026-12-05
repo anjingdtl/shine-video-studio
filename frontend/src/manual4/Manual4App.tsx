@@ -20,6 +20,7 @@ type Props = {
   projectId: string;
   initialStage?: M4StageKey;
   onBackToProjects: () => void;
+  onGoSetup?: () => void;
   onMessage?: (text: string, kind?: 'success' | 'error') => void;
 };
 
@@ -61,7 +62,7 @@ const SCOPE_LABELS: Record<string, string> = {
 
 /** Independent four-stage H3 autonomous production line shell.
  *  Reads ONLY `/api/v1/manual4/*` projections and never invokes seven-stage APIs. */
-export function Manual4App({ projectId, initialStage, onBackToProjects, onMessage }: Props) {
+export function Manual4App({ projectId, initialStage, onBackToProjects, onGoSetup, onMessage }: Props) {
   const [overview, setOverview] = useState<M4Overview | null>(null);
   const [sysStatus, setSysStatus] = useState<M4SystemStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -398,6 +399,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onMessag
           onRefresh={refresh}
           onNextStage={() => selectStage('delivery')}
           onGoToStoryboard={() => selectStage('storyboard')}
+          onGoSetup={onGoSetup}
           onMessage={onMessage}
         />
       )}

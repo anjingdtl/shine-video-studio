@@ -37,6 +37,7 @@ import { GuideTip } from './GuideTip';
 import { ArmedButton } from './ArmedButton';
 import { RequiredAction } from './RequiredAction';
 import { rememberShootStrategy, storedShootStrategy } from '../productionProfile';
+import { buildSecondPass, readSecondPassMode, secondPassLabel, SecondPassSelector } from '../shared/SecondPassSelector';
 
 function packageBlockers(error: unknown) {
   if (!(error instanceof ApiError)
@@ -254,12 +255,14 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   // 随开拍冻结进导演包，派发读同一份 binding.output。
   const [orientation, setOrientation] = useState<Orientation>(stored?.orientation === 'portrait' ? 'portrait' : 'landscape');
   const [resolutionScale, setResolutionScale] = useState(typeof stored?.resolutionScale === 'number' ? stored.resolutionScale : 1.0);
-  const [secondPass, setSecondPass] = useState(typeof stored?.secondPass === 'boolean' ? stored.secondPass : false);
+  const [secondPassMode, setSecondPassMode] = useState(() => readSecondPassMode(stored?.secondPassMode, stored?.secondPass === true));
+  const [lmsStrength, setLmsStrength] = useState(typeof stored?.lmsStrength === 'number'
+    && stored.lmsStrength > 0 && stored.lmsStrength <= 1 ? stored.lmsStrength : 1);
   const [upscale, setUpscale] = useState(typeof stored?.upscale === 'boolean' ? stored.upscale : false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(() => sanitizeStoredLoras(stored?.styleLoras));
   useEffect(() => {
-    rememberShootStrategy(projectId, { variantId, acceleratorId, orientation, resolutionScale, secondPass, upscale, styleLoras });
-  }, [projectId, variantId, acceleratorId, orientation, resolutionScale, secondPass, upscale, styleLoras]);
+    rememberShootStrategy(projectId, { variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrength, upscale, styleLoras });
+  }, [projectId, variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrength, upscale, styleLoras]);
 
   const selectedVariantLoraSupported = useMemo(() => {
     const found = options.model_variants.find((row) => row.variant_id === variantId);
@@ -426,20 +429,13 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     submitting.current = true;
     setBusy(confirmOnly ? 'package' : 'start'); setProblem(''); setStyleGap(false);
     try {
-      const secondPassReady = options.second_pass.supported;
-      const upscaleReady = options.upscale.some((row) => row.enabled);
       const strategy: ProductionStrategy = {
         schema_version: '1',
         generation_mode: 'Ref2VA',
         model_variant_id: variantId,
         accelerator_id: acceleratorId,
-        second_pass: {
-          enabled: secondPass && secondPassReady,
-          recipe_id: 'h3-tail-refine-v1',
-          denoise: 0.25,
-          latent_scale: 1.0,
-        },
-        upscale: upscale && upscaleReady
+        second_pass: buildSecondPass(secondPassMode, lmsStrength),
+        upscale: upscale
           ? { enabled: true, engine: 'relayvsr', variant: 'x2', quality_preset: 'balanced' }
           : { enabled: false },
         style_loras: styleLoras,
@@ -471,8 +467,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
       setBusy('');
     }
   }, [acceleratorId, chosenVariantAvailable, onMessage, onNavigate, onRefresh,
-    options.second_pass.supported, options.upscale, orientation,
-    projectId, resolutionScale, secondPass, selected, styleLoras, upscale, variantId, running]);
+    orientation, projectId, resolutionScale, secondPassMode, lmsStrength, selected, styleLoras, upscale, variantId, running]);
 
   const applyStyle = async () => {
     setBusy('style'); setProblem('');
@@ -619,6 +614,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
               {' · '}{row.binding ? row.binding.mode : '方案未绑定'}
               {row.binding?.output?.width && row.binding?.output?.height
                 ? ` · ${row.binding.output.width}×${row.binding.output.height}` : ''}
+              {row.binding?.strategy?.second_pass?.enabled && ` · ${secondPassLabel(row.binding.strategy.second_pass)}`}
               {row.binding?.strategy?.style_loras?.length
                 ? ` · LoRA(${row.binding.strategy.style_loras.map((l) => `${l.lora_name}@${l.strength_model}`).join('+')})`
                 : ''}
@@ -731,18 +727,9 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
               </button>
             ))}
           </div>
-          <div className="strategy-row">
-            <span className="strategy-label">二次精修</span>
-            <label className="strategy-toggle">
-              <input type="checkbox" checked={secondPass && options.second_pass.supported}
-                disabled={!options.second_pass.supported || running || busy !== ''}
-                title={options.second_pass.supported
-                  ? undefined
-                  : (options.second_pass.blockers?.[0]?.detail || options.second_pass.blockers?.[0]?.code || '本机还没就绪')}
-                onChange={(event) => setSecondPass(event.target.checked && options.second_pass.supported)} />
-              <span>启用（第二次采样精修画面，成片更细）{options.second_pass.supported ? '' : '（本机还没就绪）'}</span>
-            </label>
-          </div>
+          <SecondPassSelector mode={secondPassMode} strength={lmsStrength} variantId={variantId}
+            options={options.second_pass} disabled={running || busy !== ''} onMode={setSecondPassMode}
+            onStrength={setLmsStrength} onGoSetup={onGoSetup} />
           <div className="strategy-row">
             <span className="strategy-label">高清视频</span>
             {options.upscale.length === 0 && (

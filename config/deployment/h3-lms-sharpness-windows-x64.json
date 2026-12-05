@@ -1,0 +1,69 @@
+{
+  "catalog_id": "shine-h3-lms-sharpness-windows-x64",
+  "catalog_version": "1.0",
+  "schema_version": 1,
+  "generated": "2026-12-05",
+  "platform": {"os": "windows-x64"},
+  "components": [
+    {
+      "component_id": "h3-lms-sharpness-v1",
+      "kind": "model",
+      "revision": "6121334513f6d8d406f2d36118a3845d602c13e2",
+      "origin_repo": "Alissonerdx/Minimax-H3-ComfyUI",
+      "origin_revision": "6121334513f6d8d406f2d36118a3845d602c13e2",
+      "origin_kind": "huggingface-lfs",
+      "license_id": "UNVERIFIED_ASSET_TERMS",
+      "license_url": "https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/blob/6121334513f6d8d406f2d36118a3845d602c13e2/LICENSES.md",
+      "usage": "research",
+      "destination_family": "loras",
+      "role": "h3_lms_sharpness",
+      "dependencies": [],
+      "files": [
+        {
+          "relative_path": "loras/MiniMax-H3/minimax_h3_lms_v1.0_r64.safetensors",
+          "size": 1239664536,
+          "sha256": "16f3195bc6bffa431c0598dc2031e520ba058b4fcbc9f104db9e3fdfdeacf60c",
+          "url": "https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/resolve/6121334513f6d8d406f2d36118a3845d602c13e2/loras/minimax_h3_lms_v1.0_r64.safetensors",
+          "redirect_hosts": ["huggingface.co", "us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"]
+        }
+      ]
+    },
+    {
+      "component_id": "h3-lms-ref2va-turbo",
+      "kind": "model",
+      "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+      "origin_repo": "Comfy-Org/MiniMax-H3",
+      "origin_revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+      "origin_kind": "huggingface-lfs",
+      "license_id": "minimax-h3-community-license-agreement",
+      "license_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/blob/e5eb578a89295337b8ff433a035929ce0279e0b6/README.md",
+      "usage": "research",
+      "destination_family": "loras",
+      "role": "h3_lms_accelerator",
+      "files": [
+        {
+          "relative_path": "loras/MiniMax-H3/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+          "size": 1956193000,
+          "sha256": "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
+          "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+          "redirect_hosts": ["huggingface.co", "us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"]
+        }
+      ]
+    }
+  ],
+  "dependency_policy": {
+    "upstream_workflow_sha256": "071454f9b5a954eb0fb99c8b4470993a1a0100b7093a4dfff79df5225d4dc575",
+    "upstream_guide_sha256": "d3f165b8f50b536298a9b34dd4e842e0908d929266b48bf5980ce23533771bdb",
+    "caption": "Enhance this video with sharp, crisp details while preserving a natural photorealistic appearance.",
+    "sampler": "euler",
+    "scheduler": "simple",
+    "steps": 8,
+    "cfg": 1.0,
+    "denoise": 1.0,
+    "shift_video": 12.0,
+    "shift_audio": 3.0,
+    "guide_frame_index": 0,
+    "audio_source": "first_pass"
+  },
+  "total_bytes": 3195857536
+}

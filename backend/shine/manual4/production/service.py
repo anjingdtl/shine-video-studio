@@ -11,10 +11,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
     M4GraphCompileError,
-    M4SecondPassSpec,
     StyleLoraError,
     StyleLoraSpec,
     apply_style_lora_triggers,
@@ -733,13 +733,13 @@ def _build_snapshot_payload(
         prev_shot_id_in_ep[csh.id] = last_by_ep.get(csh.episode_id)
         last_by_ep[csh.episode_id] = csh.id
 
-    sp_spec: M4SecondPassSpec | None = None
-    if second_pass and second_pass.get("enabled"):
-        sp_spec = M4SecondPassSpec(
-            denoise=float(second_pass.get("denoise", 0.25)),
-            latent_scale=float(second_pass.get("latent_scale", 1.0)),
-            nfe=str(second_pass.get("nfe", "8")),
-        )
+    try:
+        second_pass_config = SecondPassConfig.model_validate(second_pass or {})
+    except ValueError as exc:
+        raise HTTPException(422, {"code": "STRATEGY_INVALID", "message": str(exc)[:500]}) from exc
+    sp_spec = second_pass_config.to_spec()
+    if sp_spec and sp_spec.recipe_id == LMS_SECOND_PASS_RECIPE:
+        second_pass = second_pass_config.model_dump(mode="json")
 
     items: list[dict[str, Any]] = []
     for idx, sh in enumerate(selected_shots):
@@ -959,12 +959,14 @@ def _build_snapshot_payload(
         "variant_id": variant_id,
         "accelerator_id": accelerator_id,
         "resolution_scale": float(resolution_scale),
-        "second_pass": second_pass if (second_pass and second_pass.get("enabled")) else None,
+        "second_pass": second_pass if sp_spec else None,
         "seed": int(seed),
         "provider": provider,
     }
     if normalized_upscale is not None:
         config_json["upscale"] = normalized_upscale
+    if sp_spec and sp_spec.recipe_id == LMS_SECOND_PASS_RECIPE:
+        config_json["second_pass_contract"] = sp_spec.canonical_dict()
     if resolved_loras:
         config_json["style_loras"] = [spec.canonical_dict() for spec in resolved_loras]
     snap_sha = _canonical_sha(

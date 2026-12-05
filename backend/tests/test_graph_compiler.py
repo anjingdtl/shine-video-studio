@@ -19,9 +19,12 @@ import pytest
 
 from shine.comfy.graph_compiler import (
     ACCELERATORS,
+    LMS_SECOND_PASS_RECIPE,
     GraphCompileError,
     SecondPassSpec,
+    StyleLoraSpec,
     compile_ref2va_workflow,
+    low_vram_attention_form_of_graph,
 )
 from shine.comfy.provider import resolve_reference_slots
 from shine.comfy.workflow import graph_hash
@@ -41,6 +44,48 @@ def _fake_object_info(graph) -> dict:
                 required.setdefault(key, [])
         info.setdefault(cls, {"input": {"required": required, "optional": {}}})
     return info
+
+
+@pytest.mark.parametrize("accelerator", ["native20", "pdd8"])
+def test_lms_keeps_first_pass_and_uses_guide_only_with_first_pass_audio(accelerator):
+    options = dict(image_count=2, audio_count=1, video_count=1, first_frame_guide_slot=2,
+                   accelerator_id=accelerator, low_vram_attention=False,
+                   style_loras=[StyleLoraSpec("style", "h3-style.safetensors", "a" * 64)])
+    first = compile_ref2va_workflow(**options)
+    spec = SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE, lms_strength=0.8)
+    compiled = compile_ref2va_workflow(**options, second_pass=spec)
+    graph = compiled.graph
+    assert compiled.parameter_map == first.parameter_map
+    assert compiled.media_transfers == first.media_transfers
+    assert {key: graph[key] for key in first.graph if key not in {"56", "57"}} == {
+        key: node for key, node in first.graph.items() if key not in {"56", "57"}
+    }
+    assert graph["70"]["inputs"]["model_pass"] == ["10", 0]
+    assert graph["70"]["inputs"]["image_pass"] == ["54", 0]
+    assert graph["74"]["inputs"] == {
+        "positive": ["73", 0], "latent": ["72", 0], "vae": ["21", 0], "image": ["70", 1], "frame_idx": 0,
+    }
+    assert graph["72"]["inputs"] == {"width": ["71", 0], "height": ["71", 1], "length": ["71", 2]}
+    assert graph["79"]["inputs"]["strength_model"] == 0.8
+    assert graph["81"]["inputs"]["positive"] == graph["81"]["inputs"]["negative"] == ["74", 0]
+    assert graph["82"]["inputs"]["latent_image"] == ["72", 0]
+    assert graph["84"]["inputs"]["audio"] == ["55", 0]
+    assert list(k for k, node in graph.items() if node["class_type"] == "SaveVideo") == ["85"]
+    assert "MinimaxH3LatentUpscaler3DRefineHandoff" not in compiled.required_nodes
+    assert "MiniMaxH3PDDAccScheduler" not in {node["class_type"] for key, node in graph.items() if int(key) >= 70}
+    assert compiled.execution_identity()["second_pass_contract"] == spec.canonical_dict()
+
+
+def test_lms_frozen_graph_retains_strength_and_reconciles_only_its_own_vram_form():
+    spec = SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE, lms_strength=0.8)
+    options = {"second_pass": spec, "image_count": 1}
+    original = compile_ref2va_workflow(**options, low_vram_attention=False)
+    revised = compile_ref2va_workflow(image_count=1, second_pass=SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE))
+    assert original.recipe_sha256 != revised.recipe_sha256
+    assert low_vram_attention_form_of_graph(original.graph_sha256, **options) is False
+    assert low_vram_attention_form_of_graph(revised.graph_sha256, **options) is None
+    with pytest.raises(GraphCompileError, match="候选模型"):
+        compile_ref2va_workflow(variant_id="ref2va-lowend-candidate", accelerator_id="native20", **options)
 
 
 @pytest.mark.parametrize("images", [1, 2, 4, 6, 9])

@@ -76,11 +76,7 @@ def h3_strategy_blockers(
     strategy_obj = GenerationStrategy(
         model_variant_id=variant_id,
         accelerator_id=accelerator_id,
-        second_pass=SecondPassConfig(
-            enabled=bool(second_pass and second_pass.get("enabled")),
-            denoise=float((second_pass or {}).get("denoise", 0.25)),
-            latent_scale=float((second_pass or {}).get("latent_scale", 1.0)),
-        ),
+        second_pass=SecondPassConfig.model_validate(second_pass or {}),
         upscale=UpscaleConfig.model_validate(upscale) if isinstance(upscale, dict) else UpscaleConfig(),
         style_loras=[StyleLoraConfig.model_validate(item) for item in (style_loras or [])],
     )
@@ -227,11 +223,7 @@ def check_capability(
             strategy = GenerationStrategy(
                 model_variant_id=variant_id,
                 accelerator_id=accelerator_id,
-                second_pass=SecondPassConfig(
-                    enabled=bool(sp_raw.get("enabled")),
-                    denoise=float(sp_raw.get("denoise", 0.25)),
-                    latent_scale=float(sp_raw.get("latent_scale", 1.0)),
-                ),
+                second_pass=SecondPassConfig.model_validate(sp_raw),
                 upscale=UpscaleConfig(enabled=bool(up_raw.get("enabled"))),
                 style_loras=[StyleLoraConfig.model_validate(item) for item in loras_raw],
             )
@@ -322,6 +314,10 @@ def check_capability(
         if blockers or (missing_weights and not files_found) or (not files_verified and not has_probe_or_install):
             status = "missing_required"
             repair = {"action": "prepare_setup", "capabilities": ["h3"], "variant_id": variant_id}
+            if "LMS_BACKEND_UNAVAILABLE" in seen_blocker_codes:
+                from shine.comfyops.capability import CAPABILITY_H3_LMS
+
+                repair["capabilities"] = (["h3"] if not runtime_ready else []) + [CAPABILITY_H3_LMS]
         elif not runtime_ready and not has_probe_or_install:
             status = "missing_required"
             repair = {"action": "prepare_setup", "capabilities": ["h3"], "variant_id": variant_id}

@@ -153,6 +153,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 已落盘产物在整条身份链吻合时是权威：从已存字节续跑质检，不联系渲染器、不重提；记录采纳前先核验磁盘字节。
 - 一次授权只买一次新尝试（`start_pipeline_new_attempt` 在同一事务里消费授权）；429 按 `Retry-After` / 指数退避重试，它是「拒绝且没有答案」，5xx 与超时仍是未知结论、不重放。「这一镜归谁」只由 `comfyops/ownership.py` 回答。
 - 基础配置与出图准入以唯一绑定态为准：`setup_summary.image_production_verdict` 只认基础配置绑定态（`binding_state == "READY"`），Qwen 全模式、2K 尺寸与 MOSS 全变体不再设分族小样、2K 小样或 Worker 提交前节点二次重审，真缺件或显存不足交由 ComfyUI 原样报错；默认一键整备（`run_samples=False`）完成文件核验、绑定与节点核对即达 `READY`，不再强制生成验证小样；固定盘符后台扫描（`source="drive"`）到达 `DONE` 后，系统盘权限受限目录与深度截断不再阻断缺件判定与下载，缺件失败任务恢复时重开核验与下载（2026-12-04 修订）。
+- 二次精修配方（标准 `h3-tail-refine-v1` / LMS `h3-lms-sharpness-v1`）的唯一模式来源是 `SecondPassConfig` 的 `enabled + recipe_id`，可用性只由 `strategy_options()` / `strategy_blockers()` 裁决；LMS 默认关闭、实验性，未选用时不产生下载、节点探测或生产阻塞；它的固定 caption 取自上游并钉哈希，不经模型改写；权重许可核实前不得随安装包分发（2026-12-06 修订）。
 
 **质量门与校准**
 
@@ -198,6 +199,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 渲染模式裁决 / 执行点 | `h3/mode_policy.py` / `make_render_request` |
 | 提示词输出 / crew 提示词 / 分段答案 | `H3PromptCompiler` / `agents/crew_prompts.py` / `editorial_timing_plan` |
 | 图编译入口 / 图形态等价判断 | `comfy/graph_compiler.py` / `low_vram_attention_form_of_graph()` |
+| 二次精修配方合同与可用性（标准 / LMS）/ 冻结执行身份 | `strategy.py::SecondPassConfig`（经 `GenerationStrategy`、`strategy_options()`、`strategy_blockers()`）/ `SecondPassSpec.canonical_dict()`（权重与节点身份取自 `config/deployment/` 目录清单） |
 | 可选能力裁决 / 单镜渲染策略门禁 | `sealed_optional_capabilities` / `services.make_render_request` |
 | H3 提交与 ACK 对账 | `submit_prepared_prompt` / `ComfySubmission`（两条业务线共用） |
 | 全局资源租约 / 模型释放证明 | `ResourceScheduler.admit` / `ComfyUIClient.free_models()` |
