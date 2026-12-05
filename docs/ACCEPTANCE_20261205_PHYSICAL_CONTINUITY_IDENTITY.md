@@ -46,4 +46,4 @@ VLM/ASR 真机正负校准为 **BLOCKED／未校准**。针对此检出的客户
 
 清理器先演练，再按本轮白名单执行，共清除定向测试和失败分片暂存 `6,776.6 MiB`、隔离数据 `629.3 MiB`，零错误。运行库已移除，证据和清理器命中的少量受保护日志及配置已保留。证据统一位于 `<测试根>\acceptance\20261205-physical-continuity\evidence`，入口为 `ab-final-audit.json`、`ab-refined-audit.json`、`isolation-ledger-audit.json` 和 `wide_close_refined-comparison.jpg`。报告之外的台账、截图、视频和日志均留在本机测试根。
 
-测试根实占 `7,344.6 MiB`，其中本轮验收 `68.2 MiB`。主要超额来自其他轮次的失败分片暂存 `shards-20261205-082916-400`（`4,837.6 MiB`）和 `shards-20261204-224937-159`（`1,032.1 MiB`）。这些目录与本轮以外的历史证据按既有归属保留，逐项测量见 `cleanup-test-root-allocation.json`。
+本轮验收收尾时测试根实占 `7,344.6 MiB`，其中本轮验收 `68.2 MiB`。用户授权关停与清理后，通过正式停止器关闭日常栈残留的 supervisor，确认相关端口均空闲。日常库通过 SQLite `quick_check`，11 个作品和 3 条待核对任务保持原样，13,035 条资源租约均已释放。清理器复核并移除两轮旧失败分片的 pytest 暂存，释放 `5,869.6 MiB`，16 份分片日志的 SHA-256 一致。测试根复测实占 `1,475.0 MiB`，明细见本地 `delivery-cleanup-final.json` 和 `delivery-shutdown-host.json`。
