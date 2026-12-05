@@ -121,6 +121,51 @@ def test_the_line_window_is_the_profiles_not_a_hard_coded_drama_number():
         "DRAMA_LINE_TOO_LONG"]
 
 
+def test_the_beat_speech_ceiling_never_contradicts_the_profiles_line_window():
+    # One verdict: a beat's speech ceiling is never tighter than the longest
+    # line its profile allows, so a line that already passed DRAMA_LINE_TOO_LONG
+    # cannot be killed by the beat gate on the very next check.
+    assert drama.max_beat_speech_seconds("narrative_drama") == 8.5
+    assert drama.max_beat_speech_seconds("documentary") == 9.0
+    assert drama.max_beat_speech_seconds() == 8.5
+
+    # 35 characters at 4.0 chars/s is 8.75s: inside a documentary's 9.0s line
+    # window, so it must not be refused by the 8.5s beat gate either.
+    narration = {"location": "钟表铺", "beats": [
+        {"visible_action": "镜头停在摆满旧钟的货架上。",
+         "spoken_lines": [{"speaker": "旁白", "text": "遗" * 35}]},
+    ]}
+    assert round(drama.beat_speech_seconds(narration["beats"][0], film_profile="documentary"), 2) == 8.75
+    verdict = drama.check_drama_scene(narration, film_profile="documentary")
+    assert "DRAMA_BEAT_SPEECH_TOO_LONG" not in {item["code"] for item in verdict.refusals}
+    assert "DRAMA_LINE_TOO_LONG" not in {item["code"] for item in verdict.refusals}
+
+    # Over 9.0s of speech in one beat is still refused, and the refusal carries
+    # the same ceiling the gate read.
+    overloaded = {"location": "钟表铺", "beats": [
+        {"visible_action": "老周把怀表贴近耳朵。",
+         "spoken_lines": [{"speaker": "老周", "text": "遗" * 20}, {"speaker": "老周", "text": "遗" * 20}]},
+    ]}
+    refused = drama.check_drama_scene(overloaded, film_profile="documentary")
+    beat_refusals = [item for item in refused.refusals if item["code"] == "DRAMA_BEAT_SPEECH_TOO_LONG"]
+    assert len(beat_refusals) == 1
+    assert beat_refusals[0]["seconds"] == 10.0
+    assert beat_refusals[0]["max_seconds"] == 9.0
+
+    # The default profile's 8.5s boundary is unchanged: 8.57s of speech in one
+    # beat is still too much, and the reported ceiling is still 8.5.
+    drama_beat = {"location": "钟表铺", "beats": [
+        {"visible_action": "两人隔着柜台争了起来。",
+         "spoken_lines": [{"speaker": "老周", "text": "遗" * 9}] * 4},
+    ]}
+    drama_refused = drama.check_drama_scene(drama_beat, film_profile="narrative_drama")
+    drama_beat_refusals = [
+        item for item in drama_refused.refusals if item["code"] == "DRAMA_BEAT_SPEECH_TOO_LONG"
+    ]
+    assert len(drama_beat_refusals) == 1
+    assert drama_beat_refusals[0]["max_seconds"] == 8.5
+
+
 def test_the_bridge_pingpong_and_narration_switches_follow_the_profile():
     scene = _static_pingpong_scene()
     codes = {item["code"] for item in drama.check_drama_scene(scene, film_profile="narrative_drama").refusals}

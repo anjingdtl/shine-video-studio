@@ -49,6 +49,8 @@ _SLOW_SPEECH_RATE = 3.5
 #: The shortest a spoken line lasts, however few its characters.
 MIN_LINE_SECONDS = 1.2
 #: All the lines of one beat together; a beat carries at most this much speech.
+#: It is the floor of :func:`max_beat_speech_seconds`, which is the one verdict
+#: every stage reads — never this constant on its own.
 MAX_BEAT_SPEECH_SECONDS = 8.5
 #: The pause between two lines of one beat.  The action a beat shows around its
 #: speech, the longest one line and the lowest dialogue density are the film
@@ -171,6 +173,19 @@ def speech_rate_for_energy(
     if beat_energy in _SLOW_SPEECH_ENERGIES:
         return _rate_for(profile, _SLOW_SPEECH_RATE)
     return profile.speech_chars_per_second
+
+
+def max_beat_speech_seconds(film_profile: str | FilmProfileSpec | None = None) -> float:
+    """The one verdict on how much speech one beat may carry.
+
+    A beat's ceiling may never be tighter than the longest single line its
+    profile allows: a line that already passed ``DRAMA_LINE_TOO_LONG`` must not
+    be killed by the beat gate on the very next check.  So the published 8.5s
+    stays the floor (the default drama's 6.5s line window is narrower, which is
+    why its behaviour is unchanged) and a profile whose line window is longer —
+    a documentary's 9.0s — raises the beat ceiling with it.
+    """
+    return max(MAX_BEAT_SPEECH_SECONDS, resolve_film_profile(film_profile).max_line_seconds)
 
 
 def speech_pacing_guidance(film_profile: str | FilmProfileSpec | None = None) -> str:
@@ -391,10 +406,11 @@ def check_drama_scene(
         if beat_has_non_empty_line:
             spoken_beats_count += 1
         speech_seconds = beat_speech_seconds(beat, film_profile=profile)
-        if speech_seconds > MAX_BEAT_SPEECH_SECONDS + 1e-9:
+        if speech_seconds > max_beat_speech_seconds(profile) + 1e-9:
             verdict.refusals.append({
                 "code": "DRAMA_BEAT_SPEECH_TOO_LONG", "beat": beat_index,
                 "seconds": round(speech_seconds, 2),
+                "max_seconds": max_beat_speech_seconds(profile),
             })
         inner = _INNER_STATE.search(action_text)
         if inner:

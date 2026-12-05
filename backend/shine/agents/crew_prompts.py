@@ -16,8 +16,8 @@ Shine's own words because the official guide text is not redistributed here.
 from __future__ import annotations
 
 from shine.literary.drama import (
-    MAX_BEAT_SPEECH_SECONDS,
     filmability_iron_rules_guidance,
+    max_beat_speech_seconds,
     speech_pacing_guidance,
 )
 from shine.materialprep.pacing import resolve_film_profile
@@ -499,7 +499,7 @@ def drama_screenwriter_prompt(
         f"{speech_pacing_guidance(profile)}"
         f"{filmability_iron_rules_guidance()}"
         f"Keep each line within {profile.max_line_seconds:g}s and all lines of one beat within "
-        f"{MAX_BEAT_SPEECH_SECONDS:g}s. "
+        f"{max_beat_speech_seconds(profile):g}s. "
         f"{beat_sizing}combine two short same-speaker clauses or crisp Q&A pairs "
         "into two spoken_lines of one exchange beat, keeping punctuation, anchored "
         "with concrete physical blocking or prop interaction; NEVER emit 3 or more consecutive static "
@@ -551,7 +551,7 @@ def drama_local_repair_prompt(film_profile: str | None = None) -> str:
         "line limits, staging_isolation, reveal_visibility, and prop_anchors. "
         f"{speech_pacing_guidance(profile)}"
         f"Keep each line within {profile.max_line_seconds:g}s and each beat within "
-        f"{MAX_BEAT_SPEECH_SECONDS:g}s of speech. "
+        f"{max_beat_speech_seconds(profile):g}s of speech. "
         "Never modify beats outside the requested windows."
     )
 

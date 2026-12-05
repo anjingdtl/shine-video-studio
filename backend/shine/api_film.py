@@ -1777,6 +1777,15 @@ def generate_storyboard(
         omitted = ", ".join(
             dict.fromkeys(str(d.get("character")) for d in details if d.get("character"))
         ) or "a character"
+        # The beat ceiling the gate itself read; a refusal stored before the
+        # payload carried it falls back to the one verdict's default.
+        from shine.literary.drama import max_beat_speech_seconds
+
+        raw_ceiling = first.get("max_seconds")
+        beat_ceiling = (
+            float(raw_ceiling) if isinstance(raw_ceiling, int | float) and not isinstance(raw_ceiling, bool)
+            else max_beat_speech_seconds()
+        )
         lines = {
             "DRAMA_LOCATION_MISSING": (
                 " The previous answer left location empty. Copy it from production_context.scene_slot.location."),
@@ -1804,7 +1813,7 @@ def generate_storyboard(
                 "it shorter; never squeeze it into one."),
             "DRAMA_BEAT_SPEECH_TOO_LONG": (
                 f" The previous answer put {first.get('seconds', '?')} s of speech in one beat "
-                f"({refused()}); one beat carries at most 8.5 s (35 characters). Move a line into its own "
+                f"({refused()}); one beat carries at most {beat_ceiling:g} s. Move a line into its own "
                 "beat with its own action."),
             "DRAMA_VISIBLE_CHARACTER_OMITTED": (
                 f" The previous answer mentioned {omitted} "
