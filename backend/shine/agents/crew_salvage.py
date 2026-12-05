@@ -29,6 +29,8 @@ from typing import Any, Union
 
 from pydantic import BaseModel, ValidationError
 
+from shine.schemas import BodyPosture, ContactStage, DistanceBand
+
 #: Controlled 4-dimensional vocal delivery vocabulary (Plan 20261127 §4.2–4.3).
 _VOCAL_CANONICAL: dict[str, frozenset[str]] = {
     "volume": frozenset({"whispered", "hushed", "soft", "conversational", "raised", "shouting"}),
@@ -270,7 +272,8 @@ _FIELD_ALIASES: dict[str, dict[str, str]] = {
                    "crowd_ecology": "extras_ecology"},
     "StageActorAnchor": {"name": "character", "zone": "world_zone",
                          "position": "world_zone", "facing": "faces_target",
-                         "faces": "faces_target", "orientation": "faces_target"},
+                         "faces": "faces_target", "orientation": "faces_target",
+                         "region": "region_id", "formation": "formation_id"},
     "SkeletonShot": {"setup": "camera_setup", "camera_type": "camera_setup",
                      "framing_setup": "camera_setup", "shot_setup": "camera_setup",
                      "focus": "focus_subject", "primary_subject": "focus_subject",
@@ -284,6 +287,19 @@ _FIELD_ALIASES: dict[str, dict[str, str]] = {
                         "parallax": "foreground_parallax"},
     "DPShotPatch": {"id": "shot_id"},
     "FoleyShotPatch": {"id": "shot_id", "sfx": "timeline_sfx", "window_sfx": "timeline_sfx"},
+    "PhysicalStateChange": {"who": "subject", "character": "subject", "actor": "subject",
+                            "start": "start_s", "end": "end_s", "from": "from_position",
+                            "to": "to_position", "from_region": "from_position",
+                            "to_region": "to_position", "direction": "facing", "turns_to": "facing",
+                            "faces": "facing", "move": "movement"},
+    "InternalCut": {"cast": "characters", "performers": "characters", "framed_characters": "characters",
+                    "who": "characters"},
+    "DirectedCut": {"cast": "characters", "performers": "characters", "framed_characters": "characters",
+                    "who": "characters"},
+    "SkeletonCut": {"cast": "characters", "performers": "characters", "framed_characters": "characters",
+                    "who": "characters"},
+    "TemporalBeat": {"performers": "subjects", "subject": "subjects", "who": "subjects"},
+    "ActingWindowPatch": {"performers": "subjects", "subject": "subjects", "who": "subjects"},
 }
 
 
@@ -1077,6 +1093,150 @@ def _normalize_character_placement(working: dict[str, Any], notes: list[str], *,
                 notes.append(f"{path}.{field_name}:clamped_to_{limit}")
 
 
+#: The one body-posture enum, read from the contract itself.
+_BODY_POSTURES = frozenset({posture.value for posture in BodyPosture})
+#: Other words that mean exactly one body posture.  Deliberately short: a word
+#: that could be two postures ('crouching', 'bent over', 'bowing') is not here,
+#: so no posture is ever guessed from an unclear answer.
+_BODY_POSTURE_SYNONYMS: dict[str, str] = {
+    "sit": "seated",
+    "sits": "seated",
+    "sitting": "seated",
+    "sat": "seated",
+    "seated_down": "seated",
+    "takes_a_seat": "seated",
+    "takes_seat": "seated",
+    "in_a_chair": "seated",
+    "on_a_chair": "seated",
+    "stand": "standing",
+    "stands": "standing",
+    "stood": "standing",
+    "standing_up": "standing",
+    "upright": "standing",
+    "rises": "standing",
+    "risen": "standing",
+    "gets_up": "standing",
+    "kneel": "kneeling",
+    "kneels": "kneeling",
+    "knelt": "kneeling",
+    "on_knees": "kneeling",
+    "on_one_knee": "kneeling",
+    "on_both_knees": "kneeling",
+    "lie": "lying",
+    "lies": "lying",
+    "lay": "lying",
+    "prone": "lying",
+    "supine": "lying",
+    "on_the_back": "lying",
+    "on_his_back": "lying",
+    "on_her_back": "lying",
+    "on_the_ground": "lying",
+    "ride": "mounted",
+    "rides": "mounted",
+    "riding": "mounted",
+    "on_horseback": "mounted",
+    "horseback": "mounted",
+    "on_horse": "mounted",
+    "in_the_saddle": "mounted",
+    "in_saddle": "mounted",
+}
+
+#: Text limits of one structured physical change, by field.
+_STATE_CHANGE_LIMITS = {
+    "subject": 80, "from_position": 160, "to_position": 160, "facing": 120, "movement": 200,
+}
+
+#: The contracts whose ``characters`` is who one picture shows, and those whose
+#: ``subjects`` is who one performance window performs.
+_PICTURE_CAST_MODELS = frozenset({"InternalCut", "DirectedCut", "SkeletonCut"})
+_WINDOW_SUBJECT_MODELS = frozenset({"TemporalBeat", "ActingWindowPatch"})
+
+
+def _fold_aliases(model_name: str, working: dict[str, Any], notes: list[str], *, path: str) -> None:
+    """Fill each canonical field from its alias when the canonical one did not arrive."""
+    for alias_key, canonical_key in _FIELD_ALIASES.get(model_name, {}).items():
+        if alias_key in working and canonical_key not in working:
+            working[canonical_key] = working.pop(alias_key)
+            notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+
+
+def _normalize_name_list(
+    working: dict[str, Any], notes: list[str], *, path: str, field: str, cap: int,
+) -> None:
+    """A list of performer names as the contract wants it.
+
+    A null reads as none, a string that joins names ('{{C1}}, {{C2}}', 'A and B')
+    as those names, and an over-long list keeps its cap.  A name is never
+    invented, dropped for being unknown, or rewritten.
+    """
+    value = working.get(field)
+    if value is None:
+        working[field] = []
+        return
+    if isinstance(value, str):
+        value = [part for part in re.split(r"[,;、，]|\s+and\s+", value) if part.strip()]
+        notes.append(f"{path}.{field}:split_from_string")
+    if not isinstance(value, list):
+        working[field] = []
+        notes.append(f"{path}.{field}:non_list_dropped")
+        return
+    names: list[str] = []
+    for entry in value:
+        text = " ".join(str(entry or "").split()).strip()
+        if text and text not in names:
+            names.append(text)
+    if names != value:
+        notes.append(f"{path}.{field}:cleaned")
+    if len(names) > cap:
+        names = names[:cap]
+        notes.append(f"{path}.{field}:truncated_to_{cap}")
+    working[field] = names
+
+
+def _normalize_physical_state_change(
+    working: dict[str, Any], notes: list[str], *, path: str,
+) -> None:
+    """One structured physical change: aliases, text limits and the two enums.
+
+    Only what the model certainly meant is kept.  A posture or prop state no
+    value of the enum spells is dropped, not guessed, so the verdict falls back
+    to what it can read; a window that ends before it starts is left as written
+    for the validation to refuse.
+    """
+    _fold_aliases("PhysicalStateChange", working, notes, path=path)
+    for field_name, limit in _STATE_CHANGE_LIMITS.items():
+        value = working.get(field_name)
+        if value is None and field_name != "subject":
+            working[field_name] = ""
+        elif isinstance(value, str):
+            clamped, changed = _clamp_stage_text(value, limit)
+            if changed:
+                working[field_name] = clamped
+                notes.append(f"{path}.{field_name}:clamped_to_{limit}")
+    for field_name, known, synonyms in (
+        ("posture", _BODY_POSTURES, _BODY_POSTURE_SYNONYMS),
+        ("prop_state", _PROP_STATES, _PROP_STATE_SYNONYMS),
+    ):
+        raw = working.get(field_name)
+        if raw is None:
+            continue
+        if str(raw).strip() == "":
+            working[field_name] = None
+            continue
+        token = _slug_token(raw)
+        if token in known:
+            if raw != token:
+                working[field_name] = token
+                notes.append(f"{path}.{field_name}:normalized_to_{token}")
+        elif token in synonyms:
+            folded = synonyms[token]
+            working[field_name] = folded
+            notes.append(f"{path}.{field_name}:synonym_folded_{token}_to_{folded}")
+        else:
+            working[field_name] = None
+            notes.append(f"{path}.{field_name}:unknown_value_dropped({raw})")
+
+
 def _clamp_stage_text(value: Any, limit: int) -> tuple[str, bool]:
     text = " ".join(str(value or "").split()).strip()
     if len(text) <= limit:
@@ -1094,12 +1254,100 @@ def _normalize_scene_stage(working: dict[str, Any], notes: list[str], *, path: s
             notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
     if "extras_ecology" in working and working["extras_ecology"] is None:
         working["extras_ecology"] = ""
-    for field_name, limit in (("layout_summary", 500), ("extras_ecology", 500)):
+    for field_name, limit in (("layout_summary", 500), ("extras_ecology", 500), ("scale", 300)):
         if isinstance(working.get(field_name), str):
             clamped, changed = _clamp_stage_text(working[field_name], limit)
             if changed:
                 working[field_name] = clamped
                 notes.append(f"{path}.{field_name}:clamped_to_{limit}")
+    # The stated world: a null list reads as none, an over-long one keeps its cap.
+    for field_name, cap in (("regions", 8), ("formations", 6)):
+        value = working.get(field_name)
+        if value is None:
+            working[field_name] = []
+        elif isinstance(value, list) and len(value) > cap:
+            working[field_name] = value[:cap]
+            notes.append(f"{path}.{field_name}:truncated_to_{cap}")
+
+
+def _world_slug(value: Any) -> str:
+    """The one slug form of a region or formation id; the raw text when it has none."""
+    raw = str(value or "").strip()
+    slug = _slug_token(raw)
+    if slug and slug[0].isdigit():
+        slug = f"x_{slug}"
+    return slug or raw
+
+
+#: Where the stage references a region or formation id, as ``(collection, field)``.
+_STAGE_WORLD_REFERENCES = (
+    ("formations", "region_id"), ("actors", "region_id"), ("actors", "formation_id"),
+)
+
+
+def _fold_world_ids(data: dict[str, Any], notes: list[str], *, path: str = "$") -> None:
+    """Fold region and formation ids to one slug form and repoint every reference at it.
+
+    A model that writes 'Western Ridge' where the contract wants 'western_ridge'
+    has named one region in two spellings.  Folding the ids here keeps those
+    references resolving instead of losing a consistently meant world.  An id
+    the stage never defined is left exactly as written, for the verdict to refuse.
+    """
+    stage = data.get("scene_stage")
+    if not isinstance(stage, dict):
+        return
+    for collection in ("regions", "formations"):
+        for index, entry in enumerate(stage.get(collection) or []):
+            if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
+                continue
+            raw = str(entry["id"]).strip()
+            slug = _world_slug(raw)
+            if slug != raw:
+                entry["id"] = slug
+                notes.append(f"{path}.scene_stage.{collection}[{index}]:id_folded_to_{slug}")
+    defined = {
+        str(entry["id"]).strip()
+        for collection in ("regions", "formations")
+        for entry in stage.get(collection) or []
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip()
+    }
+    if not defined:
+        return
+
+    def repoint(holder: dict[str, Any], field: str, where: str) -> None:
+        value = holder.get(field)
+        if not isinstance(value, str):
+            return
+        raw = value.strip()
+        if not raw or raw in defined:
+            return
+        slug = _world_slug(raw)
+        if slug in defined:
+            holder[field] = slug
+            notes.append(f"{where}.{field}:id_folded_to_{slug}")
+
+    def repoint_gaps(holder: dict[str, Any], where: str) -> None:
+        for index, gap in enumerate(holder.get("gaps") or []):
+            if isinstance(gap, dict):
+                repoint(gap, "target", f"{where}.gaps[{index}]")
+
+    for collection, field in _STAGE_WORLD_REFERENCES:
+        for index, entry in enumerate(stage.get(collection) or []):
+            if isinstance(entry, dict):
+                where = f"{path}.scene_stage.{collection}[{index}]"
+                repoint(entry, field, where)
+                if collection == "formations":
+                    repoint_gaps(entry, where)
+    for shot_index, shot in enumerate(data.get("shots") or []):
+        if not isinstance(shot, dict):
+            continue
+        states = shot.get("formation_states") or []
+        for state_index, state in enumerate(states):
+            if isinstance(state, dict):
+                where = f"{path}.shots[{shot_index}].formation_states[{state_index}]"
+                repoint(state, "formation_id", where)
+                repoint(state, "region_id", where)
+                repoint_gaps(state, where)
 
 
 def _normalize_stage_actor(working: dict[str, Any], notes: list[str], *, path: str) -> None:
@@ -1107,15 +1355,68 @@ def _normalize_stage_actor(working: dict[str, Any], notes: list[str], *, path: s
         if alias_key in working and canonical_key not in working:
             working[canonical_key] = working.pop(alias_key)
             notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
-    for opt_text in ("faces_target", "stance"):
+    for opt_text in ("faces_target", "stance", "region_id", "formation_id"):
         if opt_text in working and working[opt_text] is None:
             working[opt_text] = ""
-    for field_name, limit in (("character", 80), ("world_zone", 120), ("faces_target", 160), ("stance", 160)):
+    for field_name, limit in (("character", 80), ("world_zone", 120), ("faces_target", 160), ("stance", 160),
+                              ("region_id", 40), ("formation_id", 40)):
         if isinstance(working.get(field_name), str):
             clamped, changed = _clamp_stage_text(working[field_name], limit)
             if changed:
                 working[field_name] = clamped
                 notes.append(f"{path}.{field_name}:clamped_to_{limit}")
+
+
+#: Text limits of the stated-world contracts, by model name.
+_WORLD_FACT_LIMITS = {
+    "WorldRegion": {"id": 40, "description": 200},
+    "WorldFormation": {"id": 40, "label": 80, "region_id": 40, "facing": 80, "extent": 160},
+    "FormationGap": {"target": 40, "note": 120},
+    "FormationState": {"formation_id": 40, "region_id": 40},
+}
+
+#: The two stated-world enums, keyed by how their values read once case and
+#: separators are flattened.  Derived from the enums themselves, so this module
+#: keeps no second list of distances or contact stages.
+_ENUM_SPELLINGS = {
+    "band": {re.sub(r"[\s\-]+", "_", band.value): band.value for band in DistanceBand},
+    "contact": {re.sub(r"[\s\-]+", "_", stage.value): stage.value for stage in ContactStage},
+}
+#: Other words that mean exactly one value of an enum.  Deliberately short: a
+#: phrase that could mean two values ('far apart', 'disengaged') is not here.
+_ENUM_SYNONYMS = {"contact": {"not_engaged": ContactStage.UNENGAGED.value}}
+
+
+def _normalize_world_fact(working: dict[str, Any], notes: list[str], *, path: str, model_name: str) -> None:
+    for field_name, limit in _WORLD_FACT_LIMITS[model_name].items():
+        value = working.get(field_name)
+        if value is None:
+            working[field_name] = ""
+        elif isinstance(value, str):
+            clamped, changed = _clamp_stage_text(value, limit)
+            if changed:
+                working[field_name] = clamped
+                notes.append(f"{path}.{field_name}:clamped_to_{limit}")
+    if model_name in {"WorldFormation", "FormationState"}:
+        gaps = working.get("gaps")
+        if gaps is None:
+            working["gaps"] = []
+        elif isinstance(gaps, list) and len(gaps) > 6:
+            working["gaps"] = gaps[:6]
+            notes.append(f"{path}.gaps:truncated_to_6")
+    # 'very far' and 'Very-Far' spell the band ``very_far`` and are read as it.
+    # A word that spells no value of the enum — 'far apart', 'about a mile' —
+    # is not a distance the contract knows, so it is left for the validation
+    # to refuse: no distance is ever guessed from prose.
+    for field_name, spellings in _ENUM_SPELLINGS.items():
+        raw = working.get(field_name)
+        if not isinstance(raw, str):
+            continue
+        flattened = re.sub(r"[\s\-]+", "_", raw.strip()).lower()
+        spelled = spellings.get(flattened) or _ENUM_SYNONYMS.get(field_name, {}).get(flattened)
+        if spelled and spelled != raw:
+            working[field_name] = spelled
+            notes.append(f"{path}.{field_name}:spelled_as_{spelled}")
 
 
 def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
@@ -1148,6 +1449,24 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
         _normalize_scene_stage(working, notes, path=path)
     elif model.__name__ == "StageActorAnchor":
         _normalize_stage_actor(working, notes, path=path)
+    elif model.__name__ in _WORLD_FACT_LIMITS:
+        _normalize_world_fact(working, notes, path=path, model_name=model.__name__)
+    elif model.__name__ == "PhysicalStateChange":
+        _normalize_physical_state_change(working, notes, path=path)
+    elif model.__name__ == "ShotBlocking":
+        # The changes a shot makes: a null list reads as none, an over-long one keeps its cap.
+        changes = working.get("state_changes")
+        if changes is None:
+            working["state_changes"] = []
+        elif isinstance(changes, list) and len(changes) > 12:
+            working["state_changes"] = changes[:12]
+            notes.append(f"{path}.state_changes:truncated_to_12")
+    elif model.__name__ in _PICTURE_CAST_MODELS:
+        _fold_aliases(model.__name__, working, notes, path=path)
+        _normalize_name_list(working, notes, path=path, field="characters", cap=12)
+    elif model.__name__ in _WINDOW_SUBJECT_MODELS:
+        _fold_aliases(model.__name__, working, notes, path=path)
+        _normalize_name_list(working, notes, path=path, field="subjects", cap=6)
     if model.__name__ in {"DirectedShot", "SkeletonShot"}:
         raw_motivation = working.get("transition_motivation")
         if isinstance(raw_motivation, str) and raw_motivation.strip():
@@ -1299,6 +1618,10 @@ def salvage_crew_answer(data: Any, contract: type[BaseModel]) -> tuple[Any, list
     notes: list[str] = []
     counter: dict[str, int] = {}
     normalized = _normalize(data, contract, notes, counter=counter)
+    # One spelling per world id, applied to the whole answer at once and after
+    # the aliases are folded, so every reference in a shot resolves against the
+    # stage it was written for.
+    _fold_world_ids(normalized, notes)
     return normalized, notes
 
 

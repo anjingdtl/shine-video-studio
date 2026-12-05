@@ -878,6 +878,13 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                             if isinstance(row.get("prop_anchors"), dict) and row.get("prop_anchors")
                             else {}
                         ),
+                        # The world this shot opens on, frozen beside it: a board
+                        # that stated none lands exactly as it did before.
+                        **(
+                            {"world": row["world"]}
+                            if isinstance(row.get("world"), dict) and row.get("world")
+                            else {}
+                        ),
                     },
                     material_notices=material_notices,
                     style_warnings=style_warnings,

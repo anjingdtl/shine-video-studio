@@ -18,6 +18,14 @@ class LLMError(RuntimeError):
         self.details = details or {}
 
 
+def provider_http_status(exc: LLMError) -> int | None:
+    """Read the status recorded with a provider response or a settled format error."""
+    status = exc.details.get("status")
+    if status is None and exc.code == "LLM_FORMAT":
+        status = exc.details.get("http_status")
+    return status if type(status) is int and 100 <= status <= 599 else None
+
+
 def classify_external_outcome(exc: LLMError) -> str:
     """Name what the provider actually did, without guessing."""
     recorded = exc.details.get("external_outcome")
@@ -25,8 +33,8 @@ def classify_external_outcome(exc: LLMError) -> str:
         return recorded
     if exc.code in {"LLM_NOT_CONFIGURED", "LLM_CAPABILITY"}:
         return "NOT_SENT"
-    status = exc.details.get("status")
-    if isinstance(status, int) and not isinstance(status, bool) and status < 500:
+    status = provider_http_status(exc)
+    if status is not None and status < 500:
         return "RESPONSE_RECEIVED"
     return "UNKNOWN"
 

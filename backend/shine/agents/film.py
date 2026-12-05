@@ -48,7 +48,7 @@ from shine.asset_identity import (
 from shine.director_styles.service import bind_editing_style, validate_binding
 from shine.h3.rulebook import H3RulebookRegistry, digest
 from shine.h3.spoken_language import DEFAULT_SPOKEN_LANGUAGE, canonical_spoken_language
-from shine.llm.base import LLMError, classify_external_outcome, text_provider_snapshot
+from shine.llm.base import LLMError, classify_external_outcome, provider_http_status, text_provider_snapshot
 from shine.llm.context_window import model_context_for_profile
 from shine.llm.gateway import LLMGateway
 from shine.materialprep.pacing import resolve_film_profile
@@ -1087,7 +1087,9 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
                         entry["le"] = ctx["le"]
                 schema_errors.append(entry)
         _transport_evidence = {}
+        http_status = None
         if isinstance(exc, LLMError):
+            http_status = provider_http_status(exc)
             _transport_evidence = {key: exc.details[key] for key in (
                 "error_type", "streamed", "first_event_ms", "last_event_ms",
                 "partial", "headers_received") if key in exc.details}
@@ -1095,8 +1097,7 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
                       "diagnostic_category": diagnostic,
                       **({"transport": _transport_evidence} if _transport_evidence else {}),
                       **({"schema_errors": schema_errors} if schema_errors else {}),
-                      **({"http_status": exc.details["status"]}
-                         if isinstance(exc, LLMError) and isinstance(exc.details.get("status"), int) else {}),
+                      **({"http_status": http_status} if http_status is not None else {}),
                       **({"provider_code": exc.details["provider_code"]}
                          if isinstance(exc, LLMError)
                          and isinstance(exc.details.get("provider_code"), int) else {}),
@@ -2964,6 +2965,26 @@ class FilmAgentDispatcher:
             spine_b = scene_director.build_narrative_spine(
                 scene_payload, context, scene_stage=skeleton_board.get("scene_stage")
             )
+            # The world each shot opens on, reduced once by the engine: Stage B-1
+            # and B-2 frame and perform against the same stated distances.  It is
+            # reduced exactly as the verdict and the landing reduce it — from
+            # where the shot before this board left everyone, read with the same
+            # token map — so a performer kept off-screen is found where they are.
+            previous_landed = (
+                production.get("previous_shot")
+                if isinstance(production.get("previous_shot"), dict)
+                else None
+            )
+            world_by_id: dict[str, Any] = {
+                str(s["id"]): continuity_engine.shot_world_snapshot(
+                    skeleton_board.get("scene_stage"), stub_shots, shot_index,
+                    previous=previous_landed,
+                    token_map=continuity_engine._character_token_map(
+                        production.get("character_tokens"), skeleton_board.get("character_tokens")
+                    ),
+                )
+                for shot_index, s in enumerate(stub_shots)
+            }
             plans_by_id = {
                 str(s["id"]): compute_pre_speech_budget(
                     s, shot_beat_energies(s, scene_payload), film_profile=production.get("film_profile")
@@ -3032,6 +3053,9 @@ class FilmAgentDispatcher:
                             ),
                             "has_internal_cut": bool(s.get("internal_cuts")),
                             "beat_details": _shot_beat_details(s),
+                            # The world this shot opens on; null states that the
+                            # scene states no scale.
+                            "world": world_by_id[str(s["id"])],
                         }
                         for s in chunk_shots
                     ],
@@ -3066,6 +3090,7 @@ class FilmAgentDispatcher:
                     halo_context=halo,
                     token_map=token_map,
                     beat_details_by_shot={str(s["id"]): _shot_beat_details(s) for s in chunk_shots},
+                    world_by_shot=world_by_id,
                 )
                 b2_user = json.dumps(b2_payload, ensure_ascii=False, separators=(",", ":")).replace("\\/", "/")
                 b2_schema = PerformanceGroupPatch.model_json_schema()
@@ -3410,6 +3435,7 @@ class FilmAgentDispatcher:
                                 "framed_characters": framed_per_shot[s_idx],
                                 "has_internal_cut": bool(cur_shot.get("internal_cuts")),
                                 "beat_details": _shot_beat_details(cur_shot),
+                                "world": world_by_id[sid],
                             }],
                         }
                         p_b1 = _repair_call(
@@ -3430,6 +3456,7 @@ class FilmAgentDispatcher:
                             token_map=token_map,
                             beat_details_by_shot={sid: _shot_beat_details(cur_shot)},
                             retry_feedback=f"Repair shot {sid}: {repair_note_c}",
+                            world_by_shot=world_by_id,
                         )
                         p_b2 = _repair_call(
                             b2_sys,
@@ -3513,6 +3540,7 @@ class FilmAgentDispatcher:
                                     "framed_characters": framed_per_shot[s_idx + 1],
                                     "has_internal_cut": bool(next_shot.get("internal_cuts")),
                                     "beat_details": _shot_beat_details(next_shot),
+                                    "world": world_by_id[next_sid],
                                 }],
                             }
                             p_rip = _repair_call(

@@ -318,7 +318,13 @@ def test_a_line_copy_ignores_typography_but_not_one_word():
 
 def test_every_refusal_has_one_sentence_for_a_person_and_one_instruction_for_the_retry():
     every = engine.refusal_codes()
-    assert len(every) == len(set(every)) == 37
+    # 37 rules of the drama board, plus the three the stated world refuses by
+    # (a frame that presses distant sides together, a distance that jumps
+    # without a beat, a reference to a region the stage never defined), plus
+    # the three of who is in which picture (a sub-shot or window naming someone
+    # the beats never show, a window performing someone its cut left out, a
+    # physical change the board contradicts).
+    assert len(every) == len(set(every)) == 43
     assert all(engine.refusal_label(code) for code in every)
     assert engine.refusal_label("NOT_A_CODE") is None
     # Each refusal the engine can raise is told to the retry in the verdict's own words.

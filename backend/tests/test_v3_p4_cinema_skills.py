@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -257,26 +258,27 @@ def test_skills_never_trigger_context_overflow_when_window_is_tight(api, monkeyp
             }
         )
 
+    window = None
+
     def tight_plan_budget(config, request, **kwargs):
-        # Dynamically set the window right below the with-skills total so the
-        # first check overflows and the trimmed-skills retry fits cleanly.
+        nonlocal window
+        # Keep one provider window across both checks. It is just below the
+        # budgeted total with skills, after applying the shared context reserve.
         if "Cinema Skills Reference" in request.system:
-            tight_cfg = config.__class__(
-                **{
-                    **config.__dict__,
-                    "context_window_tokens": request.input_tokens + 4_096 + 512 - max(100, skill_tokens // 2),
-                    "context_window_source": "test_tight_window",
-                }
+            window = math.ceil(
+                (request.input_tokens + budget_module.MIN_CREATIVE_COMPLETION_RESERVE
+                 + budget_module.CONTEXT_MARGIN_TOKENS - max(100, skill_tokens // 2))
+                / budget_module.CONTEXT_SOFT_SHARE,
             )
-            return original_plan_budget(tight_cfg, request, **kwargs)
-        fit_cfg = config.__class__(
+        assert window is not None
+        tight_cfg = config.__class__(
             **{
                 **config.__dict__,
-                "context_window_tokens": request.input_tokens + 4_096 + 512 + 200,
+                "context_window_tokens": window,
                 "context_window_source": "test_tight_window",
             }
         )
-        return original_plan_budget(fit_cfg, request, **kwargs)
+        return original_plan_budget(tight_cfg, request, **kwargs)
 
     monkeypatch.setattr(LLMGateway, "config_for", tight_config)
     monkeypatch.setattr(budget_module, "plan_call_budget", tight_plan_budget)

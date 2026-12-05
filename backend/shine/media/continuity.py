@@ -231,7 +231,8 @@ def is_reverse_scene_view(camera: Mapping[str, str]) -> bool:
     )
 
 
-def _shot_scale(camera: Mapping[str, str]) -> str | None:
+def shot_framing_scale(camera: Mapping[str, str]) -> str | None:
+    """Read the opening framing scale from the recorded camera direction."""
     raw_size = str(camera.get("shot_size") or "")
     if raw_size.strip():
         stripped = re.sub(r"\([^)]*\)", " ", raw_size)
@@ -295,7 +296,78 @@ def _blocking_placements_map(spec_like: object) -> dict[str, tuple[str, str | No
     return result
 
 
+def _frozen_spec(spec_like: object) -> Mapping[str, object] | None:
+    """A shot's spec as a mapping, whichever way it was handed over."""
+    if isinstance(spec_like, Mapping):
+        return spec_like
+    if hasattr(spec_like, "model_dump"):
+        dumped = spec_like.model_dump(mode="json")
+        return dumped if isinstance(dumped, Mapping) else None
+    return None
+
+
+def _stated_performers(spec_like: object, *, through_s: float) -> dict[str, tuple[str, str, str, str]] | None:
+    """Where every named performer is in the world, as the shot froze it.
+
+    Read the opening or a sampled point using the same reduction as the
+    continuity engine. Historical shots without a world have no such facts.
+    """
+    from shine.agents import continuity_engine as engine
+    from shine.asset_identity import character_reference_key
+
+    spec = _frozen_spec(spec_like)
+    world = spec.get("world") if spec is not None else None
+    if not isinstance(world, Mapping):
+        return None
+    states = engine.previous_actor_states(dict(spec), through_s=through_s)
+    if not states:
+        return None
+    return {
+        character_reference_key(name): (state.region_id, state.position, state.posture, state.prop_state)
+        for name, state in states.items()
+    }
+
+
+def _performers_moved_from_anchor(spec: object, anchor_spec: Mapping[str, object]) -> bool | None:
+    """Compare the new opening to the point photographed by the scene anchor.
+
+    Read off the world each shot froze, never off where the camera found
+    people: a reverse angle swaps screen left and right without moving a soul,
+    and a performer may cross the room inside one frame zone.  Only a fact both
+    shots state is compared, and a shot that froze no world answers nothing.
+    """
+    from shine.agents import continuity_engine as engine
+    from shine.asset_identity import character_reference_key
+    from shine.foundation.h3 import same_scene_cut_anchor_timestamp
+
+    opening = _stated_performers(spec, through_s=0.0)
+    duration = anchor_spec.get("duration_target_s")
+    if opening is None or not isinstance(duration, int | float) or duration <= 0:
+        return None
+    requested = getattr(getattr(spec, "continuity", None), "reference_start_s", None)
+    timestamp = min(requested, duration) if requested is not None else None
+    at = same_scene_cut_anchor_timestamp(duration, timestamp_s=timestamp)
+    anchored = _stated_performers(anchor_spec, through_s=at)
+    if anchored is None:
+        return None
+    shared = set(opening) & set(anchored)
+    tokens = anchor_spec.get("character_tokens") or {}
+    for change in engine._sorted_state_changes(dict(anchor_spec)):
+        subject = engine._declared_name(change.get("subject"), tokens)
+        if character_reference_key(subject) in shared and float(change["start_s"]) <= at < float(change["end_s"]):
+            return True
+    for key in shared:
+        for now, before in zip(opening[key], anchored[key], strict=True):
+            if now and before and now != before:
+                return True
+    return False
+
+
 def _blocking_changed_from_anchor(spec: object, anchor_spec: Mapping[str, object]) -> bool:
+    stated = _performers_moved_from_anchor(spec, anchor_spec)
+    if stated is not None:
+        return stated
+    # A shot that froze no world is read as it always was: by frame zone and posture.
     cur_map = _blocking_placements_map(spec)
     anc_map = _blocking_placements_map(anchor_spec)
     if cur_map and anc_map:
@@ -320,7 +392,7 @@ def same_scene_cut_needs_scene_plate(
     opening = _cam_text(camera, "scene_angle")
     anchor_view = _cam_text(anchor_camera, "scene_angle")
     setup = _cam_text(camera, "camera_setup")
-    scale, anchor_scale = _shot_scale(camera), _shot_scale(anchor_camera)
+    scale, anchor_scale = shot_framing_scale(camera), shot_framing_scale(anchor_camera)
     if (
         is_reverse_scene_view(camera)
         or setup in {"flank_axis_two_shot", "dynamic_orbit", "insert_detail"}
@@ -346,9 +418,9 @@ def _tail_matches_opening(camera: Mapping[str, str], previous_camera: Mapping[st
         return True
     opening = _cam_text(camera, "scene_angle")
     tail_view = _cam_text(previous_camera, "scene_angle_end") or _cam_text(previous_camera, "scene_angle")
-    scale = _shot_scale(camera)
+    scale = shot_framing_scale(camera)
     return bool(
-        opening and opening == tail_view and scale and scale == _shot_scale(previous_camera)
+        opening and opening == tail_view and scale and scale == shot_framing_scale(previous_camera)
         and _camera_height(camera) == _camera_height(previous_camera)
     )
 

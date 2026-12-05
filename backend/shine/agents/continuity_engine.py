@@ -44,12 +44,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import combinations, pairwise
 from typing import Any, Literal
 
 from shine.asset_identity import split_character_names
 from shine.h3.narrator import is_narrator_speaker
 from shine.literary.drama import spoken_seconds
+from shine.schemas import BodyPosture, ContactStage, DistanceBand, distance_bands_conflict
 
 #: Each sub-shot of a segment gets at least this long: a cut that leaves less
 #: gives the renderer no readable image on either side of it.
@@ -188,12 +189,33 @@ def scene_beats(scene: dict[str, Any]) -> list[dict[str, Any]]:
 
 @dataclass
 class SubShot:
-    """One picture of a render segment: the opening, or what an internal cut shows."""
+    """One picture of a render segment: the opening, or what an internal cut shows.
+
+    ``cast`` is who may be painted into this picture.  The opening picture takes
+    it from ``blocking.placements`` (who is in frame at 0.0s) plus whoever a
+    performance window names as its performer, which is how a performer enters
+    the frame without a cut.  A picture after a cut takes it from the cut's own
+    ``characters`` — that sub-shot's complete visible scope — plus its windows'
+    performers.  A cut frozen before it carried a cast leaves the picture the
+    whole shot's cast, exactly as every sub-shot was read before.
+    """
 
     start_s: float
     end_s: float
     beat_ids: list[str]
     visual: str
+    cast: list[str] = field(default_factory=list)
+    #: Who the board named for this picture in structure: the cut's own cast.
+    declared: list[str] = field(default_factory=list)
+    #: Who its performance windows name as performers, each with the second its
+    #: window opens on.
+    performers: list[tuple[float, str]] = field(default_factory=list)
+
+
+def _declared_name(raw: Any, token_map: dict[str, str] | None) -> str:
+    """A name the board wrote for a performer, as the shot's cast list spells it."""
+    text = str(raw or "").strip()
+    return (token_map or {}).get(text, text) if text else ""
 
 
 @dataclass
@@ -218,20 +240,26 @@ class ShotView:
         return [beat for sub in self.sub_shots for beat in sub.beat_ids]
 
 
-def read_board(board: dict[str, Any], scene: dict[str, Any]) -> tuple[list[ShotView], list[dict[str, Any]]]:
+def read_board(
+    board: dict[str, Any], scene: dict[str, Any], *, token_map: dict[str, str] | None = None,
+) -> tuple[list[ShotView], list[dict[str, Any]]]:
     """Normalise a board against its scene, or say why it cannot be read.
 
     Reading never judges timing or staging; it only pairs each beat id with the
     scene's beat and distinguishes two cast facts:
     * ``beat_cast``: everyone present in the scene beats covered by this shot
       (the legal whitelist for placements and dialogue);
-    * ``cast``: who actually appears in THIS shot's frame (``blocking.placements``)
-      or speaks a non-narrator line in it, ordered canonically by ``beat_cast``.
-      A single-character close-up in a two-person dialogue scene must carry only
-      that one framed performer so downstream Subject bindings never pull an
-      off-camera character into the frame.
+    * ``cast``: who actually appears in THIS shot's frame — the opening
+      ``blocking.placements``, each cut's own ``characters`` and whoever a
+      performance window names as its performer — or who speaks a non-narrator
+      line in it, ordered canonically by ``beat_cast``.  A single-character
+      close-up in a two-person dialogue scene must carry only that one framed
+      performer so downstream Subject bindings never pull an off-camera
+      character into the frame.  A speaker alone never puts a performer in a
+      picture: a voice from off-screen is a voice.
     """
     beats = {beat["id"]: beat for beat in scene_beats(scene)}
+    tokens = token_map or {}
     views: list[ShotView] = []
     refusals: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -246,7 +274,11 @@ def read_board(board: dict[str, Any], scene: dict[str, Any]) -> tuple[list[ShotV
             refusals.append({"code": "SHOT_WITHOUT_BEAT", "shot_id": shot_id})
         sub_shots = [SubShot(0.0, duration, opening, str(shot.get("visual_description") or ""))]
         unknown = [beat for beat in opening if beat not in beats]
-        for cut in shot.get("internal_cuts") or []:
+        cuts = [cut for cut in shot.get("internal_cuts") or [] if isinstance(cut, dict)]
+        if len(cuts) != len(shot.get("internal_cuts") or []):
+            # A cut that is not an object names no beat and shows no picture.
+            refusals.append({"code": "CUT_WITHOUT_BEAT", "shot_id": shot_id})
+        for cut in cuts:
             cut_beats = [str(beat) for beat in cut.get("beat_ids") or []]
             if not cut_beats:
                 refusals.append({"code": "CUT_WITHOUT_BEAT", "shot_id": shot_id})
@@ -264,23 +296,53 @@ def read_board(board: dict[str, Any], scene: dict[str, Any]) -> tuple[list[ShotV
             + [line["speaker"] for beat in covered for line in beats[beat]["lines"] if line["speaker"]]))
         lines = sorted(({**line, "shot_id": shot_id} for line in shot.get("dialogue") or [] if isinstance(line, dict)),
                        key=lambda line: float(line.get("start_s") or 0))
+        # Who stands in the opening picture, as the cast list spells each name:
+        # the verdict speaks in cast names however a shot wrote a performer.
         placed = list(dict.fromkeys(
-            str(placement.get("character") or "").strip()
+            name
             for placement in (shot.get("blocking") or {}).get("placements") or []
-            if isinstance(placement, dict) and str(placement.get("character") or "").strip()
+            if isinstance(placement, dict)
+            for name in (_declared_name(placement.get("character"), tokens),)
+            if name
         ))
         shot_speakers = list(dict.fromkeys(
             name for line in lines for name in split_character_names(str(line.get("speaker_id") or ""))
             if name and not is_narrator_speaker(name)
         ))
+        # Who each picture may paint, as the board states it in structure.  The
+        # opening picture's cast is who stands in it at 0.0s; a later picture's
+        # is the cut's own list.  A window's performers belong to the picture
+        # that shows the seconds the window names.
+        for position, sub in enumerate(sub_shots):
+            named = placed if position == 0 else (cuts[position - 1].get("characters") or [])
+            sub.declared = list(dict.fromkeys(
+                name for name in (_declared_name(entry, tokens) for entry in named) if name
+            ))
+        for window in shot.get("timeline") or []:
+            if isinstance(window, dict):
+                start = float(window.get("start_s") or 0)
+                picture = sum(1 for cut in cuts if float(cut.get("start_s") or 0) <= start)
+                sub_shots[picture].performers.extend(
+                    (start, name)
+                    for name in (_declared_name(entry, tokens) for entry in window.get("subjects") or [])
+                    if name
+                )
         framed_set = set(placed) | set(shot_speakers)
+        framed_set |= {name for sub in sub_shots for name in (*sub.declared, *(name for _s, name in sub.performers))}
         if framed_set:
             cast = [name for name in beat_cast if name in framed_set]
-            for name in placed + shot_speakers:
+            for name in [*placed, *shot_speakers, *(name for sub in sub_shots for name in sub.declared)]:
                 if name not in cast:
                     cast.append(name)
         else:
             cast = []
+        for sub in sub_shots:
+            # A picture the board stated a scope for keeps that scope; one it
+            # stated none for is read as the whole shot was before.
+            sub.cast = (
+                list(dict.fromkeys([*sub.declared, *(name for _s, name in sub.performers)]))
+                if sub.declared or sub.performers else list(cast)
+            )
         views.append(ShotView(index, shot_id, duration, sub_shots, cast, lines, beat_cast=beat_cast))
     return views, refusals
 
@@ -297,6 +359,24 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
         fields.append(("scene_stage.layout_summary", str(scene_stage.get("layout_summary") or "")))
         if str(scene_stage.get("extras_ecology") or "").strip():
             fields.append(("scene_stage.extras_ecology", str(scene_stage.get("extras_ecology") or "")))
+        # The stated world (scale, regions, formations) reaches the renderer as
+        # prose too, so it is held to the same one language as every other field.
+        if str(scene_stage.get("scale") or "").strip():
+            fields.append(("scene_stage.scale", str(scene_stage.get("scale") or "")))
+        for region_index, region in enumerate(scene_stage.get("regions") or []):
+            if isinstance(region, dict):
+                fields.append((f"scene_stage.regions[{region_index}].description",
+                               str(region.get("description") or "")))
+        for formation_index, formation in enumerate(scene_stage.get("formations") or []):
+            if not isinstance(formation, dict):
+                continue
+            root = f"scene_stage.formations[{formation_index}]"
+            for key in ("label", "facing", "extent"):
+                fields.append((f"{root}.{key}", str(formation.get(key) or "")))
+            fields.extend(
+                (f"{root}.gaps[{gap_index}].note", str((gap or {}).get("note") or ""))
+                for gap_index, gap in enumerate(formation.get("gaps") or [])
+            )
     for index, shot in enumerate(board.get("shots") or []):
         root = f"shots[{index}]"
         camera = shot.get("camera") or {}
@@ -319,11 +399,542 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
         for place_index, placement in enumerate(blocking.get("placements") or []):
             fields.append((f"{root}.blocking.placements[{place_index}].posture",
                            str((placement or {}).get("posture") or "")))
-            fields += [(f"{root}.blocking.placements[{place_index}].props", str(prop))
-                       for prop in (placement or {}).get("props") or []]
+        fields += [(f"{root}.blocking.placements[{place_index}].props", str(prop))
+                   for prop in (placement or {}).get("props") or []]
+        # A structured change carries English prose of its own: where the
+        # performer starts and ends, what they face and how they move.
+        fields += [(f"{root}.blocking.state_changes[{change_index}].{key}", str((change or {}).get(key) or ""))
+                   for change_index, change in enumerate(blocking.get("state_changes") or [])
+                   for key in ("from_position", "to_position", "facing", "movement")]
         fields += [(f"{root}.environment.{key}", str(environment.get(key) or ""))
                    for key in ("depth", "light", "micro_motion")]
     return fields
+
+
+# --- The stated world -------------------------------------------------------------
+#
+# The board states its world once, in ``scene_stage``: fixed regions, the
+# formations that stand in them and how far each is from what it faces.  A
+# shot states only what its beats change (``formation_states``).  Everything
+# else that needs the world — the verdict below, the landing snapshot, the
+# prompt — reads the one reduction written here; nothing keeps a second copy.
+
+_DISTANCE_BANDS = {band.value: band for band in DistanceBand}
+_CONTACT_STAGES = {stage.value: stage for stage in ContactStage}
+#: Bands that say two bodies have not reached each other.
+_UNREACHED_BANDS = frozenset({DistanceBand.FAR, DistanceBand.VERY_FAR})
+#: Camera set-ups whose meaning puts the opposing sides face to face on one
+#: depth plane, or circles a clash between them.  True of bodies in contact;
+#: at a distance it would move the world to fit the frame.
+_CONTACT_ONLY_SETUPS = frozenset({"flank_axis_two_shot", "dynamic_orbit"})
+#: An event in a beat that can move a formation or bring two sides into contact.
+#: A loose match errs towards "something moved", which never refuses a board.
+_FORMATION_MOVE_RE = re.compile(
+    r"\b(?:charg\w*|dash(?:es|ing)?|rush(?:es|ing)?|sprint\w*|run(?:s|ning)?|gallop\w*|"
+    r"ride(?:s|ding)?|rode|advanc\w*|march\w*|surge\w*|storm(?:s|ing)?|"
+    r"clos(?:es|ing)\s+(?:in|the\s+(?:gap|distance))|wheel(?:s|ing)?|converg\w*|"
+    r"withdr\w*|retreat\w*|pull(?:s|ing)?\s+back|fall(?:s|ing)?\s+back|disper\w*|scatter\w*|flee\w*|"
+    r"open(?:s|ing)?\s+(?:the\s+)?(?:gap|distance)|"
+    r"clash\w*|collid\w*|engag\w*|melee|join\w*\s+battle|lock\w*\s+(?:shields|blades|weapons)|"
+    r"grappl\w*|brawl\w*|fight(?:s|ing)?|battl(?:e|es|ing)|"
+    r"break(?:s|ing)?\s+(?:off|away|contact|free)|disengag\w*|separat\w*|pull(?:s|ing)?\s+apart|"
+    # A power the locked story grants may cross a distance no body could.
+    r"teleport\w*|leaps?\s+across|fl(?:y|ies|ying)|soars?|sweeps?\s+down\s+from\s+the\s+sky)\b"
+    r"|(?:冲锋|冲阵|冲下|冲上|冲向|驰援|奔袭|杀入|突入|逼近|推进|前进|开进|进军|压上|扑向|席卷|"
+    r"涌向|蜂拥|包抄|迂回|下山|"
+    r"后撤|撤退|退却|退走|退兵|退去|回撤|撤离|散开|溃散|溃逃|逃散|四散|拉开距离|"
+    r"交锋|接敌|短兵相接|厮杀|相撞|撞上|交手|开战|接战|混战|肉搏|缠斗|脱离|脱身|"
+    r"御剑|掠至|飞至|飞越|凌空|瞬移|遁光|腾空|跃至|破空|闪至)",
+    flags=re.IGNORECASE,
+)
+
+
+def _stage_world(scene_stage: Any) -> dict[str, Any] | None:
+    """The board's stated world, or ``None`` when it states no region and no formation.
+
+    A board that says nothing about scale is complete as it is: nothing below
+    reads a distance into it, so every rule behaves exactly as before.
+    """
+    if not isinstance(scene_stage, dict):
+        return None
+    regions = [
+        {"id": str(item.get("id") or "").strip(), "description": str(item.get("description") or "").strip()}
+        for item in (scene_stage.get("regions") or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    ]
+    formations = [
+        {
+            "id": str(item.get("id") or "").strip(),
+            "label": str(item.get("label") or "").strip(),
+            "region_id": str(item.get("region_id") or "").strip(),
+            "facing": str(item.get("facing") or "").strip(),
+            "extent": str(item.get("extent") or "").strip(),
+            "contact": item.get("contact"),
+            "gaps": [
+                {"target": str(gap.get("target") or "").strip(), "band": gap.get("band"),
+                 "note": str(gap.get("note") or "").strip()}
+                for gap in (item.get("gaps") or [])
+                if isinstance(gap, dict) and str(gap.get("target") or "").strip()
+            ],
+        }
+        for item in (scene_stage.get("formations") or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    ]
+    if not regions and not formations:
+        return None
+    actors = [
+        {
+            "character": str(item.get("character") or "").strip(),
+            "region_id": str(item.get("region_id") or "").strip(),
+            "formation_id": str(item.get("formation_id") or "").strip(),
+        }
+        for item in (scene_stage.get("actors") or [])
+        if isinstance(item, dict) and str(item.get("character") or "").strip()
+    ]
+    return {
+        "scale": str(scene_stage.get("scale") or "").strip(),
+        "landmarks": [str(mark).strip() for mark in (scene_stage.get("landmarks") or []) if str(mark).strip()],
+        "regions": regions,
+        "formations": formations,
+        "actors": actors,
+    }
+
+
+def _distance_band(raw: Any) -> DistanceBand:
+    return _DISTANCE_BANDS.get(str(raw or "").strip().lower(), DistanceBand.UNKNOWN)
+
+
+def _contact_stage(raw: Any) -> ContactStage | None:
+    return _CONTACT_STAGES.get(str(raw or "").strip().lower())
+
+
+@dataclass(frozen=True)
+class FormationStateAt:
+    """One formation at one moment of the scene, as the stage and the beats leave it."""
+
+    formation_id: str
+    label: str = ""
+    region_id: str = ""
+    facing: str = ""
+    extent: str = ""
+    contact: ContactStage | None = None
+    #: ``target formation or region id -> band``
+    gaps: dict[str, DistanceBand] = field(default_factory=dict)
+
+    def gap_to(self, target: str) -> DistanceBand:
+        return self.gaps.get(target, DistanceBand.UNKNOWN)
+
+
+def formation_states_at(
+    scene_stage: Any,
+    shots: list[dict[str, Any]],
+    upto: int,
+) -> dict[str, FormationStateAt]:
+    """Every formation after the changes of ``shots[:upto]``.
+
+    ``upto == index`` is therefore the world as shot ``index`` opens, and
+    ``upto == index + 1`` the world as it settles.  The stage says where each
+    formation starts; a shot's ``formation_states`` says only the fields its
+    beats change; a formation nobody moved is still where the stage put it.
+    """
+    world = _stage_world(scene_stage)
+    states: dict[str, FormationStateAt] = {}
+    if world is None:
+        return states
+    declared_ids = {formation["id"] for formation in world["formations"]}
+    relations: dict[tuple[str, str], tuple[str, str, DistanceBand]] = {}
+
+    def set_gaps(source: str, entries, *, change: bool = False) -> None:
+        for gap in entries:
+            if not isinstance(gap, dict) or not (target := str(gap.get("target") or "").strip()):
+                continue
+            pair = _formation_gap_pair(source, target, declared_ids)
+            band = _distance_band(gap.get("band"))
+            previous = relations.get(pair)
+            if previous is None:
+                relations[pair] = (source, target, band)
+            elif change or previous[2] == DistanceBand.UNKNOWN:
+                relations[pair] = (previous[0], previous[1], band)
+
+    for formation in world["formations"]:
+        states[formation["id"]] = FormationStateAt(
+            formation_id=formation["id"],
+            label=formation["label"],
+            region_id=formation["region_id"],
+            facing=formation["facing"],
+            extent=formation["extent"],
+            contact=_contact_stage(formation["contact"]),
+        )
+        set_gaps(formation["id"], formation["gaps"])
+    for shot in shots[:max(0, upto)]:
+        for change in (shot.get("formation_states") or []) if isinstance(shot, dict) else ():
+            if not isinstance(change, dict):
+                continue
+            current = states.get(str(change.get("formation_id") or "").strip())
+            if current is None:
+                continue
+            set_gaps(current.formation_id, change.get("gaps") or [], change=True)
+            contact = _contact_stage(change.get("contact")) if change.get("contact") is not None else current.contact
+            states[current.formation_id] = FormationStateAt(
+                formation_id=current.formation_id,
+                label=current.label,
+                region_id=str(change.get("region_id") or "").strip() or current.region_id,
+                facing=current.facing,
+                extent=current.extent,
+                contact=contact,
+            )
+    for source, target, band in relations.values():
+        states[source].gaps[target] = band
+    return states
+
+
+def _formation_gap_pair(source: str, target: str, formation_ids: set[str]) -> tuple[str, str]:
+    """A distance between formations has the same identity in either direction."""
+    if target in formation_ids and target < source:
+        return target, source
+    return source, target
+
+
+def actor_world_positions(scene_stage: Any) -> dict[str, tuple[str, str]]:
+    """``character -> (region id, formation id)`` as the stage places each performer."""
+    world = _stage_world(scene_stage)
+    if world is None:
+        return {}
+    return {
+        actor["character"]: (actor["region_id"], actor["formation_id"])
+        for actor in world["actors"]
+    }
+
+
+# --- Who is where, in the world ------------------------------------------------
+#
+# The same idea as the formations above, for the named performers.  The stage
+# says where each one starts and how they stand; a shot's ``state_changes`` say
+# only what its own seconds change; everything else is inherited.  One
+# reduction reads both, and every consumer — the physical verdict, the landed
+# snapshot, the next shot's opening — reads that one reduction.  A performer a
+# shot keeps off-screen is in it as much as one in the frame: not being seen is
+# not ceasing to exist.
+
+#: The posture and prop words the contracts write, as sets for reading them back.
+_POSTURE_WORDS = frozenset(posture.value for posture in BodyPosture)
+_PROP_STATE_WORDS = frozenset({"held", "drawn", "planted_or_placed", "concealed"})
+#: Fields that say how a body is at this moment rather than where in the world
+#: it belongs.  A jump in time or a change of place may rearrange any of them.
+_ACTOR_DYNAMIC_FIELDS = ("position", "posture", "facing", "prop_state")
+
+#: Which shot's structured change last wrote a performer's posture or prop.
+#: ``STATED_IN_STAGE`` is a fact no change has touched — the stage's opening
+#: fact, or a placement's 0.0s declaration; ``STATED_IN_PREVIOUS`` is a change
+#: the shot before this board made; ``0..`` is a shot of the board.  The verdict
+#: compares these with the shot whose prose last said how the performer stood,
+#: so that the later word wins and a placement never displaces what the shots
+#: since have said in prose.
+STATED_IN_STAGE = -2
+STATED_IN_PREVIOUS = -1
+
+
+@dataclass(frozen=True)
+class ActorStateAt:
+    """One performer at one moment of the scene, as the stage and the beats leave them.
+
+    An empty field is a fact nobody stated.  It is never read as a state: the
+    verdict falls back to what it can read from prose, exactly as before.
+
+    ``posture_stated_in`` and ``prop_stated_in`` say which shot's structured
+    change last wrote that field (see ``STATED_IN_*``).  They let the verdict
+    tell a later structured fact from an older one that prose has since
+    overtaken.
+    """
+
+    character: str
+    region_id: str = ""
+    formation_id: str = ""
+    #: Where the performer stands relative to a landmark, in English.
+    position: str = ""
+    #: A ``BodyPosture`` value.
+    posture: str = ""
+    #: Whom or what the performer's body is turned to.
+    facing: str = ""
+    #: A ``PropState`` value.
+    prop_state: str = ""
+    posture_stated_in: int = STATED_IN_STAGE
+    prop_stated_in: int = STATED_IN_STAGE
+
+
+def _sorted_state_changes(shot: Any) -> list[dict[str, Any]]:
+    """A shot's structured changes, in the order they happen."""
+    if not isinstance(shot, dict):
+        return []
+    blocking = shot.get("blocking")
+    changes = (blocking.get("state_changes") if isinstance(blocking, dict) else None) or []
+    ordered = [change for change in changes if isinstance(change, dict)]
+    return sorted(ordered, key=lambda change: float(change.get("start_s") or 0))
+
+
+def _apply_state_change(
+    states: dict[str, ActorStateAt],
+    change: dict[str, Any],
+    *,
+    region_ids: set[str],
+    token_map: dict[str, str],
+    shot_index: int,
+) -> str:
+    """Fold one change into ``states``; return the subject it named.
+
+    Only the fields the change writes are changed.  A position that names a
+    stated region moves the performer's region too; any other position is a
+    place relative to a landmark and leaves the region as it was.
+    ``shot_index`` is recorded as the change's origin (see ``STATED_IN_*``).
+    """
+    subject = _declared_name(change.get("subject"), token_map)
+    current = states.get(subject)
+    if current is None:
+        return subject
+    to_position = str(change.get("to_position") or "").strip()
+    posture = str(change.get("posture") or "").strip().lower()
+    prop_state = str(change.get("prop_state") or "").strip().lower()
+    posture_stated = posture in _POSTURE_WORDS
+    prop_stated = prop_state in _PROP_STATE_WORDS
+    states[subject] = ActorStateAt(
+        character=subject,
+        region_id=to_position if to_position in region_ids else current.region_id,
+        formation_id=current.formation_id,
+        position=to_position or current.position,
+        posture=posture if posture_stated else current.posture,
+        facing=str(change.get("facing") or "").strip() or current.facing,
+        prop_state=prop_state if prop_stated else current.prop_state,
+        posture_stated_in=shot_index if posture_stated else current.posture_stated_in,
+        prop_stated_in=shot_index if prop_stated else current.prop_stated_in,
+    )
+    return ""
+
+
+def _stage_actors(scene_stage: Any) -> dict[str, ActorStateAt]:
+    """Every performer as the stage places them before any shot moves them."""
+    if not isinstance(scene_stage, dict):
+        return {}
+    states: dict[str, ActorStateAt] = {}
+    for actor in scene_stage.get("actors") or []:
+        if not isinstance(actor, dict):
+            continue
+        name = _declared_name(actor.get("character"), None)
+        if name:
+            states[name] = ActorStateAt(
+                character=name,
+                region_id=str(actor.get("region_id") or "").strip(),
+                formation_id=str(actor.get("formation_id") or "").strip(),
+                position=str(actor.get("world_zone") or "").strip(),
+                posture=_body_posture_state_from_text(str(actor.get("stance") or "")) or "",
+                facing=str(actor.get("faces_target") or "").strip(),
+            )
+    return states
+
+
+def previous_actor_states(previous_shot: Any, *, through_s: float | None = None) -> dict[str, ActorStateAt]:
+    """Where the preceding landed shot left everyone, read from what it froze.
+
+    A landed shot carries the world it opened on and the changes it made while
+    it ran. The default reads the end. A still reference reads changes that
+    had finished by its sampling time. Nothing is read back off the prose.
+    """
+    if not isinstance(previous_shot, dict):
+        return {}
+    world = previous_shot.get("world")
+    # A landed shot spells its performers by name, but one a user revised may
+    # still write a ``{{Ck}}`` token: the shot's own token map resolves it.
+    raw_tokens = previous_shot.get("character_tokens")
+    token_map = {str(k): str(v) for k, v in raw_tokens.items()} if isinstance(raw_tokens, dict) else {}
+    states: dict[str, ActorStateAt] = {}
+    for actor in ((world.get("actors") or []) if isinstance(world, dict) else []):
+        if not isinstance(actor, dict):
+            continue
+        name = _declared_name(actor.get("character"), token_map)
+        if not name:
+            continue
+        posture = str(actor.get("posture") or "").strip().lower()
+        prop_state = str(actor.get("prop_state") or "").strip().lower()
+        states[name] = ActorStateAt(
+            character=name,
+            region_id=str(actor.get("region_id") or "").strip(),
+            formation_id=str(actor.get("formation_id") or "").strip(),
+            position=str(actor.get("position") or "").strip(),
+            posture=posture if posture in _POSTURE_WORDS else "",
+            facing=str(actor.get("facing") or "").strip(),
+            prop_state=prop_state if prop_state in _PROP_STATE_WORDS else "",
+        )
+    region_ids = {
+        str(region.get("id") or "").strip()
+        for region in ((world.get("regions") or []) if isinstance(world, dict) else [])
+        if isinstance(region, dict)
+    }
+    for change in _sorted_state_changes(previous_shot):
+        if through_s is not None and float(change.get("end_s") or 0) > through_s:
+            continue
+        _apply_state_change(
+            states, change, region_ids=region_ids, token_map=token_map, shot_index=STATED_IN_PREVIOUS,
+        )
+    return states
+
+
+def actor_states_at(
+    scene_stage: Any,
+    shots: list[dict[str, Any]],
+    upto: int,
+    *,
+    previous: dict[str, Any] | None = None,
+    token_map: dict[str, str] | None = None,
+) -> dict[str, ActorStateAt]:
+    """Every stated performer after the changes of ``shots[:upto]``.
+
+    ``upto == index`` is therefore where everyone is as shot ``index`` opens,
+    and ``upto == index + 1`` where they are as it settles.  Three things feed
+    it and nothing else: the stage's opening facts (or, when the shot before
+    this board is given, where that shot left everyone), a change a shot states
+    in structure, and — only while a performer's posture or prop is still
+    unstated — what a shot's ``placements`` declare at 0.0s.  Prose is never
+    read here.  A jump in time or a change of place forgets how each body was
+    and keeps only where in the world it belongs, so the next shot may find the
+    world rearranged.
+    """
+    tokens = token_map or {}
+    world = _stage_world(scene_stage)
+    region_ids = {region["id"] for region in (world["regions"] if world else [])}
+    states = _stage_actors(scene_stage)
+    settled_before = previous_actor_states(previous)
+    # The world the board opens on: the stage's opening facts, overtaken by
+    # where the shot before this board left everyone — a performer the stage
+    # does not list included, who is known only from that shot.
+    for name in dict.fromkeys([*states, *settled_before]):
+        state, before = states.get(name), settled_before.get(name)
+        if before is None:
+            continue
+        states[name] = ActorStateAt(
+            character=name,
+            region_id=(state.region_id if state else "") or before.region_id,
+            formation_id=(state.formation_id if state else "") or before.formation_id,
+            position=before.position or (state.position if state else ""),
+            posture=before.posture or (state.posture if state else ""),
+            facing=before.facing or (state.facing if state else ""),
+            prop_state=before.prop_state or (state.prop_state if state else ""),
+            posture_stated_in=before.posture_stated_in if before.posture else STATED_IN_STAGE,
+            prop_stated_in=before.prop_stated_in if before.prop_state else STATED_IN_STAGE,
+        )
+    last_location = (
+        str(previous.get("location") or previous.get("location_id") or "").strip()
+        if isinstance(previous, dict) else ""
+    )
+    for shot_index, shot in enumerate(shots[:max(0, upto)]):
+        if not isinstance(shot, dict):
+            continue
+        location = str(shot.get("location") or shot.get("location_id") or "").strip()
+        if str(shot.get("transition_motivation") or "").strip() == "time_or_space_jump" or (
+            last_location and location and location != last_location
+        ):
+            states = {
+                name: ActorStateAt(character=name, region_id=state.region_id, formation_id=state.formation_id)
+                for name, state in states.items()
+            }
+        last_location = location or last_location
+        blocking = shot.get("blocking")
+        for placement in ((blocking.get("placements") if isinstance(blocking, dict) else None) or []):
+            if not isinstance(placement, dict):
+                continue
+            name = _declared_name(placement.get("character"), tokens)
+            current = states.get(name)
+            if current is None:
+                # Somebody the stage never listed is first met where a shot
+                # places them: nothing is known of them but what shots say.
+                current = states[name] = ActorStateAt(character=name)
+            prop_state = str(placement.get("prop_state") or "").strip().lower()
+            # A placement supplies a posture or prop only while nobody has stated
+            # one; what a change wrote keeps the change as its origin.
+            posture = current.posture or _body_posture_state_from_text(str(placement.get("posture") or "")) or ""
+            supplied = current.prop_state or (prop_state if prop_state in _PROP_STATE_WORDS else "")
+            if posture != current.posture or supplied != current.prop_state:
+                states[name] = ActorStateAt(
+                    character=name,
+                    region_id=current.region_id,
+                    formation_id=current.formation_id,
+                    position=current.position,
+                    posture=posture,
+                    facing=current.facing,
+                    prop_state=supplied,
+                    posture_stated_in=current.posture_stated_in,
+                    prop_stated_in=current.prop_stated_in,
+                )
+        for change in _sorted_state_changes(shot):
+            _apply_state_change(
+                states, change, region_ids=region_ids, token_map=tokens, shot_index=shot_index,
+            )
+    return states
+
+
+def shot_world_snapshot(
+    scene_stage: Any,
+    shots: list[dict[str, Any]],
+    index: int,
+    *,
+    previous: dict[str, Any] | None = None,
+    token_map: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """The world as shot ``index`` opens, in the shape a landed shot freezes.
+
+    The one derived view of the stated world: the landing stores it beside the
+    shot and the compiler reads it back.  Its performers carry where each one
+    is and how they stand at that moment, the ones off-screen included.
+    ``None`` when the board states no world, so a shot that never said how far
+    anything was lands exactly as it did before.
+    """
+    world = _stage_world(scene_stage)
+    if world is None:
+        return None
+    states = formation_states_at(scene_stage, shots, index)
+    actors = actor_states_at(scene_stage, shots, index, previous=previous, token_map=token_map)
+    return {
+        "scale": world["scale"],
+        "landmarks": list(world["landmarks"]),
+        "regions": [
+            {"id": region["id"], **({"description": region["description"]} if region["description"] else {})}
+            for region in world["regions"]
+        ],
+        "formations": [
+            {
+                "id": state.formation_id,
+                "label": state.label,
+                "region_id": state.region_id,
+                "facing": state.facing,
+                "extent": state.extent,
+                "contact": state.contact.value if state.contact is not None else None,
+                "gaps": [
+                    {"target": target, "band": band.value}
+                    for target, band in state.gaps.items()
+                    if band is not DistanceBand.UNKNOWN
+                ],
+            }
+            for state in states.values()
+        ],
+        # Whoever the stage did not place, it did not state: the landed world
+        # names only the performers the stage itself named, and only what it
+        # stated about each.
+        "actors": [_actor_snapshot(state) for state in actors.values()],
+    }
+
+
+def _actor_snapshot(state: ActorStateAt) -> dict[str, str]:
+    """One performer's state in the shape a landed shot freezes: nothing unstated is written."""
+    snapshot = {"character": state.character}
+    for key, value in (
+        ("region_id", state.region_id),
+        ("formation_id", state.formation_id),
+        ("position", state.position[:240]),
+        ("posture", state.posture),
+        ("facing", state.facing[:120]),
+        ("prop_state", state.prop_state),
+    ):
+        if value:
+            snapshot[key] = value
+    return snapshot
 
 
 # --- The verdict ----------------------------------------------------------------
@@ -349,7 +960,10 @@ def review_scene_board(
     if stage not in {"full", "skeleton"}:
         raise ValueError(f"Unsupported review_scene_board stage: {stage!r}")
     verdict = BoardVerdict()
-    views, unreadable = read_board(board, scene)
+    # The tokens are resolved before the board is read, so a performer a
+    # sub-shot or a window names by token is read as the name on the cast list.
+    token_map = _character_token_map(context.get("character_tokens"), board.get("character_tokens"))
+    views, unreadable = read_board(board, scene, token_map=token_map)
     verdict.refusals += unreadable
     verdict.views = views
     if unreadable or not views:
@@ -359,15 +973,17 @@ def review_scene_board(
     shots = board["shots"]
     beats = {beat["id"]: beat for beat in scene_beats(scene)}
     registered_locations = _location_names(context.get("registered_locations"))
-    token_map = _character_token_map(context.get("character_tokens"), board.get("character_tokens"))
+    scene_stage = board.get("scene_stage") if isinstance(board.get("scene_stage"), dict) else None
     for view in views:
         verdict.cast[view.id] = list(view.cast)
         _judge_segment(verdict, view, shots[view.index], context.get("max_shot_seconds"),
                        str(scene.get("location") or "").strip(),
                        registered_locations=registered_locations)
-        _judge_cast(verdict, view, shots[view.index])
+        _judge_cast(verdict, view, shots[view.index], token_map)
         if stage == "full":
-            _judge_prose_cast(verdict, view, shots[view.index], token_map)
+            _judge_prose_cast(
+                verdict, view, shots[view.index], token_map, scene_stage=scene_stage, beats=beats,
+            )
             _judge_camera(verdict, view, shots[view.index])
         else:
             cam = shots[view.index].get("camera") or {}
@@ -375,20 +991,28 @@ def review_scene_board(
             if len(view.sub_shots) > 1 and move in BIG_MOVES_IN_CUT_SEGMENT:
                 verdict.refusals.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
         _judge_speaker_focus(verdict, view, shots[view.index], token_map)
-        _judge_confrontation_staging(verdict, view, shots[view.index], beats)
+        _judge_confrontation_staging(
+            verdict, view, shots[view.index], beats,
+            scene_stage=scene_stage, shots=shots, token_map=token_map,
+        )
     _judge_coverage(verdict, views, beats)
     _judge_dialogue(verdict, views, beats)
     _judge_reverse_angle_coverage(verdict, views, shots, beats, token_map)
     _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")), board=board)
+    _judge_world_facts(verdict, scene_stage, views, shots, beats)
     if stage == "skeleton":
         return verdict
     _judge_continuation_openings(verdict, views, shots, previous_shot=context.get("previous_shot"))
+    _judge_state_changes(
+        verdict, scene_stage, views, shots,
+        previous=context.get("previous_shot"), token_map=token_map,
+    )
     _judge_cross_shot_physical_state(
         verdict,
         views,
         shots,
         previous_shot=context.get("previous_shot"),
-        scene_stage=board.get("scene_stage") if isinstance(board.get("scene_stage"), dict) else None,
+        scene_stage=scene_stage,
         scene_location=str(scene.get("location") or "").strip(),
         token_map=token_map,
     )
@@ -399,6 +1023,7 @@ def review_scene_board(
     _report_camera_rhythm(verdict, views, shots)
     _report_parallax_hygiene(verdict, views, shots)
     _report_immersion_foley(verdict, views, shots)
+    _report_distance_prose(verdict, views, shots, scene_stage=scene_stage, beats=beats, token_map=token_map)
     return verdict
 
 
@@ -477,13 +1102,97 @@ def _shot_visual_prose(shot: dict[str, Any]) -> str:
     return " ".join(part for part in chunks if part.strip())
 
 
-def _judge_cast(verdict: BoardVerdict, view: ShotView, shot: dict[str, Any]) -> None:
+def _judge_cast(
+    verdict: BoardVerdict, view: ShotView, shot: dict[str, Any], token_map: dict[str, str] | None = None,
+) -> None:
     allowed = view.beat_cast or view.cast
     for placement in (shot.get("blocking") or {}).get("placements") or []:
-        name = str(placement.get("character") or "").strip()
+        name = _declared_name(placement.get("character"), token_map)
         if name and name not in allowed:
             # Somebody stands in the picture whom none of the shot's beats show.
-            verdict.refusals.append({"code": "PLACEMENT_NOT_IN_CAST", "shot_id": view.id, "character": name})
+            verdict.refusals.append({
+                "code": "PLACEMENT_NOT_IN_CAST", "shot_id": view.id,
+                "character": str(placement.get("character") or "").strip() or name,
+            })
+    # Who a picture after the cut shows, and who a performance window says is
+    # acting, are held to the same beats as who stands in the opening picture:
+    # nobody is given a face in this shot whom none of its beats show.  The
+    # refusal names the second the picture or the window opens on.
+    for position, sub in enumerate(view.sub_shots):
+        # The opening picture's people are its placements, checked just above.
+        if position:
+            for name in dict.fromkeys(sub.declared):
+                if name not in allowed:
+                    verdict.refusals.append({
+                        "code": "SUBSHOT_CAST_NOT_IN_CAST",
+                        "shot_id": view.id,
+                        "character": name,
+                        "start_s": sub.start_s,
+                        "detail": "sub_shot_cast",
+                    })
+        for start, name in sub.performers:
+            if name not in allowed and not (position and name in sub.declared):
+                verdict.refusals.append({
+                    "code": "SUBSHOT_CAST_NOT_IN_CAST",
+                    "shot_id": view.id,
+                    "character": name,
+                    "start_s": start,
+                    "detail": "window_performer",
+                })
+
+
+def _subshot_prose(shot: dict[str, Any], view: ShotView, position: int) -> str:
+    """The prose that paints one picture of the segment: its own picture and the windows inside it."""
+    camera = shot.get("camera") or {}
+    cuts = [cut for cut in shot.get("internal_cuts") or [] if isinstance(cut, dict)]
+    sub = view.sub_shots[position]
+    chunks: list[str] = []
+    if position == 0:
+        chunks += [str(shot.get("visual_description") or ""), str(camera.get("composition") or ""),
+                   str(shot.get("entry_state") or "")]
+    else:
+        cut = cuts[position - 1]
+        chunks += [str(cut.get("visual_description") or ""), str(cut.get("camera") or "")]
+    if position == len(view.sub_shots) - 1:
+        chunks.append(str(shot.get("exit_state") or ""))
+    for window in shot.get("timeline") or []:
+        if isinstance(window, dict) and sub.start_s <= float(window.get("start_s") or 0) < sub.end_s:
+            chunks += [str(window.get("action") or ""), str(window.get("expression") or "")]
+    return " ".join(part for part in chunks if part and part.strip())
+
+
+#: A beat in which the locked story itself changes who a performer is.
+_TRANSFORMATION_RE = re.compile(
+    r"\b(?:transform\w*|metamorphos\w*|shape[- ]?shift\w*|"
+    r"(?:changes?|turns?|shifts?|morphs?)\s+into|"
+    r"reveals?\s+(?:his|her|their)\s+true\s+(?:form|shape|identity)|"
+    r"assumes?\s+(?:his|her|their)\s+(?:true|real)\s+form)\b"
+    r"|(?:变身|化身|现出真身|原形毕露|幻化|化为|化成|变作|变成)",
+    flags=re.IGNORECASE,
+)
+
+
+def _generic_person_words_excused(
+    scene_stage: Any,
+    beats: dict[str, Any],
+    view: ShotView,
+) -> str | None:
+    """Why ``a man`` and ``a woman`` in a one-performer shot may be nobody's second face.
+
+    The stage may state a crowd, and then the words name the crowd.  Or the
+    shot's own beats may say the performer changes into someone else, and then
+    both words name that one performer.  Both are read from the board's stated
+    facts, never guessed from the prose they excuse.
+    """
+    if isinstance(scene_stage, dict) and (
+        (scene_stage.get("formations") or [])
+        or str(scene_stage.get("extras_ecology") or "").strip()
+    ):
+        return "crowd"
+    for beat_id in view.beat_ids:
+        if _TRANSFORMATION_RE.search(str((beats.get(beat_id) or {}).get("visible_action") or "")):
+            return "transformation"
+    return None
 
 
 def _judge_prose_cast(
@@ -491,37 +1200,91 @@ def _judge_prose_cast(
     view: ShotView,
     shot: dict[str, Any],
     token_map: dict[str, str],
+    *,
+    scene_stage: Any = None,
+    beats: dict[str, Any] | None = None,
 ) -> None:
-    """Verify that shot visual prose never depicts off-cast characters.
+    """Verify that no picture of the shot depicts someone who is not in it.
 
     One verdict for both tokenised prose (``{{C1}}``) and untokenised fallback:
     a single-cast shot whose prose stages two people (e.g. an entering man and a
     seated woman when only one subject is bound) is refused before landing.
+
+    A picture states who it shows — the opening picture by its placements, a
+    picture after a cut by the cut's own cast — so a token is checked against
+    the picture it is written in: a performer who appears only after the cut
+    may not be painted before it, and need not be painted after it.  Whoever
+    speaks inside a picture may be named in it, as a voice from off-screen.  A
+    picture the board stated no scope for is read as the whole shot, as every
+    picture was before.
     """
+    def picture_of(seconds: float) -> int:
+        return sum(1 for sub in view.sub_shots[1:] if sub.start_s <= seconds)
+
+    speakers: dict[int, set[str]] = {}
+    for line in view.lines:
+        speakers.setdefault(picture_of(float(line.get("start_s") or 0)), set()).update(
+            name for name in split_character_names(str(line.get("speaker_id") or ""))
+            if name and not is_narrator_speaker(name)
+        )
+    for position, sub in enumerate(view.sub_shots):
+        prose = _subshot_prose(shot, view, position)
+        if prose.strip():
+            in_picture = set(sub.cast) | speakers.get(position, set())
+            for token in dict.fromkeys(_CHAR_TOKEN_RE.findall(prose)):
+                character = token_map.get(token)
+                if not character or character not in in_picture:
+                    refusal = {
+                        "code": "PROSE_CHARACTER_NOT_IN_CAST",
+                        "shot_id": view.id,
+                        "token": token,
+                        "character": character or token,
+                    }
+                    if position:
+                        refusal["start_s"] = sub.start_s
+                    verdict.refusals.append(refusal)
+        if position and sub.declared:
+            # The cut stated its whole cast: a window inside this picture may
+            # not perform someone the cut did not put in it.
+            for start, name in sub.performers:
+                if name not in sub.declared:
+                    verdict.refusals.append({
+                        "code": "WINDOW_SUBJECT_NOT_VISIBLE",
+                        "shot_id": view.id,
+                        "character": name,
+                        "start_s": start,
+                    })
+
     prose = _shot_visual_prose(shot)
     if not prose:
         return
-    used_tokens = list(dict.fromkeys(_CHAR_TOKEN_RE.findall(prose)))
-    for token in used_tokens:
-        character = token_map.get(token)
-        if not character or character not in view.cast:
-            verdict.refusals.append({
-                "code": "PROSE_CHARACTER_NOT_IN_CAST",
-                "shot_id": view.id,
-                "token": token,
-                "character": character or token,
-            })
     visible_cast = [name for name in view.cast if not is_narrator_speaker(name)]
     if len(visible_cast) == 1:
         multi_phrase = _MULTI_PERSON_PHRASE_RE.search(prose)
         has_both_genders = bool(_EXPLICIT_MAN_RE.search(prose) and _EXPLICIT_WOMAN_RE.search(prose))
-        if multi_phrase or has_both_genders:
+        if multi_phrase:
             verdict.refusals.append({
                 "code": "SINGLE_CAST_MULTI_PERSON_PROSE",
                 "shot_id": view.id,
                 "cast": visible_cast,
-                "cue": multi_phrase.group(0) if multi_phrase else "man+woman",
+                "cue": multi_phrase.group(0),
             })
+        elif has_both_genders:
+            excuse = _generic_person_words_excused(scene_stage, beats or {}, view)
+            if excuse:
+                verdict.warnings.append({
+                    "code": "SINGLE_CAST_GENERIC_PERSON_WORDS",
+                    "shot_id": view.id,
+                    "cue": "man+woman",
+                    "excuse": excuse,
+                })
+            else:
+                verdict.refusals.append({
+                    "code": "SINGLE_CAST_MULTI_PERSON_PROSE",
+                    "shot_id": view.id,
+                    "cast": visible_cast,
+                    "cue": "man+woman",
+                })
     if re.search(r"\binward\b", prose, flags=re.IGNORECASE) and re.search(r"\boutward\b", prose, flags=re.IGNORECASE):
         verdict.warnings.append({
             "code": "SHOT_DIRECTION_CONTRADICTION",
@@ -636,26 +1399,122 @@ def _judge_speaker_focus(
         })
 
 
+def _placed_performers(shot: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        p for p in ((shot.get("blocking") or {}).get("placements") or [])
+        if isinstance(p, dict) and str(p.get("character") or "").strip()
+    ]
+
+
+def _shot_beats_text(view: ShotView, beats: dict[str, Any], *, previous: ShotView | None = None) -> str:
+    """What the covered beats say happens, in this shot and in the one before it."""
+    views = [view] if previous is None else [previous, view]
+    return " ".join(
+        str((beats.get(bid) or {}).get("visible_action") or "")
+        for item in views
+        for bid in item.beat_ids
+    )
+
+
+def _world_separation(
+    view: ShotView,
+    shot: dict[str, Any],
+    *,
+    scene_stage: Any,
+    shots: list[dict[str, Any]],
+    beats: dict[str, Any],
+    token_map: dict[str, str],
+) -> str | None:
+    """How far apart the placed performers stand in the world this shot opens on.
+
+    ``"distant"`` when the stage has two of them on opposing sides that have
+    not reached each other, ``"in_contact"`` when it has them engaged or close,
+    and ``None`` when the board does not say — which is never read as a fact.
+    A beat that moves a formation makes the shot's own distance a change, so
+    the shot states none.
+    """
+    placed = _placed_performers(shot)
+    positions = actor_world_positions(scene_stage)
+    opening = formation_states_at(scene_stage, shots, view.index)
+    if len(placed) < 2 or not positions or not opening:
+        return None
+
+    def side_of(name: str) -> tuple[str, str] | None:
+        for actor, position in positions.items():
+            if _text_matches_character(name, actor, token_map):
+                return position
+        return None
+
+    findings: set[str] = set()
+    for first, second in combinations(placed, 2):
+        one, other = side_of(str(first.get("character") or "")), side_of(str(second.get("character") or ""))
+        if one is None or other is None:
+            continue
+        first_formation, second_formation = one[1], other[1]
+        if first_formation and second_formation and first_formation != second_formation:
+            state = opening.get(first_formation)
+            other_state = opening.get(second_formation)
+            if state is None or other_state is None:
+                continue
+            band = state.gap_to(second_formation)
+            if band is DistanceBand.UNKNOWN:
+                band = other_state.gap_to(first_formation)
+            if band is DistanceBand.UNKNOWN:
+                continue
+            engaged = ContactStage.ENGAGED in (state.contact, other_state.contact)
+            if band in _UNREACHED_BANDS and not engaged:
+                findings.add("distant")
+            elif engaged or band in {DistanceBand.ADJACENT, DistanceBand.CLOSE}:
+                findings.add("in_contact")
+    if "distant" in findings:
+        if _FORMATION_MOVE_RE.search(_shot_beats_text(view, beats, previous=None)):
+            return None
+        return "distant"
+    return "in_contact" if findings else None
+
+
 def _judge_confrontation_staging(
     verdict: BoardVerdict,
     view: ShotView,
     shot: dict[str, Any],
     beats: dict[str, Any],
+    *,
+    scene_stage: Any = None,
+    shots: list[dict[str, Any]] | None = None,
+    token_map: dict[str, str] | None = None,
 ) -> None:
-    """Axiom 3: forbid false-depth confrontations where fg faces lens/three-quarter while opponent is in mg/bg."""
-    placements = [
-        p for p in ((shot.get("blocking") or {}).get("placements") or [])
-        if isinstance(p, dict) and str(p.get("character") or "").strip()
-    ]
+    """Axiom 3: forbid false-depth confrontations where fg faces lens/three-quarter while opponent is in mg/bg.
+
+    The world comes first.  When the stage says the two sides have not reached
+    each other, a foreground performer with the opposing side far behind them
+    is the true picture, and the only wrong staging is the one that would pull
+    the sides together — a set-up that frames them face to face on one depth
+    plane.  When they are in contact, or when the board says nothing about the
+    distance, the false-depth rule below decides exactly as it always has.
+    """
+    placements = _placed_performers(shot)
     if len(placements) < 2:
         return
+    separation = _world_separation(
+        view, shot, scene_stage=scene_stage, shots=shots or [], beats=beats, token_map=token_map or {},
+    )
+    cam = shot.get("camera") or {}
+    setup = str(cam.get("camera_setup") or "").strip().lower()
+    if separation == "distant":
+        if setup in _CONTACT_ONLY_SETUPS:
+            verdict.refusals.append({
+                "code": "STAGING_COMPRESSES_DISTANCE",
+                "shot_id": view.id,
+                "camera_setup": setup,
+                "characters": [str(p.get("character") or "").strip() for p in placements],
+            })
+        return
+
     fg = [p for p in placements if _placement_depth_rank(p.get("zone")) == 0]
     deeper = [p for p in placements if _placement_depth_rank(p.get("zone")) >= 1]
     if not fg or not deeper:
         return
 
-    cam = shot.get("camera") or {}
-    setup = str(cam.get("camera_setup") or "").strip().lower()
     if setup == "ots_focus" or all(str(p.get("facing") or "").strip().lower() == "back_to_camera" for p in fg):
         return
 
@@ -684,6 +1543,251 @@ def _judge_confrontation_staging(
         "fg_chars": [str(p.get("character") or "").strip() for p in (front_fg or fg)],
         "bg_chars": [str(p.get("character") or "").strip() for p in deeper],
     })
+
+
+def _judge_world_facts(
+    verdict: BoardVerdict,
+    scene_stage: Any,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    beats: dict[str, Any],
+) -> None:
+    """The stated world holds together, and nothing in it jumps without a beat that moves it.
+
+    Both rules read only what the board states in structure.  A board that
+    states no region and no formation is not judged here at all, and an
+    ``unknown`` distance is never compared.
+    """
+    world = _stage_world(scene_stage)
+    if world is None:
+        return
+    region_ids = [region["id"] for region in world["regions"]]
+    formation_ids = [formation["id"] for formation in world["formations"]]
+    declared_ids = set(formation_ids)
+    known = set(region_ids) | declared_ids
+
+    def unresolved(where: str, field: str, reference: str, shot_id: str = "") -> None:
+        verdict.refusals.append({
+            "code": "WORLD_FACT_UNRESOLVED",
+            "shot_id": shot_id,
+            # ``path`` rather than ``where``: the retry note fills ``where`` with
+            # the shot, and this says which field inside it named nothing.
+            "path": where,
+            "field": field,
+            "reference": reference[:80],
+        })
+
+    def check_gap(
+        source: str, gap: dict, path: str, distances: dict[tuple[str, str], list[DistanceBand]], shot_id: str = "",
+    ) -> None:
+        target = str(gap.get("target") or "").strip()
+        if target not in known:
+            unresolved(path, "target", target, shot_id)
+            return
+        pair = _formation_gap_pair(source, target, declared_ids)
+        band = _distance_band(gap.get("band"))
+        stated = distances.setdefault(pair, [])
+        conflict = next((previous for previous in stated if distance_bands_conflict(previous, band)), None)
+        if conflict is not None:
+            verdict.refusals.append({
+                "code": "FORMATION_DISTANCE_JUMP", "shot_id": shot_id, "path": path,
+                "formation_id": source, "target": target, "from": conflict.value, "to": band.value,
+                "detail": "conflicting_distances_for_same_pair",
+            })
+        stated.append(band)
+
+    # 1. Every reference names something the stage defined, once.
+    if len(set(region_ids)) != len(region_ids):
+        unresolved("scene_stage.regions", "id", "duplicate")
+    if len(set(formation_ids)) != len(formation_ids):
+        unresolved("scene_stage.formations", "id", "duplicate")
+    stage_distances: dict[tuple[str, str], list[DistanceBand]] = {}
+    for formation in world["formations"]:
+        root = f"scene_stage.formations[{formation['id']}]"
+        if formation["region_id"] and formation["region_id"] not in region_ids:
+            unresolved(root, "region_id", formation["region_id"])
+        for gap in formation["gaps"]:
+            check_gap(formation["id"], gap, f"{root}.gaps", stage_distances)
+    for actor in world["actors"]:
+        for member in ("region_id", "formation_id"):
+            if actor[member] and actor[member] not in known:
+                unresolved(f"scene_stage.actors[{actor['character']}]", member, actor[member])
+    for view in views:
+        shot_distances: dict[tuple[str, str], list[DistanceBand]] = {}
+        for change in (shots[view.index].get("formation_states") or []):
+            if not isinstance(change, dict):
+                continue
+            formation_id = str(change.get("formation_id") or "").strip()
+            root = f"shots[{view.index}].formation_states[{formation_id}]"
+            if formation_id not in formation_ids:
+                unresolved(root, "formation_id", formation_id, view.id)
+                continue
+            if change.get("region_id") and str(change["region_id"]).strip() not in region_ids:
+                unresolved(root, "region_id", str(change["region_id"]), view.id)
+            for gap in change.get("gaps") or []:
+                if isinstance(gap, dict):
+                    check_gap(formation_id, gap, f"{root}.gaps", shot_distances, view.id)
+
+    # 2. A distance or a contact stage changes only where a beat moves a side.
+    for view in views:
+        if view.index > 0 and view.motivation == "time_or_space_jump":
+            # An ellipsis in the story may find the world rearranged.
+            continue
+        opening = formation_states_at(scene_stage, shots, view.index)
+        settled = formation_states_at(scene_stage, shots, view.index + 1)
+        if not opening or opening == settled:
+            continue
+        moved = bool(_FORMATION_MOVE_RE.search(_shot_beats_text(view, beats)))
+        for formation_id, state in settled.items():
+            before = opening.get(formation_id)
+            if before is None:
+                continue
+            for target, band in state.gaps.items():
+                was = before.gap_to(target)
+                if distance_bands_conflict(was, band) and not moved:
+                    verdict.refusals.append({
+                        "code": "FORMATION_DISTANCE_JUMP",
+                        "shot_id": view.id,
+                        "formation_id": formation_id,
+                        "target": target,
+                        "from": was.value,
+                        "to": band.value,
+                    })
+            if (
+                not moved
+                and before.contact is not None
+                and state.contact is not None
+                and (before.contact == ContactStage.ENGAGED) != (state.contact == ContactStage.ENGAGED)
+            ):
+                verdict.refusals.append({
+                    "code": "FORMATION_DISTANCE_JUMP",
+                    "shot_id": view.id,
+                    "formation_id": formation_id,
+                    "from": before.contact.value,
+                    "to": state.contact.value,
+                    "detail": "contact_stage_changed_without_a_beat",
+                })
+
+
+def _invalid_state_refusal(
+    view: ShotView,
+    change: dict[str, Any],
+    detail: str,
+    tokens: dict[str, str],
+    **extra: Any,
+) -> dict[str, Any]:
+    """One physical change the board contradicts, in the verdict's own words."""
+    return {
+        "code": "PHYSICAL_STATE_INVALID",
+        "shot_id": view.id,
+        "character": _declared_name(change.get("subject"), tokens)[:80],
+        "start_s": float(change.get("start_s") or 0),
+        "detail": detail,
+        **extra,
+    }
+
+
+def _judge_state_changes(
+    verdict: BoardVerdict,
+    scene_stage: Any,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    *,
+    previous: dict[str, Any] | None = None,
+    token_map: dict[str, str] | None = None,
+) -> None:
+    """Every structured change is made by a stated performer, from where the shots before put them, inside its own shot.
+
+    Only what the board states in structure is compared.  A shot with no
+    ``state_changes`` is not judged here at all; a change that does not name a
+    stated region as its start is never held against one; and after a jump in
+    time or a change of place the world may be rearranged, so nothing is held.
+    """
+    if not any(_sorted_state_changes(shot) for shot in shots):
+        return
+    world = _stage_world(scene_stage)
+    region_ids = {region["id"] for region in (world["regions"] if world else [])}
+    tokens = token_map or {}
+    for view in views:
+        changes = _sorted_state_changes(shots[view.index])
+        if not changes:
+            continue
+        shot = shots[view.index]
+        duration = float(shot.get("duration_s") or 0)
+        location = str(shot.get("location") or shot.get("location_id") or "").strip()
+        if view.index > 0:
+            before_shot: Any = shots[view.index - 1]
+        else:
+            before_shot = previous if isinstance(previous, dict) else {}
+        before_location = str(before_shot.get("location") or before_shot.get("location_id") or "").strip()
+        rearranged = view.motivation == "time_or_space_jump" or bool(
+            before_location and location and location != before_location
+        )
+        running = actor_states_at(scene_stage, shots, view.index, previous=previous, token_map=tokens)
+        # A performer this shot itself places is as stated as one the shots
+        # before knew: whoever stands in the picture may change in it.
+        placed_here = {
+            _declared_name(placement.get("character"), tokens)
+            for placement in ((shot.get("blocking") or {}).get("placements") or [])
+            if isinstance(placement, dict)
+        } - {""}
+        for name in placed_here - set(running):
+            running[name] = ActorStateAt(character=name)
+        for change in changes:
+            subject = _declared_name(change.get("subject"), tokens)
+            if not subject or subject not in running:
+                verdict.refusals.append(_invalid_state_refusal(view, change, "subject_not_in_cast", tokens))
+                continue
+            end_s = float(change.get("end_s") or 0)
+            if end_s > duration + 1e-9:
+                verdict.refusals.append(_invalid_state_refusal(
+                    view, change, "window_outside_shot", tokens, end_s=end_s, duration_s=duration,
+                ))
+            from_position = str(change.get("from_position") or "").strip()
+            stated = running[subject].region_id if subject in running else ""
+            if not rearranged and from_position in region_ids and stated and from_position != stated:
+                verdict.refusals.append(_invalid_state_refusal(
+                    view, change, "from_position_conflict", tokens, position=stated, claimed=from_position,
+                ))
+            _apply_state_change(
+                running, change, region_ids=region_ids, token_map=tokens, shot_index=view.index,
+            )
+
+
+#: Wording that puts two bodies within reach of each other.  At a stated
+#: distance it is worth a warning; prose alone never proves a contradiction.
+_CONTACT_RANGE_PROSE_RE = re.compile(
+    r"\b(?:nose to nose|toe to toe|arm'?s length|within (?:arm'?s )?reach|side by side|"
+    r"stands? beside|standing beside|cheek to cheek|chest to chest|on the same depth plane)\b"
+    r"|(?:贴身|近在咫尺|并肩而立|迎面而立)",
+    flags=re.IGNORECASE,
+)
+
+
+def _report_distance_prose(
+    verdict: BoardVerdict,
+    views: list[ShotView],
+    shots: list[dict[str, Any]],
+    *,
+    scene_stage: Any,
+    beats: dict[str, Any],
+    token_map: dict[str, str],
+) -> None:
+    """Report prose that puts two stated-distant sides within reach of each other."""
+    if _stage_world(scene_stage) is None:
+        return
+    for view in views:
+        if _world_separation(
+            view, shots[view.index], scene_stage=scene_stage, shots=shots, beats=beats, token_map=token_map,
+        ) != "distant":
+            continue
+        match = _CONTACT_RANGE_PROSE_RE.search(_shot_visual_prose(shots[view.index]))
+        if match:
+            verdict.warnings.append({
+                "code": "PROSE_CONTRADICTS_DISTANCE",
+                "shot_id": view.id,
+                "cue": match.group(0).lower(),
+            })
 
 
 def _shot_focuses_on(
@@ -2098,7 +3202,26 @@ def _has_posture_transition(
     char_name: str,
     token_map: dict[str, str] | None = None,
 ) -> bool:
-    """Check whether prev tail or cur opening stages an explicit transition into ``cur_state``."""
+    """Check whether prev tail or cur opening stages an explicit transition into ``cur_state``.
+
+    ``char_name`` is a cast name; the shot may have written the performer as a
+    token, so every performer it compares is resolved the same way first.
+    """
+    subject = _declared_name(char_name, token_map)
+    # A change the board states in structure is the transition itself, and no
+    # prose has to spell it: in the shot before, at any second; in this shot,
+    # only where it opens, because a change later in the shot says nothing about
+    # how the performer stood at 0.0s.
+    for role, opening_only in ((prev, False), (cur, True)):
+        if not isinstance(role, dict):
+            continue
+        for change in _sorted_state_changes(role):
+            if (
+                _declared_name(change.get("subject"), token_map) == subject
+                and str(change.get("posture") or "").strip().lower() == cur_state
+                and (not opening_only or float(change.get("start_s") or 0) <= 1e-9)
+            ):
+                return True
     if "mounted" in {prev_state, cur_state}:
         pattern = _MOUNT_TRANSITION_RE
     else:
@@ -2115,12 +3238,12 @@ def _has_posture_transition(
         if isinstance(pl, dict) and str(pl.get("character") or "").strip()
     ]
     all_chars = {
-        str(pl.get("character") or "").strip()
+        _declared_name(pl.get("character"), token_map)
         for pl in (*prev_placements, *cur_placements)
         if str(pl.get("character") or "").strip()
-    }
-    if char_name:
-        all_chars.add(char_name)
+    } - {""}
+    if subject:
+        all_chars.add(subject)
 
     if isinstance(prev, dict):
         # Scan prev timeline chronologically + exit_state so an earlier reverse move
@@ -2140,11 +3263,11 @@ def _has_posture_transition(
         net_transitioned = False
         for chunk in prev_tail_chunks:
             if _text_has_posture_transition_for_char(
-                chunk, pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+                chunk, pattern, char_name=subject, all_chars=all_chars, token_map=token_map
             ):
                 net_transitioned = True
             elif reverse_pattern is not None and _text_has_posture_transition_for_char(
-                chunk, reverse_pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+                chunk, reverse_pattern, char_name=subject, all_chars=all_chars, token_map=token_map
             ):
                 net_transitioned = False
         if net_transitioned:
@@ -2155,7 +3278,11 @@ def _has_posture_transition(
         key=lambda w: float(w.get("start_s") or 0.0),
     )
     char_posture = next(
-        (str(pl.get("posture") or "") for pl in cur_placements if str(pl.get("character") or "").strip() == char_name),
+        (
+            str(pl.get("posture") or "")
+            for pl in cur_placements
+            if _declared_name(pl.get("character"), token_map) == subject
+        ),
         "",
     )
     cur_opening_chunks = [
@@ -2167,10 +3294,48 @@ def _has_posture_transition(
         cur_opening_chunks.append(str(cur.get("visual_description") or ""))
     return any(
         _text_has_posture_transition_for_char(
-            chunk, pattern, char_name=char_name, all_chars=all_chars, token_map=token_map
+            chunk, pattern, char_name=subject, all_chars=all_chars, token_map=token_map
         )
         for chunk in cur_opening_chunks
     )
+
+
+#: For each state field of ``ActorStateAt``, the field that says which shot's
+#: change last wrote it.  Spelled out: the names do not join by rule.
+_STATED_IN_FIELD = {"posture": "posture_stated_in", "prop_state": "prop_stated_in"}
+
+
+def _stated_state(
+    opening: dict[str, ActorStateAt],
+    name: str,
+    field_name: str,
+    read_in: dict[str, int],
+) -> str:
+    """A performer's state where the board states it in structure, when that is the later word.
+
+    A structured change is believed over what prose implied before it, and
+    prose read since then (``read_in``: the shot that said it, on the
+    ``STATED_IN_*`` scale) is believed over an older change.  A value no change
+    has written — the stage's, or a placement's — never displaces what prose
+    has said since, the prose of the shot before this board included.
+    """
+    state = opening.get(name)
+    if state is None:
+        return ""
+    origin = getattr(state, _STATED_IN_FIELD[field_name], STATED_IN_STAGE)
+    if origin < read_in.get(name, STATED_IN_STAGE - 1):
+        return ""
+    return str(getattr(state, field_name) or "")
+
+
+def stated_postures(shot: Any, token_map: dict[str, str] | None = None) -> dict[str, str]:
+    """``performer -> posture`` as a shot's structured changes leave them."""
+    settled: dict[str, str] = {}
+    for change in _sorted_state_changes(shot):
+        posture = str(change.get("posture") or "").strip().lower()
+        if posture in _POSTURE_WORDS:
+            settled[_declared_name(change.get("subject"), token_map or {})] = posture
+    return settled
 
 
 def _judge_cross_shot_physical_state(
@@ -2198,26 +3363,101 @@ def _judge_cross_shot_physical_state(
        (``mounted | seated | standing | kneeling | lying``) across adjacent shots
        (including hard ``cut`` joins) without an explicit transition verb in the
        previous shot's tail or current shot's opening.
+
+    What the board states in structure comes first, where there is any.  The
+    stage's opening facts and the shots' ``state_changes`` reduce to where every
+    performer is at any moment, the ones off-screen included.  For a performer
+    the previous shot framed, its own prose is the later word and is read as it
+    always was; for one it kept off-screen — whom that prose cannot speak for —
+    the reduction is what the next shot is held to.  A shot that states a change
+    in structure is believed over what its opening posture implies.
     """
+    tokens = token_map or {}
+
+    #: ``cast name -> how the shots spell it``.  The verdict matches performers
+    #: by cast name, whichever way a shot wrote them; its refusals keep the
+    #: spelling the shots themselves use.
+    spelled: dict[str, str] = {}
+
+    def who(raw: Any) -> str:
+        text = str(raw or "").strip()
+        name = _declared_name(text, tokens)
+        if name and text:
+            spelled[name] = text
+        return name
+
+    def as_written(name: str | None) -> str | None:
+        return spelled.get(name or "", name) if name else name
+
+    def postures_of(shot: dict[str, Any], *, phase: str) -> dict[str, str]:
+        """A shot's per-performer posture, keyed by cast name."""
+        named: dict[str, str] = {}
+        for raw_name, st in _character_posture_states(shot, phase=phase).items():
+            name = who(raw_name)
+            if name:
+                named[name] = st
+        return named
+
+    def closing_props_of(shot: dict[str, Any]) -> dict[str, str]:
+        """A shot's closing prop state per performer, keyed by cast name."""
+        return {
+            (name if name == "__shot__" else who(name)): st
+            for name, st in _closing_prop_state_map(shot).items()
+        }
+
+    def placed_in(shot: dict[str, Any]) -> list[str]:
+        return [
+            who(placement.get("character"))
+            for placement in ((shot.get("blocking") or {}).get("placements") or [])
+            if isinstance(placement, dict) and str(placement.get("character") or "").strip()
+        ]
+
+    def props_spoken_for(shot: dict[str, Any], when: int) -> dict[str, int]:
+        """Whose props a shot's prose spoke for, and in which shot.
+
+        A word about a prop that names nobody ('the watch rests on the table')
+        speaks for everyone the shot placed, so none of them is later held to
+        what that shot merely opened with.
+        """
+        closing = closing_props_of(shot)
+        named = [name for name in closing if name != "__shot__"]
+        if "__shot__" in closing:
+            named += placed_in(shot)
+        return {name: when for name in named if name}
+
     stage_postures: dict[str, str] = {}
     if isinstance(scene_stage, dict):
         for actor in scene_stage.get("actors") or []:
             if not isinstance(actor, dict):
                 continue
-            cname = str(actor.get("character") or "").strip()
+            cname = who(actor.get("character"))
             st = _body_posture_state_from_text(str(actor.get("stance") or ""))
             if cname and st:
                 stage_postures[cname] = st
-    last_postures: dict[str, str] = (
-        _character_posture_states(previous_shot, phase="close")
-        if isinstance(previous_shot, dict)
-        else dict(stage_postures)
-    )
-    last_loc = (
-        str(previous_shot.get("location") or previous_shot.get("location_id") or "").strip()
-        if isinstance(previous_shot, dict)
-        else str(scene_location or "").strip()
-    )
+    #: The shot whose prose last said how each performer stood, or held their prop.
+    posture_read_in: dict[str, int] = {}
+    prop_read_in: dict[str, int] = {}
+    last_postures: dict[str, str] = dict(stage_postures)
+    last_loc = str(scene_location or "").strip()
+    if isinstance(previous_shot, dict):
+        # The shot before this board is shot ``STATED_IN_PREVIOUS``: its prose
+        # outranks what it merely placed, and yields to what it changed.
+        last_postures = postures_of(previous_shot, phase="close")
+        posture_read_in = {name: STATED_IN_PREVIOUS for name in last_postures}
+        prop_read_in = props_spoken_for(previous_shot, STATED_IN_PREVIOUS)
+        last_loc = str(
+            previous_shot.get("location") or previous_shot.get("location_id") or ""
+        ).strip()
+
+    def reduced(upto: int) -> dict[str, ActorStateAt]:
+        """Who is where at this moment, from what the board states in structure."""
+        return actor_states_at(scene_stage, shots, upto, previous=previous_shot, token_map=tokens)
+
+    def changed_in(shot: dict[str, Any] | None) -> set[str]:
+        """Whom a shot states a structured change for."""
+        if not isinstance(shot, dict):
+            return set()
+        return {_declared_name(change.get("subject"), tokens) for change in _sorted_state_changes(shot)} - {""}
 
     for view in views:
         cur = shots[view.index]
@@ -2230,13 +3470,32 @@ def _judge_cross_shot_physical_state(
         )
         location_changed = bool(prev_loc and cur_loc and prev_loc != cur_loc)
         if view.motivation == "time_or_space_jump" or location_changed:
-            last_postures = _character_posture_states(cur, phase="close")
+            last_postures = postures_of(cur, phase="close")
+            # A jump may rearrange the world, but only where a shot says so.
+            changed_now = changed_in(cur)
+            last_postures.update({
+                name: state.posture
+                for name, state in reduced(view.index + 1).items()
+                if state.posture and name in changed_now
+            })
+            posture_read_in = {name: view.index for name in last_postures}
+            prop_read_in.update(props_spoken_for(cur, view.index))
             last_loc = cur_loc or prev_loc
             continue
 
+        # Who is where as this shot opens, from what the board states in structure.
+        opening = reduced(view.index)
+
         # 1. Unified cross-shot prop state continuity (structured prop_state first, regex fallback).
         if isinstance(prev, dict):
-            prev_states = _closing_prop_state_map(prev)
+            prev_states = closing_props_of(prev)
+            # Where the shots state a performer's prop in structure, and no prose
+            # has said otherwise since, that is what this shot is held to — for a
+            # performer the previous shot kept off-screen as much as one it framed.
+            for name in opening:
+                stated = _stated_state(opening, name, "prop_state", prop_read_in)
+                if stated:
+                    prev_states[name] = stated
             entry_text = str(cur.get("entry_state") or "")
             blocking_text = _blocking_posture_text(cur)
             timeline = sorted(
@@ -2249,7 +3508,7 @@ def _judge_cross_shot_physical_state(
                 if isinstance(p, dict) and str(p.get("character") or "").strip()
             ]
             cur_structured = {
-                str(p.get("character") or "").strip(): str(p.get("prop_state") or "").strip().lower()
+                who(p.get("character")): str(p.get("prop_state") or "").strip().lower()
                 for p in cur_placements
                 if str(p.get("prop_state") or "").strip()
             }
@@ -2265,6 +3524,25 @@ def _judge_cross_shot_physical_state(
                 or _PROP_DRAW_RE.search(entry_text)
                 or _PROP_DRAW_RE.search(first_action)
             )
+            # A prop change this shot states where it opens is the pull or the
+            # draw itself; no prose has to spell it.
+            opening_prop_changes = {
+                _declared_name(change.get("subject"), tokens): str(change.get("prop_state") or "").strip().lower()
+                for change in _sorted_state_changes(cur)
+                if float(change.get("start_s") or 0) <= 1e-9
+            }
+
+            def pulls_out(
+                char_name: str | None, *, pulled: bool = has_pull_or_pickup,
+                changes: dict[str, str] = opening_prop_changes,
+            ) -> bool:
+                return pulled or changes.get(who(char_name or "")) == "held"
+
+            def draws(
+                char_name: str | None, *, drawn: bool = has_draw,
+                changes: dict[str, str] = opening_prop_changes,
+            ) -> bool:
+                return drawn or changes.get(who(char_name or "")) == "held"
             cur_opens_planted_text = bool(
                 _BLADE_PLANTED_RE.search(entry_text)
                 or _BLADE_PLANTED_RE.search(blocking_text)
@@ -2281,23 +3559,23 @@ def _judge_cross_shot_physical_state(
             if cur_structured:
                 for char_name, cur_st in cur_structured.items():
                     if char_name in prev_states:
-                        pairs.append((char_name, prev_states[char_name], cur_st))
+                        pairs.append((as_written(char_name), prev_states[char_name], cur_st))
                     elif "__shot__" in prev_states:
-                        pairs.append((char_name, prev_states["__shot__"], cur_st))
+                        pairs.append((as_written(char_name), prev_states["__shot__"], cur_st))
                     elif prev_states and (_props(prev) & _props(cur)):
                         # Shared prop passed across characters (e.g. watch left on table by A, picked up by B).
                         shared_prev = next(
                             (st for st in prev_states.values() if st == "planted_or_placed"),
                             next(iter(prev_states.values())),
                         )
-                        pairs.append((char_name, shared_prev, cur_st))
+                        pairs.append((as_written(char_name), shared_prev, cur_st))
             elif prev_states:
                 # Current shot has no structured prop_state -> check against shot-level fallback.
                 for p_char, p_st in prev_states.items():
                     if p_char == "__shot__" or any(
-                        str(pl.get("character") or "").strip() == p_char for pl in cur_placements
+                        who(pl.get("character")) == p_char for pl in cur_placements
                     ) or len(prev_states) == 1:
-                        pairs.append((None if p_char == "__shot__" else p_char, p_st, None))
+                        pairs.append((None if p_char == "__shot__" else as_written(p_char), p_st, None))
 
             prop_conflict_emitted = False
             for char_name, prev_st, cur_st in pairs:
@@ -2305,7 +3583,7 @@ def _judge_cross_shot_physical_state(
                     break
                 if prev_st == "planted_or_placed":
                     if cur_st == "held":
-                        if has_pull_or_pickup and entry_pole != "raised" and blocking_pole != "raised":
+                        if pulls_out(char_name) and entry_pole != "raised" and blocking_pole != "raised":
                             continue
                         verdict.refusals.append({
                             "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
@@ -2321,7 +3599,7 @@ def _judge_cross_shot_physical_state(
                         })
                         prop_conflict_emitted = True
                     elif cur_st == "drawn":
-                        if (entry_pole == "raised" or blocking_pole == "raised") or not has_pull_or_pickup:
+                        if (entry_pole == "raised" or blocking_pole == "raised") or not pulls_out(char_name):
                             verdict.refusals.append({
                                 "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
                                 "shot_id": view.id,
@@ -2343,7 +3621,7 @@ def _judge_cross_shot_physical_state(
                             })
                             prop_conflict_emitted = True
                 elif prev_st == "concealed":
-                    if cur_st == "held" and not has_draw:
+                    if cur_st == "held" and not draws(char_name):
                         verdict.refusals.append({
                             "code": "CROSS_SHOT_PROP_STATE_CONFLICT",
                             "shot_id": view.id,
@@ -2372,9 +3650,9 @@ def _judge_cross_shot_physical_state(
                         prop_conflict_emitted = True
 
         # 2. Cross-shot per-character body posture continuity (mounted/seated/standing/kneeling/lying).
-        cur_open_postures = _character_posture_states(cur, phase="open")
+        cur_open_postures = postures_of(cur, phase="open")
         for char_name, cur_state in cur_open_postures.items():
-            prev_state = last_postures.get(char_name)
+            prev_state = _stated_state(opening, char_name, "posture", posture_read_in) or last_postures.get(char_name)
             if prev_state and prev_state != cur_state:
                 if not _has_posture_transition(
                     prev, cur, prev_state, cur_state, char_name=char_name, token_map=token_map
@@ -2382,13 +3660,13 @@ def _judge_cross_shot_physical_state(
                     verdict.refusals.append({
                         "code": "CROSS_SHOT_MOUNT_CONFLICT",
                         "shot_id": view.id,
-                        "character": char_name,
+                        "character": as_written(char_name),
                         "detail": f"{prev_state}_to_{cur_state}_without_transition",
                         "previous_state": prev_state,
                         "opening_state": cur_state,
                     })
 
-        cur_close_postures = _character_posture_states(cur, phase="close")
+        cur_close_postures = postures_of(cur, phase="close")
         # If a multi-character shot staged an explicit posture transition in its timeline/exit_state,
         # carry the transitioned target posture forward for the next shot even if placement posture
         # only recorded the 0.0s opening pose.
@@ -2401,6 +3679,14 @@ def _judge_cross_shot_physical_state(
                         cur_close_postures[char_name] = target_st
                         break
         last_postures.update(cur_close_postures)
+        posture_read_in.update({char_name: view.index for char_name in cur_close_postures})
+        # How a shot states in structure that it leaves someone outranks what
+        # their opening posture implies, and speaks for someone it kept off-screen.
+        changed_now = changed_in(cur)
+        for name, state in reduced(view.index + 1).items():
+            if state.posture and name in changed_now:
+                last_postures[name] = state.posture
+        prop_read_in.update(props_spoken_for(cur, view.index))
         if cur_loc:
             last_loc = cur_loc
 
@@ -2446,6 +3732,12 @@ REFUSAL_LABELS = {
     "EXCLUDED_REFERENCE_USED": "镜头把风格图或末帧图当成了参考图",
     "ESTABLISHING_ANCHOR_UNKNOWN": "指定的定场锚点镜头编号不在本场分镜中",
     "ESTABLISHING_ANCHOR_TOO_TIGHT": "定场空间锚点不能是局部大特写或空镜细节，请改为本场前 1–2 镜的中全景或全景",
+    "STAGING_COMPRESSES_DISTANCE": "分镜把世界里相隔很远、尚未接敌的双方拍成了同景深面对面，构图改写了真实距离",
+    "FORMATION_DISTANCE_JUMP": "同一对群体的距离互相矛盾，或距离与接触阶段在没有对应移动节拍时突然跳变",
+    "WORLD_FACT_UNRESOLVED": "场景世界事实引用了未定义的区域或群体编号",
+    "SUBSHOT_CAST_NOT_IN_CAST": "镜内切后的子镜或表演时间窗点名了本镜节拍里没有的人物",
+    "WINDOW_SUBJECT_NOT_VISIBLE": "表演时间窗点名的主体不在该子镜切点声明的可见演员里",
+    "PHYSICAL_STATE_INVALID": "镜内物理状态变化的主体、起点或时间窗与本镜或前序镜头矛盾",
 }
 
 
@@ -2576,6 +3868,32 @@ _REPAIRS = {
     "ESTABLISHING_ANCHOR_TOO_TIGHT": "The previous answer picked an extreme close-up or detail insert as "
                                      "establishing_anchor_shot_id ({where}). Pick a medium or wide shot from "
                                      "the first 1-2 shots that clearly shows the fixed landmarks and staging.",
+    "STAGING_COMPRESSES_DISTANCE": "The previous answer framed two sides as face to face on one depth plane "
+                                   "({where}: camera_setup={camera_setup}, {characters}), but the world has them "
+                                   "far apart and not yet in contact. The world decides the frame: keep the open "
+                                   "ground between them and shoot from a distant or elevated wide vantage "
+                                   "(establishing_wide), or cover each side in its own single_focus / "
+                                   "reverse_focus shot looking off-frame. Never pull two sides together to fit "
+                                   "one frame; a formation moves only where a beat moves it.",
+    "FORMATION_DISTANCE_JUMP": "The answer gave incompatible distances for the same two sides, or changed "
+                               "their distance without a beat that moves them ({where}: {formation_id} to "
+                               "{target}, {from} -> {to}). State the distance once per pair. Write a "
+                               "formation_state only when the shot's beats move a side or bring it into contact.",
+    "WORLD_FACT_UNRESOLVED": "The previous answer named a world region or formation that scene_stage never "
+                             "defined ({where}: {path}, {field}={reference}). Use the ids scene_stage.regions[] and "
+                             "scene_stage.formations[] declare, and invent none.",
+    "SUBSHOT_CAST_NOT_IN_CAST": "The previous answer named someone a sub-shot shows or a performance window "
+                                "performs whom this shot's beats never show ({where}: {character}). A cut's "
+                                "characters and a window's subjects name only people the shot's own beats list; "
+                                "someone the beats do not show stays off-screen and unnamed.",
+    "WINDOW_SUBJECT_NOT_VISIBLE": "The previous answer gave a window a performer the cut did not put in its "
+                                  "picture ({where}: {character}). A window's subjects are the performers of the "
+                                  "sub-shot it plays in: add the performer to that cut's characters, or give the "
+                                  "action to someone the cut already shows.",
+    "PHYSICAL_STATE_INVALID": "The previous answer stated a physical change the board contradicts ({where}: "
+                              "{character}, {detail}). A state_changes entry names a performer the scene stage "
+                              "lists, starts them where the shots before put them, and lies inside its own shot; "
+                              "write only what the shot really changes.",
 }
 
 

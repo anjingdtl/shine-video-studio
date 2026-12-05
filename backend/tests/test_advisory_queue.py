@@ -21,7 +21,7 @@ from shine.quality.advisory_queue import (
 )
 from shine.quality.gates import QualityPolicy
 from shine.quality.semantic import SemanticReviewResult, Transcript, TranscriptSegment
-from shine.schemas import RenderRequest
+from shine.schemas import RenderRequest, SemanticFinding
 from tests.conftest import (
     create_project,
     create_shot,
@@ -296,6 +296,34 @@ def test_no_reviewer_route_is_recorded_as_unavailable_not_faked(passed_job):
         assert all(task.trace.get("outcome") == "unavailable" for task in tasks)
         job = db.get(Job, passed_job["job_id"])
         assert job.status == "PASSED"
+
+
+def test_uncertain_continuity_evidence_keeps_its_time_and_does_not_reopen_production(passed_job):
+    finding = SemanticFinding(
+        code="IDENTITY_DRIFT", category="identity", severity="uncertain", confidence=0.35,
+        subject="林岚", evidence_time_s=5.5,
+        message="The final frame may show a different performer; compare it with the opening reference.",
+    )
+
+    class UncertainVLM(FakeVLM):
+        def review(self, context):
+            assert context.artifact_sha256 == passed_job["digest"]
+            return super().review(context).model_copy(update={
+                "findings": [finding], "verdict": "needs_review", "overall_confidence": finding.confidence,
+            })
+
+    _enqueue(passed_job)
+    assert run_pending_advisory_reviews(
+        passed_job["factory"], "test-worker", settings=passed_job["settings"],
+        semantic_reviewer=UncertainVLM(), asr_reviewer=FakeASR(), limit=4,
+    ) == 2
+    with passed_job["factory"]() as db:
+        reports = db.query(QCReport).filter(QCReport.job_id == passed_job["job_id"]).all()
+        vlm_report = next(report.report for report in reports if report.report.get("kind") == "VLM")
+        assert vlm_report["shot_id"] == passed_job["shot_id"]
+        assert vlm_report["reviewers"][0]["findings"] == [finding.model_dump(mode="json", exclude_none=True)]
+        assert db.get(Job, passed_job["job_id"]).status == "PASSED"
+        assert db.query(JobAttempt).filter(JobAttempt.job_id == passed_job["job_id"]).count() == 1
 
 
 class UnreleasableVLM(FakeVLM):

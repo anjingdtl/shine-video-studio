@@ -519,6 +519,7 @@ def _record_async_gates(factory, context, task_id: str, *, kind: str, gates, fus
             "kind": kind,
             "artifact_id": artifact_id,
             "artifact_sha256": artifact_sha256,
+            "shot_id": task.trace.get("shot_id"),
             "shot_revision": task.trace.get("shot_revision"),
             "reviewers": [
                 {
@@ -528,6 +529,7 @@ def _record_async_gates(factory, context, task_id: str, *, kind: str, gates, fus
                     "verdict": item.verdict,
                     "overall_confidence": item.overall_confidence,
                     "finding_codes": sorted({finding.code for finding in item.findings}),
+                    "findings": [finding.model_dump(mode="json", exclude_none=True) for finding in item.findings],
                     "raw_summary": item.raw_summary,
                 }
                 for item in semantic_results

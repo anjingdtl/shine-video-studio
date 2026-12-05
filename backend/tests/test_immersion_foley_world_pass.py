@@ -13,6 +13,7 @@ from shine.agents import acting_director as ad
 from shine.agents import continuity_engine as engine
 from shine.agents.crew_prompts import drama_screenwriter_prompt, series_architect_prompt
 from shine.agents.scene_director import DirectedShot, SceneShotBoard, landing_rows, scene_director_prompt
+from shine.schemas import TemporalBeat
 
 pytestmark = pytest.mark.unit
 
@@ -267,10 +268,17 @@ def test_scene_director_prompt_asks_for_window_sound_and_world_reaction_and_no_m
     assert "the soundtrack stays entirely non-vocal" not in prompt
     assert "ambience is the non-vocal sound of the place (wind, dust, hooves, armor, distant battle)" in prompt
     # The model's contract shows both keys and says what music is for.
+    # 2026-12-05 (physical continuity, M2): a window may also name who performs
+    # it.  ``subjects`` is optional and is left out when a model never writes it.
     schema = SceneShotBoard.model_json_schema()
     window = schema["$defs"]["TemporalBeat"]["properties"]
-    assert set(window) == {"start_s", "end_s", "action", "expression", "camera", "world_reaction", "sfx"}
+    assert set(window) == {
+        "start_s", "end_s", "action", "expression", "camera", "world_reaction", "sfx", "subjects",
+    }
     assert window["world_reaction"]["maxLength"] == 300 and window["sfx"]["maxLength"] == 300
+    assert "subjects" not in TemporalBeat.model_validate(
+        {"start_s": 0.0, "end_s": 1.0, "action": "a", "expression": "e", "camera": "c"}
+    ).model_dump(mode="json")
     assert DirectedShot.model_json_schema()["properties"]["music"]["description"].startswith("Write 'none'")
 
 

@@ -1523,6 +1523,10 @@ def verified_production_context(db, project_id, source_text, supplied, *, requir
                 "environment": {
                     "light": prev_env_light,
                 },
+                # The world that shot opened on, frozen with it: with the
+                # changes in its blocking it says where it left everyone, the
+                # performers it kept off-screen included.
+                "world": prev_spec.get("world") if isinstance(prev_spec.get("world"), dict) else None,
             }
     if plan is not None:
         context["plan_sha256"] = plan.sha256

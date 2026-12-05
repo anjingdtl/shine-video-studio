@@ -73,6 +73,10 @@ class ActingWindowPatch(APIModel):
     # empty, and a shot the pass cannot polish keeps what the scene director wrote.
     world_reaction: str = Field(default="", max_length=300)
     sfx: str = Field(default="", max_length=300)
+    #: Who performs this window's action: the shot's own ``{{Ck}}`` tokens.  A
+    #: window that stages nobody — weather, a crowd, an empty room — carries
+    #: none.  A shot frozen before the list existed carries none too.
+    subjects: list[str] = Field(default_factory=list, max_length=6)
 
 
 class ActingDialoguePatch(APIModel):
@@ -462,7 +466,9 @@ def acting_director_system_prompt() -> str:
         "5. STRICT LANGUAGE & CAST SAFETY: Every action, expression and exit_acting_state MUST be pure "
         "English. Refer to characters only by the exact {{Ck}} tokens in that shot's allowed_tokens.\n"
         "6. EXACT WINDOW COUNT: Emit one window entry per server window_slot in exact order, copying "
-        "start_s and end_s verbatim. Keep each action/expression crisp (15-45 words).\n"
+        "start_s and end_s verbatim. Keep each action/expression crisp (15-45 words). In every window that "
+        "performs, subjects lists the exact {{Ck}} tokens that perform its action (a window that stages nobody "
+        "lists none), and the action names nobody else.\n"
         "7. SINGLE-EXECUTION ACTION & SPATIAL CONTINUITY: Perform each discrete gesture once in one window "
         "and advance forward in later windows (reaction, stillness, gaze hold). Preserve each character's side "
         "of fixed set landmarks and reveal a concealed prop through a visible reach and draw.\n"
@@ -493,11 +499,21 @@ def acting_director_system_prompt() -> str:
         "   - For flank_axis_two_shot / dynamic_orbit / establishing_wide (two-person flank clash, orbit, or wide): "
         "preserve the performers' profiles and face-to-face orientation. Focus on side-profile jaw clench, "
         "neck/shoulder strain, eyelines locked "
-        "onto gaze_targets, sweeping orbit/track camera_beat across both leads, plus synced world_reaction and sfx."
+        "onto gaze_targets, sweeping orbit/track camera_beat across both leads, plus synced world_reaction and sfx. "
+        "Face-to-face and a shared depth plane hold only where the scene_stage says the sides are in contact: when "
+        "scene_stage.formations[] states a far or very_far gap with contact unengaged or closing, the performers "
+        "face a small distant mass across open ground, with the far side kept at its stated distance in every "
+        "window until a beat moves it."
     )
 
 
 def _allowed_tokens_for_shot(shot: dict[str, Any], token_map: dict[str, str]) -> dict[str, str]:
+    """The tokens this shot's prose may name: everyone any picture of it may show.
+
+    A performer who appears only after an internal cut is among them — that is
+    what lets the later picture name them instead of writing 'a man'.  Whoever
+    the shot may name is checked against each picture in turn by the verdict.
+    """
     placed = {
         str(pl.get("character") or "").strip()
         for pl in ((shot.get("blocking") or {}).get("placements") or [])
@@ -508,7 +524,17 @@ def _allowed_tokens_for_shot(shot: dict[str, Any], token_map: dict[str, str]) ->
         for line in (shot.get("dialogue") or [])
         if isinstance(line, dict) and str(line.get("speaker_id") or "").strip()
     }
-    visible = placed | speakers | {str(c).strip() for c in (shot.get("characters") or []) if str(c).strip()}
+    after_cuts = {
+        str(name).strip()
+        for cut in shot.get("internal_cuts") or []
+        if isinstance(cut, dict)
+        for name in (cut.get("characters") or [])
+        if str(name or "").strip()
+    }
+    visible = (
+        placed | speakers | after_cuts
+        | {str(c).strip() for c in (shot.get("characters") or []) if str(c).strip()}
+    )
     if not token_map:
         return {}
     return {tok: name for tok, name in token_map.items() if name in visible}
@@ -529,11 +555,21 @@ def _compact_scene_stage(scene_stage: dict[str, Any] | None) -> dict[str, Any] |
             "character": str(a.get("character") or "").strip(),
             "world_zone": str(a.get("world_zone") or "").strip(),
             **({"faces_target": faces_target} if faces_target else {}),
+            **({"region_id": str(a["region_id"])} if a.get("region_id") else {}),
+            **({"formation_id": str(a["formation_id"])} if a.get("formation_id") else {}),
         })
     if actors:
         summary["actors"] = actors
     if str(scene_stage.get("extras_ecology") or "").strip():
         summary["extras_ecology"] = str(scene_stage["extras_ecology"]).strip()[:240]
+    # The stated world (scale, regions, formations and their gaps) is one fact of
+    # the stage: the acting pass reads the same distances every other role does.
+    if str(scene_stage.get("scale") or "").strip():
+        summary["scale"] = str(scene_stage["scale"]).strip()[:240]
+    for key in ("regions", "formations", "landmarks"):
+        value = scene_stage.get(key)
+        if isinstance(value, list) and value:
+            summary[key] = copy.deepcopy(value)[:8]
     return summary or None
 
 
@@ -640,6 +676,15 @@ def _extract_json_payload(raw: Any) -> dict[str, Any] | None:
     return None
 
 
+def _subject_names(raw: Any) -> list[str]:
+    """A window's performers as the model wrote them: a list, or one string its items were joined into."""
+    if isinstance(raw, str):
+        raw = re.split(r"[,，、;；]|\s+and\s+", raw)
+    if not isinstance(raw, list):
+        return []
+    return [name for name in (str(entry or "").strip() for entry in raw) if name][:6]
+
+
 def _salvage_one_shot_patch(raw_item: Any, *, idx: int) -> tuple[ActingShotPatch | None, str | None, list[str]]:
     notes: list[str] = []
     if not isinstance(raw_item, dict):
@@ -681,6 +726,11 @@ def _salvage_one_shot_patch(raw_item: Any, *, idx: int) -> tuple[ActingShotPatch
             optional = str(w.get(key) or "").strip()[:300]
             if optional:
                 clean_window[key] = optional
+        # Who performs the window, when the model stated it.  A list, or one
+        # string the model joined with commas; never one comma-joined entry.
+        performing = _subject_names(w.get("subjects"))
+        if performing:
+            clean_window["subjects"] = performing
         clean_windows.append(clean_window)
 
     if not clean_windows:
@@ -835,6 +885,33 @@ def _usable_window_text(
     return ""
 
 
+def _window_for_slot(
+    windows: list[ActingWindowPatch], slots: list[dict[str, Any]], idx: int,
+) -> ActingWindowPatch:
+    """The patch window that plays in server slot ``idx``.
+
+    One window per slot is the contract, and then each slot takes its own.  A
+    patch that wrote another number of windows is still read by time: a slot
+    takes the window that covers most of it.  Otherwise the window after an
+    internal cut would be copied into every slot the count left unfilled —
+    including the ones before the cut — and a picture would perform somebody
+    it does not show.
+    """
+    if len(windows) == len(slots):
+        return windows[idx]
+    start, end = float(slots[idx]["start_s"]), float(slots[idx]["end_s"])
+
+    def overlap(window: ActingWindowPatch) -> float:
+        return max(0.0, min(end, float(window.end_s)) - max(start, float(window.start_s)))
+
+    covers = [overlap(window) for window in windows]
+    best = max(range(len(windows)), key=lambda i: (covers[i], -i))
+    if covers[best] <= 0:
+        # Nothing the patch wrote plays anywhere near this slot: the old reading.
+        return windows[idx] if idx < len(windows) else windows[-1]
+    return windows[best]
+
+
 def apply_shot_patch(
     shot: dict[str, Any],
     patch: ActingShotPatch,
@@ -854,7 +931,7 @@ def apply_shot_patch(
     merged_timeline: list[dict[str, Any]] = []
     slots = plan.window_slots
     for idx, slot in enumerate(slots):
-        patch_win = patch.windows[idx] if idx < len(patch.windows) else patch.windows[-1]
+        patch_win = _window_for_slot(list(patch.windows), slots, idx)
         fallback_cam = (
             str(existing_timeline[idx].get("camera") or "").strip()
             if idx < len(existing_timeline)
@@ -873,6 +950,15 @@ def apply_shot_patch(
             "expression": patch_win.expression.strip(),
             "camera": cam_text,
         }
+        # Who performs the window, as the cast list spells their names.  An
+        # empty list is no statement and is not written.
+        performing = [
+            name for name in (
+                str((token_map or {}).get(entry, entry)).strip() for entry in patch_win.subjects
+            ) if name
+        ]
+        if performing:
+            merged_window["subjects"] = performing
         # 2.9.0: the patch's own world reaction and sound win when they are usable;
         # otherwise the window keeps what the scene director wrote for it.
         for key, written in (("world_reaction", patch_win.world_reaction), ("sfx", patch_win.sfx)):
@@ -1080,7 +1166,7 @@ def stage_b2_performance_system_prompt() -> str:
         "server-computed window_slots and indexed dialogue_lines.\n"
         "Return only compact PerformanceGroupPatch JSON.\n"
         "STRICT FIELD OWNERSHIP: write only visual_description, cut_visual_description "
-        "(when has_internal_cut=true), windows[] (action, expression, camera_beat, world_reaction), "
+        "(when has_internal_cut=true), windows[] (action, expression, camera_beat, world_reaction, subjects), "
         "deliveries[] (line_index + 4D delivery), and exit_acting_state.\n"
         "HARD RULES:\n"
         "1. PURE ENGLISH & FRAMED CAST SAFETY: write every field in English. Refer to framed characters by the "
@@ -1094,8 +1180,26 @@ def stage_b2_performance_system_prompt() -> str:
         "4. SINGLE-EXECUTION ACTION & CAMERA-ADAPTIVE DENSITY: perform each discrete prop/movement gesture once in "
         "one window; keep eyes on gaze_targets; in flank_axis_two_shot/dynamic_orbit preserve profile and face-to-face "
         "orientation; sync world_reaction (<=14 words, pure English, allowed_tokens only) with set "
-        "ecology."
+        "ecology.\n"
+        "5. THE WORLD DECIDES THE ACTION: shots[].world is where the sides stand when the shot opens; describe "
+        "actions and world_reaction that fit it, keeping every stated distance as stated. When the shot's "
+        "performers are on sides that are far apart and not engaged, they face toward a small distant mass across "
+        "open ground, with the open ground held between them, and world_reaction describes each side's own ranks; "
+        "a performer crosses that ground only when the shot's beats move them. Faces may be unreadable at that "
+        "distance: keep them so, at the stated distance.\n"
+        "6. WHO IS IN EACH PICTURE: a shot with an internal cut is two pictures. visual_description paints the "
+        "opening picture and names only the tokens of sub_shot_casts[0]; cut_visual_description paints the picture "
+        "after the cut and names only the tokens of sub_shot_casts[1]. A performer who appears only after the cut is "
+        "named there by their own token, exactly as the cast list spells it. In every window, subjects "
+        "lists the tokens that perform its action (a window that stages nobody lists none), and the window's action "
+        "begins with the same performers. Each picture holds only the performers named for it, and a cut changes "
+        "the camera while each performer keeps their own identity.\n"
     )
+
+
+def _tokens_of(names: set[str], token_map: dict[str, str]) -> dict[str, str]:
+    """The ``{{Ck}}`` tokens of some performers, in the cast list's order."""
+    return {token: name for token, name in token_map.items() if name in names}
 
 
 def build_stage_b2_payload(
@@ -1106,6 +1210,7 @@ def build_stage_b2_payload(
     token_map: dict[str, str],
     beat_details_by_shot: dict[str, list[dict[str, Any]]] | None = None,
     retry_feedback: str = "",
+    world_by_shot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build Stage B-2 chunk payload mounting read-only Narrative Spine + 1-shot Halo Context."""
     base = build_acting_group_payload(
@@ -1116,17 +1221,63 @@ def build_stage_b2_payload(
         scene_stage=None,
     )
     enriched_shots: list[dict[str, Any]] = []
-    for (shot, _plan, _energies), row in zip(chunk_entries, base["shots"], strict=True):
+    for (shot, plan, _energies), row in zip(chunk_entries, base["shots"], strict=True):
         cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else {}
-        cuts = shot.get("internal_cuts") or []
+        cuts = [cut for cut in shot.get("internal_cuts") or [] if isinstance(cut, dict)]
         row["scene_angle"] = cam.get("scene_angle")
         row["beat_ids"] = list(shot.get("beat_ids") or [])
         row["has_internal_cut"] = bool(cuts)
-        if cuts and isinstance(cuts[0], dict):
-            row["cut_start_s"] = float(cuts[0].get("start_s") or 0.0)
+        duration = float(row["duration_s"])
+        cut_start = float(cuts[0].get("start_s") or 0.0) if cuts else None
+        if cuts:
+            row["cut_start_s"] = cut_start
             row["cut_beat_ids"] = list(cuts[0].get("beat_ids") or [])
+        # Which picture of the segment each window plays in.
+        def picture_of(seconds: float, *, cut_at: float | None = cut_start) -> int:
+            return 1 + (1 if cut_at is not None and cut_at <= seconds else 0)
+
+        row["window_slots"] = [
+            {**slot, "sub_shot": picture_of(float(slot.get("start_s") or 0))} for slot in row["window_slots"]
+        ]
+        if cuts:
+            # Who each picture may name.  A performer who appears only after the
+            # cut gets a token for the later picture and none for the earlier
+            # one, so the cut is a cut and never a performer turning into someone else.
+            # Both lists are read as cast names, however the shot spelled them.
+            placed = {
+                engine._declared_name(pl.get("character"), token_map) or str(pl.get("character") or "").strip()
+                for pl in ((shot.get("blocking") or {}).get("placements") or [])
+                if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+            } - {""}
+
+            def speakers_between(start_s: float, end_s: float, *, lines: list[dict[str, Any]] = plan.adjusted_dialogue):
+                return {
+                    name
+                    for line in lines
+                    if start_s <= float(line.get("start_s") or 0) < end_s
+                    for name in engine.split_character_names(str(line.get("speaker_id") or ""))
+                    if name and not engine.is_narrator_speaker(name)
+                }
+
+            after_cut = {
+                engine._declared_name(name, token_map) or str(name or "").strip()
+                for name in (cuts[0].get("characters") or []) if str(name or "").strip()
+            } - {""}
+            row["sub_shot_casts"] = [
+                {
+                    "sub_shot": 1, "start_s": 0.0, "end_s": cut_start,
+                    "allowed_tokens": _tokens_of(placed | speakers_between(0.0, cut_start), token_map),
+                },
+                {
+                    "sub_shot": 2, "start_s": cut_start, "end_s": duration,
+                    "allowed_tokens": _tokens_of(after_cut | speakers_between(cut_start, duration + 1.0), token_map),
+                },
+            ]
         if beat_details_by_shot and row["shot_id"] in beat_details_by_shot:
             row["beat_details"] = beat_details_by_shot[row["shot_id"]]
+        if world_by_shot is not None:
+            # ``None`` is itself the fact: the scene states no scale.
+            row["world"] = world_by_shot.get(row["shot_id"])
         enriched_shots.append(row)
     payload: dict[str, Any] = {
         "narrative_spine": narrative_spine,

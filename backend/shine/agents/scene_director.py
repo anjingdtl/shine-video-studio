@@ -35,12 +35,16 @@ from shine.literary.drama import speech_pacing_guidance, spoken_seconds
 from shine.materialprep.pacing import FILM_PROFILE_DEFAULT_ID, resolve_film_profile
 from shine.schemas import (
     APIModel,
+    ContactStage,
     DialogueLine,
+    FormationGap,
     ShotBlocking,
     ShotEnvironment,
     StyleBible,
     TemporalBeat,
     TransitionMotivation,
+    WorldFormation,
+    WorldRegion,
 )
 
 BOARD_KIND = "SceneShotBoard"
@@ -59,6 +63,11 @@ class StageActorAnchor(APIModel):
     world_zone: str = Field(min_length=1, max_length=240)
     faces_target: str = Field(default="", max_length=320)
     stance: str = Field(default="", max_length=320)
+    #: Where in the world (never in the frame) this performer stands: the id of
+    #: one fixed ``scene_stage.regions[]`` entry, and of the formation they stand
+    #: with when the scene has any.
+    region_id: str = Field(default="", max_length=40)
+    formation_id: str = Field(default="", max_length=40)
 
 
 class SceneStage(APIModel):
@@ -90,6 +99,38 @@ class SceneStage(APIModel):
         max_length=40,
         description="Shot id of the medium/wide establishing shot serving as <Video 1> spatial memory.",
     )
+    scale: str = Field(
+        default="",
+        max_length=300,
+        description="Optional: one English sentence of the scene's real-world scale and what shows it "
+                    "(a valley, a street, a hall). State what the script fixes, estimate the rest as an "
+                    "estimate, and leave empty when nothing is known.",
+    )
+    regions: list[WorldRegion] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Optional fixed areas of this world, each with a stable id (e.g. 'western_ridge', "
+                    "'courtyard_gate') that every shot reuses. Never a frame position.",
+    )
+    formations: list[WorldFormation] = Field(
+        default_factory=list,
+        max_length=6,
+        description="Optional bodies of people that are not one character — armies, crowds, a guard line — "
+                    "with a stable id, the region they stand in, what they face, and how far they are from "
+                    "the formation they face. A formation is never a character reference.",
+    )
+
+
+class FormationState(APIModel):
+    """What one shot's beats change about one formation; only the changed fields are written."""
+
+    formation_id: str = Field(min_length=1, max_length=40)
+    region_id: str = Field(default="", max_length=40)
+    contact: ContactStage | None = None
+    gaps: list[FormationGap] = Field(default_factory=list, max_length=6)
+
+    def is_empty(self) -> bool:
+        return not (self.region_id.strip() or self.contact is not None or self.gaps)
 
 
 class DirectedCamera(APIModel):
@@ -158,6 +199,15 @@ class DirectedCut(APIModel):
         description="English prose for the picture after the cut: the new framing, who is in it and what they "
                     "do. Omit speech.")
     camera: str = Field(default="", max_length=200)
+    #: Who is in the picture after the cut — this sub-shot's whole visible
+    #: scope, and nobody the shot shows only before the cut.  The performers of
+    #: the cut's own beats, as Stage A frames them; Stage B-2 may then name them
+    #: by token where before it could only write 'a man'.
+    characters: list[str] = Field(
+        default_factory=list, max_length=12,
+        description="Performers visible after this cut (names or {{Ck}} tokens), from the cut's beats. Someone who "
+                    "leaves at the cut or was only in the opening picture is not listed.",
+    )
 
 
 class DirectedShot(APIModel):
@@ -219,6 +269,9 @@ class DirectedShot(APIModel):
     handoff_cue: str = Field(
         default="", max_length=300,
         description="One phrase on how the boundary joins: the action or gaze that is matched, or the break.")
+    #: What this segment's beats change about the stated world.  Written only on
+    #: the segment whose beats charge, advance or bring sides into contact.
+    formation_states: list[FormationState] = Field(default_factory=list, max_length=6)
     internal_cuts: list[DirectedCut] = Field(default_factory=list, max_length=1)
 
 
@@ -261,7 +314,7 @@ STAGE_A_OWNED_FIELDS = frozenset({
     "id", "beat_ids", "duration_s", "location", "camera_setup", "focus_subject",
     "scene_angle", "scene_angle_end", "transition_motivation", "continuity_mode",
     "carry_prev_tail", "blocking_anchor", "handoff_cue",
-    "asset_ids", "internal_cuts", "framed_characters",
+    "asset_ids", "internal_cuts", "framed_characters", "formation_states",
 })
 B1_OWNED_FIELDS = frozenset({"camera", "blocking", "environment", "entry_state", "exit_state", "cut_camera"})
 B1_CAMERA_DETAIL_FIELDS = frozenset({
@@ -311,6 +364,14 @@ class SkeletonCut(APIModel):
     start_s: float = Field(gt=0, lt=15, allow_inf_nan=False)
     beat_ids: list[str] = Field(min_length=1, max_length=6)
     line_indices: list[int] | None = Field(default=None, max_length=20)
+    #: Who is in the picture after the cut.  Stage A's own fact, because it
+    #: follows from which beats the cut shows: the opening picture's performers
+    #: are ``framed_characters``, this picture's are these.
+    characters: list[str] = Field(
+        default_factory=list, max_length=12,
+        description="Performers visible after this cut (names or {{Ck}} tokens), from the cut's beat_ids. Empty when "
+                    "the picture shows the same performers as the opening picture.",
+    )
 
 
 class SkeletonShot(APIModel):
@@ -333,6 +394,9 @@ class SkeletonShot(APIModel):
     asset_ids: list[str] = Field(default_factory=list, max_length=12)
     internal_cuts: list[SkeletonCut] = Field(default_factory=list, max_length=1)
     line_indices: list[int] | None = Field(default=None, max_length=20)
+    #: Owned by Stage A because it is a fact of the beats, not of the camera:
+    #: only a beat that moves a formation changes where that formation stands.
+    formation_states: list[FormationState] = Field(default_factory=list, max_length=6)
 
 
 class SceneSkeleton(APIModel):
@@ -664,12 +728,40 @@ def build_narrative_spine(
                     "faces_target": str(a.get("faces_target") or "")[:80],
                     **({"stance": str(a.get("stance") or "").strip()[:120]}
                        if str(a.get("stance") or "").strip() else {}),
+                    # Where the performer stands in the world, so Stage B reads the
+                    # stated distance instead of guessing one from the frame.
+                    **({"region_id": str(a["region_id"])} if a.get("region_id") else {}),
+                    **({"formation_id": str(a["formation_id"])} if a.get("formation_id") else {}),
                 }
                 for a in (scene_stage.get("actors") or [])
                 if isinstance(a, dict) and a.get("character")
             ],
             **({"extras_ecology": str(scene_stage["extras_ecology"])[:160]}
                if str(scene_stage.get("extras_ecology") or "").strip() else {}),
+            # The stated world travels with the spine: every Stage B role reads
+            # the same regions, formations and distances Stage A fixed.
+            **({"scale": str(scene_stage["scale"])[:240]} if str(scene_stage.get("scale") or "").strip() else {}),
+            **({"landmarks": [str(m) for m in (scene_stage.get("landmarks") or [])][:6]}
+               if scene_stage.get("landmarks") else {}),
+            **({"regions": [
+                   {"id": str(r.get("id") or ""), "description": str(r.get("description") or "")[:160]}
+                   for r in (scene_stage.get("regions") or []) if isinstance(r, dict)
+               ]} if scene_stage.get("regions") else {}),
+            **({"formations": [
+                   {
+                       "id": str(f.get("id") or ""),
+                       "label": str(f.get("label") or "")[:80],
+                       "region_id": str(f.get("region_id") or ""),
+                       "facing": str(f.get("facing") or "")[:80],
+                       "extent": str(f.get("extent") or "")[:120],
+                       "contact": f.get("contact"),
+                       "gaps": [
+                           {"target": str(g.get("target") or ""), "band": g.get("band")}
+                           for g in (f.get("gaps") or []) if isinstance(g, dict)
+                       ],
+                   }
+                   for f in (scene_stage.get("formations") or []) if isinstance(f, dict)
+               ]} if scene_stage.get("formations") else {}),
         }
 
     spine: dict[str, Any] = {
@@ -804,12 +896,22 @@ def skeleton_to_board_stub(
             "exit_state": "Pending Stage B-1 exit state.",
             "transition_motivation": sk_shot.get("transition_motivation") or "match_on_action",
             "handoff_cue": str(sk_shot.get("handoff_cue") or ""),
+            # Stage A's own fact, carried through untouched so Stage B and the
+            # landing read the same stated world.
+            "formation_states": [dict(fs) for fs in (sk_shot.get("formation_states") or []) if isinstance(fs, dict)],
             "internal_cuts": [
                 {
                     "start_s": float(c["start_s"]),
                     "beat_ids": list(c.get("beat_ids") or []),
                     "visual_description": "Pending Stage B-2 cut prose.",
                     "camera": "",
+                    # Stage A's own fact about who the later picture shows,
+                    # read as the names the cast list uses.
+                    "characters": [
+                        name for name in (
+                            normalize_cast_name(entry, token_map) for entry in (c.get("characters") or [])
+                        ) if name
+                    ],
                     **({"line_indices": c["line_indices"]} if c.get("line_indices") is not None else {}),
                 }
                 for c in (sk_shot.get("internal_cuts") or [])
@@ -1081,6 +1183,17 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "fixing the room/battlefield geometry), actors[] (each performer's world_zone, default faces_target toward "
         "their dramatic counterpart/objective and NEVER toward the camera, and stance), plus extras_ecology "
         "(where crowds, formations, mounts, or weather live in the world). "
+        "SCALE IS A FACT OF THE WORLD, STATED ONCE HERE: when the scene spans armies, crowds or any great space, "
+        "also set scene_stage.scale, scene_stage.regions[] (stable snake_case ids for fixed areas, e.g. "
+        "'western_ridge') and scene_stage.formations[] (each body of people with a stable id, its region_id, what it "
+        "faces, contact: unengaged|closing|engaged|separated, and gaps[] giving the band "
+        "adjacent|close|medium|far|very_far to the formation it faces — 'unknown' when the script does not say; "
+        "never invent a measured distance), and give each actor its region_id (and formation_id when they stand "
+        "with one). State what the script fixes as fact and a director's reasonable estimate as an estimate. "
+        "A shot's formation_states is written ONLY on the shot whose beats charge, advance, withdraw or bring the "
+        "sides into contact, and only for the fields that change; every other shot omits it and inherits the stage. "
+        "The world decides the frame: changing lens, angle or shot size never moves anybody, and a script fact — who "
+        "stands where, whether the sides have met — outranks any wish for a fuller composition. "
         "(2) CAMERA MOVES AROUND THE FIXED WORLD TO SERVE FOCUS: for every shot choose camera.camera_setup from "
         "{establishing_wide, flank_axis_two_shot, single_focus, reverse_focus, ots_focus, dynamic_orbit, "
         "insert_detail} and set camera.focus_subject to the shot's primary target (e.g. {{C1}}, {{C2}}, or core prop; "
@@ -1094,10 +1207,18 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "scene_angle='reverse' for the opposing side) and give EVERY speaking character dedicated focal coverage. "
         "A sustained single_focus close-up can carry a solo erupt climax on one angle; alternating exchanges "
         "still need reverse angles. "
-        "FACE-TO-FACE STAGING AXIOM: in two-person standoffs, charges, or blade clashes, NEVER stage a false depth "
-        "split (fg character facing camera/three-quarter while opponent is behind in mg/bg) unless using ots_focus "
-        "with fg back_to_camera — put confronting leads on the SAME depth plane (left_mg + right_mg or left_fg + "
-        "right_fg) with camera_setup='flank_axis_two_shot' or circle the clash with camera_setup='dynamic_orbit'. "
+        "FACE-TO-FACE STAGING AXIOM (for bodies that are in contact or within reach of each other): in hand-to-hand "
+        "standoffs, charges that have landed, or blade clashes, NEVER stage a false depth split (fg character facing "
+        "camera/three-quarter while opponent is behind in mg/bg) unless using ots_focus with fg back_to_camera — put "
+        "confronting leads on the SAME depth plane (left_mg + right_mg or left_fg + right_fg) with "
+        "camera_setup='flank_axis_two_shot' or circle the clash with camera_setup='dynamic_orbit'. This axiom never "
+        "applies to two sides that are still far apart: when scene_stage has them distant and not engaged, NEVER pull "
+        "them onto one depth plane or into flank_axis_two_shot/dynamic_orbit (the server refuses "
+        "STAGING_COMPRESSES_DISTANCE) — keep the real gap visible from an extreme wide or elevated distant vantage "
+        "with both sides small and the open ground between them, or cover each side in its own single_focus/"
+        "reverse_focus shot looking off-frame at the other. Faces may be unreadable at that distance; that is "
+        "correct, and a separate close shot supplies them. Only a beat that brings the sides into contact lets a shot "
+        "put them within reach, and a local duel never means the whole armies stand cheek by cheek. "
         "NEVER label two consecutive identical static two-shots at the same scale and left/right positions as "
         "shot_reverse_shot. "
         "(3) EXPLICIT GAZE & PROP STATE: in every blocking.placements[] entry write gaze_target (who/what the "
@@ -1157,7 +1278,11 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "dense sea of thousands of armored infantry and cavalry ranks stretching all the way to the distant "
         "horizon under a forest of hundreds of fluttering war banners vanishing into towering dust clouds. Such "
         "a scene gives at least 1–2 shots to a high_angle or overhead crane/wide that establishes that scale at "
-        "the opening or at the peak, and keeps the far plane populated in every wide or pull-back shot. "
+        "the opening or at the peak, and keeps the far plane populated in every wide or pull-back shot. The three "
+        "planes are depth cues inside ONE side's ground, never a way to stack two opposing armies into one frame: "
+        "when the sides are far apart, the far plane holds the opposing formation as a small distant mass across the "
+        "open ground between them, never as a nearby wall, and terrain (a valley, a river, a slope) is what shows "
+        "how far apart they are. "
         "FULL-SCENE ECOLOGY LINKAGE: the world behind the leads is never a waxwork while they act. When a lead "
         "strikes, draws, shouts or holds a standoff, the set answers in the same seconds: the ranks lock shields "
         "or surge, warhorses stamp, toss their heads, rear or wheel, banners and cloaks whip in the wind, dust "
@@ -1187,7 +1312,15 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "on the left in every shot of the scene and faces right; whoever stands on the right faces left; a "
         "single of either keeps that side and that facing. When a performer physically turns away from their "
         "partner to walk away or interact with a door, prop, or landmark, set gaze_target to that specific "
-        "non-partner target (e.g. 'south room door') rather than leaving gaze_target empty. blocking.axis "
+        "non-partner target (e.g. 'south room door') rather than leaving gaze_target empty. "
+        "Who moves, and who is in each picture: blocking.state_changes[] (omit the whole list when a shot changes "
+        "nothing) records ONLY what changes while the shot runs — subject, start_s/end_s, from_position/"
+        "to_position as a landmark-relative place (never a screen zone), and only the posture/facing/prop_state/"
+        "movement fields that change — for a performer out of frame as readily as one in it, because the next "
+        "shot finds everyone where this left them. Each timeline window that performs names its performers in "
+        "subjects (bare cast names; a window of the place alone leaves it empty), and when a shot has "
+        "internal_cuts, internal_cuts[].characters names ONLY who is in the picture after the cut (the server "
+        "refuses a picture or a window that shows a name outside its scope). blocking.axis "
         "labels the spatial group with a short "
         "constant identifier (such as 'group_1', never a per-shot angle description): reuse the exact same string "
         "across every shot of that arrangement, and change it only at a cut whose motivation is "
@@ -1284,7 +1417,10 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "Inside each shots entry, camera contains ONLY {composition, shot_size, angle, lens, move, motive, "
         "movement, lighting, camera_setup, focus_subject, scene_angle, scene_angle_end, camera_height, "
         "foreground_parallax}; blocking.placements[] uses {character, zone, facing, posture, props, gaze_target, "
-        "prop_state}; always close camera's } before writing blocking/environment/timeline/"
+        "prop_state}; blocking.state_changes[] uses {subject, start_s, end_s, from_position, to_position, posture, "
+        "facing, prop_state, movement}; a timeline window may add subjects (list of bare cast names); an "
+        "internal_cuts[] entry may add characters (list of bare cast names); always close camera's } before "
+        "writing blocking/environment/timeline/"
         "entry_state/exit_state/transition_motivation/handoff_cue/ambience/music, close each shot's } cleanly "
         "before starting the next element in shots[] (never nest s5/s6 inside an earlier shot), and always close "
         "shots' ] before writing top-level prompt_style/prompt_story_facts (never nest prompt_style inside a shot). "
@@ -1341,6 +1477,23 @@ def stage_a_skeleton_prompt(
         "faces_target toward counterpart — NEVER camera, stance <=120 chars explicitly naming initial posture "
         "AND shared physical support when seated/kneeling/lying/mounted e.g. 'seated at the wooden table'), "
         "extras_ecology.\n"
+        "1b. SCALE IS A FACT OF THE WORLD: when the scene spans armies, crowds or any great space, also set "
+        "scene_stage.scale (<=40 words), scene_stage.regions[] (2-4 fixed areas, stable snake_case ids such as "
+        "'western_ridge') and scene_stage.formations[] (each body of people: stable id, short label, region_id, "
+        "facing, extent, contact unengaged|closing|engaged|separated, and gaps[] with the band "
+        "adjacent|close|medium|far|very_far to the formation it faces — band 'unknown' when the script does not "
+        "say; never invent a measured distance), and give each actor region_id plus formation_id when they stand "
+        "with one. Keep it lean. A shot's formation_states carries ONLY the fields its own beats change and is "
+        "written ONLY on the shot whose beats charge, advance, withdraw or bring the sides into contact; every "
+        "other shot omits it (the server refuses FORMATION_DISTANCE_JUMP and any id the stage never defined).\n"
+        "1c. THE WORLD DECIDES THE FRAME: you own each shot's spatial duty. A shot showing two sides that are far "
+        "apart and not engaged takes camera_setup establishing_wide (a distant or elevated wide with the real gap "
+        "between them, both sides small, terrain as the measure) or a single_focus / reverse_focus of ONE side "
+        "looking off-frame — NEVER flank_axis_two_shot or dynamic_orbit, which would press them face to face (the "
+        "server refuses STAGING_COMPRESSES_DISTANCE). Faces need not be readable at that distance; a separate "
+        "close shot supplies them. Only a shot whose beats have brought the sides into contact takes the "
+        "face-to-face set-ups, and a local duel never means the whole armies stand cheek by cheek. Changing lens, "
+        "angle or shot size never moves anybody.\n"
         "2. BEAT UNIQUENESS & COVERAGE: every beat B1..Bn from narrative_spine.beats MUST appear EXACTLY ONCE "
         "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
         "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
@@ -1355,7 +1508,10 @@ def stage_a_skeleton_prompt(
         "(a) SPEAKER FOCUS LOCK: Whenever a shot has dialogue from ONE speaker (even if another character "
         "silently watches from a window), focus_subject MUST name that speaking character (or their {{Ck}} token) "
         "— NEVER set focus_subject to a silent watcher; framed_characters must list ONLY bare Chinese cast names "
-        "(never append {{C1}} tokens) visible on-frame; "
+        "(never append {{C1}} tokens) visible on-frame in the FIRST picture; internal_cuts[].characters lists the "
+        "same way ONLY who is in the picture AFTER that cut (performers and anyone the frame keeps; a character "
+        "the cut leaves out of frame is not listed; leave it empty ONLY when the second picture shows exactly the "
+        "same people — the server refuses a second picture or a time window that shows a name outside its scope); "
         "(b) In >=3-shot scenes with >=2 interacting characters, vary the scene_angle across "
         "{front, reverse, left, right} and give EVERY speaking rival dedicated focal coverage "
         "(single_focus / reverse_focus / ots_focus). A sustained single_focus close-up can hold one angle "
@@ -1380,7 +1536,7 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         f"{SHOT_STAGING_SCOPE}"
         "Return ONLY compact DPBlockingGroupPatch JSON.\n"
         "STRICT FIELD OWNERSHIP: you write ONLY camera (composition, shot_size, angle, lens, move, motive, movement, "
-        "lighting, camera_height, foreground_parallax), blocking (axis, placements[]), environment "
+        "lighting, camera_height, foreground_parallax), blocking (axis, placements[], state_changes[]), environment "
         "(depth, light, micro_motion), entry_state, exit_state, and optional cut_camera. NEVER output "
         "visual_description, timeline, dialogue, ambience, sfx, music, camera_setup, focus_subject, or scene_angle.\n"
         "HARD RULES:\n"
@@ -1402,7 +1558,18 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         "(or kneeling/lying/mounted) and no explicit stand-up/posture-change transition has occurred, EVERY "
         "un-risen shot's blocking.placements[].posture MUST explicitly keep 'seated' and the shared physical "
         "support (e.g. 'seated at the wooden table'), overriding any default standing character-sheet prior; "
-        "never switch a seated character to 'standing' across a cut without an explicit stand-up verb.\n"
+        "never switch a seated character to 'standing' across a cut without an explicit stand-up verb. "
+        "3b. WHO MOVES, AND WHO IS OFF-FRAME: shots[].world.actors is where everyone stands as the shot opens — "
+        "the performers out of frame included, carried from where the shots before left them. blocking."
+        "state_changes[] records ONLY what this shot changes while it runs, never a restated opening fact: "
+        "subject (bare cast name), start_s and end_s inside the shot, from_position and to_position (a "
+        "scene_stage.regions[] id when the performer crosses a region, otherwise a short landmark-relative phrase "
+        "such as 'to the near end of the table' — never a screen zone), and only the fields that change: posture "
+        "(standing|seated|kneeling|lying|mounted), facing, prop_state, movement. Write it for a performer the "
+        "frame does not show as readily as for one it does (the world keeps moving off-screen, and the next shot "
+        "finds everyone where this put them: a watcher who left, a rider who mounted, a blade put down). Keep "
+        "placements[].posture the 0.0s pose, agree with entry_state and exit_state, and never move a formation or "
+        "change a distance here (those belong to the beats).\n"
         "4. CAMERA GRAMMAR: camera.movement MUST explicitly contain the move keyword for camera.move "
         "(static -> 'holds still'/'static', push_in -> 'push', pull_back -> 'pull', pan -> 'pan', tilt -> 'tilt', "
         "track -> 'track'/'dolly', handheld -> 'handheld', crane -> 'crane', orbit -> 'orbit'/'arc', zoom -> 'zoom', "
@@ -1412,6 +1579,21 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         "Define framing boundaries and headroom in composition. When a moving performer must stay legible, "
         "give the path a motivated light source through the exit pose and keep foreground occlusion brief. "
         "foreground_parallax is architectural/atmospheric only (no weapons/horses/body parts). "
+        "5. THE WORLD DECIDES THE FRAME: shots[].world is the world each shot opens on (scale, regions, formations "
+        "and the gaps between them), fixed by Stage A and the beats — you never move a formation, change a distance "
+        "or change a contact stage. Write composition, shot_size, environment.depth and placements so they agree "
+        "with it: a close shot of one commander does not bring the opposing line any nearer, and a reverse angle may "
+        "swap screen left/right (blocking.placements[].zone and facing are where the CAMERA finds people, never where "
+        "they stand in the world). WHEN shots[].world has the shot's performers on sides that are far apart and not "
+        "engaged, rule 2's confrontation staging turns around: the true picture is a near-side performer in the "
+        "foreground with the opposing side small and deep in the background or out of frame, and the wrong picture is "
+        "one that puts them face to face on one depth plane — the shot keeps its Stage A camera_setup (an "
+        "establishing_wide from a distant or elevated vantage with the open ground between the sides visible, or a "
+        "single_focus / reverse_focus of one side looking off-frame; the server refuses STAGING_COMPRESSES_DISTANCE), "
+        "you describe that distance in composition and environment.depth with terrain as the measure, and you never "
+        "place both sides on the same depth plane. WHEN shots[].world has the sides engaged or within a close/adjacent "
+        "gap, stage them on the same depth plane as rule 2 says. A shots[].world of null means the scene states no "
+        "scale: direct as you always would and invent none. "
         f"{pred_note}Match halo_context.prev_shot and next_shot seamlessly across continuations."
     )
 
@@ -1483,10 +1665,26 @@ def shot_seam_signature(shot: dict[str, Any]) -> dict[str, Any]:
         ),
         key=lambda item: item[0],
     )
+    changes = sorted(
+        (
+            str(change.get("subject") or "").strip(),
+            str(change.get("from_position") or "").strip(),
+            str(change.get("to_position") or "").strip(),
+            str(change.get("posture") or "").strip(),
+            str(change.get("facing") or "").strip(),
+            str(change.get("prop_state") or "").strip(),
+            float(change.get("start_s") or 0.0),
+        )
+        for change in ((shot.get("blocking") or {}).get("state_changes") or [])
+        if isinstance(change, dict)
+    )
     return {
         "exit_state": " ".join(str(shot.get("exit_state") or "").split()).strip(),
         "axis": str((shot.get("blocking") or {}).get("axis") or "").strip(),
         "placements": placements,
+        # Who the shot leaves where: what it states it changed is exactly what
+        # the next shot has to open on, so a change here ripples forward.
+        "state_changes": changes,
         "env_light": " ".join(str((shot.get("environment") or {}).get("light") or "").split()).strip(),
     }
 
@@ -1510,16 +1708,22 @@ def classify_shot_refusals(
         "PLACEMENT_NOT_IN_CAST",
         "SPEAKER_NOT_PRIMARY_FOCUS",
         "STAGING_BACK_TO_OPPONENT",
+        "STAGING_COMPRESSES_DISTANCE",
         "AXIS_ORDER_FLIPPED",
         "AXIS_FACING_REVERSED",
         "AXIS_CHANGED_WITHOUT_BREAK",
         "CONTINUATION_OPENING_CONFLICT",
         "CROSS_SHOT_PROP_STATE_CONFLICT",
         "CROSS_SHOT_MOUNT_CONFLICT",
+        # B-1 states in structure what a shot changes about who stands where.
+        "PHYSICAL_STATE_INVALID",
     })
     b2_codes = frozenset({
         "PROSE_CHARACTER_NOT_IN_CAST",
         "SINGLE_CAST_MULTI_PERSON_PROSE",
+        # B-2 names the performers of its windows; a performer the cut left out
+        # is its doing.
+        "WINDOW_SUBJECT_NOT_VISIBLE",
     })
     for ref in refusals:
         code = str(ref.get("code") or "")
@@ -1529,6 +1733,10 @@ def classify_shot_refusals(
         if code in b1_codes:
             _mark(sid, "b1")
         elif code in b2_codes:
+            _mark(sid, "b2")
+        elif code == "SUBSHOT_CAST_NOT_IN_CAST" and ref.get("detail") == "window_performer":
+            # B-2 names the performers of its windows.  (A cut's own cast is
+            # Stage A's, refused already at the skeleton stage.)
             _mark(sid, "b2")
         else:
             _mark(sid, "b1")
@@ -1609,6 +1817,11 @@ def merge_chunked_shotboard(
             for pl in blocking_dumped.get("placements") or []:
                 if isinstance(pl, dict) and pl.get("character"):
                     pl["character"] = normalize_cast_name(pl["character"], token_map)
+            # Whom a change moves is spelled the way the cast list spells them,
+            # like every placement: one reading for the verdict and the landing.
+            for change in blocking_dumped.get("state_changes") or []:
+                if isinstance(change, dict) and change.get("subject"):
+                    change["subject"] = normalize_cast_name(change["subject"], token_map)
             shot["blocking"] = blocking_dumped
             shot["environment"] = dp_patch.environment.model_dump(mode="json")
             shot["entry_state"] = dp_patch.entry_state
@@ -1833,6 +2046,15 @@ def merge_chunked_shotboard(
                             token_map=token_map,
                         ):
                             risen_chars.discard(cname)
+                # What the shot states in structure about a seated performer is
+                # the fact itself, and outranks what its prose was read to imply.
+                for cname, posture in engine.stated_postures(shot, token_map).items():
+                    if cname not in stage_seated_by_char:
+                        continue
+                    if posture == "standing":
+                        risen_chars.add(cname)
+                    elif posture == "seated":
+                        risen_chars.discard(cname)
 
     board["shots"] = merged_shots
     board.pop("character_tokens", None)
@@ -1866,17 +2088,55 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
     """
     verdict = engine.review_scene_board(board, scene, context)
     beats_by_id = {beat["id"]: beat for beat in engine.scene_beats(scene)}
+    token_map = engine._character_token_map(context.get("character_tokens"), board.get("character_tokens"))
+    previous = context.get("previous_shot") if isinstance(context.get("previous_shot"), dict) else None
+
+    def as_named(raw: Any) -> list[str]:
+        """A list of performers the board wrote, as the cast list spells each name."""
+        return [name for name in (engine._declared_name(entry, token_map) for entry in (raw or [])) if name]
+
+    # The world each shot opens on, reduced once from the stage and the beats
+    # before it, every stated performer included.  A board that stated no world
+    # yields None and lands as before.
+    world_snapshots = [
+        engine.shot_world_snapshot(
+            board.get("scene_stage"), board["shots"], index, previous=previous, token_map=token_map,
+        )
+        for index in range(len(board["shots"]))
+    ]
     rows = []
     for view in verdict.views:
         shot = board["shots"][view.index]
         camera = shot["camera"]
+        world = world_snapshots[view.index]
         cuts = []
         for cut in shot.get("internal_cuts") or []:
             # The sub-shot's picture and its camera travel as one prose line.
             parts = [str(part).strip().rstrip(".") for part in (cut.get("visual_description"), cut.get("camera"))
                      if str(part or "").strip()]
-            cuts.append({"start_s": float(cut["start_s"]), "beat_id": ",".join(cut.get("beat_ids") or []),
-                         "visual_description": ". ".join(parts)[:1000] + "."})
+            landed = {"start_s": float(cut["start_s"]), "beat_id": ",".join(cut.get("beat_ids") or []),
+                      "visual_description": ". ".join(parts)[:1000] + "."}
+            # Who the later picture shows, when the board stated it.
+            framed = as_named(cut.get("characters"))
+            if framed:
+                landed["characters"] = framed
+            cuts.append(landed)
+        # The performers of each window, when the board stated them.
+        timeline = []
+        for window in shot.get("timeline") or []:
+            row = dict(window) if isinstance(window, dict) else window
+            if isinstance(row, dict):
+                performing = as_named(row.get("subjects"))
+                if performing:
+                    row["subjects"] = performing
+                else:
+                    row.pop("subjects", None)
+            timeline.append(row)
+        blocking = copy.deepcopy(shot.get("blocking"))
+        changes = blocking.get("state_changes") if isinstance(blocking, dict) else None
+        for change in changes or []:
+            if isinstance(change, dict) and change.get("subject"):
+                change["subject"] = engine._declared_name(change.get("subject"), token_map)
         camera_fields = {"composition": str(camera.get("composition") or ""),
                          "movement": str(camera.get("movement") or ""), "axis_rule": AXIS_SENTENCE}
         for key in (
@@ -1913,10 +2173,11 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
             **({"anchor_shot_id": view.anchor_shot_id} if view.anchor_shot_id else {}),
             **({"carry_prev_tail": True} if view.carry_prev_tail else {}),
             **({"blocking_anchor": view.blocking_anchor} if view.blocking_anchor else {}),
-            "blocking": shot.get("blocking"), "environment": shot.get("environment"),
-            "timeline": list(shot.get("timeline") or []),
+            "blocking": blocking, "environment": shot.get("environment"),
+            "timeline": timeline,
             "entry_state": str(shot.get("entry_state") or ""), "exit_state": str(shot.get("exit_state") or ""),
             **({"prop_anchors": merged_prop_anchors} if merged_prop_anchors else {}),
+            **({"world": world} if world else {}),
         })
     return rows, verdict
 

@@ -23,8 +23,10 @@ from shine.h3.spoken_language import (
 )
 from shine.schemas import (
     CompiledPrompt,
+    ContactStage,
     ContinuityMode,
     DialogueLine,
+    DistanceBand,
     Facing,
     FrameRole,
     FrameZone,
@@ -33,6 +35,7 @@ from shine.schemas import (
     ReferenceUse,
     ShotSpec,
     StyleBible,
+    TemporalBeat,
 )
 
 # Pinned official skill material from MiniMax-AI/MiniMax-H3 commit
@@ -179,7 +182,10 @@ LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION = "shine-h3-compiler/2.17.0"
 # 2.18.0: same-scene cut with a compatible photographed anchor or the opening set plate.
 LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION = "shine-h3-compiler/2.18.0"
 # 2.19.0: stage and edit Ref2VA shots from ShotSpec rather than global style prose.
-COMPILER_VERSION = "shine-h3-compiler/2.19.0"
+LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION = "shine-h3-compiler/2.19.0"
+# 2.20.0: physical continuity — the world's own distances, who performs each window,
+# and who is in the picture after each in-shot cut, all read off what the shot froze.
+COMPILER_VERSION = "shine-h3-compiler/2.20.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -207,6 +213,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_GROUNDED_SHAFT_V216_COMPILER_VERSION,
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
     LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
+    LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -319,6 +326,12 @@ LEGACY_2180_VERSIONS = (
     *LEGACY_2170_VERSIONS,
     LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
 )
+#: Versions that keep the pre-2.20.0 shot text: no world distances, no window
+#: performers, no sub-shot cast, and every one of them replays byte-identically.
+LEGACY_2190_VERSIONS = (
+    *LEGACY_2180_VERSIONS,
+    LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -429,6 +442,10 @@ class _Context:
     voiceover_lips_v217: bool = False
     same_scene_cut_v218: bool = False
     shot_scoped_staging_v219: bool = False
+    #: 2.20.0+: state the world's own scale and distances, name the performer of
+    #: every window by their real label, and say who is in each picture after an
+    #: in-shot cut.  A shot that froze none of that compiles as it did in 2.19.0.
+    physical_continuity_v220: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1501,6 +1518,196 @@ def _zone_phrase(zone: FrameZone | str) -> str:
     return f"{side} {_DEPTH_PLANE.get(plane, plane)}"
 
 
+# --- The world apart from the camera (2.20.0) -------------------------------------------
+
+_NON_LATIN_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_EMBEDDED_LABEL_RE = re.compile(r"<[^<>\n]{1,40}>")
+_DISTANCE_PHRASE = {
+    DistanceBand.ADJACENT: "within arm's reach of",
+    DistanceBand.CLOSE: "close to",
+    DistanceBand.MEDIUM: "at medium range from",
+    DistanceBand.FAR: "far from",
+    DistanceBand.VERY_FAR: "very far from",
+}
+_CONTACT_PHRASE = {
+    ContactStage.UNENGAGED: "not yet in contact",
+    ContactStage.CLOSING: "closing the distance",
+    ContactStage.ENGAGED: "in contact",
+    ContactStage.SEPARATED: "separated after contact",
+}
+
+
+def _world_text(text: object, ctx: _Context) -> str:
+    """A world fact as English prompt prose: resolved and trimmed, or nothing.
+
+    The stage is written in English.  A line that came back in another script is
+    left out rather than put before the model, and a reference label found
+    inside a stage fact is dropped, so no stage description can ever cite a
+    picture the request does not have.
+    """
+    raw = _EMBEDDED_LABEL_RE.sub("", str(text or "")).strip().strip("\"'“”‘’").strip()
+    if not raw or _NON_LATIN_RE.search(raw):
+        return ""
+    return _resolve_character_tokens(raw, ctx).rstrip(".;,").strip()
+
+
+def _id_words(identifier: str) -> str:
+    """A stable stage id read as the words it was coined from."""
+    return str(identifier or "").strip().replace("_", " ").strip()
+
+
+def _world_sentences(ctx: _Context) -> list[str]:
+    """The scene's own scale, landmarks and bodies of people, as the shot froze them.
+
+    2.20.0 reads what the board stated about the world apart from any camera:
+    how large the space is and how far one body of people stands from another.
+    A distance is stated as a fact to be filmed, never one to be closed for a
+    tighter composition.  Nothing here says who is in the picture: where the
+    shot keeps a performer is the placement line's to say, so an off-screen
+    performer is never forced into frame by a stage fact.  A shot that froze no
+    world, or one replayed at an older version, says none of it.
+    """
+    world = ctx.spec.world
+    if not ctx.physical_continuity_v220 or world is None:
+        return []
+    from shine.media.continuity import shot_framing_scale
+
+    camera = ctx.spec.camera
+    framing = shot_framing_scale(camera)
+    distant = any(gap.band in {DistanceBand.FAR, DistanceBand.VERY_FAR}
+                  for formation in world.formations for gap in formation.gaps)
+    if distant and framing in {"close", "medium"}:
+        # Naming an off-screen formation's appearance gives the renderer a
+        # second composition to produce. The visible actor's position still
+        # comes through the placement line; the gap stays outside this frame.
+        return ["Hold the stated framing on the visible subject through the last frame. "
+                "The distant opposition stays in off-screen space at its established distance."]
+    sentences: list[str] = []
+    if scale := _world_text(world.scale, ctx):
+        sentences.append(f"World scale: {scale}.")
+    landmarks = [item for item in (_world_text(mark, ctx) for mark in world.landmarks) if item]
+    if landmarks:
+        sentences.append("Fixed landmarks: " + "; ".join(landmarks) + ".")
+    formations = {formation.id: formation for formation in world.formations}
+    regions = {region.id: region for region in world.regions}
+
+    def named(key: str) -> str:
+        """A formation or region as prose: its own label or description, else its id as words.
+
+        A key that names neither is read as plain words only while it is
+        English; anything else has no honest name here and is left out.
+        """
+        if formation := formations.get(key):
+            return _world_text(formation.label, ctx) or _id_words(key)
+        region = regions.get(key)
+        if region is not None:
+            return _world_text(region.description, ctx) or _id_words(key)
+        words = _id_words(key)
+        return words if words and not _NON_LATIN_RE.search(words) else ""
+
+    named_distant = False
+    for formation in world.formations:
+        region = regions.get(formation.region_id)
+        parts = [
+            (_world_text(region.description, ctx) if region is not None else "")
+            or _id_words(formation.region_id),
+            _world_text(formation.extent, ctx),
+        ]
+        if facing := _world_text(formation.facing, ctx):
+            parts.append(f"facing {facing}")
+        for gap in formation.gaps:
+            if gap.band not in _DISTANCE_PHRASE:
+                continue
+            if not (target := named(gap.target)):
+                continue
+            named_distant = named_distant or gap.band in {DistanceBand.FAR, DistanceBand.VERY_FAR}
+            parts.append(f"{_DISTANCE_PHRASE[gap.band]} {target}")
+        if formation.contact is not None:
+            parts.append(_CONTACT_PHRASE.get(formation.contact, ""))
+        if body := ", ".join(part for part in parts if part):
+            sentences.append(f"Staging of {named(formation.id)}: {body}.")
+    if named_distant:
+        if framing == "wide" or (framing is None and camera.get("camera_setup") == "establishing_wide"):
+            sentences.append(
+                "These distances are facts of the scene: film them from a vantage far enough to hold them, "
+                "with every body kept at its stated distance."
+            )
+        else:
+            sentences.append("Keep the stated separation through this framing, including beyond the frame edges.")
+    return sentences
+
+
+def _performer_world_position(character: str, ctx: _Context) -> str:
+    """Where the performer stands in the world, by landmark, as the shot froze it.
+
+    Where in the frame is the director's and where in the world is the board's;
+    2.20.0 says both for a placed performer, the frame first.
+    """
+    world = ctx.spec.world
+    if not ctx.physical_continuity_v220 or world is None:
+        return ""
+    tokens = ctx.spec.character_tokens or {}
+    name = tokens.get(character, character)
+    actor = next(
+        (item for item in world.actors if tokens.get(item.character, item.character) == name), None,
+    )
+    if actor is None:
+        return ""
+    if position := _world_text(actor.position, ctx):
+        return position
+    region = next((item for item in world.regions if item.id == actor.region_id), None)
+    if region is None:
+        return ""
+    described = _world_text(region.description, ctx)
+    return f"in {described}" if described else ""
+
+
+def _sub_shot_performers(characters: list[str], ctx: _Context) -> str:
+    """Who is in the picture after an in-shot cut, by their own reference labels.
+
+    Only the performers the cut itself lists, so a later picture never repeats
+    the people of an earlier one.  Empty when the cut lists none, and whenever a
+    listed performer has no label of their own: such a picture is described as
+    written rather than attributed to somebody's guess.
+    """
+    if not ctx.physical_continuity_v220 or not characters:
+        return ""
+    tokens = ctx.spec.character_tokens or {}
+    labels: list[str] = []
+    for raw in characters:
+        label = _label_for_character(tokens.get(str(raw), str(raw)), ctx)
+        if not label:
+            return ""
+        if label not in labels:
+            labels.append(label)
+    return f"only {_join_labels(labels)} from the cast" if labels else ""
+
+
+def _solo_performer_sentence(ctx: _Context) -> str:
+    """One referenced performer, one uninterrupted take: the closing window is still that person.
+
+    The sentence a single-performer shot never had, because the cast-order line
+    that carries it needs two people.  It is written once per shot, and only for
+    a shot that states who performs its windows — a shot frozen without that
+    fact compiles exactly as it did.  Not at all when an in-shot cut changes
+    who is in the picture: each cut then states its own cast instead.
+    """
+    if not ctx.physical_continuity_v220 or ctx.spec.internal_cuts:
+        return ""
+    subjects = _subjects(ctx)
+    if len(subjects) != 1:
+        return ""
+    label = subjects[0].label
+    tokens = ctx.spec.character_tokens
+    performers = {tokens.get(name, name) for beat in ctx.spec.timeline for name in beat.subjects}
+    if {_label_for_character(name, ctx) for name in performers} != {label}:
+        return ""
+    return (
+        f"{label} is the one referenced performer throughout this take. Whenever visible, including in the "
+        f"closing moments, {label} keeps the face, build, age and outfit from the same reference."
+    )
+
+
 def _placement_sentence(ctx: _Context) -> str:
     """Where every placed performer stands, anchored in the shot's first action sentence."""
     raw_placements = _blocking_placements(ctx.spec.blocking)
@@ -1524,6 +1731,9 @@ def _placement_sentence(ctx: _Context) -> str:
             if ctx.continuity_clean_v26:
                 posture_text = _resolve_character_tokens(posture_text, ctx)
             phrase += f", {posture_text}"
+        where = _performer_world_position(char_name, ctx)
+        if where and where.lower() not in phrase.lower():
+            phrase += f", {where}"
         if ctx.camera_world_v210:
             raw_gaze = str(_placement_attr(placement, "gaze_target", "") or "").strip()
             if raw_gaze:
@@ -1594,8 +1804,45 @@ def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
             sentences.append(cleaned_cam.rstrip("."))
         if sentences:
             body = ". ".join(sentences)
-            windows.append(f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, {body}.")
+            opening = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, "
+            if ctx is not None and ctx.physical_continuity_v220:
+                performers = _window_performers(beat, _resolve_character_tokens(body, ctx), ctx)
+                if performers:
+                    opening += (
+                        f"the performer{'s are' if len(performers) > 1 else ' is'} "
+                        f"{_join_labels(performers)}: "
+                    )
+            windows.append(f"{opening}{body}.")
     return " ".join(windows)
+
+
+def _join_labels(labels: list[str]) -> str:
+    if len(labels) < 2:
+        return labels[0]
+    return f"{', '.join(labels[:-1])} and {labels[-1]}"
+
+
+def _window_performers(beat: TemporalBeat, resolved_body: str, ctx: _Context) -> list[str]:
+    """The reference labels of who performs a window, when its words have not named them.
+
+    Read off the window's own ``subjects`` and resolved through the same token
+    map and manifest every other label comes from: a label is never guessed from
+    a pronoun, a gender or a name.  Empty for a window that stages nobody, for
+    one whose words already carry every performer's label, and whenever any
+    performer has no label of their own — such a window is left exactly as
+    written rather than anchored to somebody's guess.
+    """
+    tokens = ctx.spec.character_tokens or {}
+    labels: list[str] = []
+    for raw in getattr(beat, "subjects", None) or []:
+        label = _label_for_character(tokens.get(str(raw), str(raw)), ctx)
+        if not label:
+            return []
+        if label not in labels:
+            labels.append(label)
+    if not labels or all(label in resolved_body for label in labels):
+        return []
+    return labels
 
 
 _ENV_LIST_BULLET_RE = re.compile(r"(?:^|\n)\s*(?:[-*•]+|\d+[.)])\s+")
@@ -1928,9 +2175,13 @@ def _shot_text_thin(ctx: _Context) -> str:
     cuts = list(spec.internal_cuts)
     blocks: list[list[str]] = [[] for _ in range(len(cuts) + 1)]
     for index, cut in enumerate(cuts, start=1):
+        # Every later picture opens on a clean cut and names its own cast, so the
+        # model never carries the previous picture's people across the cut.
+        opening = f"[Shot {index + 1}] At {_format_timestamp(cut.start_s)}, "
+        if framed := _sub_shot_performers(list(cut.characters), ctx):
+            opening += f"a clean hard cut: this picture shows {framed}. "
         blocks[index].append(
-            f"[Shot {index + 1}] At {_format_timestamp(cut.start_s)}, "
-            f"{_resolve_character_tokens(cut.visual_description.strip(), ctx)}"
+            opening + _resolve_character_tokens(cut.visual_description.strip(), ctx)
         )
 
     def block_of(seconds: float) -> int:
@@ -1948,6 +2199,8 @@ def _shot_text_thin(ctx: _Context) -> str:
     cast = _cast_order(ctx)
     if cast:
         blocks[0].append(cast)
+    elif solo_performer := _solo_performer_sentence(ctx):
+        blocks[0].append(solo_performer)
     blocks[0].append(_performance_sentence(ctx))
     mode, _ = _continuity_mode(spec.continuity)
     # A soft continuation carries the prior pose, while a cut with an empty
@@ -1992,6 +2245,8 @@ def _shot_text_thin(ctx: _Context) -> str:
     for sentence in ordered_opening:
         if sentence:
             blocks[0].append(sentence)
+    # The world's own scale and distances follow the framing they constrain.
+    blocks[0].extend(_world_sentences(ctx))
     if ctx.grounding_v212:
         grounded_props = [
             (item.label, _non_held_prop_support_phrase(ctx, item))
@@ -3131,6 +3386,9 @@ class H3PromptCompiler:
             same_scene_cut_v218=compiler_version not in LEGACY_2170_VERSIONS,
             shot_scoped_staging_v219=(
                 mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2180_VERSIONS
+            ),
+            physical_continuity_v220=(
+                mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2190_VERSIONS
             ),
         )
         if language_fallback:

@@ -277,6 +277,177 @@ class InternalCut(APIModel):
     start_s: float = Field(gt=0, lt=15, allow_inf_nan=False)
     beat_id: str = Field(default="", max_length=80)
     visual_description: str = Field(min_length=1, max_length=1000)
+    #: Who is in the picture after the cut: this sub-shot's own visible
+    #: performers.  The opening sub-shot needs no such list, because its
+    #: performers are ``blocking.placements``.  Empty on a cut frozen before
+    #: the list existed.
+    characters: list[str] = Field(default_factory=list, max_length=12)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_cast(self, handler):
+        # Keep historical ShotSpec bytes and hashes byte-identical when new fields are unset.
+        data = handler(self)
+        if isinstance(data, dict) and not self.characters:
+            data.pop("characters", None)
+        return data
+
+
+class DistanceBand(StrEnum):
+    """How far apart two things stand in the story world.
+
+    A band, never a number read back off the picture: the camera changing
+    lens or angle changes what the frame shows, not this.  ``unknown`` is an
+    honest answer and is never a reason to refuse a board.
+    """
+
+    UNKNOWN = "unknown"
+    ADJACENT = "adjacent"
+    CLOSE = "close"
+    MEDIUM = "medium"
+    FAR = "far"
+    VERY_FAR = "very_far"
+
+
+class ContactStage(StrEnum):
+    """Whether two opposing bodies have reached each other, as the drama has it now."""
+
+    UNENGAGED = "unengaged"
+    CLOSING = "closing"
+    ENGAGED = "engaged"
+    SEPARATED = "separated"
+
+
+#: Bands on opposite sides of these pairs cannot both be true of one pair of
+#: bodies at one moment unless something moved or time was skipped.
+_INCOMPATIBLE_BANDS = (
+    (DistanceBand.ADJACENT, DistanceBand.FAR),
+    (DistanceBand.ADJACENT, DistanceBand.VERY_FAR),
+    (DistanceBand.CLOSE, DistanceBand.VERY_FAR),
+)
+
+
+def distance_bands_conflict(before: DistanceBand, after: DistanceBand) -> bool:
+    """True only when two stated bands of the same pair are provably incompatible."""
+    if before == after or DistanceBand.UNKNOWN in (before, after):
+        return False
+    return any({before, after} == set(pair) for pair in _INCOMPATIBLE_BANDS)
+
+
+class FormationGap(APIModel):
+    """One formation's distance to another formation or to a fixed region."""
+
+    target: str = Field(min_length=1, max_length=40)
+    band: DistanceBand = DistanceBand.UNKNOWN
+    note: str = Field(default="", max_length=120)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            if self.band == DistanceBand.UNKNOWN:
+                data.pop("band", None)
+            if not (self.note or "").strip():
+                data.pop("note", None)
+        return data
+
+
+class WorldRegion(APIModel):
+    """A fixed area of the scene's world, named once and reused by every shot."""
+
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
+    description: str = Field(default="", max_length=200)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and not (self.description or "").strip():
+            data.pop("description", None)
+        return data
+
+
+class WorldFormation(APIModel):
+    """A body of people that is not one character: an army, a crowd, a guard line.
+
+    A formation is never written as a character reference; it is staged by
+    where it stands and how far it is from what it faces.
+    """
+
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
+    label: str = Field(default="", max_length=80)
+    region_id: str = Field(default="", max_length=40)
+    facing: str = Field(default="", max_length=80)
+    extent: str = Field(default="", max_length=160)
+    contact: ContactStage | None = None
+    gaps: list[FormationGap] = Field(default_factory=list, max_length=6)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for optional in ("label", "region_id", "facing", "extent", "gaps"):
+                if not data.get(optional):
+                    data.pop(optional, None)
+            if self.contact is None:
+                data.pop("contact", None)
+        return data
+
+
+class WorldActor(APIModel):
+    """One named performer's place and state in the world, apart from any camera.
+
+    A derived view: the board's opening facts about the performer, reduced
+    through every change the shots before this one made.  It is frozen with the
+    shot so the compiler and the next shot read one state — including for a
+    performer this shot keeps off-screen, who is still somewhere and still in
+    some posture.  Every field beyond the name is omitted while unknown.
+    """
+
+    character: str = Field(min_length=1, max_length=80)
+    #: A fixed region of the scene's world, by id.
+    region_id: str = Field(default="", max_length=40)
+    #: The formation the performer stands with, by id.
+    formation_id: str = Field(default="", max_length=40)
+    #: Where the performer stands relative to a landmark, in English.
+    position: str = Field(default="", max_length=240)
+    #: A ``BodyPosture`` value.
+    posture: str = Field(default="", max_length=40)
+    #: Whom or what the performer's body is turned to.
+    facing: str = Field(default="", max_length=120)
+    #: A ``PropState`` value.
+    prop_state: str = Field(default="", max_length=40)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for optional in ("region_id", "formation_id", "position", "posture", "facing", "prop_state"):
+                if not (data.get(optional) or "").strip():
+                    data.pop(optional, None)
+        return data
+
+
+class ShotWorld(APIModel):
+    """The scene's world as this shot finds it, frozen with the shot.
+
+    A derived view of the board's one ``scene_stage`` at this shot's moment:
+    the fixed regions, the formations and the distances between them.  The
+    camera is nowhere in it.  A shot frozen before this carried none, and
+    keeps its byte-identical spec and hash.
+    """
+
+    scale: str = Field(default="", max_length=300)
+    landmarks: list[str] = Field(default_factory=list, max_length=6)
+    regions: list[WorldRegion] = Field(default_factory=list, max_length=8)
+    formations: list[WorldFormation] = Field(default_factory=list, max_length=6)
+    actors: list[WorldActor] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def _unique_ids(self) -> ShotWorld:
+        region_ids = [region.id for region in self.regions]
+        formation_ids = [formation.id for formation in self.formations]
+        if len(set(region_ids)) != len(region_ids) or len(set(formation_ids)) != len(formation_ids):
+            raise ValueError("world region and formation ids must be unique")
+        return self
 
 
 class FrameZone(StrEnum):
@@ -302,6 +473,24 @@ class Facing(StrEnum):
     THREE_QUARTER_LEFT = "three_quarter_left"
     THREE_QUARTER_RIGHT = "three_quarter_right"
     BACK_TO_CAMERA = "back_to_camera"
+
+
+class BodyPosture(StrEnum):
+    """How a performer's body relates to the ground and what supports it.
+
+    The five the verdict has always read a posture by.  A category, never a
+    description: where the body is in the world does not depend on the camera.
+    """
+
+    STANDING = "standing"
+    SEATED = "seated"
+    KNEELING = "kneeling"
+    LYING = "lying"
+    MOUNTED = "mounted"
+
+
+#: Where a performer's core prop physically is.
+PropState = Literal["held", "drawn", "planted_or_placed", "concealed"]
 
 
 class TransitionMotivation(StrEnum):
@@ -344,7 +533,7 @@ class CharacterPlacement(APIModel):
         max_length=120,
         description="Who or what the performer looks at in the story world (never the camera lens).",
     )
-    prop_state: Literal["held", "drawn", "planted_or_placed", "concealed"] | None = Field(
+    prop_state: PropState | None = Field(
         default=None,
         description="Physical state of the performer's core prop at 0.0s.",
     )
@@ -361,6 +550,62 @@ class CharacterPlacement(APIModel):
         return data
 
 
+class PhysicalStateChange(APIModel):
+    """What one shot changes about one performer, in the seconds it changes it.
+
+    Only the changed fields are written.  Everything the shot leaves alone is
+    inherited from the scene's opening facts and the shots before it, so a shot
+    never repeats a whole ledger of who is where.  A position is a stated region
+    id or a place relative to a landmark — never a place in the frame, because
+    the camera may cut to the other side without moving anyone.
+    """
+
+    subject: str = Field(
+        min_length=1,
+        max_length=80,
+        description="The performer who changes: their canonical name or {{Ck}} token. A crowd is never a "
+                    "subject; a crowd is a formation.",
+    )
+    start_s: float = Field(ge=0, allow_inf_nan=False, description="Seconds from the start of this segment.")
+    end_s: float = Field(gt=0, allow_inf_nan=False)
+    from_position: str = Field(
+        default="",
+        max_length=160,
+        description="Where the performer starts: a scene_stage.regions[] id, or a place relative to a landmark.",
+    )
+    to_position: str = Field(
+        default="",
+        max_length=160,
+        description="Where the performer ends: a scene_stage.regions[] id, or a place relative to a landmark.",
+    )
+    posture: BodyPosture | None = Field(default=None, description="The posture the performer ends in.")
+    facing: str = Field(
+        default="",
+        max_length=120,
+        description="Whom or what the performer's body is turned to at the end, in the story world.",
+    )
+    prop_state: PropState | None = Field(default=None, description="Where the performer's core prop ends.")
+    movement: str = Field(default="", max_length=200, description="The move itself, in one English phrase.")
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if isinstance(data, dict):
+            for optional in ("from_position", "to_position", "facing", "movement"):
+                if not (data.get(optional) or "").strip():
+                    data.pop(optional, None)
+            for optional in ("posture", "prop_state"):
+                if data.get(optional) is None:
+                    data.pop(optional, None)
+        return data
+
+    @model_validator(mode="after")
+    def ordered_times(self) -> PhysicalStateChange:
+        if self.end_s <= self.start_s:
+            raise ValueError("a physical state change must end after it starts")
+        return self
+
+
 class ShotBlocking(APIModel):
     """The spatial blocking of one shot: the axis and every placement on it."""
 
@@ -374,6 +619,19 @@ class ShotBlocking(APIModel):
         ),
     )
     placements: list[CharacterPlacement] = Field(default_factory=list, max_length=12)
+    #: What the shot changes about performers, in structure.  ``placements`` says
+    #: who is in the frame at 0.0s; this says who sits, stands, crosses the room
+    #: or puts a weapon down while the shot runs, whether or not they are in the
+    #: frame at the time.  Empty on a shot that changes nobody, and omitted then
+    #: so every older spec keeps its byte-identical hash.
+    state_changes: list[PhysicalStateChange] = Field(default_factory=list, max_length=12)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_state_changes(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and not self.state_changes:
+            data.pop("state_changes", None)
+        return data
 
 
 class ShotEnvironment(APIModel):
@@ -411,12 +669,17 @@ class TemporalBeat(APIModel):
         max_length=300,
         description="Time-anchored physical Foley and diegetic environmental sound effects (strictly non-vocal).",
     )
+    #: Who performs this window's action: their canonical names.  The action
+    #: prose may then be anchored to exactly these performers, and a window
+    #: that stages nobody — weather, a crowd, an empty room — carries none.
+    #: Empty on a window frozen before the list existed.
+    subjects: list[str] = Field(default_factory=list, max_length=6)
 
     @model_serializer(mode="wrap")
     def _omit_empty_immersion_keys(self, handler):
         data = handler(self)
         if isinstance(data, dict):
-            for optional in ("world_reaction", "sfx"):
+            for optional in ("world_reaction", "sfx", "subjects"):
                 if not data.get(optional):
                     data.pop(optional, None)
         return data
@@ -457,6 +720,10 @@ class ShotSpec(APIModel):
     character_tokens: dict[str, str] = Field(default_factory=dict)
     #: Optional per-prop physical surface anchors carried from beat prop_anchors.
     prop_anchors: dict[str, str] = Field(default_factory=dict)
+    #: The scene's world as this shot finds it: fixed regions, formations, the
+    #: distances between them, and where every named performer stands — the ones
+    #: off-screen included.  Absent on a shot that states none.
+    world: ShotWorld | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_lists(self, handler):
@@ -481,6 +748,8 @@ class ShotSpec(APIModel):
                 data.pop("character_tokens", None)
             if not data.get("prop_anchors"):
                 data.pop("prop_anchors", None)
+            if data.get("world") is None:
+                data.pop("world", None)
         return data
 
     @model_validator(mode="after")
@@ -505,6 +774,14 @@ class ShotSpec(APIModel):
             placement.character not in self.characters for placement in self.blocking.placements
         ):
             raise ValueError("every placed character must be listed in characters")
+        # Everyone a sub-shot frames after a cut, and everyone a window names as
+        # its performer, is one of the shot's own characters: nobody is given a
+        # face in the picture who has no reference in the shot.
+        named = {name for cut in self.internal_cuts for name in cut.characters}
+        named |= {name for beat in self.timeline for name in beat.subjects}
+        unresolved = {name for name in named if self.character_tokens.get(name, name) not in self.characters}
+        if unresolved:
+            raise ValueError("every sub-shot performer must be listed in characters")
         # A chorus line names several speakers in one field ("S1, S2"); every
         # person it names has to be listed in the shot's characters.
         from shine.asset_identity import split_character_names
