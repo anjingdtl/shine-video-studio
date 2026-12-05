@@ -518,6 +518,7 @@ def _compiled_shot_blockers(
     policy_warnings: list[dict[str, Any]] | None = None,
     *,
     asset_root=None,
+    dispatch_shot_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Re-run the one H3 compiler over every shot this package freezes.
 
@@ -587,6 +588,8 @@ def _compiled_shot_blockers(
         entries = (episode.manifest or {}).get("shots", [])
         ep_shot_ids = [str(entry.get("shot_id") or "") for entry in entries]
         for index, entry in enumerate(entries):
+            if dispatch_shot_ids is not None and ep_shot_ids[index] not in dispatch_shot_ids:
+                continue
             shot = db.get(Shot, entry.get("shot_id") or "")
             if shot is None or shot.revision != entry.get("revision"):
                 continue  # already reported as SHOT_MISSING / SHOT_REVISION_CHANGED
@@ -862,7 +865,8 @@ def _execution_fingerprint(
     })
 
 
-def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_root=None) -> dict[str, Any]:
+def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_root=None,
+                      dispatch_shot_ids: set[str] | None = None) -> dict[str, Any]:
     """Everything that must be true before this package may really be started.
 
     The checks are read-only and repeatable.  A missing dynamic last frame is a
@@ -1018,7 +1022,9 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
     # continuity reference stays a declared dependency instead of a refusal.
     policy_warnings: list[dict[str, Any]] = []
     compile_problems = _compiled_shot_blockers(
-        db, project, manifest, episodes, policy_warnings, asset_root=asset_root)
+        db, project, manifest, episodes, policy_warnings, asset_root=asset_root,
+        dispatch_shot_ids=dispatch_shot_ids,
+    )
     blockers.extend(compile_problems)
     if policy_warnings and package.status != "CONFIRMED":
         # A person's frozen prompt that no longer describes this shot is a fact
@@ -1069,6 +1075,8 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
                          episode_id=episode.episode_id)
             )
         for shot in episode.manifest.get("shots", []):
+            if dispatch_shot_ids is not None and shot.get("shot_id") not in dispatch_shot_ids:
+                continue
             row = db.get(Shot, shot.get("shot_id") or "")
             if row is None:
                 blockers.append(_blocker("SHOT_MISSING", f"镜头「{shot.get('name')}」已不存在",
@@ -1138,6 +1146,8 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
 
         for episode in episodes:
             for entry in (episode.manifest or {}).get("shots", []):
+                if dispatch_shot_ids is not None and entry.get("shot_id") not in dispatch_shot_ids:
+                    continue
                 row = db.get(Shot, entry.get("shot_id") or "")
                 if row is None:
                     continue

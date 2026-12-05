@@ -130,9 +130,9 @@ def fake_comfy():
         server.stop()
 
 
-@pytest.mark.parametrize("batch_limit", [1, 2])
+@pytest.mark.parametrize(("batch_limit", "remove_picture"), [(1, False), (2, False), (1, True)])
 def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
-    api, monkeypatch, fake_comfy, batch_limit,
+    api, monkeypatch, fake_comfy, batch_limit, remove_picture,
 ):
     from shine import services, worker
     from shine.comfyops.production_series import mark_series_released
@@ -142,8 +142,9 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
         pytest.skip("FFmpeg/FFprobe is not installed")
     real = replace(settings, render_provider="comfyui")
     fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
-    studio = _chained_studio(client, shots=2)
-    first, second = [row["id"] for row in studio["shots"]]
+    shot_count = 3 if remove_picture else 2
+    studio = _chained_studio(client, shots=shot_count)
+    first, second = [row["id"] for row in studio["shots"][:2]]
     bindings = client.get(f"/api/v1/shots/{second}/bindings").json()
     bindings = [{key: row[key] for key in ("asset_id", "use_as", "role", "ordinal")} for row in bindings]
     picture_slots = {f"reference_picture_{index}": "" for index in range(1, 9)}
@@ -176,7 +177,7 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
     # The real request compiler and both worker loops are still in use.
     with monkeypatch.context() as legacy:
         legacy.setattr(services, "validate_shot_reference_capacity", lambda *args, **kwargs: None)
-        run = _plan_and_run(client, studio, target_seconds=12, batch_limit=batch_limit)
+        run = _plan_and_run(client, studio, target_seconds=shot_count * 6, batch_limit=batch_limit)
         url = f"/api/v1/production-runs/{run['id']}"
         for _ in range(100):
             worker.run_configured_once(factory, None, "worker-reference-limit", settings=real)
@@ -214,8 +215,18 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
         assert db.get(Shot, second).spec["continuity"]["mode"] == "last_frame"
         assert db.scalar(select(Job.id).where(Job.shot_id == second)) is None
 
-    selection = {"cut_shot_id": second, "expected_state_version": blocked["state_version"]}
-    wrong_shot = client.post(f"{url}/resume", json={**selection, "cut_shot_id": first}, headers=LOCAL)
+    selection = {"expected_state_version": blocked["state_version"]}
+    removed_asset_id = bindings[1]["asset_id"]
+    if remove_picture:
+        selection["remove_reference"] = {"shot_id": second, "asset_id": removed_asset_id}
+        wrong_target = {"remove_reference": {"shot_id": first, "asset_id": removed_asset_id}}
+        wrong_type = {"remove_reference": {"shot_id": second, "asset_id": bindings[0]["asset_id"]}}
+        assert client.post(f"{url}/resume", json={**selection, **wrong_type}, headers=LOCAL).status_code == 409
+        assert len(client.get(f"/api/v1/shots/{second}/bindings").json()) == 9
+    else:
+        selection["cut_shot_id"] = second
+        wrong_target = {"cut_shot_id": first}
+    wrong_shot = client.post(f"{url}/resume", json={**selection, **wrong_target}, headers=LOCAL)
     assert wrong_shot.status_code == 409
     wrong_version = client.post(f"{url}/resume", json={**selection, "expected_state_version": 0}, headers=LOCAL)
     assert wrong_version.status_code == 409
@@ -230,13 +241,19 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
             if db.get(ProductionRun, run["id"]).status == "COMPLETED":
                 break
     assert client.get(url).json()["status"] == "COMPLETED"
-    assert len(renders) == 2
+    assert len(renders) == shot_count
     with factory() as db:
         assert db.get(Job, first_job_id).artifact_id == first_artifact_id
         final = db.scalar(select(Job).where(Job.shot_id == second))
         assert final.status == "PASSED"
-        assert len(final.request["reference_manifest"]) == 9
-        assert final.request["shot_spec"]["continuity"]["mode"] == "cut"
+        manifest = final.request["reference_manifest"]
+        assert len(manifest) == 9
+        assert final.request["shot_spec"]["continuity"]["mode"] == ("last_frame" if remove_picture else "cut")
+        if remove_picture:
+            assert removed_asset_id not in {ref["asset_id"] for ref in manifest}
+            assert removed_asset_id not in db.get(Shot, second).spec["required_asset_ids"]
+            derived, = [ref for ref in manifest if ref.get("role") == "continuity_derivative"]
+            assert db.get(MediaArtifact, derived["asset_id"]).provenance["source"]["job_id"] == first_job_id
 
 
 def test_a_later_series_binds_the_earlier_series_real_media(api, monkeypatch, fake_comfy):

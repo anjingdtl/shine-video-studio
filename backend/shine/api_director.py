@@ -710,9 +710,15 @@ def get_run_blockers(run_id: str, db: DBSession) -> dict[str, Any]:
     return {"run_id": run_id, "status": run.status, "count": len(blockers), "blockers": blockers}
 
 
+class RunReferenceRemoval(APIModel):
+    shot_id: str = Field(min_length=1, max_length=36)
+    asset_id: str = Field(min_length=1, max_length=36)
+
+
 class RunResumeBody(APIModel):
     expected_state_version: int | None = Field(default=None, ge=0)
     cut_shot_id: str | None = Field(default=None, min_length=1, max_length=36)
+    remove_reference: RunReferenceRemoval | None = None
 
 
 def _control_route(request: Request, run_id: str, action: str, actor: str, db: DBSession,
@@ -731,12 +737,19 @@ def _control_route(request: Request, run_id: str, action: str, actor: str, db: D
         status = run_engine.pause_run(factory, run_id, worker_id=actor)
     elif action == "resume":
         resume = resume or RunResumeBody()
-        if resume.cut_shot_id is not None and resume.expected_state_version is None:
+        removal = resume.remove_reference
+        if resume.cut_shot_id is not None and removal is not None:
+            raise HTTPException(422, detail={
+                "code": "RUN_RESUME_CHOICE_CONFLICT",
+                "message": "请选择保留接拍并移除参考图，或切开这一镜。",
+            })
+        if (resume.cut_shot_id is not None or removal is not None) and resume.expected_state_version is None:
             raise HTTPException(422, "RUN_STATE_VERSION_REQUIRED")
         try:
             status = run_engine.resume_run(
                 factory, run_id, actor=actor, expected_version=resume.expected_state_version,
                 cut_shot_id=resume.cut_shot_id,
+                remove_reference=(removal.shot_id, removal.asset_id) if removal is not None else None,
             )
         except IntegrityError as exc:
             if "production_runs.project_id" not in str(exc.orig):

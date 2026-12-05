@@ -681,25 +681,8 @@ def _dispatch_next_batch(db: Session, run: ProductionRun, *, settings) -> Produc
     package = db.get(DirectorPackageVersion, run.package_id)
     if package is None:
         raise RunBlocked("PACKAGE_MISSING")
-    # Package confirmation is not a permanent start licence: every dispatch
-    # re-verifies the frozen identities, so a workflow/style/preproduction
-    # change under a confirmed package blocks the next batch with its reason.
     from shine.media.output_layout import output_root
 
-    readiness = package_readiness(
-        db, package, asset_root=output_root(db, settings) if settings is not None else None,
-    )
-    if not readiness["startable"]:
-        blocker = readiness["blockers"][0] if readiness["blockers"] else {"code": "PACKAGE_NOT_STARTABLE"}
-        for episode in episodes:
-            if episode.status not in {"DELIVERED", "BLOCKED"}:
-                episode.status = "BLOCKED"
-                episode.blocker_code = blocker["code"]
-        _event(db, run, "RUN_PACKAGE_NOT_STARTABLE",
-               f"导演包不再可启动：{blocker['code']}，需重新生成并确认导演包",
-               {"code": blocker["code"], "blocker": blocker})
-        db.flush()
-        return None
     policy = package.manifest.get("policy") or {}
     limit = int(policy.get("batch_shot_limit", DEFAULT_BATCH_SHOT_LIMIT) or DEFAULT_BATCH_SHOT_LIMIT)
     # The production strategy is frozen with the package: a restart may not
@@ -725,6 +708,24 @@ def _dispatch_next_batch(db: Session, run: ProductionRun, *, settings) -> Produc
         if not remaining:
             continue
         plan = remaining[0]
+        # Check the frozen environment and the shots being dispatched. The
+        # existing series and delivery ledger own previously dispatched shots.
+        readiness = package_readiness(
+            db, package, asset_root=output_root(db, settings) if settings is not None else None,
+            dispatch_shot_ids=set(plan["shot_ids"]),
+        )
+        if not readiness["startable"]:
+            blocker = next((row for row in readiness["blockers"] if not row.get("dependency_only")),
+                           {"code": "PACKAGE_NOT_STARTABLE"})
+            for pending in episodes:
+                if pending.status not in {"DELIVERED", "BLOCKED"}:
+                    pending.status = "BLOCKED"
+                    pending.blocker_code = blocker["code"]
+            _event(db, run, "RUN_PACKAGE_NOT_STARTABLE",
+                   blocker.get("message") or "冻结的拍摄方案已不可用，请重新确认拍摄方案。",
+                   {"code": blocker["code"], "blocker": blocker})
+            db.flush()
+            return None
         batch = ProductionRunBatch(
             run_id=run.id,
             episode_row_id=episode.id,
@@ -1459,8 +1460,39 @@ def _cut_fits_after_reference_limit(db, item, shot, issue) -> bool:
     )
 
 
+def _remove_picture_for_resume(db: Session, item: ProductionSeriesItem, shot: Shot, *,
+                               asset_id: str, actor: str) -> None:
+    from shine.schemas import ShotBindingInput
+    from shine.services import reference_limit_message, require_project, revise_shot_record
+
+    links = list(shot.bindings)
+    if not any(link.asset_id == asset_id and link.use_as == "picture" for link in links):
+        raise HTTPException(409, detail={
+            "code": "RUN_REFERENCE_NOT_BOUND",
+            "message": "所选参考图当前没有绑在这一镜。请重新选择要移除的参考图。",
+        })
+    spec = ShotSpec.model_validate(shot.spec)
+    required_asset_ids = [ref for ref in spec.required_asset_ids if ref != asset_id]
+    revise_shot_record(
+        db, require_project(db, shot.project_id), shot, actor=actor,
+        spec=spec.model_copy(update={"required_asset_ids": required_asset_ids}),
+        bindings=[ShotBindingInput(asset_id=link.asset_id, use_as=link.use_as, role=link.role,
+                                   frame_role=link.frame_role, ordinal=link.ordinal)
+                  for link in links if link.asset_id != asset_id],
+    )
+    issue = _reference_capacity_issue(db, item, shot)
+    if issue is not None:
+        message = (reference_limit_message(issue, spec.continuity.mode)
+                   if isinstance(issue, PromptCompilationError) else issue.message)
+        raise HTTPException(409, detail={
+            "code": issue.code,
+            "message": f"移除这张参考图后仍无法接拍。{message} 本次移除已撤销。",
+        })
+
+
 def _resume_safe_pre_submit_series(
     db: Session, run: ProductionRun, *, actor: str, cut_shot_id: str | None = None,
+    remove_reference: tuple[str, str] | None = None,
 ) -> int:
     """Reopen only run series whose failed item is proven not to have reached H3.
 
@@ -1571,8 +1603,9 @@ def _resume_safe_pre_submit_series(
             collect_unbound_transfer_families(profile.media_transfers or {}, manifest, current_assets)
         return True
 
+    edited_shot_id = remove_reference[0] if remove_reference is not None else cut_shot_id
     for batch in _batch_rows(db, run.id):
-        if cut_shot_id is not None and (not batch.series_id or cut_shot_id not in batch.shot_ids):
+        if edited_shot_id is not None and (not batch.series_id or edited_shot_id not in batch.shot_ids):
             continue
         if batch.status == "BLOCKED" and not batch.series_id and batch.failure_code == "BATCH_DISPATCH_REFUSED":
             if shot_ownership(db, run.project_id, list(batch.shot_ids or [])):
@@ -1629,7 +1662,7 @@ def _resume_safe_pre_submit_series(
         current_job: Job | None = None
         current_manifest: list[dict[str, Any]] = []
 
-        if series.failure_code == "SERIES_EXECUTION_FAILED:HTTPException" and cut_shot_id is None:
+        if series.failure_code == "SERIES_EXECUTION_FAILED:HTTPException" and edited_shot_id is None:
             blocked = next((item for item in items if item.status == "BLOCKED"), None)
             job = db.get(Job, blocked.job_id) if blocked and blocked.job_id else None
             if not blocked or not job or job.provider != "comfyui" or job.status != "NEEDS_REVIEW" \
@@ -1690,7 +1723,7 @@ def _resume_safe_pre_submit_series(
             if not plan.get("resumable"):
                 continue
             if plan.get("kind") == "COMPLETE_SERIES":
-                if cut_shot_id is not None or series.finalization_state not in {"NONE", "RELEASED"}:
+                if edited_shot_id is not None or series.finalization_state not in {"NONE", "RELEASED"}:
                     continue
                 resume_series_in_session(db, series.id, actor=actor)
                 batch.status = "PASSED"
@@ -1709,8 +1742,8 @@ def _resume_safe_pre_submit_series(
             profile = db.get(WorkflowProfile, series.workflow_profile_id or "") if series.workflow_profile_id else None
             if current_item is None or shot is None:
                 continue
-            reference_refusal = current_job is None and _reference_limit_recorded(series)
-            if cut_shot_id is not None and (cut_shot_id != shot.id or not reference_refusal):
+            reference_refusal = not current_item.job_id and _reference_limit_recorded(series)
+            if edited_shot_id is not None and (edited_shot_id != shot.id or not reference_refusal):
                 continue
             manifest = manifest_from_shot_bindings(db, shot)
             if not current_bindings_are_safe(shot, profile, manifest, series=series):
@@ -1725,6 +1758,12 @@ def _resume_safe_pre_submit_series(
                         continue
                     apply_shot_continuity(db, shot, ContinuityMode.CUT, None, None,
                                           "", actor, predecessor=None)
+                elif remove_reference is not None:
+                    if not isinstance(issue, PromptCompilationError) or issue.details.get("family") not in {
+                        "image", "total",
+                    }:
+                        continue
+                    _remove_picture_for_resume(db, current_item, shot, asset_id=remove_reference[1], actor=actor)
                 elif issue is not None:
                     continue
                 current_item.continuity_mode = ShotSpec.model_validate(shot.spec).continuity.mode.value
@@ -1917,9 +1956,11 @@ def run_blockers(db: Session, run: ProductionRun, *, episodes=None, batches=None
 
 
 def resume_run(session_factory, run_id: str, *, actor: str = "user",
-               expected_version: int | None = None, cut_shot_id: str | None = None) -> str:
+               expected_version: int | None = None, cut_shot_id: str | None = None,
+               remove_reference: tuple[str, str] | None = None) -> str:
+    edits_shot = cut_shot_id is not None or remove_reference is not None
     with session_factory.begin() as db:
-        if cut_shot_id is not None and db.get_bind().dialect.name == "sqlite":
+        if edits_shot and db.get_bind().dialect.name == "sqlite":
             # The explicit edit and release of the existing blocked batch commit together.
             db.execute(text("BEGIN IMMEDIATE"))
         run = db.get(ProductionRun, run_id)
@@ -1927,18 +1968,20 @@ def resume_run(session_factory, run_id: str, *, actor: str = "user",
             return "GONE"
         if expected_version is not None and run.state_version != expected_version:
             return "STATE_VERSION_CONFLICT"
-        if cut_shot_id is not None and run.status != "NEEDS_REVIEW":
+        if edits_shot and run.status != "NEEDS_REVIEW":
             return "STATE_VERSION_CONFLICT"
         if run.status not in {"PAUSED", "PAUSE_REQUESTED", "NEEDS_REVIEW"}:
             return run.status
 
         recovered = 0
         if run.status == "NEEDS_REVIEW":
-            recovered = _resume_safe_pre_submit_series(db, run, actor=actor, cut_shot_id=cut_shot_id)
-            if cut_shot_id is not None and not recovered:
+            recovered = _resume_safe_pre_submit_series(
+                db, run, actor=actor, cut_shot_id=cut_shot_id, remove_reference=remove_reference,
+            )
+            if edits_shot and not recovered:
                 raise HTTPException(409, detail={
                     "code": "RUN_CONTINUITY_CHANGE_NOT_APPLIED",
-                    "message": "当前镜头已不满足切开续拍的条件。页面将刷新，显示这次运行最新的原因和操作。",
+                    "message": "当前镜头已不满足安全续拍的条件。请刷新进度，查看这次拍摄的最新状态。",
                 })
 
         # Re-read what really happened while the run stood still: a blocker
