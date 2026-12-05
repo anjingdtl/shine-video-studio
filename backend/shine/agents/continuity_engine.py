@@ -3765,7 +3765,9 @@ _REPAIRS = {
     "BEAT_NOT_COVERED": "The previous answer left scene beats without any shot ({beat_ids}). Every beat appears "
                         "exactly once, in order, as a shot's opening beat_ids or inside a cut.",
     "BEAT_COVERED_TWICE": "The previous answer shot these beats more than once ({beat_ids}). Each beat belongs to "
-                          "exactly one shot.",
+                          "one picture only. A shot's opening beat_ids and its internal_cuts[].beat_ids are "
+                          "consecutive, non-overlapping lists. If an internal cut repeats a beat, give the later "
+                          "beat its own shot and let the server place the dialogue.",
     "BEAT_OUT_OF_ORDER": "The previous answer shot the beats out of the scene's order (got {beat_ids}; the scene "
                          "has {expected}). Shoot the beats in the order the scene lists them.",
     "DIALOGUE_NOT_IN_SCENE": "The previous answer has a spoken line the scene does not say ({where}). Copy every "
@@ -3849,9 +3851,10 @@ _REPAIRS = {
                                       "({where}: previous={previous_state}, opening={opening_state}). Keep "
                                       "blocking.placements[].prop_state causal across shots: if a prop or blade "
                                       "was planted_or_placed at the end of the previous shot, the next shot must "
-                                      "open with prop_state=planted_or_placed until visibly pulled out or picked up "
-                                      "(never jump directly to held, and never pull an already-raised blade out of "
-                                      "the ground).",
+                                      "open with prop_state=planted_or_placed. If this beat actually picks it up, "
+                                      "record prop_state=held in blocking.state_changes for that actor at the "
+                                      "visible pickup. Keep the opening, movement and exit consistent with the "
+                                      "previous shot and the stated beats.",
     "CROSS_SHOT_MOUNT_CONFLICT": "The previous answer teleported {character} between physical body postures "
                                  "({where}: previous={previous_state}, opening={opening_state}). Keep body posture "
                                  "(mounted, seated, standing, kneeling, lying) and shared physical support consistent "

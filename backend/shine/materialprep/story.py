@@ -1003,7 +1003,7 @@ def _section_apply_evidence(db, project_id, production_section_id):
     # The director streamline's run is the third writer; it uses the same
     # unit/result shape the section runner uses, so the newest of the two
     # run-shaped ledgers wins for this section.
-    from shine.director.streamline import DIRECTOR_STORYBOARD_RUN
+    from shine.director.streamline import DIRECTOR_STORYBOARD_RUN, retained_storyboard_episodes
 
     # A section the director run merged into a narrative neighbour (a bare
     # volume/chapter title) has no shots of its own and is satisfied by that
@@ -1018,9 +1018,7 @@ def _section_apply_evidence(db, project_id, production_section_id):
                 return {"shot_ids": [], "missing": [], "run": candidate,
                         "merged_into": unit.get("production_section_id")}
 
-    # 一个更新但「没有跑过这一场」的导演任务，不能把上一轮已经落镜的场次
-    # 抹成缺失。逐个看最近的导演任务，取第一个真的为这一场产出过镜头的；
-    # 都没有时，才用最新任务的缺失信息（仍如实报告未落镜）。
+    # 新任务只覆盖本次要拆的场次；存量任务误收进来的已确认集也沿用原落镜回执。
     director_runs = db.scalars(select(AgentTaskRecord).where(
         AgentTaskRecord.project_id == project_id,
         AgentTaskRecord.role_id == DIRECTOR_STORYBOARD_RUN,
@@ -1043,6 +1041,11 @@ def _section_apply_evidence(db, project_id, production_section_id):
                                 "reason": "STORYBOARD_NOT_APPLIED"})
                 continue
             shots.extend(shot_ids)
+        episode_id = units[0].get("episode_id")
+        if not shots and episode_id and retained_storyboard_episodes(
+            db, project_id, trace.get("plan_version"), candidate.style_version_id, episode_id=episode_id,
+        ):
+            continue
         # This run covered the section, so its result is the current fact — even
         # when it produced zero shots (a merged title) or has not applied it yet.
         # An older run's shots for the same section are history and are never

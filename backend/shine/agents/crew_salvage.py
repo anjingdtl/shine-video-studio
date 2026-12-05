@@ -13,12 +13,12 @@ This module is that second step.  It is deliberately lossless and timid:
 
 * it only *removes* keys the contract does not know and fills a canonical
   field from a documented alias when the canonical one is absent;
-* it never writes a required creative field (visual prose, dialogue text,
-  composition) — content the model did not produce stays missing and the
-  validation keeps refusing it honestly;
+* missing creative content stays missing; generated camera prose that exceeds
+  its schema limit may be shortened, with the change recorded in the trace;
 * every change is recorded as a note so the artifact's trace can say how the
   answer was read;
-* an answer that validates directly is never touched.
+* an answer that validates directly is left alone unless its opening beat list
+  also repeats the explicit beats of its own internal cut.
 """
 
 from __future__ import annotations
@@ -947,11 +947,18 @@ def _normalize_directed_camera(
     path: str,
     set_default_movement: bool = True,
 ) -> None:
-    """Losslessly normalize DirectedCamera optional enum typos (move / scene_angle / camera_height / camera_setup)."""
+    """Normalize camera enums and keep generated composition inside the contract."""
     for alias_key, canonical_key in _FIELD_ALIASES.get("DirectedCamera", {}).items():
         if alias_key in working and canonical_key not in working:
             working[canonical_key] = working.pop(alias_key)
             notes.append(f"{path}.{alias_key}:aliased_to_{canonical_key}")
+
+    from shine.agents.scene_director import CAMERA_COMPOSITION_MAX
+
+    composition = working.get("composition")
+    if isinstance(composition, str) and len(composition) > CAMERA_COMPOSITION_MAX:
+        working["composition"], _ = _clamp_stage_text(composition, CAMERA_COMPOSITION_MAX)
+        notes.append(f"{path}.composition:clamped_to_{CAMERA_COMPOSITION_MAX}")
 
     raw_move = working.get("move")
     if raw_move is not None:
@@ -1419,6 +1426,26 @@ def _normalize_world_fact(working: dict[str, Any], notes: list[str], *, path: st
             notes.append(f"{path}.{field_name}:spelled_as_{spelled}")
 
 
+def _opening_beats_without_cut_suffix(shot: dict[str, Any]) -> list[str] | None:
+    """Keep the explicit cut and remove its repeated suffix from the opening list."""
+    beat_ids = shot.get("beat_ids")
+    cuts = shot.get("internal_cuts")
+    if not isinstance(beat_ids, list) or not isinstance(cuts, list):
+        return None
+    cut_beats = {
+        beat for cut in cuts if isinstance(cut, dict) and isinstance(cut.get("beat_ids"), list)
+        for beat in cut["beat_ids"] if isinstance(beat, str)
+    }
+    trimmed = list(beat_ids)
+    while trimmed and isinstance(trimmed[-1], str) and trimmed[-1] in cut_beats:
+        trimmed.pop()
+    if trimmed and len(trimmed) < len(beat_ids) and all(
+        isinstance(beat, str) and beat not in cut_beats for beat in trimmed
+    ):
+        return trimmed
+    return None
+
+
 def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
                *, path: str = "$", counter: dict[str, int]) -> Any:
     if model is None:
@@ -1479,22 +1506,9 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
                 mapped_mot = _TRANSITION_MOTIVATION_SYNONYMS[tok_mot]
                 working["transition_motivation"] = mapped_mot
                 notes.append(f"{path}.transition_motivation:synonym_folded_{tok_mot}_to_{mapped_mot}")
-        beat_ids = working.get("beat_ids")
-        cuts = working.get("internal_cuts")
-        if isinstance(beat_ids, list) and isinstance(cuts, list) and len(beat_ids) > 1 and cuts:
-            cut_beats = {
-                b for cut in cuts if isinstance(cut, dict)
-                for b in (cut.get("beat_ids") or []) if isinstance(b, str)
-            }
-            if cut_beats:
-                trimmed = list(beat_ids)
-                while len(trimmed) > 1 and isinstance(trimmed[-1], str) and trimmed[-1] in cut_beats:
-                    trimmed.pop()
-                if len(trimmed) < len(beat_ids) and any(
-                    isinstance(b, str) and b not in cut_beats for b in trimmed
-                ):
-                    working["beat_ids"] = trimmed
-                    notes.append(f"{path}.beat_ids:deduped_internal_cut_beats")
+        if (opening_beats := _opening_beats_without_cut_suffix(working)) is not None:
+            working["beat_ids"] = opening_beats
+            notes.append(f"{path}.beat_ids:deduped_internal_cut_beats")
     for key, value in list(data.items()):
         target = key if key in fields else aliases.get(key)
         if not target or target not in fields:
@@ -1626,24 +1640,10 @@ def salvage_crew_answer(data: Any, contract: type[BaseModel]) -> tuple[Any, list
 
 
 def _has_trailing_cut_beat_overlap(data: Any) -> bool:
-    if not isinstance(data, dict):
-        return False
-    for shot in data.get("shots") or []:
-        if not isinstance(shot, dict):
-            continue
-        beat_ids = shot.get("beat_ids")
-        cuts = shot.get("internal_cuts")
-        if not (isinstance(beat_ids, list) and isinstance(cuts, list) and len(beat_ids) > 1 and cuts):
-            continue
-        cut_beats = {
-            b for cut in cuts if isinstance(cut, dict)
-            for b in (cut.get("beat_ids") or []) if isinstance(b, str)
-        }
-        if cut_beats and isinstance(beat_ids[-1], str) and beat_ids[-1] in cut_beats and any(
-            isinstance(b, str) and b not in cut_beats for b in beat_ids[:-1]
-        ):
-            return True
-    return False
+    shots = data.get("shots") if isinstance(data, dict) else None
+    return isinstance(shots, list) and any(
+        isinstance(shot, dict) and _opening_beats_without_cut_suffix(shot) is not None for shot in shots
+    )
 
 
 def parse_with_salvage(data: Any, contract: type[BaseModel]) -> tuple[BaseModel, list[str]]:
@@ -1654,7 +1654,7 @@ def parse_with_salvage(data: Any, contract: type[BaseModel]) -> tuple[BaseModel,
     failure path reports exactly what the contract refused — never a synthetic
     error that hides the real one.
     """
-    if contract.__name__ == "SceneShotBoard" and _has_trailing_cut_beat_overlap(data):
+    if contract.__name__ in {"SceneShotBoard", "SceneSkeleton"} and _has_trailing_cut_beat_overlap(data):
         normalized, notes = salvage_crew_answer(data, contract)
         try:
             return contract.model_validate(normalized), notes

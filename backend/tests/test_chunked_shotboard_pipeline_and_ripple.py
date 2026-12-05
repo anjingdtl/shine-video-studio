@@ -548,7 +548,10 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(
         if title == "PromptStoryFactsTranslation":
             return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
         if title == "SceneSkeleton":
-            return _skeleton_answer(s6_motivation="eyeline_match")
+            skeleton = _skeleton_answer(s6_motivation="eyeline_match")
+            skeleton["scene_stage"]["scale"] = "A doorway separates the hall from the steps."
+            skeleton["scene_stage"]["regions"] = [{"id": "threshold", "description": "The temple threshold."}]
+            return skeleton
         if title == "DPBlockingGroupPatch":
             sids = [s["shot_id"] for s in payload["shots"]]
             b1_requested_shot_ids.append(sids)
@@ -563,17 +566,35 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(
                 }
             # Local repair on S5 fixes entry_state/prop_state AND updates S5 exit_state -> triggers Ripple on S6!
             if is_retry and sids == ["S5"]:
-                fixed = _default_b1_patch(payload["shots"][0], s5_conflict=False)
+                assert schema == {"title": "DPBlockingGroupPatch", "type": "object"}
+                assert payload["current_patch"]["blocking"]["placements"][0]["prop_state"] == "held"
+                target = payload["shots"][0]
+                actor = next(actor for actor in target["world"]["actors"] if actor["character"] == "小倩")
+                assert actor["prop_state"] == "planted_or_placed"
+                fixed = _default_b1_patch(target, s5_conflict=False)
                 local_repair_feedback.append(payload["retry_feedback"])
                 wrong_first = repair_reply == "wrong_first" and len(local_repair_feedback) == 1
                 if repair_reply == "wrong_always" or wrong_first:
                     fixed["shot_id"] = "S4"
-                fixed["exit_state"] = "{{C4}} leaves the gold ingot on the steps and withdraws into mist."
-                return {"shots": [fixed]}
+                changes = {
+                    "shot_id": fixed["shot_id"],
+                    "blocking": {"placements": fixed["blocking"]["placements"]},
+                    "entry_state": fixed["entry_state"],
+                    "exit_state": "{{C4}} leaves the gold ingot on the steps and withdraws into mist.",
+                    "camera": {"composition": fixed["camera"]["composition"]
+                               + " The stone steps remain in the lower frame." * 25},
+                }
+                if repair_reply == "correct":
+                    # The provider's JSON parser rejected a trailing comma.
+                    # Recover the small complete patch without asking again.
+                    raw = json.dumps(changes, ensure_ascii=False)[:-1] + ",}"
+                    raise LLMFormatError("Malformed JSON", details={
+                        "http_status": 200, "finish_reason": "stop", "provider_text": raw,
+                    })
+                return {"shots": [changes]}
             if is_retry and sids == ["S6"]:
-                stitched = _default_b1_patch(payload["shots"][0])
-                stitched["entry_state"] = "{{C1}} peers out as the gold ingot rests on the steps."
-                return {"shots": [stitched]}
+                return {"shots": [{"shot_id": "S6", "entry_state":
+                                   "{{C1}} peers out as the gold ingot rests on the steps."}]}
             return {"shots": [_default_b1_patch(s) for s in payload["shots"]]}
         if title == "PerformanceGroupPatch":
             return {"shots": [_default_b2_patch(s) for s in payload["shots"]]}
@@ -627,6 +648,14 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(
         tel = dir_task.trace["chunked_shotboard"]
         assert tel["stage_c_local_repairs"] == 1
         assert tel["stage_c_ripple_repairs"] == 1
+        board = db.scalars(select(AgentArtifact).where(
+            AgentArtifact.source_task_id == dir_task.id, AgentArtifact.kind == "SceneShotBoard",
+        )).one()
+        s5 = next(shot for shot in board.payload_json["shots"] if shot["id"] == "S5")
+        assert s5["camera"]["movement"] == _default_b1_patch({
+            "shot_id": "S5", "framed_characters": ["小倩"],
+        })["camera"]["movement"]
+        assert any("composition:clamped_to" in note for note in dir_task.trace["salvage_notes"])
 
 
 def test_one_click_rollback_flag_restores_monolithic_scene_board(api, monkeypatch):

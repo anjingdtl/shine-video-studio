@@ -22,6 +22,13 @@ from shine.literary.drama import (
 )
 from shine.materialprep.pacing import resolve_film_profile
 
+SCENE_BOARD_REPAIR_OUTPUT = (
+    "\nFor this local repair, return one JSON object with the requested shot_id and only the fields "
+    "that must change. Omit unchanged fields from the current_patch, including unchanged members of "
+    "nested objects. If an array changes, return the updated array for that field. "
+    "Keep all source beats, speakers, dialogue and server timing unchanged."
+)
+
 # The official H3 constraints that every crew output must survive.  Each line
 # names the rule id of the locked pack so a rejection can be traced back to it.
 H3_ALIGNMENT = (

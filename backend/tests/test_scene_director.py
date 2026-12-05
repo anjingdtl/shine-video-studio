@@ -59,6 +59,39 @@ def board_of(*shots):
     return director.SceneShotBoard.model_validate({"shots": list(shots)}).model_dump(mode="json")
 
 
+def test_skeleton_reuses_cut_beat_normalization_before_scheduling_dialogue():
+    from shine.agents.crew_salvage import parse_with_salvage
+
+    raw = {
+        "scene_stage": {"layout_summary": "The counter divides the shop."},
+        "shots": [
+            {"id": "S1", "beat_ids": ["B1", "B2"], "duration_s": 8,
+             "camera_setup": "establishing_wide", "scene_angle": "front",
+             "transition_motivation": "establishing_reset", "framed_characters": ["老周"],
+             "internal_cuts": [{"start_s": 4, "beat_ids": ["B2"], "characters": ["客人"]}]},
+            {"id": "S2", "beat_ids": ["B3"], "duration_s": 5,
+             "camera_setup": "single_focus", "scene_angle": "left",
+             "transition_motivation": "match_on_action", "framed_characters": ["客人"]},
+        ],
+    }
+    skeleton, notes = parse_with_salvage(raw, director.SceneSkeleton)
+    board, _ = director.skeleton_to_board_stub(skeleton, SCENE, {})
+    shot = board["shots"][0]
+    assert shot["beat_ids"] == ["B1"]
+    assert shot["internal_cuts"][0]["beat_ids"] == ["B2"]
+    assert [line["text"] for line in shot["dialogue"]] == ["又停在十二点。", "这次别再停了。"]
+    assert shot["dialogue"][0]["end_s"] <= 4 <= shot["dialogue"][1]["start_s"]
+    assert notes == ["$.shots[0].beat_ids:deduped_internal_cut_beats"]
+    assert raw["shots"][0]["beat_ids"] == ["B1", "B2"]
+
+    # A beat reused in a different shot is a genuine coverage error.
+    raw["shots"][1]["beat_ids"] = ["B2", "B3"]
+    skeleton, _ = parse_with_salvage(raw, director.SceneSkeleton)
+    board, _ = director.skeleton_to_board_stub(skeleton, SCENE, {})
+    verdict = engine.review_scene_board(board, SCENE, {}, stage="skeleton")
+    assert any(ref["code"] == "BEAT_COVERED_TWICE" for ref in verdict.refusals)
+
+
 def test_the_contract_admits_one_cut_and_only_shootable_segments():
     cut = {"start_s": 3.0, "beat_ids": ["B2"], "visual_description": "The guest at the counter."}
     assert director.SceneShotBoard.model_validate({"shots": [directed("S1", ["B1"], internal_cuts=[cut])]})

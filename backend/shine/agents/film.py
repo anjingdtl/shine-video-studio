@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from shine.agents import continuity_engine, scene_director
 from shine.agents.cinema_skills import select_skills_for_role
-from shine.agents.crew_prompts import arbiter_prompt, crew_prompt
+from shine.agents.crew_prompts import SCENE_BOARD_REPAIR_OUTPUT, arbiter_prompt, crew_prompt
 from shine.agents.editorial_timing import (
     MAX_SEGMENT_S,
     editorial_timing_blocker,
@@ -2981,14 +2981,19 @@ class FilmAgentDispatcher:
                 if isinstance(production.get("previous_shot"), dict)
                 else None
             )
-            world_by_id: dict[str, Any] = {
-                str(s["id"]): continuity_engine.shot_world_snapshot(
-                    skeleton_board.get("scene_stage"), stub_shots, shot_index,
+            world_tokens = continuity_engine._character_token_map(
+                production.get("character_tokens"), skeleton_board.get("character_tokens")
+            )
+
+            def opening_world(shots: list[dict[str, Any]], shot_index: int) -> dict[str, Any] | None:
+                return continuity_engine.shot_world_snapshot(
+                    skeleton_board.get("scene_stage"), shots, shot_index,
                     previous=previous_landed,
-                    token_map=continuity_engine._character_token_map(
-                        production.get("character_tokens"), skeleton_board.get("character_tokens")
-                    ),
+                    token_map=world_tokens,
                 )
+
+            world_by_id = {
+                str(s["id"]): opening_world(stub_shots, shot_index)
                 for shot_index, s in enumerate(stub_shots)
             }
             plans_by_id = {
@@ -3323,22 +3328,30 @@ class FilmAgentDispatcher:
             salvage_notes_all.extend(merge_notes)
 
             repair_groups = {"b1": scene_director.DPBlockingGroupPatch, "b3": scene_director.FoleyScenePatch}
+            repairs_by_worker = {"b1": b1_by_id, "b2": b2_by_id, "b3": b3_by_id}
 
             def _repair_call(kind, sys_p, payload_obj, schema_obj, shot):
                 sid = str(shot["id"])
+                current_patch = repairs_by_worker[kind][sid]
+                # The wire reply can be sparse. All owned fields are validated
+                # by the original contract once they are merged with Stage B.
+                repair_schema = {"title": schema_obj["title"], "type": "object"}
                 feedback = (
-                    f"{payload_obj['retry_feedback']} Return exactly one patch in shots. "
+                    f"{payload_obj['retry_feedback']} "
                     f"Copy the requested shot_id {sid!r} verbatim."
                 )
                 last_err = None
                 for rep_try in range(2):
-                    req_obj = {**payload_obj, "retry_feedback": feedback}
+                    req_obj = {**payload_obj, "current_patch": current_patch, "retry_feedback": feedback}
                     if last_err:
-                        req_obj["retry_feedback"] += f" Previous patch was unusable ({last_err}). Use the exact schema."
+                        req_obj["retry_feedback"] += (
+                            f" Previous patch was unusable ({last_err}). "
+                            "Return only the matching shot and its changed fields as compact JSON."
+                        )
                     compiled_r = compile_request(
-                        system=sys_p,
+                        system=sys_p + SCENE_BOARD_REPAIR_OUTPUT,
                         user=json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")),
-                        schema=schema_obj,
+                        schema=repair_schema,
                     )
                     format_error = None
                     try:
@@ -3360,14 +3373,28 @@ class FilmAgentDispatcher:
                         salvage_notes_all.append(f"stage_c_repair:{rep_try}:recovered_from_llm_format")
                         raw_r = recovered_rep
                     try:
-                        if kind == "b2":
-                            patches, errors = _parse_b2(raw_r, [sid], {sid: shot})
-                            patch = patches.get(sid)
-                            issue = errors.get(sid, "missing_in_response").partition(":")[0]
-                        else:
-                            patches = _parse_b_group(raw_r, repair_groups[kind])
-                            patch = next((patch for patch in patches if patch.shot_id == sid), None)
-                            issue = "missing_in_response"
+                        reply = _parse_json_obj(raw_r)
+                        candidates = reply.get("shots", [reply]) if isinstance(reply, dict) else reply
+                        target = next((item for item in candidates
+                                       if isinstance(item, dict) and (item.get("shot_id") or item.get("id")) == sid),
+                                      None) if isinstance(candidates, list) else None
+                        patch, issue = None, "missing_in_response"
+                        if target is not None:
+                            combined = dict(current_patch)
+                            for key, new_value in target.items():
+                                if key not in current_patch or key == "shot_id":
+                                    continue
+                                old_value = current_patch[key]
+                                combined[key] = ({**old_value, **new_value}
+                                                 if isinstance(old_value, dict) and isinstance(new_value, dict)
+                                                 else new_value)
+                            hydrated = {"shots": [combined]}
+                            if kind == "b2":
+                                patches, errors = _parse_b2(hydrated, [sid], {sid: shot})
+                                patch = patches.get(sid)
+                                issue = errors.get(sid, "missing_in_response").partition(":")[0]
+                            else:
+                                patch = _parse_b_group(hydrated, repair_groups[kind])[0]
                     except json.JSONDecodeError:
                         patch, issue = None, "invalid_json"
                     except ValidationError:
@@ -3430,12 +3457,13 @@ class FilmAgentDispatcher:
                     if "b1" in workers:
                         local_repairs += 1
                         json_total += 1
+                        previous_shot = shots_list[s_idx - 1] if s_idx > 0 else previous_landed
                         one_b1 = {
                             "narrative_spine": spine_b,
                             "halo_context": halo_one,
                             "character_tokens": production.get("character_tokens") or [],
                             "retry_feedback": f"Repair shot {sid}: {repair_note_c}",
-                            **({"previous_shot": shots_list[s_idx - 1]} if s_idx > 0 else {}),
+                            **({"previous_shot": previous_shot} if previous_shot else {}),
                             "shots": [{
                                 "shot_id": sid,
                                 "beat_ids": cur_shot["beat_ids"],
@@ -3450,7 +3478,7 @@ class FilmAgentDispatcher:
                                 "framed_characters": framed_per_shot[s_idx],
                                 "has_internal_cut": bool(cur_shot.get("internal_cuts")),
                                 "beat_details": _shot_beat_details(cur_shot),
-                                "world": world_by_id[sid],
+                                "world": opening_world(shots_list, s_idx),
                             }],
                         }
                         b1_by_id[sid] = _repair_call("b1", b1_sys, one_b1, b1_schema, cur_shot)
@@ -3537,7 +3565,7 @@ class FilmAgentDispatcher:
                                     "framed_characters": framed_per_shot[s_idx + 1],
                                     "has_internal_cut": bool(next_shot.get("internal_cuts")),
                                     "beat_details": _shot_beat_details(next_shot),
-                                    "world": world_by_id[next_sid],
+                                    "world": opening_world(shots_list, s_idx + 1),
                                 }],
                             }
                             b1_by_id[next_sid] = _repair_call(

@@ -965,9 +965,23 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     }, '后台分镜已继续。');
   };
   const blockedEpisode = episodes.find((row) => row.status === 'BLOCKED' && row.blocker);
+  const progressingEpisode = running ? episodes.find((row) =>
+    row.status !== 'BLOCKED' && row.units.some((unit) =>
+      unit.index === state?.cursor && unit.state === 'PENDING')) : undefined;
+  const runLabel = activelyRunning ? '分镜生成中' : '分镜已排队';
   const basisUpdated = Boolean(state?.stale_for_basis && !running);
-  // 主按钮与页内按钮共用同一执行者：暂停→继续；底盘风格/分集已更新→按新设定重新生成；
-  // 全确认→去素材准备；已有可确认落镜→确认全部落镜（不误报「再跑一遍」）；被阻塞且未知→核对+授权重发+重试。
+  const blockedAction: RailAction | null = !blockedEpisode ? null
+    : blockedEpisode.blocker?.uncertain
+      ? { label: '核对并重试被阻塞的集',
+          onClick: () => reconcileAndRetryEpisode(
+            blockedEpisode.episode_id,
+            blockedEpisode.blocker?.reconcile_task_id ?? blockedEpisode.blocker?.failed_task_id ?? null,
+            blockedEpisode.blocker?.reconcile_state_version ?? 0),
+          loading: busy === `reconcile-${blockedEpisode.episode_id}`, icon: <ShieldCheck size={14} /> }
+      : { label: `重试第 ${blockedEpisode.order ?? blockedEpisode.episode_id} 集的卡住场次`,
+          onClick: () => retryEpisode(blockedEpisode.episode_id),
+          loading: busy === `retry-${blockedEpisode.episode_id}`, icon: <RefreshCw size={14} /> };
+  // 右轨和集卡复用逐集重试，保留原任务的失败位置和已完成的工种结果。
   const primary: RailAction | null = running
     ? null
     : state?.status === 'PAUSED'
@@ -976,25 +990,20 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
         ? { label: '按新设定重新生成分镜', onClick: generate, loading: busy === 'generate', icon: <Sparkles size={14} /> }
         : allConfirmed
         ? { label: '去素材准备', onClick: () => onGoStage?.('assets-stage'), icon: <Film size={14} /> }
-        : blockedEpisode?.blocker?.uncertain
-          ? { label: '核对并重试被阻塞的集',
-              onClick: () => reconcileAndRetryEpisode(
-                blockedEpisode.episode_id,
-                blockedEpisode.blocker?.reconcile_task_id ?? blockedEpisode.blocker?.failed_task_id ?? null,
-                blockedEpisode.blocker?.reconcile_state_version ?? 0),
-              loading: busy === `reconcile-${blockedEpisode.episode_id}`, icon: <ShieldCheck size={14} /> }
-          : confirmableEpisodes.length > 0 && !blockedEpisode
+        : blockedAction ?? (confirmableEpisodes.length > 0
             ? { label: confirmableEpisodes.length > 1
                   ? `确认全部已落镜（${confirmableEpisodes.length} 集）`
                   : `确认全部已落镜（第 ${confirmableEpisodes[0].order ?? confirmableEpisodes[0].episode_id} 集）`,
                 onClick: confirmAllReady, loading: busy === 'confirm-all', icon: <Check size={14} /> }
             : { label: state?.task_id ? '再跑一遍（未确认的场次）' : '生成分镜', onClick: generate,
-                loading: busy === 'generate', icon: <Sparkles size={14} /> };
+                loading: busy === 'generate', icon: <Sparkles size={14} /> });
   useStageRail('episode-storyboard', {
     priority: 1,
     primary,
     running: running ? {
-      label: '分镜生成中', done: episodes.reduce((sum, row) =>
+      label: progressingEpisode
+        ? `${runLabel} · 第 ${progressingEpisode.order ?? progressingEpisode.episode_id} 集` : runLabel,
+      done: episodes.reduce((sum, row) =>
         sum + row.units.filter((unit) => unit.state === 'APPLIED').length, 0),
       total: episodes.reduce((sum, row) => sum + row.units.length, 0) || undefined,
     } : null,
@@ -1010,7 +1019,8 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
             ? `${readyCount}/${episodes.length} 集已确认。`
             : '先生成，再按集浏览、修改并确认镜头表。'}</p>
       </div>
-      {episodes.length > 0 && <button type="button" className="btn-secondary" onClick={() => void load().catch(() => undefined)}>
+      {episodes.length > 0 && <button type="button" className="btn-secondary"
+        onClick={() => void load().then(() => journeyRefreshRef.current?.()).catch(() => undefined)}>
         <RefreshCw size={12} /> 刷新
       </button>}
     </div>
@@ -1018,7 +1028,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     <div className="episode-actions">
       {!railPresent && <button type="button" className="btn-primary" disabled={busy !== '' || running || !primary}
         onClick={primary?.onClick}>
-        <Play size={13} /> {running ? '分镜生成中…' : primary?.label}
+        <Play size={13} /> {running ? `${runLabel}…` : primary?.label}
       </button>}
       {basisUpdated && <span className="run-hint">
         <TriangleAlert size={12} /> 已冻结的导演风格或分集方案已更新；建议点「按新设定重新生成分镜」按最新预算与风格拆镜。
@@ -1075,7 +1085,8 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
       // 所以在镜头表里占「下一镜」一行；镜位按同一份 集→场→镜 join 累加。
       const frontierUnit = blocked
         ? episode.units.find((unit) => unit.index === episode.blocker?.unit_index)
-        : running ? episode.units.find((unit) => unit.state !== 'APPLIED') : undefined;
+        : progressingEpisode === episode
+          ? episode.units.find((unit) => unit.index === state?.cursor) : undefined;
       let frontierPosition = table?.shots.length ?? episode.shot_ids.length;
       if (frontierUnit && (episode.sections?.length ?? 0) > 0) {
         frontierPosition = 0;
@@ -1232,7 +1243,8 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                   <td>{frontierPosition}</td>
                   <td className="shot-scene">{sectionLabels.get(frontierUnit.production_section_id) ?? '—'}</td>
                   <td className="shot-beat">
-                    {blocked ? '被阻塞 · 待落镜（原因与核对按钮见上方）' : '生成中 · 待落镜'}
+                    {blocked ? '被阻塞 · 待落镜（原因与处理按钮见上方）'
+                      : activelyRunning ? '生成中 · 待落镜' : '已排队 · 待落镜'}
                   </td>
                   <td><span className="muted">—</span></td>
                   <td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>
@@ -1282,7 +1294,8 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
               onClick={() => confirmEpisode(episode.episode_id, true)}>接受偏差并确认本集</button>
           </div>}
           {!table?.shots.length && !blocked && <p className="empty-inline">
-            这一集的分镜还没落镜；{running ? '后台正在生成。' : '点击上方按钮生成。'}
+            这一集的分镜还没落镜。{activelyRunning && progressingEpisode === episode
+              ? '后台正在生成。' : running ? '等待后台处理。' : '点击上方按钮生成。'}
           </p>}
         </div>
       </details>;

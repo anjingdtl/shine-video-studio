@@ -830,6 +830,65 @@ def test_blocked_episode_retry_resumes_and_finishes(api):
     assert all(row["status"] == "APPLIED" for row in state["episodes"])
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_confirmed_episode_keeps_its_receipts_when_resuming_the_other_episode(api, legacy):
+    client, factory, settings = api
+    prepared = _prepare_project(client, sections=4)
+    project = prepared["project"]
+    root = f"/api/v1/projects/{project}/director/storyboard"
+    book = _storyboard_book(client, project, episode_count=2, target_seconds=60)
+    _confirm_book(client, project, book["plan_version"], book["plan_sha256"])
+    pending_section = prepared["outline"]["sections"][2]["production_section_id"]
+    first_id = client.post(f"{root}/generate", json={}, headers=LOCAL).json()["task_id"]
+    _run_storyboard_to_rest(client, settings, project, fail_section=pending_section)
+    first_table = client.get(f"{root}/episodes/ep-01/shots").json()
+    approved_shots = first_table["confirmed_shot_ids"]
+    assert approved_shots
+
+    latest_id = client.post(f"{root}/generate", json={}, headers=LOCAL).json()["task_id"]
+    assert latest_id != first_id
+    with factory() as db:
+        latest = db.get(AgentTaskRecord, latest_id)
+        assert {unit["episode_id"] for unit in latest.trace["units"]} == {"ep-02"}
+    if legacy:
+        _run_storyboard_to_rest(client, settings, project, fail_section=pending_section)
+        with factory.begin() as db:
+            # An old worker queued every scene after ep-01 had already been
+            # confirmed, then blocked both episodes without landing new shots.
+            latest = db.get(AgentTaskRecord, latest_id)
+            earlier = [unit for unit in db.get(AgentTaskRecord, first_id).trace["units"]
+                       if unit["episode_id"] == "ep-01"]
+            units = earlier + latest.trace["units"]
+            blocked = latest.trace["blocked_episodes"]["ep-02"]
+            latest.trace = {
+                **latest.trace, "units": units, "cursor": len(units),
+                "blocked_episodes": {
+                    "ep-01": {"unit_index": 0},
+                    "ep-02": {**blocked, "unit_index": blocked["unit_index"] + len(earlier)},
+                },
+            }
+
+    state = client.get(f"{root}/state").json()
+    assert state["episodes"][0]["status"] == "APPLIED"
+    assert state["episodes"][0]["shot_ids"] == approved_shots
+    assert state["episodes"][0]["pending_section_count"] == 0
+    assert state["episodes"][0]["blocker"] is None
+    if legacy:
+        assert state["episodes"][1]["status"] == "BLOCKED"
+        retry = client.post(f"{root}/episodes/ep-02/retry",
+                            json={"expected_state_version": state["state_version"]}, headers=LOCAL)
+        assert retry.status_code == 202, retry.text
+
+    _run_storyboard_to_rest(client, settings, project)
+    state = client.get(f"{root}/state").json()
+    assert state["status"] == "SUCCEEDED", state
+    assert state["episodes"][0]["shot_ids"] == approved_shots
+    assert state["episodes"][1]["shot_ids"]
+    with factory() as db:
+        latest = db.get(AgentTaskRecord, latest_id)
+        assert {result["unit"]["episode_id"] for result in latest.trace["results"]} == {"ep-02"}
+
+
 def test_a_structured_landing_refusal_is_named_not_HTTPException(api, monkeypatch):
     """A gate that refuses with ``{"code": ...}`` must not surface as "HTTPException".
 

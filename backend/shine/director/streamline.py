@@ -823,7 +823,6 @@ def queue_director_storyboard(db, project_id: str, *, actor: str, plan_version: 
     # covers a whole section is preferred over the raw slice; everything else keeps
     # the raw source.  Only adopted units gain fields, so a project without scene
     # scripts keeps a byte-identical unit list (and request identity).
-    adopted_scripts = 0
     for unit in units:
         section = sections_by_id.get(unit["production_section_id"])
         if section is None:
@@ -835,7 +834,6 @@ def queue_director_storyboard(db, project_id: str, *, actor: str, plan_version: 
             unit["creative_source"] = selection["source"]
             unit["script_artifact_id"] = selection["script_artifact_id"]
             unit["script_sha256"] = selection["script_sha256"]
-            adopted_scripts += 1
     # The episode plan's target_seconds reaches the crew as the length each
     # scene is WRITTEN to: the drama layer shares an episode's seconds among
     # its scenes by dramatic weight (``literary.drama.scene_budgets``).  It is
@@ -847,6 +845,8 @@ def queue_director_storyboard(db, project_id: str, *, actor: str, plan_version: 
     old = db.scalar(select(AgentTaskRecord).where(AgentTaskRecord.request_identity == identity))
     if old and old.status in story.REUSABLE_TASK_STATUSES:
         return {"task_id": old.id, "status": old.status, "replayed": True}
+    retained = retained_storyboard_episodes(db, project_id, plan.version, project.frozen_style_version_id)
+    units = [unit for unit in units if unit["episode_id"] not in retained]
     row = AgentTaskRecord(
         project_id=project_id, role_id=DIRECTOR_STORYBOARD_RUN, request_identity=identity,
         input_hash=identity, asset_manifest_hash=asset_hash,
@@ -862,7 +862,7 @@ def queue_director_storyboard(db, project_id: str, *, actor: str, plan_version: 
                "style_version_id": project.frozen_style_version_id, "asset_manifest_hash": asset_hash,
                "locked_facts": outline.payload_json.get("locked_facts", []),
                "stage": "STORYBOARD", "units": units, "cursor": 0, "results": [],
-               "creative_scripts_adopted": adopted_scripts,
+               "creative_scripts_adopted": sum("script_artifact_id" in unit for unit in units),
                "blocked_episodes": {}, "automatic_replay": False},
     )
     db.add(row)
@@ -882,6 +882,29 @@ def _latest_plan(db, project_id: str, version: int | None = None):
     rows = db.scalars(query.order_by(DirectorEpisodePlan.version.desc())).all()
     confirmed = [row for row in rows if row.status == "CONFIRMED"]
     return confirmed[0] if confirmed else (rows[0] if rows else None)
+
+
+def retained_storyboard_episodes(db, project_id: str, plan_version: int | None,
+                                 style_version_id: str | None, *, episode_id: str | None = None) -> set[str]:
+    """Episodes already confirmed on the plan and style this run starts from."""
+    if plan_version is None or style_version_id is None:
+        return set()
+    plan = _latest_plan(db, project_id, plan_version)
+    if plan is None or plan.status not in {"CONFIRMED", "SUPERSEDED"}:
+        return set()
+    approved = {
+        episode["episode_id"]: episode["shot_ids"] for episode in (plan.payload or {}).get("episodes", [])
+        if episode.get("shot_ids") and (episode_id is None or episode.get("episode_id") == episode_id)
+    }
+    if not approved:
+        return set()
+    shot_ids = {shot_id for ids in approved.values() for shot_id in ids}
+    same_style = set(db.scalars(select(Shot.id).where(
+        Shot.project_id == project_id,
+        Shot.id.in_(shot_ids),
+        Shot.spec["style_version_id"].as_string() == style_version_id,
+    )))
+    return {episode_id for episode_id, ids in approved.items() if same_style.issuperset(ids)}
 
 
 def _carryover_facts(db, project_id: str, prior_section_id: str | None) -> list[str]:
@@ -1014,10 +1037,14 @@ def run_pending_director_storyboard(factory, settings, worker_id, *, gateway=Non
         row.state_version += 1
         task_id, version, project_id = row.id, row.state_version, row.project_id
         state = dict(row.trace)
+        retained = retained_storyboard_episodes(db, project_id, state.get("plan_version"), row.style_version_id)
+        if retained:
+            state["blocked_episodes"] = {episode_id: marker for episode_id, marker
+                                         in state.get("blocked_episodes", {}).items() if episode_id not in retained}
     with _renew_story_claim(factory, task_id, version, worker_id, heartbeat_fn):
         try:
             _advance_director_unit(factory, settings, gateway, task_id, version,
-                                   worker_id, project_id, state)
+                                   worker_id, project_id, state, retained)
         except Exception as exc:  # noqa: BLE001 - a unit fault must not kill the worker
             logger.exception("director_storyboard_fault task=%s", task_id)
             code = _fault_code(exc)
@@ -1043,7 +1070,7 @@ def run_pending_director_storyboard(factory, settings, worker_id, *, gateway=Non
     return True
 
 
-def _advance_director_unit(factory, settings, gateway, task_id, version, worker_id, project_id, state):
+def _advance_director_unit(factory, settings, gateway, task_id, version, worker_id, project_id, state, retained):
     from types import SimpleNamespace
 
     from shine.api_film import ApplyCamera, StoryboardRequest, apply_camera, generate_storyboard
@@ -1052,14 +1079,19 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
     from shine.models import Project
 
     units = state["units"]
-    cursor = state.get("cursor", 0)
     blocked = state.get("blocked_episodes", {})
-    # Skip the units of an episode that already failed: an independent
-    # episode continues.  Every unit of every other episode is storyboarded
-    # in order to the end of the episode; an episode's landed seconds are
-    # never a reason to leave its last scenes unshot.
-    while cursor < len(units) and units[cursor]["episode_id"] in blocked:
-        cursor += 1
+    applied_offsets = {(r.get("unit") or {}).get("start_offset") for r in state.get("results", [])}
+
+    def next_pending_index(start: int) -> int:
+        # Retrying can rewind across landed units and episodes this run already
+        # inherited from the confirmed plan. Only unfinished units need the crew.
+        return next((index for index in range(start, len(units))
+                     if units[index]["episode_id"] not in blocked
+                     and units[index]["episode_id"] not in retained
+                     and units[index]["start_offset"] not in applied_offsets), len(units))
+
+    cursor = next_pending_index(state.get("cursor", 0))
+    state["cursor"] = cursor
     if cursor >= len(units):
         status = "NEEDS_REVIEW" if blocked else "SUCCEEDED"
         _finish_step(factory, task_id, version, worker_id, {**state, "cursor": cursor}, status,
@@ -1262,9 +1294,7 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
                                         "resume_steps": resume_steps,
                                         "last_blocked_result": result,
                                         "rejections": rejections}}
-        next_cursor = cursor
-        while next_cursor < len(units) and units[next_cursor]["episode_id"] in blocked:
-            next_cursor += 1
+        next_cursor = next_pending_index(cursor + 1)
         state = {**state, "blocked_episodes": blocked, "cursor": next_cursor,
                  "failed_unit_index": cursor,
                  "failed_role": failed_role,
@@ -1813,6 +1843,7 @@ def director_storyboard_state(db, project_id: str) -> dict[str, Any]:
     units = trace.get("units", [])
     results = {(r.get("unit") or {}).get("start_offset"): r for r in trace.get("results", [])}
     blocked = trace.get("blocked_episodes", {})
+    retained = retained_storyboard_episodes(db, project_id, trace.get("plan_version"), row.style_version_id)
     # Name each unit's script section so a blocked episode tells the person
     # which scene is stuck, not only that the episode failed.  The units were
     # built from the confirmed outline's production sections, so that same
@@ -1827,6 +1858,8 @@ def director_storyboard_state(db, project_id: str) -> dict[str, Any]:
     # NOT decided here — the plan + section apply ledger own that join.
     unit_views: dict[str, list[dict]] = {}
     for index, unit in enumerate(units):
+        if unit["episode_id"] in retained:
+            continue
         result = results.get(unit["start_offset"])
         applied = (result or {}).get("apply") or {}
         section = section_index.get(unit["production_section_id"])
@@ -1851,7 +1884,7 @@ def director_storyboard_state(db, project_id: str) -> dict[str, Any]:
             episode_id = episode.get("episode_id")
             scenes = episode_scene_facts(db, project_id, episode, section_index)
             ep_units = unit_views.get(episode_id, [])
-            marker = blocked.get(episode_id)
+            marker = None if episode_id in retained else blocked.get(episode_id)
             for sec in scenes:
                 if sec["state"] == "MERGED":
                     continue
@@ -1958,7 +1991,8 @@ def retry_director_episode(db, project_id: str, episode_id: str, *, expected_sta
         raise HTTPException(404, "DIRECTOR_STORYBOARD_RUN_NOT_FOUND")
     trace = row.trace or {}
     blocked = dict(trace.get("blocked_episodes") or {})
-    if episode_id not in blocked:
+    retained = retained_storyboard_episodes(db, project_id, trace.get("plan_version"), row.style_version_id)
+    if episode_id not in blocked or episode_id in retained:
         raise HTTPException(409, {"code": "EPISODE_NOT_BLOCKED",
                                   "message": "这一集当前没有被阻塞", "episode_id": episode_id})
     if row.status not in {"NEEDS_REVIEW", "QUEUED", "PAUSED"}:

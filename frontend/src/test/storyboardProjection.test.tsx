@@ -158,6 +158,60 @@ it('③继承②确认的秒数目标并报名偏差；暂停时主按钮与页�
   stub.restore();
 });
 
+it('③只给当前集显示生成中，收到明确拒绝后右轨重试原场次', async () => {
+  const first = STATE.episodes[0];
+  const nextUnit = { ...first.units[2], index: 3, state: 'PENDING' };
+  const second = {
+    ...first, episode_id: 'ep-02', order: 2, status: 'PENDING', shot_ids: [],
+    units: [nextUnit], sections: [], blocker: null,
+  };
+  const active = {
+    ...STATE, status: 'RUNNING', cursor: 3,
+    episodes: [
+      { ...first, status: 'APPLIED', units: [], blocker: null },
+      second,
+      { ...second, episode_id: 'ep-03', order: 3, units: [{ ...nextUnit, index: 4 }] },
+    ],
+  };
+  let blocked = false;
+  const stub = new StudioStub([
+    { method: 'GET', pattern: /\/director\/storyboard\/state$/, respond: () => jsonResponse(blocked ? {
+      ...active, status: 'NEEDS_REVIEW', state_version: 8,
+      episodes: [active.episodes[0], {
+        ...second, status: 'BLOCKED',
+        units: [{ ...nextUnit, state: 'BLOCKED' }],
+        blocker: { ...first.blocker, unit_index: 3, uncertain: false,
+          summary: '第 2 集有动作拍被重复分配。' },
+      }, active.episodes[2]],
+    } : active) },
+    { method: 'GET', pattern: /\/episodes\/ep-\d+\/shots$/, respond: () => jsonResponse({
+      shots: [], total_editorial_seconds: 0, shot_count: 0,
+    }) },
+    { method: 'GET', pattern: /\/episode-plans$/, respond: () => jsonResponse([]) },
+    { method: 'POST', pattern: /\/episodes\/ep-02\/retry$/, respond: () => jsonResponse({
+      task_id: 'run-1', status: 'QUEUED', episode_id: 'ep-02',
+    }) },
+  ]);
+  render(
+    <StageRailProvider stageId="storyboard" stageLabel="第③步 · 镜头拆解">
+      <EpisodeStoryboardPanel projectId="p1" />
+    </StageRailProvider>,
+  );
+  expect(await screen.findByText('分镜生成中 · 第 2 集')).toBeInTheDocument();
+  expect(screen.getAllByText('生成中 · 待落镜')).toHaveLength(1);
+  blocked = true;
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '刷新' }));
+  const retry = await screen.findByRole('button', { name: '重试第 2 集的卡住场次' });
+  expect(screen.queryByText(/分镜生成中/)).toBeNull();
+  await user.click(retry);
+  await waitFor(() => expect(stub.callsOf('POST', /\/episodes\/ep-02\/retry$/)).toHaveLength(1));
+  expect(stub.callsOf('POST', /\/episodes\/ep-02\/retry$/)[0].body)
+    .toMatchObject({ expected_state_version: 8 });
+  expect(stub.callsOf('POST', /\/director\/storyboard\/generate$/)).toHaveLength(0);
+  stub.restore();
+});
+
 it('超窗时确认的是整集全部落镜：不取前缀，偏差由用户显式接受（服务端具名拒绝后）', async () => {
   const overrunState = {
     ...STATE, status: 'SUCCEEDED',

@@ -133,6 +133,7 @@ class FormationState(APIModel):
         return not (self.region_id.strip() or self.contact is not None or self.gaps)
 
 
+CAMERA_COMPOSITION_MAX = 800
 FOCUS_SUBJECT_MAX = 80
 """How long the subject a camera serves may be.
 
@@ -153,7 +154,7 @@ def _focus_subject(value) -> str:
 class DirectedCamera(APIModel):
     """What the camera does in one render segment, and why."""
     composition: str = Field(
-        min_length=1, max_length=800,
+        min_length=1, max_length=CAMERA_COMPOSITION_MAX,
         description="English prose: the starting framing, each subject's position in the frame, the camera's "
                     "distance and eye level, and the framing the shot settles into.")
     shot_size: str = Field(default="", max_length=60)
@@ -427,7 +428,7 @@ class SceneSkeleton(APIModel):
 class DPCameraDetails(APIModel):
     """Stage B-1 camera execution details (never alters Stage A camera_setup/focus_subject/scene_angle)."""
 
-    composition: str = Field(min_length=1, max_length=800)
+    composition: str = Field(min_length=1, max_length=CAMERA_COMPOSITION_MAX)
     shot_size: str = Field(default="", max_length=60)
     angle: str = Field(default="", max_length=120)
     lens: str = Field(default="", max_length=120)
@@ -1592,7 +1593,8 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         "whip_pan -> 'whip'; non-static moves MUST have non-empty motive). "
         "Keep shots with internal_cuts static or small "
         "(no crane/orbit/zoom/whip_pan). "
-        "Define framing boundaries and headroom in composition. When a moving performer must stay legible, "
+        f"Define framing boundaries and headroom in composition (at most {CAMERA_COMPOSITION_MAX} characters). "
+        "When a moving performer must stay legible, "
         "give the path a motivated light source through the exit pose and keep foreground occlusion brief. "
         "foreground_parallax is architectural/atmospheric only (no weapons/horses/body parts). "
         "5. THE WORLD DECIDES THE FRAME: shots[].world is the world each shot opens on (scale, regions, formations "
