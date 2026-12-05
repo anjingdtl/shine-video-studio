@@ -1677,13 +1677,14 @@ def _mark_imported_script_units(factory, project: str) -> None:
         run.trace = {**run.trace, "units": units}
 
 
-def test_unknown_continuity_resend_preserves_failed_role_and_reuses_succeeded_lane(api):
+@pytest.mark.parametrize("replacement_rejected", [False, True])
+def test_unknown_continuity_resend_preserves_failed_role_and_reuses_succeeded_lane(api, replacement_rejected):
     """Regression for live 2026-11-22: after reconcile + resend-unknown marks the
     failed continuity task SUPERSEDED, episode retry must resume at continuity_supervisor
     (never restarting from scriptwriter) and reuse the already-succeeded sub-lane."""
     import json
 
-    from shine.llm.base import LLMConnectionError
+    from shine.llm.base import LLMConnectionError, LLMFormatError
 
     client, factory, settings = api
     prepared = _prepare_project(client, sections=1)
@@ -1744,10 +1745,17 @@ def test_unknown_continuity_resend_preserves_failed_role_and_reuses_succeeded_la
 
     def tracking_responder(messages, schema):
         resumed_calls.append(schema.get("title") or "")
+        if replacement_rejected and schema.get("title") == "ContinuityReport":
+            raise LLMFormatError("Invalid replacement response", details={"http_status": 200})
         return base(messages, schema)
 
     _run_storyboard_to_rest(client, settings, project, responder=tracking_responder)
     final_state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    if replacement_rejected:
+        assert final_state["status"] == "NEEDS_REVIEW", final_state
+        assert final_state["episodes"][0]["status"] == "BLOCKED"
+        assert resumed_calls == ["ContinuityReport"]
+        return
     assert final_state["status"] == "SUCCEEDED", final_state
     assert final_state["episodes"][0]["status"] == "APPLIED"
     # Only the failed continuity_physical lane and downstream EditIntentPlan run;

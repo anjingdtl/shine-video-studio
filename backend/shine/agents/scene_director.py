@@ -133,9 +133,25 @@ class FormationState(APIModel):
         return not (self.region_id.strip() or self.contact is not None or self.gaps)
 
 
+FOCUS_SUBJECT_MAX = 80
+"""How long the subject a camera serves may be.
+
+The field names *who* the camera serves — a character token, a name, a prop or
+an ensemble — not a description of them.  One number states that for both the
+camera model and the shot model, and the merge writes the field through one
+helper, so a model that writes prose into it is converged instead of failing
+validation three times on the same field.
+"""
+
+
+def _focus_subject(value) -> str:
+    """The camera's subject, converged to the length the schema accepts."""
+    text = str(value or "").strip()
+    return text[:FOCUS_SUBJECT_MAX]
+
+
 class DirectedCamera(APIModel):
     """What the camera does in one render segment, and why."""
-
     composition: str = Field(
         min_length=1, max_length=800,
         description="English prose: the starting framing, each subject's position in the frame, the camera's "
@@ -170,7 +186,7 @@ class DirectedCamera(APIModel):
     )
     focus_subject: str = Field(
         default="",
-        max_length=80,
+        max_length=FOCUS_SUBJECT_MAX,
         description="Primary dramatic subject (character token/name, prop, or ensemble) served by this setup.",
     )
     scene_angle: Literal["front", "left", "right", "reverse"] | None = Field(
@@ -382,7 +398,7 @@ class SkeletonShot(APIModel):
     duration_s: float = Field(ge=4, le=15, allow_inf_nan=False)
     location: str = Field(default="", max_length=80)
     camera_setup: _CAMERA_SETUP_LITERAL
-    focus_subject: str = Field(default="", max_length=120)
+    focus_subject: str = Field(default="", max_length=FOCUS_SUBJECT_MAX)
     scene_angle: _SCENE_ANGLE_LITERAL
     scene_angle_end: _SCENE_ANGLE_LITERAL | None = None
     transition_motivation: TransitionMotivation
@@ -796,7 +812,7 @@ def build_halo_context(skeleton_shots: list[dict[str, Any]], chunk_indices: list
             "duration_s": float(shot.get("duration_s") or 6.0),
             "location": str(shot.get("location") or ""),
             "camera_setup": cam.get("camera_setup") or shot.get("camera_setup"),
-            "focus_subject": str(cam.get("focus_subject") or shot.get("focus_subject") or ""),
+            "focus_subject": _focus_subject(cam.get("focus_subject") or shot.get("focus_subject")),
             "scene_angle": cam.get("scene_angle") or shot.get("scene_angle"),
             "scene_angle_end": cam.get("scene_angle_end") or shot.get("scene_angle_end"),
             "transition_motivation": str(shot.get("transition_motivation") or ""),
@@ -865,7 +881,7 @@ def skeleton_to_board_stub(
                 "movement": "The camera holds still.",
                 "lighting": "Pending Stage B-1 lighting.",
                 "camera_setup": sk_shot.get("camera_setup"),
-                "focus_subject": str(sk_shot.get("focus_subject") or ""),
+                "focus_subject": _focus_subject(sk_shot.get("focus_subject")),
                 "scene_angle": sk_shot.get("scene_angle"),
                 "scene_angle_end": sk_shot.get("scene_angle_end"),
             },

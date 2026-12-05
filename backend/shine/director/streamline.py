@@ -1162,11 +1162,11 @@ def _advance_director_unit(factory, settings, gateway, task_id, version, worker_
                 )
                 if answered_refusal and failed.status in {"REJECTED", "FAILED"}:
                     authorize = state["failed_task_id"]
-                elif reconciliation in {"USER_AUTHORIZED_NEW_REQUEST", "NOT_SENT_PROVEN"}:
-                    # The UNKNOWN call was reconciled and the person authorized
-                    # exactly one replacement (or it was proven never sent):
-                    # the retry makes that ONE new call for the failed role.
-                    # The old row is history and is never replayed.
+                elif reconciliation == "USER_AUTHORIZED_NEW_REQUEST":
+                    # This can only narrow the crew retry budget. The reconciled
+                    # row has already released its request identity.
+                    lesson = {**(lesson or {}), "reconciliation_outcome": reconciliation}
+                elif reconciliation == "NOT_SENT_PROVEN":
                     authorize = None
                 else:
                     # An unreconciled UNKNOWN has no replacement path here:
@@ -1619,6 +1619,8 @@ RECONCILIATION_CODES = {
     "STORYBOARD_UNKNOWN_REQUIRES_RECONCILIATION",
 }
 _REFUSAL_LABELS = {
+    "STAGE_C_REPAIR_SHOT_MISSING": "模型返修时漏回了指定镜头的补丁",
+    "STAGE_C_REPAIR_PATCH_INVALID": "模型返修返回的补丁不符合这一镜的契约",
     "UNAPPROVED_ASSET_OR_UNKNOWN_BEAT": "镜头引用了未批准的主素材，或剧本里不存在的情节拍",
     "CHARACTER_MASTER_BINDING_REQUIRED": "人物还没有绑定已确认的主素材",
     "VISUAL_TEXT_MUST_BE_PROMPT_LANGUAGE": "画面描述里混入了中文，需要按提示词语言重写",
@@ -1922,6 +1924,10 @@ def director_storyboard_state(db, project_id: str) -> dict[str, Any]:
     return {"task_id": row.id, "status": row.status, "state_version": row.state_version,
             "error_code": row.error_code, "cursor": trace.get("cursor", 0),
             "total_units": len(units), "episodes": episodes,
+            # The document this run reads.  A consent block names the scope that
+            # must be agreed to, and that scope is per document, so the page
+            # needs the id to offer the agreement instead of only the refusal.
+            "document_id": trace.get("document_id"),
             "stale_for_basis": stale_for_basis,
             "basis_changed_reason": basis_changed_reason}
 

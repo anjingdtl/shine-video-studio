@@ -1208,12 +1208,23 @@ def confirmed_plan(db, project_id, outline, supplied):
     The plan is looked up by the hash the run pinned, never as "the newest
     plan": landing an episode writes a new plan version, and a run keeps
     addressing the one it was queued under.
+
+    The same content can be derived twice (a re-queued book with identical
+    sections and targets), so one hash may own several rows: an untouched
+    ``DRAFT`` beside the revision the person actually confirmed.  The hash
+    identifies the *content*; the person's confirmation identifies the *row*.
+    Answering with an arbitrary row would refuse a plan the person did confirm,
+    so the confirmed row is chosen deterministically, newest revision first.
     """
     from shine.director.models import DirectorEpisodePlan
 
-    plan = db.scalar(select(DirectorEpisodePlan).where(
+    rows = db.scalars(select(DirectorEpisodePlan).where(
         DirectorEpisodePlan.project_id == project_id,
-        DirectorEpisodePlan.sha256 == supplied.get("plan_sha256")))
+        DirectorEpisodePlan.sha256 == supplied.get("plan_sha256"),
+        DirectorEpisodePlan.status.in_({"CONFIRMED", "SUPERSEDED"}))
+        .order_by(DirectorEpisodePlan.version.desc())).all()
+    plan = next((row for row in rows if row.status == "CONFIRMED"), None) or (
+        rows[0] if rows else None)
     payload = (plan.payload or {}) if plan is not None else {}
     if (plan is None or plan.status not in {"CONFIRMED", "SUPERSEDED"}
             or payload.get("mode") != "sections"

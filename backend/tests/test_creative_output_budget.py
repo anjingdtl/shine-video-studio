@@ -167,3 +167,27 @@ def test_gateway_creative_overflow_is_a_classified_local_refusal():
                              task_category="creative")
     assert err.value.details["code"] == "LLM_CREATIVE_CONTEXT_OVERFLOW"
     assert classify_external_outcome(err.value) == "NOT_SENT"
+
+
+def test_a_configured_budget_is_a_floor_a_stage_cap_may_not_undercut():
+    """A per-stage cap measured on another model never talks the operator down.
+
+    A reasoning model spends the cap deliberating and answers ``length`` with a
+    few hundred characters (measured on deepseek-v4-flash: a 6144 stage cap
+    truncated at 2802 characters).  The operator raising the profile's budget is
+    the one fact both paths must honour, so the stage cap may not go below it.
+    """
+    from shine.llm.output_budget import apply_output_budget
+
+    configured = _cfg(generation_options={"max_completion_tokens": 131072})
+    raised = apply_output_budget(configured, {"completion_cap": 6144})
+    assert raised.generation_options["max_completion_tokens"] == 131072
+
+    # A stage that genuinely needs more than the operator set still wins.
+    larger = apply_output_budget(configured, {"completion_cap": 200000})
+    assert larger.generation_options["max_completion_tokens"] == 200000
+
+    # No operator budget: the stage's own measurement decides, unchanged.
+    unconfigured = _cfg()
+    plain = apply_output_budget(unconfigured, {"completion_cap": 6144})
+    assert plain.generation_options["max_completion_tokens"] == 6144

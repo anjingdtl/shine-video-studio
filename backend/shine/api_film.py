@@ -1502,6 +1502,9 @@ def generate_storyboard(
         # The named refusal this retry replaces (if any) travels with the
         # request so the first call starts already knowing it.
         lesson = body.retry_lesson
+        if (role == storyboard_step_role(body.start_role)
+                and (lesson or {}).get("reconciliation_outcome") == "USER_AUTHORIZED_NEW_REQUEST"):
+            attempts = 1
         # The consent identity travels with EVERY crew call, not only with a
         # production-context request: the volume storyboard lane sends derived
         # script text with a document consent and no production context, and

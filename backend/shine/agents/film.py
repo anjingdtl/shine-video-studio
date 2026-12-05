@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -1093,6 +1094,11 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
             _transport_evidence = {key: exc.details[key] for key in (
                 "error_type", "streamed", "first_event_ms", "last_event_ms",
                 "partial", "headers_received") if key in exc.details}
+        reason = exc.code if isinstance(exc, LLMError) else rejection_reason(exc)
+        if reason == "SCHEMA_OR_POLICY_REJECTED" and phase == "STAGE_C_MERGE":
+            frames = traceback.extract_tb(exc.__traceback__)[-4:]
+            logger.warning("scene_board_merge_failed task=%s error_type=%s at=%s", task.id,
+                           type(exc).__name__, [(Path(f.filename).name, f.lineno, f.name) for f in frames])
         task.trace = {**task.trace, "automatic_replay": False,
                       "diagnostic_category": diagnostic,
                       **({"transport": _transport_evidence} if _transport_evidence else {}),
@@ -1133,7 +1139,7 @@ def _record_task_failure(db: Session, task_id: str, role: str, exc: Exception) -
                       "external_outcome": external_outcome,
                       **({"blocking_task": exc.blocking}
                          if isinstance(exc, AgentRequestBlocked) else {}),
-                      "rejection_reason_code": exc.code if isinstance(exc, LLMError) else rejection_reason(exc)}
+                      "rejection_reason_code": reason}
         db.commit()
         out = ValueError(task.error_code)
         out.task_id = task.id
@@ -3186,6 +3192,23 @@ class FilmAgentDispatcher:
             stage_b_retries = 0
             stub_by_id = {str(s["id"]): s for s in stub_shots}
 
+            def _parse_b_group(raw_val, contract_type):
+                group, notes = parse_with_salvage(_parse_json_obj(raw_val), contract_type)
+                salvage_notes_all.extend(notes)
+                return group.shots
+
+            def _parse_b2(raw_val, expected_ids, shots_by_id):
+                parsed, errors, notes = parse_performance_group_patch(raw_val, expected_ids)
+                salvage_notes_all.extend(notes)
+                valid = {}
+                for sid, patch in parsed.items():
+                    error = validate_performance_shot_patch(patch, shots_by_id[sid], token_map=token_map)
+                    if error is None:
+                        valid[sid] = patch
+                    else:
+                        errors[sid] = error
+                return valid, errors
+
             for t_item, resp, call_err in b_raw_results:
                 kind = t_item["kind"]
                 expected_ids = t_item["shot_ids"]
@@ -3195,10 +3218,7 @@ class FilmAgentDispatcher:
                     errs: dict[str, str] = {}
                     if _kind == "b1":
                         try:
-                            obj_raw = _parse_json_obj(raw_val)
-                            grp, g_notes = parse_with_salvage(obj_raw, scene_director.DPBlockingGroupPatch)
-                            salvage_notes_all.extend(g_notes)
-                            for p in grp.shots:
+                            for p in _parse_b_group(raw_val, scene_director.DPBlockingGroupPatch):
                                 b1_by_id[p.shot_id] = p.model_dump(mode="json")
                             for sid in _expected:
                                 if sid not in b1_by_id:
@@ -3207,23 +3227,13 @@ class FilmAgentDispatcher:
                             for sid in _expected:
                                 errs[sid] = str(exc)[:120]
                     elif _kind == "b2":
-                        valid_p, p_errs, p_notes = parse_performance_group_patch(raw_val, _expected)
-                        salvage_notes_all.extend(p_notes)
+                        valid_p, p_errs = _parse_b2(raw_val, _expected, stub_by_id)
                         for sid, patch in valid_p.items():
-                            v_err = validate_performance_shot_patch(
-                                patch, stub_by_id[sid], token_map=token_map
-                            )
-                            if v_err is not None:
-                                p_errs[sid] = v_err
-                            else:
-                                b2_by_id[sid] = patch.model_dump(mode="json")
+                            b2_by_id[sid] = patch.model_dump(mode="json")
                         errs.update(p_errs)
                     else:
                         try:
-                            obj_raw = _parse_json_obj(raw_val)
-                            grp3, f_notes = parse_with_salvage(obj_raw, scene_director.FoleyScenePatch)
-                            salvage_notes_all.extend(f_notes)
-                            for p in grp3.shots:
+                            for p in _parse_b_group(raw_val, scene_director.FoleyScenePatch):
                                 b3_by_id[p.shot_id] = p.model_dump(mode="json")
                             for sid in _expected:
                                 if sid not in b3_by_id:
@@ -3312,21 +3322,25 @@ class FilmAgentDispatcher:
             )
             salvage_notes_all.extend(merge_notes)
 
-            def _repair_call(sys_p: str, payload_obj: dict[str, Any], schema_obj: dict[str, Any], parse_fn):
-                last_err = ""
+            repair_groups = {"b1": scene_director.DPBlockingGroupPatch, "b3": scene_director.FoleyScenePatch}
+
+            def _repair_call(kind, sys_p, payload_obj, schema_obj, shot):
+                sid = str(shot["id"])
+                feedback = (
+                    f"{payload_obj['retry_feedback']} Return exactly one patch in shots. "
+                    f"Copy the requested shot_id {sid!r} verbatim."
+                )
+                last_err = None
                 for rep_try in range(2):
-                    req_obj = dict(payload_obj)
-                    if rep_try == 1:
-                        req_obj["retry_feedback"] = (
-                            f"{req_obj.get('retry_feedback', '')} "
-                            f"Previous repair failed ({last_err[:120]}). "
-                            "Return ONLY exact schema keys (no extra fields)."
-                        ).strip()
+                    req_obj = {**payload_obj, "retry_feedback": feedback}
+                    if last_err:
+                        req_obj["retry_feedback"] += f" Previous patch was unusable ({last_err}). Use the exact schema."
                     compiled_r = compile_request(
                         system=sys_p,
                         user=json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")),
                         schema=schema_obj,
                     )
+                    format_error = None
                     try:
                         resp_r = self.gateway.complete_for_role(
                             db,
@@ -3342,35 +3356,36 @@ class FilmAgentDispatcher:
                                 last_err = "LLM_FORMAT"
                                 continue
                             raise
+                        format_error = exc
                         salvage_notes_all.append(f"stage_c_repair:{rep_try}:recovered_from_llm_format")
                         raw_r = recovered_rep
                     try:
-                        return parse_fn(raw_r)
-                    except (ValidationError, ValueError, TypeError) as exc:
-                        last_err = str(exc)
-                        if rep_try == 0:
-                            continue
-                        raise
-
-            def _parse_b1_single(raw_v: Any, target_sid: str):
-                grp, _ = parse_with_salvage(_parse_json_obj(raw_v), scene_director.DPBlockingGroupPatch)
-                for p in grp.shots:
-                    if p.shot_id == target_sid:
-                        return p
-                raise ValueError(f"STAGE_C_MISSING_B1:{target_sid}")
-
-            def _parse_b2_single(raw_v: Any, target_sid: str):
-                v_p2, e2, _n2 = parse_performance_group_patch(raw_v, [target_sid])
-                if target_sid in v_p2:
-                    return v_p2[target_sid]
-                raise ValueError(f"STAGE_C_MISSING_B2:{target_sid}:{e2}")
-
-            def _parse_b3_single(raw_v: Any, target_sid: str):
-                grp3, _ = parse_with_salvage(_parse_json_obj(raw_v), scene_director.FoleyScenePatch)
-                for p in grp3.shots:
-                    if p.shot_id == target_sid:
-                        return p
-                raise ValueError(f"STAGE_C_MISSING_B3:{target_sid}")
+                        if kind == "b2":
+                            patches, errors = _parse_b2(raw_r, [sid], {sid: shot})
+                            patch = patches.get(sid)
+                            issue = errors.get(sid, "missing_in_response").partition(":")[0]
+                        else:
+                            patches = _parse_b_group(raw_r, repair_groups[kind])
+                            patch = next((patch for patch in patches if patch.shot_id == sid), None)
+                            issue = "missing_in_response"
+                    except json.JSONDecodeError:
+                        patch, issue = None, "invalid_json"
+                    except ValidationError:
+                        if rep_try:
+                            raise
+                        last_err = "schema_validation"
+                        continue
+                    if patch is not None:
+                        return patch.model_dump(mode="json")
+                    if rep_try:
+                        if issue == "invalid_json" and format_error is not None:
+                            raise format_error from None
+                        code = ("STAGE_C_REPAIR_SHOT_MISSING" if issue == "missing_in_response"
+                                else "STAGE_C_REPAIR_PATCH_INVALID")
+                        raise _refusal_error(code, [{"code": code, "shot_id": sid,
+                                                     "worker": kind.upper(), "detail": issue}])
+                    salvage_notes_all.append(f"stage_c_repair:{kind}:{sid}:{issue}")
+                    last_err = issue
 
             local_repairs = 0
             ripple_repairs = 0
@@ -3392,12 +3407,6 @@ class FilmAgentDispatcher:
                     break
                 shots_list = merged["shots"]
                 id_to_idx = {str(s["id"]): idx for idx, s in enumerate(shots_list)}
-                repair_note_c = (
-                    continuity_engine.repair_notes_for_refusals(verdict_c.refusals) or ""
-                )
-                if cjk_fields:
-                    repair_note_c += f" Rewrite non-English fields in pure English: {cjk_fields[:4]}."
-
                 ordered_targets = sorted(
                     ((id_to_idx[sid], sid, workers) for sid, workers in targets.items() if sid in id_to_idx),
                     key=lambda item: item[0],
@@ -3411,6 +3420,12 @@ class FilmAgentDispatcher:
                     cur_shot = shots_list[s_idx]
                     before_sig = scene_director.shot_seam_signature(cur_shot)
                     halo_one = scene_director.build_halo_context(shots_list, [s_idx])
+                    repair_note_c = continuity_engine.repair_notes_for_refusals([
+                        refusal for refusal in verdict_c.refusals if refusal.get("shot_id") == sid
+                    ]) or ""
+                    shot_cjk_fields = [field for field in cjk_fields if field.startswith(f"shots[{s_idx}].")]
+                    if shot_cjk_fields:
+                        repair_note_c += f" Rewrite non-English fields in pure English: {shot_cjk_fields[:4]}."
 
                     if "b1" in workers:
                         local_repairs += 1
@@ -3438,13 +3453,7 @@ class FilmAgentDispatcher:
                                 "world": world_by_id[sid],
                             }],
                         }
-                        p_b1 = _repair_call(
-                            b1_sys,
-                            one_b1,
-                            scene_director.DPBlockingGroupPatch.model_json_schema(),
-                            lambda raw_v, _sid=sid: _parse_b1_single(raw_v, _sid),
-                        )
-                        b1_by_id[sid] = p_b1.model_dump(mode="json")
+                        b1_by_id[sid] = _repair_call("b1", b1_sys, one_b1, b1_schema, cur_shot)
 
                     if "b2" in workers:
                         local_repairs += 1
@@ -3458,13 +3467,7 @@ class FilmAgentDispatcher:
                             retry_feedback=f"Repair shot {sid}: {repair_note_c}",
                             world_by_shot=world_by_id,
                         )
-                        p_b2 = _repair_call(
-                            b2_sys,
-                            one_b2,
-                            PerformanceGroupPatch.model_json_schema(),
-                            lambda raw_v, _sid=sid: _parse_b2_single(raw_v, _sid),
-                        )
-                        b2_by_id[sid] = p_b2.model_dump(mode="json")
+                        b2_by_id[sid] = _repair_call("b2", b2_sys, one_b2, b2_schema, cur_shot)
 
                     if "b3" in workers:
                         local_repairs += 1
@@ -3480,13 +3483,7 @@ class FilmAgentDispatcher:
                                 "window_slots": list(plans_by_id[sid].window_slots),
                             }],
                         }
-                        p_b3 = _repair_call(
-                            b3_sys,
-                            one_b3,
-                            scene_director.FoleyScenePatch.model_json_schema(),
-                            lambda raw_v, _sid=sid: _parse_b3_single(raw_v, _sid),
-                        )
-                        b3_by_id[sid] = p_b3.model_dump(mode="json")
+                        b3_by_id[sid] = _repair_call("b3", b3_sys, one_b3, b3_schema, cur_shot)
 
                     merged, _ = scene_director.merge_chunked_shotboard(
                         skeleton_board,
@@ -3543,13 +3540,9 @@ class FilmAgentDispatcher:
                                     "world": world_by_id[next_sid],
                                 }],
                             }
-                            p_rip = _repair_call(
-                                b1_sys,
-                                ripple_payload,
-                                scene_director.DPBlockingGroupPatch.model_json_schema(),
-                                lambda raw_v, _nsid=next_sid: _parse_b1_single(raw_v, _nsid),
+                            b1_by_id[next_sid] = _repair_call(
+                                "b1", b1_sys, ripple_payload, b1_schema, next_shot,
                             )
-                            b1_by_id[next_sid] = p_rip.model_dump(mode="json")
                             merged, _ = scene_director.merge_chunked_shotboard(
                                 skeleton_board,
                                 list(b1_by_id.values()),

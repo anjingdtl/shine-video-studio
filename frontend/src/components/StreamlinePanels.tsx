@@ -22,6 +22,7 @@ import {
 import type { ImageEngine, MossEngineParams } from '../asset-center/api';
 import { Check, Film, History, ListChecks, Play, RefreshCw, ShieldCheck, Sparkles, TriangleAlert, Upload } from 'lucide-react';
 import { RequiredActionNotice } from './RequiredActionNotice';
+import { ConsentOnceCard } from './ConsentOnceCard';
 import type { ErrorActionTarget } from '../errorActions';
 import {
   ApiError,
@@ -1128,6 +1129,14 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
             return <div className="blocked-callout">
               <TriangleAlert size={14} />
               <span>{blocker.summary ?? fallback}</span>
+              {/* A consent block is answered by agreeing, not by retrying: the
+                  retry would only be refused by the same gate.  The card is the
+                  project's single agreement, so it is offered where the refusal
+                  is shown rather than leaving the person to hunt for it. */}
+              {rejection?.code === 'REMOTE_AGENT_CONSENT_REQUIRED' && state?.document_id && (
+                <ConsentOnceCard projectId={projectId} documentId={state.document_id}
+                  onAgreed={() => { void load(); }} />
+              )}
               {uncertain
                 ? <button type="button" className="btn-secondary" disabled={busy !== '' || activelyRunning}
                     title={activelyRunning

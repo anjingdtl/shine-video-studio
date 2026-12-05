@@ -393,6 +393,48 @@ def test_the_drama_path_needs_a_confirmed_plan(api):
     assert response.json()["detail"] == "STORYBOARD_DRAMA_REQUIRES_PLAN"
 
 
+def test_a_requeued_identical_book_never_hides_the_confirmed_plan(api):
+    """Deriving the same book twice leaves a DRAFT beside the confirmed revision.
+
+    Identical sections and targets hash to the same payload, so the hash names
+    the content, not the row.  The person confirmed one of those rows; an
+    arbitrary row of that hash must never be answered as "not confirmed".
+    The abandoned draft is the *older* row, exactly as a re-queued book leaves
+    it, so answering by insertion order would refuse a confirmed plan.
+    """
+    client, factory, _settings = api
+    prepared = _prepare_project(client, sections=2)
+    project = prepared["project"]
+    from shine.director.models import DirectorEpisodePlan
+
+    # The book is derived twice: an abandoned draft, then the same content again.
+    first = _storyboard_book(client, project, episode_count=1, target_seconds=60)
+    result = _storyboard_book(client, project, episode_count=1, target_seconds=60)
+    assert result["plan_sha256"] == first["plan_sha256"]
+    assert result["plan_version"] > first["plan_version"]
+    confirmed = client.post(
+        f"/api/v1/projects/{project}/director/storyboard-book/confirm",
+        json={"plan_version": result["plan_version"], "expected_sha256": result["plan_sha256"],
+              "style": {"profile_id": "wong-kar-wai", "film_type": "live_action",
+                        "dialogue_ratio_percent": 80}},
+        headers=LOCAL)
+    assert confirmed.status_code == 200, confirmed.text
+    with factory() as db:
+        rows = db.scalars(select(DirectorEpisodePlan).where(
+            DirectorEpisodePlan.project_id == project,
+            DirectorEpisodePlan.sha256 == result["plan_sha256"])
+            .order_by(DirectorEpisodePlan.version)).all()
+        # The earlier row is still an untouched draft beside the confirmed one.
+        assert [row.status for row in rows] == ["DRAFT", "CONFIRMED"]
+        outline = db.get(AgentArtifact, prepared["outline"]["id"])
+        plan = story.confirmed_plan(db, project, outline, {"plan_sha256": result["plan_sha256"]})
+        assert plan.status == "CONFIRMED"
+        assert plan.version == result["plan_version"]
+        # And a hash nobody confirmed is still refused.
+        with pytest.raises(ValueError, match="STORY_PLAN_NOT_CONFIRMED"):
+            story.confirmed_plan(db, project, outline, {"plan_sha256": "0" * 64})
+
+
 def test_drama_writer_and_scene_director_prompts_align_with_scene_budget(api):
     client, factory, settings = api
     prepared = _prepare_project(client, sections=2)

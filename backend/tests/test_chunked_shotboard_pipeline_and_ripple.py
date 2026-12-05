@@ -512,11 +512,15 @@ def test_stage_a_refusal_retries_only_stage_a_without_wasting_stage_b(api, monke
     assert stage_b_calls["n"] == 5  # never triggered on failed Stage A attempt 1!
 
 
-def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(api, monkeypatch):
+@pytest.mark.parametrize("repair_reply", ["correct", "wrong_first", "wrong_always"])
+def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(
+    api, monkeypatch, repair_reply,
+):
     monkeypatch.setenv("SHINE_CHUNKED_SHOTBOARD", "on")
     client, factory, settings, project, masters = _setup_qiannu_project(api, sections=1)
     base = _chain_responder({"asset": masters["宁采臣"]})
     b1_requested_shot_ids: list[list[str]] = []
+    local_repair_feedback: list[str] = []
 
     def responder(messages, schema):
         title = str(schema.get("title") or "")
@@ -560,6 +564,10 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(api, monkey
             # Local repair on S5 fixes entry_state/prop_state AND updates S5 exit_state -> triggers Ripple on S6!
             if is_retry and sids == ["S5"]:
                 fixed = _default_b1_patch(payload["shots"][0], s5_conflict=False)
+                local_repair_feedback.append(payload["retry_feedback"])
+                wrong_first = repair_reply == "wrong_first" and len(local_repair_feedback) == 1
+                if repair_reply == "wrong_always" or wrong_first:
+                    fixed["shot_id"] = "S4"
                 fixed["exit_state"] = "{{C4}} leaves the gold ingot on the steps and withdraws into mist."
                 return {"shots": [fixed]}
             if is_retry and sids == ["S6"]:
@@ -588,6 +596,18 @@ def test_stage_c_local_repair_and_targeted_ripple_repair_on_s5_to_s6(api, monkey
             break
 
     state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
+    assert "Copy the requested shot_id 'S5' verbatim" in local_repair_feedback[0]
+    if repair_reply != "correct":
+        assert "missing_in_response" in local_repair_feedback[1]
+    if repair_reply == "wrong_always":
+        episode = state["episodes"][0]
+        rejection = episode["blocker"]["rejections"][0]
+        assert episode["landed_shot_count"] == 0
+        assert rejection["rejection_reason_code"] == "STAGE_C_REPAIR_SHOT_MISSING"
+        assert rejection["refusal_details"][0]["shot_id"] == "S5"
+        assert rejection["refusal_details"][0]["worker"] == "B1"
+        assert ["S6"] not in b1_requested_shot_ids
+        return
     assert state["status"] == "SUCCEEDED", state
     # Initial 2 chunks ([S1,S2,S3], [S4,S5,S6]), then ONLY targeted S5 local repair, then ONLY S6 ripple!
     assert ["S1", "S2", "S3"] in b1_requested_shot_ids

@@ -225,3 +225,29 @@ def test_scene_director_prompt_instructs_empty_asset_ids_when_no_approved_assets
     )
     assert "set asset_ids to [] on EVERY shot" in no_assets
     assert "blocking.placements[].props in short English words ONLY" in no_assets
+
+
+def test_a_long_focus_subject_is_converged_instead_of_failing_validation():
+    """The camera's subject names who it serves, not a description of them.
+
+    A model that writes prose into ``camera.focus_subject`` used to fail the
+    merged board's validation three times on the same field (live on
+    deepseek-v4-flash: ``shots.0.camera.focus_subject`` ``string_too_long``),
+    and a retry could not repair it because nothing told it the limit.  One
+    number now states the limit for both models and the merge converges the
+    field, so the board lands and the subject stays readable.
+    """
+    long_subject = "龙纛之下并肩立着的赵玖与吴玠，以及他们身后列阵的宋军亲卫与远处压上来的完颜娄室亲骑，" * 3
+    assert len(long_subject) > director.FOCUS_SUBJECT_MAX
+    assert director._focus_subject(long_subject) == long_subject[:director.FOCUS_SUBJECT_MAX]
+    assert director._focus_subject(None) == ""
+    assert director._focus_subject("  赵玖  ") == "赵玖"
+
+    # Both models state the same limit, so neither can accept what the other refuses.
+    with pytest.raises(ValidationError):
+        director.DirectedCamera(focus_subject=long_subject)
+    with pytest.raises(ValidationError):
+        director.SkeletonShot(id="S1", beat_ids=["b1"], duration_s=6.0, focus_subject=long_subject)
+    assert director.DirectedCamera(
+        composition="A wide view holds the slope.",
+        focus_subject=long_subject[:director.FOCUS_SUBJECT_MAX])

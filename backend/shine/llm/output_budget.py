@@ -197,10 +197,24 @@ def apply_output_budget(config: ProviderConfig, budget: dict) -> ProviderConfig:
     provider: with the ceiling alone the model spent the ceiling on thinking
     and the answer arrived truncated; with ``low`` the same request used ~100
     reasoning tokens and finished in seconds.
+
+    A profile's configured ``max_completion_tokens`` is the operator stating the
+    budget they will accept for this model, and a caller's cap is a per-stage
+    measurement of what a stage needs.  A stage measurement must never talk the
+    operator into a smaller budget than they set, so the configured value is a
+    floor on the cap: it can raise a stage that was sized for a model that does
+    not deliberate, and it can never lower one.  Without that floor a 6144 cap
+    measured on a non-reasoning model silently overrules the operator on a
+    reasoning one — measured on deepseek-v4-flash, the stage spent the cap
+    thinking and the answer arrived truncated at 2802 characters while the
+    profile the operator had raised was never consulted.
     """
     cap = budget.get("completion_cap")
     streaming = bool(budget.get("streaming"))
     effort = str(budget.get("reasoning_effort") or "").strip()
+    configured = _positive_int(config.generation_options.get("max_completion_tokens"))
+    if configured and isinstance(cap, int) and configured > cap:
+        cap = configured
     if isinstance(config.kind, str) and cap:
         if config.kind == "openai_compatible":
             options = {**config.generation_options, "max_completion_tokens": cap}
