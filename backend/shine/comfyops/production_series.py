@@ -726,6 +726,29 @@ def _set_series_state(db, series_id: str, worker_id: str, *, status: str, failur
         series.finished_at = utcnow()
 
 
+def _record_item_creation_failure(
+    db, series_id: str, item_id: str, worker_id: str, error: HTTPException,
+) -> ProductionSeries | None:
+    """Keep the failed shot and the compiler's reason even if no job was created."""
+    from shine.services import add_audit
+
+    series = _owned_series(db, series_id, worker_id)
+    item = db.get(ProductionSeriesItem, item_id)
+    if series is None or series.status != "RUNNING" or item is None or item.series_id != series_id or item.job_id:
+        return None
+    detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
+    code = detail.get("code") or detail.get("message")
+    if not isinstance(code, str) or not code.isupper() or len(code) > 64 or not code.replace("_", "").isalnum():
+        code = "SERIES_ITEM_JOB_BLOCKED"
+    item.status = "BLOCKED"
+    item.failure_code = code
+    _set_series_state(db, series_id, worker_id, status="NEEDS_REVIEW", failure_code=code)
+    add_audit(db, worker_id, "SERIES_ITEM_JOB_BLOCKED", "production_series_item", item.id,
+              {"code": code, "message": detail.get("message"), "details": detail.get("details")},
+              project_id=series.project_id)
+    return series
+
+
 # ---------------------------------------------------------------------------
 # Item progression
 # ---------------------------------------------------------------------------
@@ -1159,8 +1182,12 @@ def run_production_series(
             current_job_id = _create_item_job(session_factory, series_id, item_id, settings=settings, offline=offline)
         except HTTPException as exc:
             with session_factory.begin() as db:
-                _set_series_state(db, series_id, worker_id, status="NEEDS_REVIEW",
-                                  failure_code=f"SERIES_ITEM_JOB_BLOCKED:{exc.detail}")
+                series = _record_item_creation_failure(db, series_id, item_id, worker_id, exc)
+                if series is not None and not series.lease_id and not series.renderer_identity:
+                    # The first job never existed, so this worker did not start a renderer.
+                    series.worker_id = None
+                    series.lease_expires_at = None
+                    series.heartbeat_at = None
             return {"status": "NEEDS_REVIEW", "shots": shots, "reason": str(exc.detail)}
 
     def resolve_next(previous_job_id: str) -> str | None:
@@ -1184,8 +1211,7 @@ def run_production_series(
         except HTTPException as exc:
             logger.error("production_series_item_blocked series_id=%s reason=%s", series_id, exc.detail)
             with session_factory.begin() as db:
-                _set_series_state(db, series_id, worker_id, status="NEEDS_REVIEW",
-                                  failure_code=f"SERIES_ITEM_JOB_BLOCKED:{exc.detail}")
+                _record_item_creation_failure(db, series_id, item_id, worker_id, exc)
             return None
 
     try:
@@ -1249,6 +1275,14 @@ def run_production_series(
             _set_series_state(db, series_id, worker_id, status="PAUSED", failure_code=None)
             series.control_reason = series.control_reason or "USER_PAUSED"
             return {"status": "PAUSED", "shots": shots}
+        if series is not None and series.status == "NEEDS_REVIEW":
+            # A later item's creation failure was recorded inside resolve_next.
+            # Keep its reason after release instead of replacing it with SERIES_INCOMPLETE.
+            if series.finalization_state == "RELEASED":
+                series.worker_id = None
+                series.lease_expires_at = None
+                series.heartbeat_at = None
+            return {"status": "NEEDS_REVIEW", "shots": shots, "reason": series.failure_code}
         item, job = _next_runnable_item(db, series_id)
         blocked = [row for row in _items(db, series_id) if row.status == "BLOCKED"]
         if item is None and not blocked:

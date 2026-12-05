@@ -641,19 +641,29 @@ def compute_journey(
 
     # ⑥ 视频生产: every shot in the confirmed scope has a current passed take
     #    produced by *this* scope.  Demo takes and older runs never count.
+    from shine.production.runner import run_summary
+
+    # A scope without a run must not borrow a different director package's run.
+    summary = run_summary(db, project_id, run_id=run.id) if run is not None else None
     production_blockers: list[dict[str, Any]] = []
     passed, demo_count = _passed_shots(
         db, project_id, shot_ids=scope_shot_ids, run_id=run.id if run is not None else None
     )
     passed_scope_count = sum(shot_id in passed for shot_id in scope_shot_ids)
-    for shot_id in scope_shot_ids:
-        if shot_id not in passed:
-            shot = by_id.get(shot_id)
-            production_blockers.append({
-                "code": "SHOT_NOT_PRODUCED",
-                "message": f"「{shot.name if shot else shot_id}」还没有当前有效成片",
-                "shot_id": shot_id,
-            })
+    if passed_scope_count < len(scope_shot_ids):
+        production_blockers = [
+            {**blocker, "message": f"{blocker['location']}。{blocker['message']}"}
+            for blocker in (summary or {}).get("blockers", [])
+        ]
+        if not production_blockers:
+            for shot_id in scope_shot_ids:
+                if shot_id not in passed:
+                    shot = by_id.get(shot_id)
+                    production_blockers.append({
+                        "code": "SHOT_NOT_PRODUCED",
+                        "message": f"「{shot.name if shot else shot_id}」还没有当前有效成片",
+                        "shot_id": shot_id,
+                    })
     stages.append({
         "id": "production",
         "label": "视频生产",
@@ -673,11 +683,6 @@ def compute_journey(
     })
 
     # ⑦ 后期成片: every required episode of *this scope* really has a reel.
-    from shine.production.runner import run_summary
-
-    # A scope without a run has not started; it must not borrow the newest run
-    # of a different package just because one exists.
-    summary = run_summary(db, project_id, run_id=run.id) if run is not None else None
     post_done = bool(summary
                      and summary.get("delivered_episode_count") == summary.get("required_episode_count")
                      and summary.get("required_episode_count"))

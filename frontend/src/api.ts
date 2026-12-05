@@ -960,6 +960,11 @@ export type RunEpisode = {
   }>;
 };
 
+export type ProductionRunBlocker = {
+  episode_id: string; location: string; code: string; message: string; next_step: string;
+  shot_id?: string; shot_name?: string; shot_position: number | null; cut_and_resume?: boolean;
+};
+
 export type ProductionRun = {
   id: string; project_id: string; package_id: string; package_revision: number;
   manifest_sha256: string; scope_digest: string; status: string; state_version: number;
@@ -975,6 +980,7 @@ export type ProductionRun = {
   created_at: string; started_at: string | null; finished_at: string | null;
   last_progress_at: string | null; heartbeat_at: string | null;
   episodes?: RunEpisode[];
+  blockers?: ProductionRunBlocker[];
   created?: boolean;
 };
 
@@ -1048,9 +1054,10 @@ export const decideDeliveryAcceptance = (
 export const getRunEvents = (runId: string, afterId = 0) =>
   api<RunEvent[]>(`/production-runs/${runId}/events?after_id=${afterId}&limit=40`);
 
-export const controlProductionRun = (runId: string, action: 'pause' | 'resume' | 'cancel' | 'reconcile') =>
-  api<{ id: string; status: string; state_version?: number | null; message?: string }>(
-    `/production-runs/${runId}/${action}`, json('POST', {}));
+export const controlProductionRun = (runId: string, action: 'pause' | 'resume' | 'cancel' | 'reconcile',
+  options?: { cut_shot_id: string; expected_state_version: number }) =>
+  api<{ id: string; status: string; state_version?: number | null; message?: string; blockers?: ProductionRunBlocker[] }>(
+    `/production-runs/${runId}/${action}`, json('POST', options ?? {}));
 
 export type EpisodePostContract = {
   cuts?: Array<{ shot_id: string; in_s: number; out_s: number }>;

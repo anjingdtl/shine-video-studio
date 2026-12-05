@@ -76,10 +76,11 @@ export function LazyVideo({ src, label }: { src: string; label: string }) {
     : <button type="button" onClick={() => setLoaded(true)}>预览 {label}</button>;
 }
 
-export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedEpisode = null, onChanged }: {
+export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedEpisode = null, focusShotId, onChanged }: {
   projectId: string; fingerprint: string;
   /** ⑦ 单一选集链路：锁定只展示这一集的镜，选集由父级控制。 */
   fixedEpisode?: string | null;
+  focusShotId?: string;
   /** 重拍/选用后通知父级刷新整集投影（预览/验收随之更新）。 */
   onChanged?: () => void;
 }) {
@@ -90,6 +91,7 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
   /** 多集拍摄后分段会很长：先按集筛选，再分页。 */
   const [episodeFilter, setEpisodeFilter] = useState<string>('');
   const activeFilter = fixedEpisode ?? episodeFilter;
+  const focusedShot = useRef<HTMLElement>(null);
   /** 单镜分项审片：导演层也能做人工验收，不必切去专家层。 */
   const [reviewJobId, setReviewJobId] = useState<string | null>(null);
   const reload = useCallback(async () => {
@@ -118,6 +120,17 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
   const visibleSegments = filteredSegments.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
   const firstVisible = filteredSegments.length ? currentPage * PAGE_SIZE + 1 : 0;
   const lastVisible = Math.min((currentPage + 1) * PAGE_SIZE, filteredSegments.length);
+  const focusIndex = focusShotId ? filteredSegments.findIndex((segment) => segment.shot_id === focusShotId) : -1;
+  useEffect(() => {
+    if (focusIndex >= 0) setPage(Math.floor(focusIndex / PAGE_SIZE));
+  }, [focusIndex, state.run_id, fingerprint]);
+  useEffect(() => {
+    const node = focusedShot.current;
+    if (node && focusIndex >= 0 && currentPage === Math.floor(focusIndex / PAGE_SIZE)) {
+      node.focus();
+      node.scrollIntoView?.({ block: 'center' });
+    }
+  }, [currentPage, focusIndex, focusShotId]);
   const pending = state.segments.some((s) => s.replacement_status
     && ['QUEUED', 'SUBMITTING', 'RUNNING', 'QC_PENDING', 'REPAIR_PENDING'].includes(s.replacement_status));
   useEffect(() => {
@@ -157,7 +170,7 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
       </select>
     </label>}
     <p>每张卡片是一次 H3 输出。当前{activeFilter ? `第 ${activeFilter} 集` : '作品'}共 {filteredSegments.length} 镜，每页最多显示 {PAGE_SIZE} 镜。点缩略图播放；段内剪辑切点共同生成，不能分别重拍。</p>
-    <p>已通过镜头发现画面或声音问题，可点「重新生成此段」排入新的串行制作；旧版本保留。新版本通过质检后，再点「选为当前装配版本」。失败、待核对或租约未对账的镜头，先到「生成进度与检查」查看原任务和错误原因；UNKNOWN 任务只能核对，不能直接重发。</p>
+    <p>需要重拍时点「重新生成此段」。新版本通过质检后，点「选为当前装配版本」。</p>
     {!state.segments.length && <p className="material-hint">尚无制作系列。选定生产范围并开拍后，这里显示每个生成分段。</p>}
     {state.segments.length > 0 && !filteredSegments.length && <p className="material-hint">这一集还没有生成分段。</p>}
     {filteredSegments.length > PAGE_SIZE && <nav className="segment-pagination" aria-label="生成分段分页">
@@ -168,7 +181,9 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
       </div>
     </nav>}
     <div className="media-grid segment-grid">
-      {visibleSegments.map((segment) => <article key={segment.shot_id} className="media-card segment-card">
+      {visibleSegments.map((segment) => <article key={segment.shot_id} className="media-card segment-card"
+        ref={segment.shot_id === focusShotId ? focusedShot : undefined}
+        tabIndex={segment.shot_id === focusShotId ? -1 : undefined}>
         <div className="segment-card-head">
           <b>{segment.episode_position ? `第 ${segment.episode_position} 集 · ` : ''}{`第 ${segment.position} 镜 · ${segment.duration_s ?? '—'} 秒`}</b>
           <span className={`segment-status is-${(segment.status || 'none').toLowerCase()}`}>
@@ -226,7 +241,10 @@ export default function GenerationSegmentsPanel({ projectId, fingerprint, fixedE
           {!segment.replacement_job_id && '（等待前序完成并创建重拍任务）'}
           {segment.replacement_status === 'PASSED' && segment.can_select_replacement && ' · 点「选为当前装配版本」生效'}
         </small>}
-        {segment.blocker && <small className="segment-note">当前不能重复排拍：{segment.replacement_job_id ? '新版本等待完成或选用' : '当前版本未通过、仍在执行或需要核对，请先查看制作进度'}（{segment.blocker}）</small>}
+        {segment.blocker && <small className="segment-note">{segment.replacement_job_id ? '新版本等待完成或选用。'
+          : segment.blocker === 'GENERATION_NOT_STARTED' ? '这一镜还没有提交拍摄。'
+            : segment.status === 'NEEDS_REVIEW' ? '上一轮结果待核对，确认以后才能重拍。'
+              : `当前无法重拍。错误编号 ${segment.blocker}`}</small>}
         {segment.dependent_job_ids.length > 0 && <details className="segment-detail"><summary>影响 {segment.dependent_job_ids.length} 个真实依赖任务</summary>
           <p>选用新版本会使这些后继失效并要求复核，不会自动无限重拍。</p>
         </details>}

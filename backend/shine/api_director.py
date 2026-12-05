@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from shine.api_common import DBSession, app_settings
 from shine.api_operator import Operator
@@ -701,17 +702,21 @@ def get_run_blockers(run_id: str, db: DBSession) -> dict[str, Any]:
     if run is None:
         raise HTTPException(404, "PRODUCTION_RUN_NOT_FOUND")
     payload = run_engine.run_public(db, run)
-    blockers = [
-        {"episode_id": episode["episode_id"], "title": episode["title"],
-         "code": episode["blocker_code"], "status": episode["status"],
-         "batches": [batch for batch in episode["batches"] if batch["failure_code"]]}
-        for episode in payload.get("episodes", [])
-        if episode["status"] == "BLOCKED" or episode["blocker_code"]
-    ]
+    blocked_batches = {
+        episode["episode_id"]: [batch for batch in episode["batches"] if batch["failure_code"]]
+        for episode in payload["episodes"]
+    }
+    blockers = [{**row, "batches": blocked_batches[row["episode_id"]]} for row in payload["blockers"]]
     return {"run_id": run_id, "status": run.status, "count": len(blockers), "blockers": blockers}
 
 
-def _control_route(request: Request, run_id: str, action: str, actor: str, db: DBSession) -> dict[str, Any]:
+class RunResumeBody(APIModel):
+    expected_state_version: int | None = Field(default=None, ge=0)
+    cut_shot_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+def _control_route(request: Request, run_id: str, action: str, actor: str, db: DBSession,
+                   resume: RunResumeBody | None = None) -> dict[str, Any]:
     """Control operations open their own transaction on the app's factory.
 
     They are conditional UPDATEs with their own commit, so riding the request's
@@ -721,17 +726,33 @@ def _control_route(request: Request, run_id: str, action: str, actor: str, db: D
     if db.get(ProductionRun, run_id) is None:
         raise HTTPException(404, "PRODUCTION_RUN_NOT_FOUND")
     db.rollback()
+    result = None
     if action == "pause":
         status = run_engine.pause_run(factory, run_id, worker_id=actor)
     elif action == "resume":
-        status = run_engine.resume_run(factory, run_id, actor=actor)
+        resume = resume or RunResumeBody()
+        if resume.cut_shot_id is not None and resume.expected_state_version is None:
+            raise HTTPException(422, "RUN_STATE_VERSION_REQUIRED")
+        try:
+            status = run_engine.resume_run(
+                factory, run_id, actor=actor, expected_version=resume.expected_state_version,
+                cut_shot_id=resume.cut_shot_id,
+            )
+        except IntegrityError as exc:
+            if "production_runs.project_id" not in str(exc.orig):
+                raise
+            raise HTTPException(409, detail={
+                "code": "RUN_ALREADY_ACTIVE", "message": "这部作品已有另一轮拍摄，等那轮运行结束后再继续。",
+            }) from exc
+        if status == "STATE_VERSION_CONFLICT":
+            raise HTTPException(409, detail={
+                "code": status, "message": "运行状态刚刚发生了变化，请按页面上最新的原因和按钮操作。",
+            })
     elif action == "cancel":
         status = run_engine.cancel_run(factory, run_id, actor=actor)
     else:
         result = run_engine.reconcile_run(factory, run_id, worker_id=actor)
-        db.expire_all()
-        row = db.get(ProductionRun, run_id)
-        return {"id": run_id, "status": row.status if row else "GONE", "reconcile": result}
+        status = result.get("status", "GONE")
     db.expire_all()
     row = db.get(ProductionRun, run_id)
     payload: dict[str, Any] = {
@@ -739,8 +760,16 @@ def _control_route(request: Request, run_id: str, action: str, actor: str, db: D
         "status": status,
         "state_version": row.state_version if row else None,
     }
-    if action == "resume" and status == "NEEDS_REVIEW" and row is not None:
-        payload["message"] = run_engine.explain_run_resume_blocker(db, row)
+    if action in {"resume", "reconcile"} and row is not None:
+        payload["status"] = row.status
+        if row.status == "NEEDS_REVIEW":
+            blockers = run_engine.run_blockers(db, row)
+            payload["blockers"] = blockers
+            if blockers:
+                first = blockers[0]
+                payload["message"] = f"{first['location']}。{first['message']}{first['next_step']}"
+    if result is not None:
+        payload["reconcile"] = result
     return payload
 
 
@@ -750,8 +779,9 @@ def pause_run_endpoint(run_id: str, request: Request, actor: Operator, db: DBSes
 
 
 @router.post("/production-runs/{run_id}/resume", status_code=202)
-def resume_run_endpoint(run_id: str, request: Request, actor: Operator, db: DBSession) -> dict[str, Any]:
-    return _control_route(request, run_id, "resume", actor, db)
+def resume_run_endpoint(run_id: str, request: Request, actor: Operator, db: DBSession,
+                        body: RunResumeBody | None = None) -> dict[str, Any]:
+    return _control_route(request, run_id, "resume", actor, db, body)
 
 
 @router.post("/production-runs/{run_id}/cancel", status_code=202)

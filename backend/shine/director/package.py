@@ -534,7 +534,13 @@ def _compiled_shot_blockers(
     from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
     from shine.media.output_layout import configured_output_root
     from shine.schemas import ShotBindingInput, StyleBible
-    from shine.services import SceneAnglePlateError, build_reference_manifest, order_bindings_for_cast
+    from shine.services import (
+        SceneAnglePlateError,
+        build_reference_manifest,
+        order_bindings_for_cast,
+        reference_limit_message,
+        validate_shot_reference_capacity,
+    )
 
     effective_asset_root = asset_root if asset_root is not None else configured_output_root(db, None)
 
@@ -578,7 +584,9 @@ def _compiled_shot_blockers(
     compiler = H3PromptCompiler()
     problems: list[dict[str, Any]] = []
     for episode in episodes:
-        for entry in (episode.manifest or {}).get("shots", []):
+        entries = (episode.manifest or {}).get("shots", [])
+        ep_shot_ids = [str(entry.get("shot_id") or "") for entry in entries]
+        for index, entry in enumerate(entries):
             shot = db.get(Shot, entry.get("shot_id") or "")
             if shot is None or shot.revision != entry.get("revision"):
                 continue  # already reported as SHOT_MISSING / SHOT_REVISION_CHANGED
@@ -589,13 +597,26 @@ def _compiled_shot_blockers(
             if spec.continuity.mode.value != "cut":
                 from shine.director.contracts import shot_continuity_dependency_ids
 
-                ep_shot_ids = [
-                    str(item.get("shot_id") or "")
-                    for item in (episode.manifest or {}).get("shots", [])
-                    if item.get("shot_id")
-                ]
                 dep_ids = shot_continuity_dependency_ids(shot, ep_shot_ids, db=db)
                 if dep_ids or spec.continuity.mode.value != "same_scene_cut":
+                    try:
+                        validate_shot_reference_capacity(
+                            db, shot, spec=spec, asset_root=effective_asset_root,
+                            preceding_shot_id=(ep_shot_ids[index - 1] if index else None),
+                        )
+                    except PromptCompilationError as exc:
+                        problems.append(_blocker(
+                            exc.code,
+                            f"镜头「{shot.name}」{reference_limit_message(exc, spec.continuity.mode)}"
+                            "请减少这一镜的参考素材，或调整它的接拍方式，再确认拍摄方案。",
+                            shot_id=shot.id, details=exc.details,
+                        ))
+                        continue
+                    except SceneAnglePlateError as exc:
+                        problems.append(_blocker(
+                            exc.code, f"镜头「{shot.name}」{exc.message}", shot_id=shot.id, **exc.details,
+                        ))
+                        continue
                     known_ids = [dep_id for dep_id in dep_ids if dep_id]
                     problems.append(_blocker(
                         "CONTINUITY_DEPENDENCY_WAITING",
@@ -627,7 +648,7 @@ def _compiled_shot_blockers(
             ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
             try:
                 reference_manifest = build_reference_manifest(
-                    ordered, assets, shot_spec=spec, asset_root=effective_asset_root, same_scene_slots=(),
+                    ordered, assets, shot_spec=spec, asset_root=effective_asset_root,
                 )
             except SceneAnglePlateError as exc:
                 problems.append(_blocker(
@@ -643,9 +664,13 @@ def _compiled_shot_blockers(
                     project_language=project.language, mode_hint=mode_hint,
                 )
             except PromptCompilationError as exc:
+                message = (
+                    reference_limit_message(exc, spec.continuity.mode) + "请减少这一镜的参考素材，再确认拍摄方案。"
+                    if exc.code == "H3_REFERENCE_LIMIT" else f"按当前生成方案无法执行：{exc}"
+                )
                 problems.append(_blocker(
                     exc.code,
-                    f"镜头「{shot.name}」按当前生成方案无法执行：{exc}",
+                    f"镜头「{shot.name}」{message}",
                     shot_id=shot.id,
                     mode=effective_mode,
                     details=exc.details,

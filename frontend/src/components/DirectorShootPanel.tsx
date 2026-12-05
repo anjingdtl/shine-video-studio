@@ -22,6 +22,7 @@ import {
   type DirectorPackage,
   type Job,
   type ProductionRun,
+  type ProductionRunBlocker,
   type ProductionStrategy,
   type StrategyOptions,
   type StyleLoraConfig,
@@ -97,22 +98,24 @@ const STATE_TONE: Record<string, string> = {
 
 /* ============================ 按集状态卡 ============================ */
 
-export function EpisodeCards({ episodes, onAction, compact }: {
+export function EpisodeCards({ episodes, onAction, compact, productionBlockers = [] }: {
   episodes: DirectorEpisodeOverview[];
   onAction?: (episode: DirectorEpisodeOverview) => void;
   compact?: boolean;
+  productionBlockers?: ProductionRunBlocker[];
 }) {
   if (!episodes.length) {
     return <p className="empty-inline">还没有分集：先在「剧本统筹」确认分集与风格。</p>;
   }
   return <div className={`episode-cards${compact ? ' compact' : ''}`}>
     {episodes.map((episode) => {
-      const tone = STATE_TONE[episode.state] ?? '';
+      const blocker = productionBlockers.find((row) => row.episode_id === episode.episode_id);
+      const tone = blocker ? 'warn' : STATE_TONE[episode.state] ?? '';
       const missing = episode.materials.missing.slice(0, 3);
       return <article key={episode.episode_id} className={`episode-card ${tone}`}>
         <header>
           <span className="episode-card-order">第 {episode.order ?? '—'} 集</span>
-          <span className={`episode-card-state ${tone}`}>{episode.state_label}</span>
+          <span className={`episode-card-state ${tone}`}>{blocker ? '拍摄已停' : episode.state_label}</span>
         </header>
         <h3>{episode.title || episode.episode_id}</h3>
         <p className="episode-card-facts">
@@ -140,7 +143,8 @@ export function EpisodeCards({ episodes, onAction, compact }: {
           </p>
         )}
         <footer>
-          {episode.next_action && onAction
+          {blocker ? <span>{blocker.shot_position ? `停在第 ${blocker.shot_position} 镜` : blocker.message}</span>
+            : episode.next_action && onAction
             ? <button type="button" className="btn-secondary" onClick={() => onAction(episode)}>
                 {episode.next_action.label}
               </button>
@@ -149,6 +153,15 @@ export function EpisodeCards({ episodes, onAction, compact }: {
         </footer>
       </article>;
     })}
+  </div>;
+}
+
+export function RunBlockerNotice({ blocker }: { blocker: ProductionRunBlocker }) {
+  return <div className="required-action">
+    <b><AlertTriangle size={13} /> {blocker.location}</b>
+    <p>{blocker.message}</p>
+    <p>{blocker.next_step}</p>
+    <small>错误编号 {blocker.code}</small>
   </div>;
 }
 
@@ -223,7 +236,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   attentionJobs?: Job[];
   onMessage?: (message: string, tone?: 'success' | 'error') => void;
   onRefresh?: () => void;
-  onNavigate?: (page: 'package' | 'run' | 'deliver') => void;
+  onNavigate?: (page: 'package' | 'run' | 'deliver', retake?: { episodeId: string; shotId: string }) => void;
   /** 模型下载统一在基础配置完成；本页只把未就绪的变体导航过去，不另设下载入口。 */
   onGoSetup?: () => void;
   onGoStage?: (target: ErrorActionTarget) => void;
@@ -381,8 +394,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     .flatMap((episode) => episode.shot_ids ?? []), [run]);
   const activeShotNo = activeJob ? orderedShotIds.indexOf(activeJob.shot_id) + 1 : 0;
   const currentShotNo = activeShotNo > 0 ? activeShotNo : Math.min(passedShots + 1, Math.max(totalShots, 1));
-  const barWorking = !productionDone
-    && (Boolean(activeJob) || Boolean(run && ['RUNNING', 'QUEUED', 'PAUSE_REQUESTED'].includes(run.status)));
+  const barWorking = !productionDone && Boolean(run && ['RUNNING', 'PAUSE_REQUESTED'].includes(run.status));
   // 单镜重拍进度：读同一份 job/attempt 台账；整片运行在跑时不叠加显示。
   const retakePct = activeJob
     ? (activeJob.status === 'PASSED' ? 100
@@ -398,6 +410,9 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     () => (attentionJobs ?? []).filter((job) => scopeShotIds.has(job.shot_id)),
     [attentionJobs, scopeShotIds],
   );
+  const runBlockers = run?.blockers ?? [];
+  const cutAndResume = run?.status === 'NEEDS_REVIEW'
+    ? runBlockers.find((row) => row.cut_and_resume) : undefined;
 
   const toggle = (episodeId: string) => {
     setTouched(true);
@@ -474,13 +489,15 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     }
   };
 
-  const control = async (action: 'pause' | 'resume' | 'cancel' | 'reconcile') => {
+  const control = async (action: 'pause' | 'resume' | 'cancel' | 'reconcile', cutShotId?: string) => {
     if (!run) return;
     setBusy(action); setProblem('');
     try {
-      const result = await controlProductionRun(run.id, action);
-      const fresh = await getProductionRun(run.id);
-      setRun(fresh);
+      const result = await controlProductionRun(run.id, action, cutShotId
+        ? { cut_shot_id: cutShotId, expected_state_version: run.state_version } : undefined);
+      const fresh = await getProductionRun(run.id).catch(() => null);
+      setRun(fresh ?? { ...run, status: result.status, state_version: result.state_version ?? run.state_version,
+        blockers: result.blockers });
       onRefresh?.();
       if (action === 'pause') {
         onMessage?.(
@@ -490,12 +507,12 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           'success',
         );
       } else if (action === 'resume') {
-        if (result.status === 'NEEDS_REVIEW') {
-          const msg = result.message || '当前批次没有可安全续拍的未提交镜头，请先处理阻塞项。';
-          setProblem(msg);
-          onMessage?.(msg, 'error');
+        if ((fresh?.status ?? result.status) === 'NEEDS_REVIEW') {
+          if (!(fresh?.blockers ?? result.blockers)?.length) {
+            setProblem(result.message || '拍摄仍处于暂停状态。系统尚未读到进一步的错误详情。');
+          }
         } else {
-          onMessage?.('已恢复安全可恢复批次，后台 Worker 正在继续推进。', 'success');
+          onMessage?.(cutShotId ? '已切开这一镜，剩余镜头已交回后台队列。' : '剩余镜头已交回后台队列。', 'success');
         }
       } else if (action === 'cancel') {
         onMessage?.(
@@ -505,10 +522,13 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           'success',
         );
       } else if (action === 'reconcile') {
-        onMessage?.('已按真实产物核对运行状态。', 'success');
+        if ((fresh?.status ?? result.status) !== 'NEEDS_REVIEW') {
+          onMessage?.('已按真实产物核对运行状态。', 'success');
+        }
       }
     } catch (error) {
       setProblem(describeError(error));
+      void getProductionRun(run.id).then(setRun).catch(() => undefined);
     } finally {
       setBusy('');
     }
@@ -796,7 +816,10 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   return <div className="shoot-panel">
     {run && <section className="card section-card run-progress" aria-label="视频生产进度">
       <div className="run-progress-head">
-        <b>{productionDone ? '本阶段生产完成' : `正在生成第 ${currentShotNo} / ${totalShots} 镜`}</b>
+        <b>{productionDone ? '本阶段生产完成'
+          : run.status === 'NEEDS_REVIEW' ? '拍摄已停，等待处理'
+            : run.status === 'QUEUED' ? '等待后台开始拍摄'
+              : barWorking ? `正在生成第 ${currentShotNo} / ${totalShots} 镜` : runHeading(run.status)}</b>
         <span className="run-progress-pct">{progressPct}%</span>
       </div>
       <div className="run-progress-bar" role="progressbar" aria-valuenow={progressPct}
@@ -804,11 +827,9 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         <i style={{ width: `${progressPct}%` }} className={barWorking ? 'is-working' : ''} />
       </div>
       <p className="run-progress-note">
-        {productionDone
-          ? `${totalShots} 镜全部通过。到「后期成片」逐集播放并确认。`
-          : decisionJobs.length > 0
-            ? `已通过 ${passedShots} / ${totalShots} 镜；有镜头的结果未知，等待你的决定，其余已通过镜头不受影响。`
-            : `已通过 ${passedShots} / ${totalShots} 镜${activeJob ? `，正在渲染「${activeJob.shot_name}」` : ''}。后台 Worker 持续推进，页面跟读同一份台账。`}
+        {productionDone ? `${totalShots} 镜全部通过。成片可在装配完成后逐集确认。`
+          : `已通过 ${passedShots} / ${totalShots} 镜${barWorking && activeJob && activeShotNo > 0
+            ? `，正在渲染「${activeJob.shot_name}」` : ''}。`}
       </p>
     </section>}
     {activeJob && (!run || !RUN_RENDERING.includes(run.status)) && <section className="card section-card run-progress" aria-label="单镜重拍进度">
@@ -831,7 +852,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         <div>
           <div className="section-kicker">第 6 阶段 · 真实拍摄</div>
           <h2>{run ? runHeading(run.status) : '还没有在拍的运行'}</h2>
-          <p>拍摄由常驻 Worker 推进，关掉浏览器也会继续；每一镜的产物、质检和成片都落在这台电脑上。</p>
+          {barWorking && <p>拍摄正在后台进行，关闭此页面也会继续。</p>}
         </div>
         {run && <span className={`head-chip ${run.status === 'COMPLETED' ? 'ok' : ''}`}>{run.status}</span>}
       </div>
@@ -847,13 +868,11 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           <span>已通过：{run.progress.passed_shot_count} 镜</span>
           <span>已交付：{run.progress.delivered_episode_count}/{run.progress.required_episode_count} 集</span>
         </div>
-        {run.blocker_count > 0 && <p className="run-hint">
-          <AlertTriangle size={12} /> 有 {run.blocker_count} 处阻塞，见下方集卡与⑦成片页。
-        </p>}
+        {runBlockers.map((blocker) => <RunBlockerNotice key={blocker.episode_id} blocker={blocker} />)}
         {decisionJobs.length > 0 && !['COMPLETED', 'CANCELLED'].includes(run.status) && (
           <div className="required-action">
             <b><AlertTriangle size={13} /> 拍摄停在等待你决定的镜头</b>
-            <p>渲染器已不在，系统不会自动重投。放弃只结束这一次任务（产物保留）；之后到⑦重拍该镜并选用，整集继续。</p>
+            <p>先点「核对真实产物」尝试找回视频。仍找不到时，可以放弃这一次任务，再重拍并选用新版本。</p>
             {decisionJobs.map((job) => (
               <div key={job.id} className="repair-actions">
                 <span>「{job.shot_name}」{job.status === 'NEEDS_REVIEW' ? '结果未知' : '已放弃未知结果'}</span>
@@ -861,9 +880,12 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
                   <button type="button" className="must-button" disabled={busy !== ''}
                     onClick={() => onAbandon(job.id)}>放弃未知结果（保留产物，不重投）</button>
                 )}
-                {onNavigate && (
+                {onNavigate && job.status === 'FAILED' && (
                   <button type="button" className="btn-secondary" disabled={busy !== ''}
-                    onClick={() => onNavigate('deliver')}>去⑦重拍此镜</button>
+                    onClick={() => {
+                      const episode = run.episodes?.find((row) => row.shot_ids?.includes(job.shot_id));
+                      if (episode) onNavigate('deliver', { episodeId: episode.episode_id, shotId: job.shot_id });
+                    }}>重拍「{job.shot_name}」</button>
                 )}
               </div>
             ))}
@@ -880,10 +902,10 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           {(running || run.status === 'NEEDS_REVIEW') && <button type="button" className="btn-text"
             disabled={busy !== ''}
             onClick={() => void control('reconcile')}><ShieldCheck size={13} /> 核对真实产物</button>}
-          {run.status === 'NEEDS_REVIEW' && <button type="button" className="btn-secondary"
+          {run.status === 'NEEDS_REVIEW' && <button type="button" className={cutAndResume ? 'must-button' : 'btn-secondary'}
             disabled={busy !== ''}
-            title="只恢复服务端能够证明尚未提交到 H3 的批次；其他阻塞保持待处理"
-            onClick={() => void control('resume')}><Play size={13} /> 继续安全可恢复批次</button>}
+            onClick={() => void control('resume', cutAndResume?.shot_id)}>
+              <Play size={13} /> {cutAndResume ? '切开这一镜并继续' : '继续未完成镜头'}</button>}
           {!['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status) && <ArmedButton
             label="取消" armedLabel="再点一次确认取消" disabled={busy !== ''}
             icon={<Square size={13} />} onConfirm={() => void control('cancel')} />}
@@ -903,7 +925,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           <h2>每一集走到哪一步</h2>
         </div>
       </div>
-      <EpisodeCards episodes={episodes} compact />
+      <EpisodeCards episodes={episodes} compact productionBlockers={runBlockers} />
       <p className="run-hint">
         <Film size={12} /> 成片在「后期成片」逐集播放；技术完成不等于艺术认可。
         {overview?.counts.delivered_episode_count ? ` 已交付 ${overview.counts.delivered_episode_count} 集。` : ''}

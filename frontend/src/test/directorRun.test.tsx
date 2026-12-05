@@ -269,7 +269,7 @@ describe('⑥ 真实拍摄进度', () => {
     render(<App />);
     await gotoDirectorPage(user, /第 6 阶段：视频生产/);
 
-    const resume = await screen.findByRole('button', { name: /继续安全可恢复批次/ });
+    const resume = await screen.findByRole('button', { name: '继续未完成镜头' });
     await user.click(resume);
     await waitFor(() => expect(resumed).toBe(1));
     expect(stub.calls.filter((call) => call.method === 'POST'

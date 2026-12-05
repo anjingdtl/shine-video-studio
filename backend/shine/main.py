@@ -89,6 +89,7 @@ from shine.security import (
 )
 from shine.services import (
     add_audit,
+    apply_shot_continuity,
     create_render_job,
     create_shot_record,
     freeze_style,
@@ -1243,36 +1244,6 @@ def create_app(
         rows = list(db.scalars(select(Shot).where(Shot.project_id == project_id)))
         return sorted(rows, key=lambda row: (row.created_at, row.name))
 
-    def _apply_continuity(db: Session, shot: Shot, mode: str,
-                          reference_start_s: float | None, reference_end_s: float | None,
-                          notes: str, actor: str, *, predecessor: str | None) -> bool:
-        """Write one boundary decision; returns whether the shot changed."""
-        if mode != "cut" and predecessor is None:
-            raise HTTPException(status_code=422, detail={
-                "code": "SHOT_CONTINUITY_NEEDS_PREDECESSOR",
-                "message": f"「{shot.name}」是项目的第一个镜头，前面没有可承接的成片；第一镜只能独立开场。",
-            })
-        spec = ShotSpec.model_validate(shot.spec)
-        continuity = spec.continuity.model_copy(update={
-            "mode": mode,
-            # Naming the predecessor is what lets a cut that starts mid-scene
-            # continue the take that really exists.  Which *job* carries it is
-            # still decided by the run that binds it, never guessed here.
-            "previous_shot_id": predecessor if mode != "cut" else None,
-            "previous_job_id": None,
-            "reference_start_s": reference_start_s,
-            "reference_end_s": reference_end_s,
-            "notes": notes,
-        })
-        if continuity == spec.continuity:
-            return False
-        shot.spec = spec.model_copy(update={"continuity": continuity}).model_dump(mode="json")
-        add_audit(db, actor, "SHOT_CONTINUITY_SET", "shot", shot.id,
-                  {"mode": mode, "reference_start_s": reference_start_s,
-                   "reference_end_s": reference_end_s},
-                  project_id=shot.project_id)
-        return True
-
     @app.post("/api/v1/shots/{shot_id}/continuity")
     def set_shot_continuity(shot_id: str, body: ShotContinuityInput, actor: Operator,
                             db: DBSession) -> dict[str, Any]:
@@ -1298,7 +1269,7 @@ def create_app(
                     "message": "承接的镜头必须排在这一镜之前。",
                 })
         predecessor = declared if declared is not None else (ordered[position - 1].id if position else None)
-        _apply_continuity(db, shot, body.mode, body.reference_start_s,
+        apply_shot_continuity(db, shot, body.mode, body.reference_start_s,
                           body.reference_end_s, body.notes, actor,
                           predecessor=predecessor)
         db.commit()
@@ -1321,7 +1292,7 @@ def create_app(
         for shot in targets:
             position = index_of[shot.id]
             predecessor = full_order[position - 1].id if position else None
-            if _apply_continuity(db, shot, body.mode, None, None, "", actor,
+            if apply_shot_continuity(db, shot, body.mode, None, None, "", actor,
                                  predecessor=predecessor):
                 changed.append(shot.id)
             else:

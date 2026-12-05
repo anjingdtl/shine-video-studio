@@ -586,19 +586,35 @@ def _count_references(manifest: list[ReferenceManifestItem]) -> dict[str, int]:
     return counts
 
 
+def validate_reference_capacity(
+    manifest: list[ReferenceManifestItem], pending: tuple[ReferenceUse, ...] = (),
+) -> None:
+    """The same Ref2VA limits apply to real files and slots reserved for continuity."""
+    counts = _count_references(manifest)
+    counts["total"] = len(manifest)
+    reserved = {
+        "image": pending.count(ReferenceUse.PICTURE),
+        "video": pending.count(ReferenceUse.VIDEO),
+        "audio": pending.count(ReferenceUse.AUDIO),
+        "total": len(pending),
+    }
+    for family, limit in (("total", MAX_TOTAL), ("image", MAX_IMAGES),
+                          ("video", MAX_VIDEOS), ("audio", MAX_AUDIOS)):
+        extra = reserved[family]
+        actual = counts[family] + extra
+        if actual > limit:
+            label = "reference files" if family == "total" else f"{family} references"
+            raise PromptCompilationError(
+                "H3_REFERENCE_LIMIT", f"Ref2VA accepts at most {limit} {label}",
+                {"family": family, "actual": actual, "limit": limit, "reserved": extra},
+            )
+
+
 def _validate_manifest(manifest: list[ReferenceManifestItem]) -> None:
-    if len(manifest) > MAX_TOTAL:
-        raise PromptCompilationError("H3_REFERENCE_LIMIT", "Ref2VA accepts at most 12 reference files")
+    validate_reference_capacity(manifest)
     labels = [item.label for item in manifest]
     if len(set(labels)) != len(labels):
         raise PromptCompilationError("H3_DUPLICATE_LABEL", "Each reference label must be unique within a request")
-    counts = _count_references(manifest)
-    if counts["image"] > MAX_IMAGES:
-        raise PromptCompilationError("H3_REFERENCE_LIMIT", "Ref2VA accepts at most 9 image references")
-    if counts["video"] > MAX_VIDEOS:
-        raise PromptCompilationError("H3_REFERENCE_LIMIT", "Ref2VA accepts at most 3 video references")
-    if counts["audio"] > MAX_AUDIOS:
-        raise PromptCompilationError("H3_REFERENCE_LIMIT", "Ref2VA accepts at most 3 audio references")
     totals = {"video": 0.0, "audio": 0.0}
     for item in manifest:
         expected_family = {

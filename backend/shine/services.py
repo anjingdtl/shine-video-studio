@@ -24,6 +24,7 @@ from shine.h3.compiler import (
     CompiledPrompt,
     H3PromptCompiler,
     PromptCompilationError,
+    validate_reference_capacity,
 )
 from shine.media.continuity import is_reverse_scene_view, same_scene_cut_source_intents
 from shine.models import (
@@ -40,6 +41,7 @@ from shine.models import (
     WorkflowProfile,
 )
 from shine.schemas import (
+    ContinuityMode,
     CreateJob,
     GenerationMode,
     ReferenceManifestItem,
@@ -657,6 +659,13 @@ def _binding_rows(db: Session, shot: Shot) -> list[ShotAssetBinding]:
 #: the references arrive in this family order.  The manifest, the slot numbering
 #: and the compiled ``<Picture i>`` indexes all derive from this one constant.
 REFERENCE_FAMILY_ORDER = {"subject": 0, "picture": 1, "video": 2, "audio": 3}
+CONTINUITY_REFERENCE_USE = {
+    "last_frame": ReferenceUse.PICTURE,
+    "hard_frame_anchor": ReferenceUse.PICTURE,
+    "video_reference": ReferenceUse.VIDEO,
+    "audio_reference": ReferenceUse.AUDIO,
+}
+SAME_SCENE_REFERENCE_USE = {"scene_anchor": ReferenceUse.PICTURE, "prev_tail": ReferenceUse.VIDEO}
 
 
 def complete_character_bindings(
@@ -1346,7 +1355,7 @@ def build_reference_manifest(
     *,
     shot_spec: ShotSpec | Mapping[str, Any] | None = None,
     asset_root: Path | None = None,
-    same_scene_slots: tuple[str, ...] = (),
+    pending_references: tuple[ReferenceUse, ...] = (),
 ) -> list[ReferenceManifestItem]:
     """Build the deterministic, request-local H3 label manifest.
 
@@ -1385,21 +1394,14 @@ def build_reference_manifest(
         filtered.append(binding)
     ordered = filtered
     max_images = MAX_REFERENCE_COUNTS["image"]
-    bound_cont_images = sum(
-        1 for b in ordered
-        if b.use_as.value == "picture" and b.role == "continuity_derivative"
-    )
-    bound_cont_videos = sum(
-        1 for b in ordered
-        if b.use_as.value == "video" and b.role == "continuity_derivative"
-    )
-    pending_cont_images = max(0, int("scene_anchor" in same_scene_slots) - bound_cont_images)
-    pending_cont_videos = max(0, int("prev_tail" in same_scene_slots) - bound_cont_videos)
+    pending_cont_images = pending_references.count(ReferenceUse.PICTURE)
     same_scene_cut = _is_same_scene_cut(shot_spec)
-    has_scene_anchor = same_scene_cut and bool(bound_cont_images or bound_cont_videos or pending_cont_images)
+    has_scene_anchor = same_scene_cut and (
+        bool(pending_references) or any(binding.role == "continuity_derivative" for binding in ordered)
+    )
 
     current_images = sum(1 for b in ordered if b.use_as.value in {"subject", "picture"}) + pending_cont_images
-    current_total = len(ordered) + pending_cont_images + pending_cont_videos
+    current_total = len(ordered) + len(pending_references)
     scene_plates_emitted = 0
 
     label_counts = {"subject": 0, "video": 0, "audio": 0}
@@ -1503,6 +1505,8 @@ def manifest_from_shot_bindings(
     shot: Shot,
     *,
     asset_root: Path | None = None,
+    spec: ShotSpec | None = None,
+    pending_references: tuple[ReferenceUse, ...] | None = None,
 ) -> list[ReferenceManifestItem]:
     """Rebuild the manifest from the shot's saved, authoritative bindings."""
     rows = _binding_rows(db, shot)
@@ -1521,18 +1525,53 @@ def manifest_from_shot_bindings(
         )
         for row in rows
     ]
-    shot_spec: ShotSpec | Mapping[str, Any] | None = None
-    if isinstance(shot.spec, Mapping):
+    shot_spec: ShotSpec | Mapping[str, Any] | None = spec
+    if spec is None and isinstance(shot.spec, Mapping):
         try:
             shot_spec = ShotSpec.model_validate(shot.spec)
         except Exception:
             shot_spec = shot.spec
-    slots = ()
-    if isinstance(shot_spec, ShotSpec):
-        slots = tuple(intent.role_slot for intent in same_scene_cut_source_intents(db, shot.project_id, shot_spec))
+    if pending_references is None:
+        pending_references = (
+            tuple(SAME_SCENE_REFERENCE_USE[intent.role_slot]
+                  for intent in same_scene_cut_source_intents(db, shot.project_id, shot_spec))
+            if isinstance(shot_spec, ShotSpec) else ()
+        )
     return build_reference_manifest(
-        bindings, assets, shot_spec=shot_spec, asset_root=asset_root, same_scene_slots=slots,
+        bindings, assets, shot_spec=shot_spec, asset_root=asset_root, pending_references=pending_references,
     )
+
+
+def validate_shot_reference_capacity(
+    db: Session, shot: Shot, *, spec: ShotSpec, asset_root: Path | None = None,
+    preceding_shot_id: str | None = None,
+) -> None:
+    """Check the real bindings plus the slots for media the Worker will derive."""
+    mode = spec.continuity.mode.value
+    if mode == "same_scene_cut":
+        pending = tuple(SAME_SCENE_REFERENCE_USE[intent.role_slot] for intent in same_scene_cut_source_intents(
+            db, shot.project_id, spec, preceding_shot_id=preceding_shot_id,
+        ))
+    elif mode in CONTINUITY_REFERENCE_USE:
+        pending = (CONTINUITY_REFERENCE_USE[mode],)
+    else:
+        pending = ()
+    manifest = manifest_from_shot_bindings(
+        db, shot, asset_root=asset_root, spec=spec, pending_references=pending,
+    )
+    validate_reference_capacity(manifest, pending)
+
+
+def reference_limit_message(error: PromptCompilationError, mode: ContinuityMode) -> str:
+    family = error.details["family"]
+    unit = {"image": "张参考图", "video": "段参考视频", "audio": "段参考音频", "total": "份参考素材"}[family]
+    actual, limit, reserved = (error.details[key] for key in ("actual", "limit", "reserved"))
+    source = ""
+    if reserved:
+        source = (f"原有 {actual - reserved} {unit}，接拍还会加上上一镜的末帧。"
+                  if mode in {ContinuityMode.LAST_FRAME, ContinuityMode.HARD_FRAME_ANCHOR}
+                  else f"原有 {actual - reserved} {unit}，衔接需要再占 {reserved} 个参考位。")
+    return f"{source}这一镜共需 {actual} {unit}，H3 每镜最多支持 {limit} {unit}。"
 
 
 def make_render_request(
@@ -1693,10 +1732,9 @@ def make_render_request(
                         if field is not None and field != lineage.get(key):
                             raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
                 assets[ref.id] = ref
-                slot_family = "picture" if str(ref.content_type).startswith("image/") else "video"
                 bindings.append(ShotBindingInput(
                     asset_id=ref.id,
-                    use_as=slot_family,
+                    use_as=SAME_SCENE_REFERENCE_USE[role_slot],
                     role="continuity_derivative",
                     frame_role=None,
                     ordinal=len(bindings),
@@ -1727,12 +1765,9 @@ def make_render_request(
                                (spec.continuity.reference_end_s, "end_s")):
                 if field is not None and field != lineage.get(key):
                     raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
-            family = {"last_frame": "picture", "hard_frame_anchor": "picture",
-                      "video_reference": "video", "audio_reference": "audio"}.get(mode)
+            family = CONTINUITY_REFERENCE_USE.get(mode)
             if not family:
                 raise HTTPException(409, "CONTINUITY_MODE_UNSUPPORTED")
-            if len(bindings) >= 12:
-                raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
             assets[ref.id] = ref
             bindings.append(ShotBindingInput(
                 asset_id=ref.id, use_as=family, role="continuity_derivative",
@@ -1748,12 +1783,11 @@ def make_render_request(
     try:
         manifest = build_reference_manifest(
             ordered, assets, shot_spec=spec, asset_root=asset_root,
-            same_scene_slots=tuple(intent.role_slot for intent in same_scene_intents),
+            pending_references=tuple(SAME_SCENE_REFERENCE_USE[intent.role_slot] for intent in same_scene_intents)
+            if offline or body.provider != RenderProvider.COMFYUI else (),
         )
     except SceneAnglePlateError as exc:
         raise exc.for_shot(shot.id) from exc
-    if len(manifest) > MAX_TOTAL_REFERENCES:
-        raise HTTPException(422, "CONTINUITY_REFERENCE_LIMIT_EXCEEDED")
     profile = None
     compiled_strategy_graph = None
     if body.workflow_profile_id:
@@ -2804,6 +2838,35 @@ def revise_shot_record(
         "stale_source_job_ids": bumped["stale_source_job_ids"],
         "spec": shot.spec,
     }
+
+
+def apply_shot_continuity(
+    db: Session, shot: Shot, mode: ContinuityMode | str, reference_start_s: float | None,
+    reference_end_s: float | None, notes: str, actor: str, *, predecessor: str | None,
+) -> bool:
+    """Record the user-approved transition used when the next request is created."""
+    mode = ContinuityMode(mode)
+    if mode != ContinuityMode.CUT and predecessor is None:
+        raise HTTPException(422, detail={
+            "code": "SHOT_CONTINUITY_NEEDS_PREDECESSOR",
+            "message": f"「{shot.name}」是项目的第一个镜头，前面没有可承接的成片；第一镜只能独立开场。",
+        })
+    spec = ShotSpec.model_validate(shot.spec)
+    continuity = spec.continuity.model_copy(update={
+        "mode": mode,
+        "previous_shot_id": predecessor if mode != ContinuityMode.CUT else None,
+        "previous_job_id": None,
+        "reference_start_s": reference_start_s,
+        "reference_end_s": reference_end_s,
+        "notes": notes,
+    })
+    if continuity == spec.continuity:
+        return False
+    shot.spec = spec.model_copy(update={"continuity": continuity}).model_dump(mode="json")
+    add_audit(db, actor, "SHOT_CONTINUITY_SET", "shot", shot.id,
+              {"mode": mode.value, "reference_start_s": reference_start_s, "reference_end_s": reference_end_s},
+              project_id=shot.project_id)
+    return True
 
 
 def job_fingerprint(request: dict[str, Any]) -> str:

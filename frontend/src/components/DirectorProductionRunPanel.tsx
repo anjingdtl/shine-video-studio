@@ -14,6 +14,7 @@ import { rememberProductionProfile, storedProductionProfile, rememberDirectorPac
 import { EpisodeAcceptance } from './EpisodeAcceptance';
 import { EpisodeSubtitleFold } from './EpisodeSubtitleFold';
 import GenerationSegmentsPanel from './GenerationSegmentsPanel';
+import { RunBlockerNotice } from './DirectorShootPanel';
 import { OpenVideoFolderButton } from './OpenVideoFolderButton';
 import { fetchProfileGates, gateReason, type ProfileGate } from './variantGate';
 import { useStageRail, useRailPresent, type StageRegistration } from './StageRail';
@@ -107,11 +108,13 @@ type Props = {
   episodes?: import('../api').DirectorEpisodeOverview[] | null;
   onMessage: (text: string, kind: 'success' | 'error') => void;
   onRefresh?: () => void;
+  retakeFocus?: { episodeId: string; shotId: string };
+  onOpenRun?: () => void;
   /** post 页：全部交付后去成片库。 */
   onOpenLibrary?: () => void;
 };
 
-export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, workflowProfiles, episodes: overviewEpisodes, onMessage, onRefresh, onOpenLibrary }: Props) {
+export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, workflowProfiles, episodes: overviewEpisodes, onMessage, onRefresh, onOpenLibrary, onOpenRun, retakeFocus }: Props) {
   const railPresent = useRailPresent();
   const [journey, setJourney] = useState<Journey | null>(null);
   const [plans, setPlans] = useState<EpisodePlan[]>([]);
@@ -150,7 +153,7 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
   };
   const [episodePage, setEpisodePage] = useState(0);
   /** ⑦ 单一选集：预览/验收/字幕/镜网格都只作用于手动选中的这一集。 */
-  const [selectedEp, setSelectedEp] = useState('');
+  const [selectedEp, setSelectedEp] = useState(retakeFocus?.episodeId ?? '');
   /** 包范围：null 表示跟随默认（全部已确认分镜的集）；手动勾选后按勾选集合。 */
   const [scopeIds, setScopeIds] = useState<string[] | null>(null);
   /** 进展日志只渲染最近几条：记录可以一直增长，页面高度不能跟着长。 */
@@ -354,7 +357,7 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
       return act(action, async () => {
         const result = await controlProductionRun(activeRun.id, 'resume');
         if (result.status === 'NEEDS_REVIEW') {
-          throw new Error(result.message || '当前批次没有可安全续拍的未提交镜头，请先处理阻塞项。');
+          throw new Error(result.message || '拍摄仍处于暂停状态。系统尚未读到进一步的错误详情。');
         }
         return result;
       }, '已恢复生产');
@@ -473,6 +476,7 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
           </button>)}
         </div>}
         {selected && (() => {
+          const productionBlocker = activeRun?.blockers?.find((blocker) => blocker.episode_id === selected.episode_id);
           const liveAssembly = selected.delivery?.assembly
             ?? (activeRun?.episodes ?? []).find((row) => row.episode_id === selected.episode_id)?.assembly
             ?? null;
@@ -512,7 +516,12 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
                   })}>观看并确认</button>
                 </div>
               </div>
-              : <p className="run-hint">这一集还没有装配成片；全部镜头通过后会自动装配。</p>}
+              : productionBlocker ? <>
+                <RunBlockerNotice blocker={productionBlocker} />
+                {onOpenRun && productionBlocker.cut_and_resume && <button type="button" className="btn-secondary"
+                  onClick={onOpenRun}>打开切开续拍的确认</button>}
+              </>
+                : <p className="run-hint">这一集还没有装配成片。全部镜头通过后会自动装配。</p>}
             {selRunId && <EpisodeSubtitleFold projectId={projectId} episode={selected} runId={selRunId}
               runEpisode={postEditorEpisode(selected)} assembly={liveAssembly} onMessage={onMessage}
               onApplied={() => { void load(); onRefresh?.(); }} />}
@@ -529,6 +538,7 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
           <Film size={16} />
         </div>
         <GenerationSegmentsPanel projectId={projectId} fixedEpisode={String(selected.order ?? '')}
+          focusShotId={retakeFocus?.episodeId === selected.episode_id ? retakeFocus.shotId : undefined}
           fingerprint={`post-${selected.episode_id}-${selected.delivery?.artifact_id ?? ''}`}
           onChanged={() => { void load(); onRefresh?.(); }} />
       </section>}

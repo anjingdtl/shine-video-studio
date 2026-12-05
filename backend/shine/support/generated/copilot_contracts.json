@@ -1413,7 +1413,48 @@
       "security": []
     },
     {
-      "body": null,
+      "body": {
+        "fields": {},
+        "required": false,
+        "required_fields": [],
+        "schema": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "cut_shot_id": {
+                  "anyOf": [
+                    {
+                      "maxLength": 36,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expected_state_version": {
+                  "anyOf": [
+                    {
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schema_digest": "870cf0110c969273fa2ca1944b0eb3edb09253475d289f0b71e2f6150dce283e"
+      },
       "operation": "POST /api/v1/production-runs/{}/resume",
       "parameters": [
         {
@@ -6205,7 +6246,7 @@
     },
     {
       "action_id": "production_control",
-      "api_contract_digest": "5a3e21b2608424a4c497b7bc2378f39b17c2913c251f931a2fe98fcc6437a234",
+      "api_contract_digest": "fd8b4b722c85e5173c5e1f63fd01fe90a1917e3181c5a20e426692d807820b6c",
       "api_operations": [
         "POST /api/v1/production-runs/{}/pause",
         "POST /api/v1/production-runs/{}/resume",
@@ -9311,8 +9352,8 @@
     }
   ],
   "digests": {
-    "api_contract": "a61066f3e0d787ecea90227760472b1c978c56305358f4f038809c08a3d2d0d1",
-    "api_schema": "22d64d76604b3539887733885b1092c588446696cda247a91d8035b6197dce2d",
+    "api_contract": "d408efce7cfc7a439b861f66a7be3a0cfbbd2859612dfc5e0bb4ddc42be5c0aa",
+    "api_schema": "c1b01d2c97c8334862c954b9ee5cd5ed550f5355c86d5301a46701d825b3b62e",
     "contracts": "e944c03d31e88806d3305db1103a967ff980ad746371034e88346d7f3b9761a9"
   },
   "discovered": [

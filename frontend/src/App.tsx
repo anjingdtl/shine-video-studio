@@ -211,6 +211,7 @@ function App() {
   const [assetPage, setAssetPage] = useState<AssetCenterPage>(() => resolveHash(window.location.hash).assetPage ?? 'home');
   const [assetReturnHash, setAssetReturnHash] = useState(() => window.location.hash.startsWith('#a/') ? '#d/projects' : (window.location.hash || '#d/projects'));
   const [directorPage, setDirectorPage] = useState<DirectorPage>(() => resolveHash(window.location.hash).page);
+  const [retakeFocus, setRetakeFocus] = useState<{ episodeId: string; shotId: string }>();
   const [m4Stage, setM4Stage] = useState<M4StageKey | undefined>(() => resolveHash(window.location.hash).m4Stage);
   const [newWorkflowKind, setNewWorkflowKind] = useState<WorkflowKind>('director7');
   const currentWorkflowKind: WorkflowKind = projectId ? (workflowKinds[projectId] ?? 'director7') : 'director7';
@@ -489,6 +490,7 @@ function App() {
   }
   /** 生产阶段完成 = 本次范围内每个镜头都有当前有效成片，不是“有一个视频”。 */
   const deliverableReady = stageDone.production ?? false;
+  const productionNeedsReview = overview?.run?.status === 'NEEDS_REVIEW';
   /** 素材阶段的“还缺几项”：来自服务端 facts，缺图不堵流程但要让用户看见。 */
   const materialStage = journey?.stages.find((stage) => stage.id === 'assets');
   const materialMissing = journeyCount(materialStage, 'material_missing_count') ?? 0;
@@ -545,6 +547,7 @@ function App() {
   function goToDirectorPage(page: DirectorPage, stageId?: string) {
     setUi('director');
     setDirectorPage(page);
+    setRetakeFocus(undefined);
     setDirectorPackageId(undefined);
     if (page === 'produce' && stageId) {
       // 镜头页只有一个工作区；旧锚点保留为滚动定位，不再切换分区。
@@ -1157,8 +1160,9 @@ function App() {
               <StageRailProvider stageId="production" stageLabel="第⑥步 · 视频生产" blockers={railBlockers('production')}>
               {directorPageIntro(
                 '第 6 阶段',
-                <>一次启动，<em>后台跑完全片。</em></>,
-                '关了浏览器也会继续；进度按集显示，任何一集出问题都不影响其他集已经通过的镜头。',
+                productionNeedsReview ? <>这次拍摄<em>已停下。</em></> : <>一次启动，<em>后台跑完全片。</em></>,
+                productionNeedsReview ? '已通过的镜头会保留。下方显示停拍原因和可执行的操作。'
+                  : '拍摄在后台进行。进度按集显示，已经通过的镜头会保留。',
                 <span className={`head-chip ${deliverableReady ? 'ok' : ''}`}>{productionScopeLabel ?? '等待导演包'}</span>,
               )}
               {directorPage === 'run' && <DirectorShootPanel
@@ -1172,7 +1176,10 @@ function App() {
                 demo={production?.mode === 'DEMO' || production?.render_provider === 'mock'}
                 onMessage={report}
                 onRefresh={() => refreshAll().catch(() => undefined)}
-                onNavigate={(page) => goToDirectorPage(page)}
+                onNavigate={(page, retake) => {
+                  goToDirectorPage(page);
+                  setRetakeFocus(retake);
+                }}
                 onGoSetup={() => goToDirectorSetup('models')}
                 onAbandon={abandonJob}
               />}
@@ -1212,7 +1219,8 @@ function App() {
                 '第 7 阶段',
                 <>逐集播放，<em>确认后交付。</em></>,
                 '技术完成不等于认可；先播放核对，再导出最终文件。',
-                <span className={`head-chip ${deliverableReady ? 'ok' : ''}`}>{deliverableReady ? '全部选定镜头已出片' : '等待镜头完成'}</span>,
+                <span className={`head-chip ${deliverableReady ? 'ok' : ''}`}>{deliverableReady ? '全部选定镜头已出片'
+                  : productionNeedsReview ? '拍摄待处理' : '等待镜头完成'}</span>,
               )}
               {directorPage === 'deliver' && <DirectorProductionRunPanel
                 key={`post-${projectId}`}
@@ -1224,6 +1232,8 @@ function App() {
                 workflowProfiles={workflowProfiles}
                 onMessage={report}
                 onRefresh={() => refreshAll().catch(() => undefined)}
+                retakeFocus={retakeFocus}
+                onOpenRun={() => goToDirectorPage('run')}
                 onOpenLibrary={() => goToDirectorPage('library')}
               />}
               </StageRailProvider>

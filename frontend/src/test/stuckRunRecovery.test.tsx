@@ -1,7 +1,7 @@
 /** 中断拍摄的恢复入口（2026-11-21 用户报障）：
  *  顶栏「有任务待核对 · 去处理」必须直达卡住作品的视频生产页；⑥ 运行卡必须
- *  就地露出既有执行者（放弃未知结果 / 去⑦重拍），而不是把人留在一个假装在跑
- *  的页面里。这里用 stub 的服务端形状验证界面按真实事实行事，不是生产证据。
+ *  就地露出真实原因和可执行动作，把重拍定位到具体镜头。
+ *  测试通过 stub 提供这些台账事实。
  */
 import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,7 +48,7 @@ function stuckJob(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function stubStuckRun(jobs: Array<Record<string, unknown>>) {
+function stubStuckRun(jobs: Array<Record<string, unknown>>, runOverrides: Record<string, unknown> = {}) {
   stub.add({ method: 'GET', pattern: /\/api\/v1\/projects\/proj-1\/jobs$/,
     respond: () => jsonResponse(jobs) });
   stub.add({ method: 'GET', pattern: /\/api\/v1\/production-runs\/run-1$/,
@@ -66,6 +66,7 @@ function stubStuckRun(jobs: Array<Record<string, unknown>>) {
       episodes: [{ id: 'ep-row-1', episode_id: 'ep-01', position: 1, title: '第1集',
         status: 'BLOCKED', shot_count: 2, shot_ids: ['shot-1', 'shot-2'],
         passed_shot_count: 1, batches: [] }],
+      ...runOverrides,
     }) });
   stub.add({ method: 'GET', pattern: /\/api\/v1\/projects\/proj-1\/director\/overview/,
     respond: () => jsonResponse({
@@ -106,12 +107,17 @@ describe('顶栏待核对入口', () => {
 });
 
 describe('⑥ 运行卡的人工决定面', () => {
-  it('未知结果镜头就地提供放弃（同一执行者）与去⑦重拍', async () => {
+  it('未知结果镜头先核对或放弃，确认放弃后才提供该镜的重拍动作', async () => {
     stubSystem();
-    stubStuckRun([stuckJob()]);
+    const jobs = [stuckJob()];
+    stubStuckRun(jobs);
     let abandoned: string | null = null;
     stub.add({ method: 'POST', pattern: /\/api\/v1\/operator\/jobs\/job-1\/abandon$/,
-      respond: () => { abandoned = 'job-1'; return jsonResponse({ status: 'FAILED', resubmitted: false }); } });
+      respond: () => {
+        abandoned = 'job-1';
+        jobs[0] = stuckJob({ status: 'FAILED', failure_code: 'USER_ABANDONED_UNRECONCILED' });
+        return jsonResponse({ status: 'FAILED', resubmitted: false });
+      } });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     const user = userEvent.setup();
@@ -120,10 +126,11 @@ describe('⑥ 运行卡的人工决定面', () => {
 
     expect(await screen.findByText('拍摄停在等待你决定的镜头')).toBeInTheDocument();
     expect(screen.getByText(/「镜头1」结果未知/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重拍「镜头1」' })).toBeNull();
     await user.click(screen.getByRole('button', { name: /放弃未知结果（保留产物，不重投）/ }));
     await waitFor(() => expect(abandoned).toBe('job-1'));
 
-    await user.click(screen.getByRole('button', { name: /去⑦重拍此镜/ }));
+    await user.click(await screen.findByRole('button', { name: '重拍「镜头1」' }));
     await waitFor(() => expect(window.location.hash).toBe('#d/deliver'));
   });
 
@@ -136,7 +143,7 @@ describe('⑥ 运行卡的人工决定面', () => {
 
     expect(await screen.findByText(/「镜头1」已放弃未知结果/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /放弃未知结果/ })).toBeNull();
-    expect(screen.getByRole('button', { name: /去⑦重拍此镜/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重拍「镜头1」' })).toBeInTheDocument();
   });
 
   it('范围外的待核对镜头不出现在本运行卡里', async () => {
@@ -150,21 +157,46 @@ describe('⑥ 运行卡的人工决定面', () => {
     expect(screen.queryByText('拍摄停在等待你决定的镜头')).toBeNull();
   });
 
-  it('点击继续安全可恢复批次仍停在 NEEDS_REVIEW 时展示服务端解释', async () => {
+  it('点击继续未完成镜头仍停在 NEEDS_REVIEW 时展示服务端解释', async () => {
     stubSystem();
     stubStuckRun([stuckJob({ status: 'FAILED', failure_code: 'USER_ABANDONED_UNRECONCILED' })]);
     stub.add({ method: 'POST', pattern: /\/api\/v1\/production-runs\/run-1\/resume$/,
       respond: () => jsonResponse({
         id: 'run-1', status: 'NEEDS_REVIEW', state_version: 2,
-        message: '该批次没有可独立续拍的未提交镜头；请先「去⑦重拍此镜」并选用。',
+        message: '第 1 镜上次结果已放弃。重拍这一镜，选用通过质检的新版本后再继续。',
       }, 202) });
 
     const user = userEvent.setup();
     render(<App />);
     await gotoDirectorPage(user, /第 6 阶段：视频生产/);
 
-    await user.click(await screen.findByRole('button', { name: /继续安全可恢复批次/ }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('去⑦重拍此镜');
+    await user.click(await screen.findByRole('button', { name: '继续未完成镜头' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('第 1 镜上次结果已放弃');
+  });
+
+  it('建任务前拒绝时显示具体镜头和上限，并在既有继续入口发送明确同意', async () => {
+    stubStuckRun([], { blockers: [{
+      episode_id: 'ep-01', location: '第 1 集第 2 镜「镜头2」', shot_id: 'shot-2', shot_position: 2,
+      code: 'H3_REFERENCE_LIMIT', message: '原有 9 张参考图，接拍还会加上上一镜的末帧。这一镜共需 10 张参考图，H3 每镜最多支持 9 张参考图。',
+      next_step: '点「切开这一镜并继续」会用现有参考素材独立开场，保留已通过的镜头。', cut_and_resume: true,
+    }] });
+    const resumeCalls: unknown[] = [];
+    stub.add({ method: 'POST', pattern: /\/api\/v1\/production-runs\/run-1\/resume$/,
+      respond: (_url, init) => {
+        resumeCalls.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ id: 'run-1', status: 'RUNNING', state_version: 8 }, 202);
+      } });
+    const user = userEvent.setup();
+    render(<App />);
+    await gotoDirectorPage(user, /第 6 阶段：视频生产/);
+
+    expect(await screen.findByText('拍摄已停，等待处理')).toBeInTheDocument();
+    expect(screen.getByText('第 1 集第 2 镜「镜头2」')).toBeInTheDocument();
+    expect(screen.getByText(/共需 10 张参考图/)).toBeInTheDocument();
+    expect(screen.queryByText(/正在生成第/)).toBeNull();
+    expect(resumeCalls).toEqual([]);
+    await user.click(screen.getByRole('button', { name: '切开这一镜并继续' }));
+    expect(resumeCalls).toEqual([{ cut_shot_id: 'shot-2', expected_state_version: 7 }]);
   });
 
   it('同一镜头已有更新一轮任务（如已通过）时，旧轮次已放弃记录不再重复弹窗', async () => {

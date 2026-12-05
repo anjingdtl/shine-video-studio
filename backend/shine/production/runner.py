@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -38,6 +38,7 @@ from shine.director.package import (
     package_episodes,
     package_readiness,
 )
+from shine.h3.compiler import PromptCompilationError
 from shine.models import (
     AppSetting,
     AuditEvent,
@@ -58,6 +59,8 @@ from shine.production.models import (
     ProductionRunEpisode,
     ProductionRunEvent,
 )
+from shine.schemas import ContinuityMode, ShotSpec
+from shine.services import SceneAnglePlateError
 
 logger = logging.getLogger(__name__)
 
@@ -694,7 +697,7 @@ def _dispatch_next_batch(db: Session, run: ProductionRun, *, settings) -> Produc
                 episode.blocker_code = blocker["code"]
         _event(db, run, "RUN_PACKAGE_NOT_STARTABLE",
                f"导演包不再可启动：{blocker['code']}，需重新生成并确认导演包",
-               {"code": blocker["code"]})
+               {"code": blocker["code"], "blocker": blocker})
         db.flush()
         return None
     policy = package.manifest.get("policy") or {}
@@ -1416,7 +1419,49 @@ def _settle_superseded_pre_submit_series(
     return settled
 
 
-def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: str) -> int:
+def _reference_limit_recorded(series: ProductionSeries) -> bool:
+    code = series.failure_code or ""
+    return code in {"H3_REFERENCE_LIMIT", "CONTINUITY_REFERENCE_LIMIT_EXCEEDED"} or (
+        code.startswith("SERIES_ITEM_JOB_BLOCKED:")
+        and ("H3_REFERENCE_LIMIT" in code or "CONTINUITY_REFERENCE_LIMIT_EXCEEDED" in code)
+    )
+
+
+def _reference_capacity_issue(
+    db: Session, item: ProductionSeriesItem, shot: Shot, *, mode: ContinuityMode | None = None,
+) -> PromptCompilationError | SceneAnglePlateError | None:
+    from shine.media.output_layout import configured_output_root
+    from shine.services import validate_shot_reference_capacity
+
+    spec = ShotSpec.model_validate(shot.spec)
+    if mode is not None:
+        spec = spec.model_copy(update={"continuity": spec.continuity.model_copy(update={"mode": mode})})
+    preceding = None
+    if spec.continuity.mode == ContinuityMode.SAME_SCENE_CUT:
+        preceding = db.scalar(select(ProductionSeriesItem.shot_id).where(
+            ProductionSeriesItem.series_id == item.series_id,
+            ProductionSeriesItem.position == item.position - 1,
+        ))
+    try:
+        validate_shot_reference_capacity(
+            db, shot, spec=spec, asset_root=configured_output_root(db, None), preceding_shot_id=preceding,
+        )
+    except (PromptCompilationError, SceneAnglePlateError) as exc:
+        return exc
+    return None
+
+
+def _cut_fits_after_reference_limit(db, item, shot, issue) -> bool:
+    return (
+        isinstance(issue, PromptCompilationError)
+        and ShotSpec.model_validate(shot.spec).continuity.mode == ContinuityMode.LAST_FRAME
+        and _reference_capacity_issue(db, item, shot, mode=ContinuityMode.CUT) is None
+    )
+
+
+def _resume_safe_pre_submit_series(
+    db: Session, run: ProductionRun, *, actor: str, cut_shot_id: str | None = None,
+) -> int:
     """Reopen only run series whose failed item is proven not to have reached H3.
 
     This is intentionally narrower than retrying a failed render. A workflow
@@ -1431,7 +1476,7 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
     from shine.comfyops.models import ResourceLease
     from shine.comfyops.ownership import shot_ownership
     from shine.models import Asset
-    from shine.services import add_audit, manifest_from_shot_bindings
+    from shine.services import add_audit, apply_shot_continuity, manifest_from_shot_bindings
 
     recovered = 0
     _settle_superseded_pre_submit_series(
@@ -1527,6 +1572,8 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
         return True
 
     for batch in _batch_rows(db, run.id):
+        if cut_shot_id is not None and (not batch.series_id or cut_shot_id not in batch.shot_ids):
+            continue
         if batch.status == "BLOCKED" and not batch.series_id and batch.failure_code == "BATCH_DISPATCH_REFUSED":
             if shot_ownership(db, run.project_id, list(batch.shot_ids or [])):
                 continue
@@ -1582,7 +1629,7 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
         current_job: Job | None = None
         current_manifest: list[dict[str, Any]] = []
 
-        if series.failure_code == "SERIES_EXECUTION_FAILED:HTTPException":
+        if series.failure_code == "SERIES_EXECUTION_FAILED:HTTPException" and cut_shot_id is None:
             blocked = next((item for item in items if item.status == "BLOCKED"), None)
             job = db.get(Job, blocked.job_id) if blocked and blocked.job_id else None
             if not blocked or not job or job.provider != "comfyui" or job.status != "NEEDS_REVIEW" \
@@ -1643,7 +1690,7 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
             if not plan.get("resumable"):
                 continue
             if plan.get("kind") == "COMPLETE_SERIES":
-                if series.finalization_state not in {"NONE", "RELEASED"}:
+                if cut_shot_id is not None or series.finalization_state not in {"NONE", "RELEASED"}:
                     continue
                 resume_series_in_session(db, series.id, actor=actor)
                 batch.status = "PASSED"
@@ -1662,9 +1709,25 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
             profile = db.get(WorkflowProfile, series.workflow_profile_id or "") if series.workflow_profile_id else None
             if current_item is None or shot is None:
                 continue
+            reference_refusal = current_job is None and _reference_limit_recorded(series)
+            if cut_shot_id is not None and (cut_shot_id != shot.id or not reference_refusal):
+                continue
             manifest = manifest_from_shot_bindings(db, shot)
             if not current_bindings_are_safe(shot, profile, manifest, series=series):
                 continue
+            if reference_refusal:
+                pinned = pinned_shots.get(shot.id) or {}
+                if shot.revision != pinned.get("revision") or shot_ownership(db, run.project_id, [shot.id]):
+                    continue
+                issue = _reference_capacity_issue(db, current_item, shot)
+                if cut_shot_id is not None:
+                    if not _cut_fits_after_reference_limit(db, current_item, shot, issue):
+                        continue
+                    apply_shot_continuity(db, shot, ContinuityMode.CUT, None, None,
+                                          "", actor, predecessor=None)
+                elif issue is not None:
+                    continue
+                current_item.continuity_mode = ShotSpec.model_validate(shot.spec).continuity.mode.value
 
             if current_job is not None:
                 if (current_job.status != "QUEUED" or current_job.provider != "comfyui"
@@ -1770,48 +1833,113 @@ def _resume_safe_pre_submit_series(db: Session, run: ProductionRun, *, actor: st
     return recovered
 
 
-def explain_run_resume_blocker(db: Session, run: ProductionRun) -> str:
-    """Honest explanation when a NEEDS_REVIEW run has no safely resumable batch."""
-    from shine.comfyops.ownership import shot_ownership
+def _series_blocker(db: Session, series: ProductionSeries, *, can_resume: bool) -> dict[str, Any]:
     from shine.comfyops.production_series import peek_series_resume_plan
+    from shine.services import reference_limit_message
 
-    for batch in _batch_rows(db, run.id):
-        if batch.status != "BLOCKED":
+    plan = peek_series_resume_plan(db, series)
+    reason = plan.get("reason")
+    blocked_item = next((item for item in series.items if item.status == "BLOCKED" and item.failure_code), None)
+    item = (blocked_item or plan.get("next_item") or db.get(ProductionSeriesItem, series.current_item_id or "")
+            or next(iter(plan.get("blocked_items") or []), None))
+    shot = db.get(Shot, item.shot_id) if item is not None else None
+    where = {"shot_id": shot.id, "shot_name": shot.name} if shot is not None else {}
+    if reason == "PRODUCTION_SERIES_EXTERNAL_WORK_UNRECONCILED":
+        return {**where, "code": reason, "message": "仍有提交结果或渲染资源未核对，拍摄已暂停。",
+                "next_step": "点「核对真实产物」尝试找回结果。结果仍未知时，可决定是否放弃那一次任务。"}
+    if _reference_limit_recorded(series) and item is not None and shot is not None and not item.job_id:
+        issue = _reference_capacity_issue(db, item, shot)
+        if isinstance(issue, PromptCompilationError):
+            can_cut = can_resume and _cut_fits_after_reference_limit(db, item, shot, issue)
+            mode = ShotSpec.model_validate(shot.spec).continuity.mode
+            return {**where, "code": issue.code, "message": reference_limit_message(issue, mode),
+                    "details": issue.details, "cut_and_resume": can_cut,
+                    "next_step": ("点「切开这一镜并继续」会用现有参考素材独立开场，保留已通过的镜头。"
+                                  "如果要保留接拍，请先减少这一镜的参考素材，再确认修订后的拍摄方案。"
+                                  if can_cut else "请减少这一镜的参考素材，再确认修订后的拍摄方案。")}
+        if isinstance(issue, SceneAnglePlateError):
+            return {**where, "code": issue.code, "message": issue.message,
+                    "next_step": "补齐这一镜所需的场景角度参考图，再确认修订后的拍摄方案。"}
+        return {**where, "code": "H3_REFERENCE_LIMIT", "message": "这一镜曾超出 H3 的参考数量上限。",
+                "next_step": "当前引用数量已满足上限。点「继续未完成镜头」恢复拍摄。"}
+    if reason == "SERIES_NO_RUNNABLE_ITEMS" and item is not None and item.job is not None:
+        if item.job.failure_code == "USER_ABANDONED_UNRECONCILED":
+            return {**where, "code": item.job.failure_code, "message": "这一镜上次结果已放弃，接拍的镜头正在等它。",
+                    "next_step": "重拍这一镜。新版本通过后选用它，再继续未完成的镜头。"}
+    event = db.scalar(select(AuditEvent).where(
+        AuditEvent.entity_type == "production_series_item", AuditEvent.entity_id == item.id,
+        AuditEvent.event_type == "SERIES_ITEM_JOB_BLOCKED",
+    ).order_by(AuditEvent.id.desc()).limit(1)) if item is not None else None
+    code = (item.failure_code if item is not None else None) or series.failure_code or "SERIES_SHOT_NEEDS_REVIEW"
+    message = (event.payload or {}).get("message") if event is not None else None
+    if not isinstance(message, str) or not message or message == code:
+        message = "拍摄任务遇到错误，已停在未完成的镜头。"
+    return {**where, "code": code.split(":", 1)[0],
+            "message": message,
+            "next_step": "把下方错误编号和镜头名发给维护人员。已通过的镜头仍然保留。"}
+
+
+def run_blockers(db: Session, run: ProductionRun, *, episodes=None, batches=None) -> list[dict[str, Any]]:
+    """One projection for the run, its controls, and the two stages that show progress."""
+    from shine.comfyops.ownership import shot_ownership
+
+    episodes = _episode_rows(db, run.id) if episodes is None else episodes
+    batches = _batch_rows(db, run.id) if batches is None else batches
+    notices = []
+    for episode in episodes:
+        if episode.status != "BLOCKED":
             continue
-        if not batch.series_id:
-            if batch.failure_code == "BATCH_DISPATCH_REFUSED" and shot_ownership(
-                db, run.project_id, list(batch.shot_ids or [])
-            ):
-                return "该批次存在仍在拍摄或未核对的镜头占用，请先到⑥页核对或处理占用任务后重试。"
-            continue
-        series = db.get(ProductionSeries, batch.series_id)
-        if series is None:
-            continue
-        plan = peek_series_resume_plan(db, series)
-        if plan.get("reason") == "PRODUCTION_SERIES_EXTERNAL_WORK_UNRECONCILED":
-            return "当前批次仍有结果未知的提交记录，不能自动续拍；请先「核对真实产物」或对未知镜头点「放弃未知结果」。"
-        if plan.get("reason") == "SERIES_NO_RUNNABLE_ITEMS":
-            return (
-                "该批次没有可独立续拍的未提交镜头（其余镜头等待被放弃镜头重拍）；"
-                "请先「去⑦重拍此镜」并选用，整集即可继续。"
-            )
-    return "当前阻塞尚未满足安全续拍条件，请先核对真实产物或按提示处理阻塞镜头。"
+        batch = next((row for row in batches if row.episode_row_id == episode.id and row.status == "BLOCKED"), None)
+        series = db.get(ProductionSeries, batch.series_id) if batch and batch.series_id else None
+        if series is not None:
+            reason = _series_blocker(db, series, can_resume=run.status == "NEEDS_REVIEW")
+        elif batch is not None and batch.failure_code == "BATCH_DISPATCH_REFUSED" and shot_ownership(
+            db, run.project_id, list(batch.shot_ids or []),
+        ):
+            reason = {"code": "BATCH_DISPATCH_REFUSED", "message": "本批镜头还被另一项拍摄占用。",
+                      "next_step": "等占用镜头的任务结束。若上次结果未知，先核对真实产物，再继续未完成镜头。"}
+        else:
+            reason = {"code": episode.blocker_code or "EPISODE_BLOCKED",
+                      "message": "本集已暂停，尚未交付。",
+                      "next_step": "把下方错误编号和集数发给维护人员。已通过的镜头仍然保留。"}
+            event = db.scalar(select(ProductionRunEvent).where(
+                ProductionRunEvent.run_id == run.id, ProductionRunEvent.kind == "RUN_PACKAGE_NOT_STARTABLE",
+            ).order_by(ProductionRunEvent.id.desc()).limit(1))
+            package_blocker = (event.payload or {}).get("blocker", {}) if event is not None else {}
+            if package_blocker.get("code") == reason["code"] and package_blocker.get("message"):
+                reason.update(message=package_blocker["message"], next_step="处理该原因后，重新确认拍摄方案。")
+        shot_id = reason.get("shot_id")
+        position = episode.shot_ids.index(shot_id) + 1 if shot_id in episode.shot_ids else None
+        title = f"第 {episode.position} 集" + (f"第 {position} 镜「{reason['shot_name']}」" if position else "")
+        notices.append({**reason, "episode_id": episode.episode_id, "title": episode.title, "location": title,
+                        "status": episode.status, "shot_position": position})
+    return notices
 
 
 def resume_run(session_factory, run_id: str, *, actor: str = "user",
-               expected_version: int | None = None) -> str:
+               expected_version: int | None = None, cut_shot_id: str | None = None) -> str:
     with session_factory.begin() as db:
+        if cut_shot_id is not None and db.get_bind().dialect.name == "sqlite":
+            # The explicit edit and release of the existing blocked batch commit together.
+            db.execute(text("BEGIN IMMEDIATE"))
         run = db.get(ProductionRun, run_id)
         if run is None:
             return "GONE"
         if expected_version is not None and run.state_version != expected_version:
+            return "STATE_VERSION_CONFLICT"
+        if cut_shot_id is not None and run.status != "NEEDS_REVIEW":
             return "STATE_VERSION_CONFLICT"
         if run.status not in {"PAUSED", "PAUSE_REQUESTED", "NEEDS_REVIEW"}:
             return run.status
 
         recovered = 0
         if run.status == "NEEDS_REVIEW":
-            recovered = _resume_safe_pre_submit_series(db, run, actor=actor)
+            recovered = _resume_safe_pre_submit_series(db, run, actor=actor, cut_shot_id=cut_shot_id)
+            if cut_shot_id is not None and not recovered:
+                raise HTTPException(409, detail={
+                    "code": "RUN_CONTINUITY_CHANGE_NOT_APPLIED",
+                    "message": "当前镜头已不满足切开续拍的条件。页面将刷新，显示这次运行最新的原因和操作。",
+                })
 
         # Re-read what really happened while the run stood still: a blocker
         # that a reconciliation resolved may make the run runnable again.
@@ -2183,6 +2311,7 @@ def run_public(db: Session, run: ProductionRun, *, include_episodes: bool = True
     }
     if include_episodes:
         payload["episodes"] = episode_public(db, run, episodes)
+        payload["blockers"] = run_blockers(db, run, episodes=episodes, batches=batches)
     return payload
 
 
@@ -2213,18 +2342,13 @@ def run_summary(db: Session, project_id: str, *, run_id: str | None = None) -> d
         1 for episode in delivered
         if (acceptances.get(episode.delivered_artifact_id) or {}).get("decision") == "accepted"
     )
-    blocked = [
-        {"code": episode.blocker_code or "EPISODE_BLOCKED",
-         "message": f"{episode.title or episode.episode_id} 未交付"}
-        for episode in episodes if episode.status == "BLOCKED"
-    ]
     return {
         "id": run.id,
         "status": run.status,
         "required_episode_count": len(episodes),
         "delivered_episode_count": len(delivered),
         "accepted_episode_count": accepted_count,
-        "blockers": blocked,
+        "blockers": run_blockers(db, run, episodes=episodes),
         "control_reason": run.control_reason,
         "last_progress_at": run.last_progress_at.isoformat() + "Z" if run.last_progress_at else None,
     }

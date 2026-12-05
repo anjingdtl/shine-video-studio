@@ -22,7 +22,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import select
 
-from shine.models import Job, MediaArtifact, ProductionSeries
+from shine.models import Job, MediaArtifact, ProductionSeries, Shot
 from shine.production.models import ProductionRun, ProductionRunBatch
 from tests.conftest import (
     PNG,
@@ -92,7 +92,7 @@ def _chained_studio(client, *, shots: int):
             "profile": profile, "subject": subject}
 
 
-def _plan_and_run(client, studio, *, target_seconds: int):
+def _plan_and_run(client, studio, *, target_seconds: int, batch_limit: int = 1):
     plan = client.post(
         f"/api/v1/projects/{studio['project']}/episode-plans",
         json={"target_seconds": target_seconds, "tolerance_seconds": 0},
@@ -109,7 +109,7 @@ def _plan_and_run(client, studio, *, target_seconds: int):
         json={
             "workflow_profile_id": studio["profile"]["id"],
             "generation_mode": "Ref2VA",
-            "policy": {"batch_shot_limit": 1, "split_continuity": True},
+            "policy": {"batch_shot_limit": batch_limit, "split_continuity": True},
         },
         headers=LOCAL,
     )
@@ -128,6 +128,115 @@ def fake_comfy():
         yield server
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("batch_limit", [1, 2])
+def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
+    api, monkeypatch, fake_comfy, batch_limit,
+):
+    from shine import services, worker
+    from shine.comfyops.production_series import mark_series_released
+
+    client, factory, settings = api
+    if not _has_ffmpeg(settings):
+        pytest.skip("FFmpeg/FFprobe is not installed")
+    real = replace(settings, render_provider="comfyui")
+    fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
+    studio = _chained_studio(client, shots=2)
+    first, second = [row["id"] for row in studio["shots"]]
+    bindings = client.get(f"/api/v1/shots/{second}/bindings").json()
+    bindings = [{key: row[key] for key in ("asset_id", "use_as", "role", "ordinal")} for row in bindings]
+    picture_slots = {f"reference_picture_{index}": "" for index in range(1, 9)}
+    for ordinal in range(1, 9):
+        asset = upload_asset(client, studio["project"], content=PNG + bytes([ordinal]), filename=f"ref-{ordinal}.png")
+        approve_lock(client, asset["id"])
+        bindings.append({"asset_id": asset["id"], "use_as": "picture", "ordinal": ordinal})
+    saved = client.put(f"/api/v1/shots/{second}/bindings", json={"bindings": bindings}, headers=LOCAL)
+    assert saved.status_code == 200, saved.text
+    studio["profile"] = register_workflow_profile(client, mode="Ref2VA", graph={
+        **GRAPH, "1": {**GRAPH["1"], "inputs": {**GRAPH["1"]["inputs"], **picture_slots}},
+    }, parameter_map={**PARAM_MAP, **{key: f"1.inputs.{key}" for key in picture_slots}})
+
+    renders = []
+    monkeypatch.setattr("shine.worker._managed_recipe", lambda _s: {"renderer": {"instance_id": "i"}})
+    _install_render_boundary(monkeypatch, fake_comfy, renders)
+    render = worker._run_managed_loop
+
+    def render_and_record_release(session_factory, worker_id, *, series_id=None, **kwargs):
+        shots = render(session_factory, worker_id, series_id=series_id, **kwargs)
+        # The fake render boundary releases the scheduler lease before returning.
+        # Record the corresponding series receipt that production writes on physical release.
+        if series_id and shots:
+            with session_factory.begin() as db:
+                mark_series_released(db, series_id, worker_id)
+        return shots
+
+    monkeypatch.setattr(worker, "_run_managed_loop", render_and_record_release)
+    # Recreate a run started before the package reserved the preceding frame.
+    # The real request compiler and both worker loops are still in use.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(services, "validate_shot_reference_capacity", lambda *args, **kwargs: None)
+        run = _plan_and_run(client, studio, target_seconds=12, batch_limit=batch_limit)
+        url = f"/api/v1/production-runs/{run['id']}"
+        for _ in range(100):
+            worker.run_configured_once(factory, None, "worker-reference-limit", settings=real)
+            with factory() as db:
+                if db.get(ProductionRun, run["id"]).status == "NEEDS_REVIEW":
+                    break
+    assert len(renders) == 1
+    readiness = client.get(f"/api/v1/director-packages/{run['package_id']}/readiness").json()
+    assert not readiness["startable"]
+    issue = next(row for row in readiness["blockers"] if row["code"] == "H3_REFERENCE_LIMIT")
+    assert issue["shot_id"] == second
+    assert issue["details"] == {"family": "image", "actual": 10, "limit": 9, "reserved": 1}
+
+    blocked = client.get(url).json()
+    notice, = blocked["blockers"]
+    assert notice["shot_id"] == second and notice["shot_position"] == 2
+    assert notice["cut_and_resume"] and "末帧" in notice["message"]
+    assert blocked["progress"]["passed_shot_count"] == 1
+    with factory.begin() as db:
+        series = db.scalar(select(ProductionSeries).where(ProductionSeries.failure_code == "H3_REFERENCE_LIMIT"))
+        item = next(row for row in series.items if row.shot_id == second)
+        assert item.job_id is None and item.status == "BLOCKED" and item.shot_id == second
+        original = db.scalar(select(Job).where(Job.shot_id == first))
+        first_job_id, first_artifact_id = original.id, original.artifact_id
+        # The reported pre-upgrade run still has a PENDING item and the
+        # exception was stringified on the series instead of naming the shot.
+        item.status, item.failure_code = "PENDING", None
+        item.series.failure_code = "SERIES_ITEM_JOB_BLOCKED:{'code': 'H3_REFERENCE_LIMIT'}"
+
+    denied = client.post(f"{url}/resume", json={}, headers=LOCAL).json()
+    assert denied["status"] == "NEEDS_REVIEW" and denied["blockers"][0] == notice
+    assert "10 张参考图" in denied["message"]
+    assert client.get(f"{url}/blockers").json()["blockers"][0]["shot_id"] == second
+    with factory() as db:
+        assert db.get(Shot, second).spec["continuity"]["mode"] == "last_frame"
+        assert db.scalar(select(Job.id).where(Job.shot_id == second)) is None
+
+    selection = {"cut_shot_id": second, "expected_state_version": blocked["state_version"]}
+    wrong_shot = client.post(f"{url}/resume", json={**selection, "cut_shot_id": first}, headers=LOCAL)
+    assert wrong_shot.status_code == 409
+    wrong_version = client.post(f"{url}/resume", json={**selection, "expected_state_version": 0}, headers=LOCAL)
+    assert wrong_version.status_code == 409
+    resumed = client.post(f"{url}/resume", json=selection, headers=LOCAL)
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["status"] == "RUNNING"
+    assert client.post(f"{url}/resume", json=selection, headers=LOCAL).status_code == 409
+
+    for _ in range(100):
+        worker.run_configured_once(factory, None, "worker-reference-limit", settings=real)
+        with factory() as db:
+            if db.get(ProductionRun, run["id"]).status == "COMPLETED":
+                break
+    assert client.get(url).json()["status"] == "COMPLETED"
+    assert len(renders) == 2
+    with factory() as db:
+        assert db.get(Job, first_job_id).artifact_id == first_artifact_id
+        final = db.scalar(select(Job).where(Job.shot_id == second))
+        assert final.status == "PASSED"
+        assert len(final.request["reference_manifest"]) == 9
+        assert final.request["shot_spec"]["continuity"]["mode"] == "cut"
 
 
 def test_a_later_series_binds_the_earlier_series_real_media(api, monkeypatch, fake_comfy):
