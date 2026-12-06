@@ -132,6 +132,36 @@ def build_episode_srt(clips: list[tuple[M4ClipSpec, list[dict[str, Any]]]]) -> s
     return "\n".join(blocks)
 
 
+def _probe_video_stream_float(path: Path, entry: str, *, ffprobe_path: str) -> float | None:
+    if not shutil.which(ffprobe_path):
+        return None
+    res = subprocess.run(
+        [
+            ffprobe_path,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            f"stream={entry}",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    raw = res.stdout.decode("utf-8", errors="replace").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def _run_ffmpeg(cmd: list[str], *, cwd: Path | None = None) -> None:
     res = subprocess.run(cmd, capture_output=True, timeout=1800, check=False, cwd=cwd)
     if res.returncode != 0:
@@ -188,17 +218,29 @@ def assemble_m4_episode_reel(
 
     with tempfile.TemporaryDirectory(prefix="shine-m4-delivery-") as tmpdir:
         work = Path(tmpdir)
-        segments: list[Path] = []
+        segments: list[tuple[Path, int | None]] = []
         for idx, (clip, src) in enumerate(verified_sources):
             info = probe_file(src, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_bin)
             seg_path = work / f"seg_{idx:03d}.mp4"
-            cmd = [ffmpeg_bin, "-nostdin", "-y", "-ss", f"{clip.in_s:.3f}", "-i", str(src)]
+            cmd = [ffmpeg_bin, "-nostdin", "-y"]
+            if clip.in_s > 0:
+                cmd += ["-ss", f"{clip.in_s:.6f}"]
+            cmd += ["-i", str(src)]
             has_audio = bool(info.has_audio)
             if not has_audio:
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            video_dur_s = _probe_video_stream_float(src, "duration", ffprobe_path=ffprobe_path)
+            audio_cap_s = clip.duration_s
+            if video_dur_s is not None and video_dur_s > clip.in_s:
+                audio_cap_s = min(audio_cap_s, video_dur_s - clip.in_s)
+            audio_filter = (
+                f"aresample=async=1:first_pts=0,atrim=0:{audio_cap_s:.6f}"
+                if audio_cap_s > 0
+                else "aresample=async=1:first_pts=0"
+            )
             cmd += [
                 "-t",
-                f"{clip.duration_s:.3f}",
+                f"{clip.duration_s:.6f}",
                 "-map",
                 "0:v:0",
                 "-map",
@@ -209,7 +251,7 @@ def assemble_m4_episode_reel(
                     f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p"
                 ),
                 "-af",
-                "aresample=async=1:first_pts=0",
+                audio_filter,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -229,13 +271,16 @@ def assemble_m4_episode_reel(
                 str(seg_path),
             ]
             _run_ffmpeg(cmd)
-            segments.append(seg_path)
+            frames = _probe_video_stream_float(seg_path, "nb_frames", ffprobe_path=ffprobe_path)
+            segments.append((seg_path, int(round(frames)) if frames is not None else None))
 
         concat_list = work / "concat.txt"
-        concat_list.write_text(
-            "\n".join(f"file '{seg.resolve().as_posix()}'" for seg in segments) + "\n",
-            encoding="utf-8",
-        )
+        lines: list[str] = []
+        for seg, seg_frames in segments:
+            lines.append(f"file '{seg.resolve().as_posix()}'")
+            if seg_frames is not None and seg_frames > 0 and fps > 0:
+                lines.append(f"duration {seg_frames / fps:.6f}")
+        concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
         raw_concat = work / "concat.mp4"
         _run_ffmpeg(
             [

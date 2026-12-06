@@ -205,6 +205,35 @@ class DeliveryAssembler:
                 tail = stderr_file.read().decode("utf-8", errors="replace")[-800:]
                 raise DeliveryError(500, f"DELIVERY_FFMPEG_FAILED: {tail}")
 
+    def _probe_video_stream_float(self, path: Path, entry: str) -> float | None:
+        if not shutil.which(self.ffprobe_path):
+            return None
+        completed = subprocess.run(
+            [
+                self.ffprobe_path,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                f"stream={entry}",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        if completed.returncode != 0:
+            return None
+        raw = completed.stdout.decode("utf-8", errors="replace").strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            return None
+        return value if value > 0 else None
+
     def _normalise_clip(
         self,
         source: Path,
@@ -216,16 +245,25 @@ class DeliveryAssembler:
         fps: float,
         crf: int,
         has_audio: bool,
-    ) -> None:
+    ) -> int | None:
         command = [self.ffmpeg_path, "-nostdin", "-y", "-i", str(source)]
         if not has_audio:
             command += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
         if clip.in_s > 0:
             # Post-input seek keeps sub-second / single-frame seam trims frame-accurate.
-            command += ["-ss", f"{clip.in_s:.3f}"]
+            command += ["-ss", f"{clip.in_s:.6f}"]
+        video_dur_s = self._probe_video_stream_float(source, "duration")
+        audio_cap_s = clip.duration_s
+        if video_dur_s is not None and video_dur_s > clip.in_s:
+            audio_cap_s = min(audio_cap_s, video_dur_s - clip.in_s)
+        audio_filter = (
+            f"aresample=async=1:first_pts=0,atrim=0:{audio_cap_s:.6f}"
+            if audio_cap_s > 0
+            else "aresample=async=1:first_pts=0"
+        )
         command += [
             "-t",
-            f"{clip.duration_s:.3f}",
+            f"{clip.duration_s:.6f}",
             "-map",
             "0:v:0",
             "-map",
@@ -234,7 +272,7 @@ class DeliveryAssembler:
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p",
             "-af",
-            "aresample=async=1:first_pts=0",
+            audio_filter,
             "-c:v",
             "libx264",
             "-preset",
@@ -254,6 +292,8 @@ class DeliveryAssembler:
             str(target),
         ]
         self._run(command)
+        frames = self._probe_video_stream_float(target, "nb_frames")
+        return int(round(frames)) if frames is not None else None
 
     def assemble(
         self,
@@ -308,7 +348,7 @@ class DeliveryAssembler:
 
         with tempfile.TemporaryDirectory(prefix="shine-delivery-") as workdir:
             work = Path(workdir)
-            segments: list[Path] = []
+            segments: list[tuple[Path, int | None]] = []
             for index, (clip, artifact, _status, _duration) in enumerate(resolved):
                 if on_progress is not None:
                     pct = 2 + int((norm_ceiling - 2) * index / max(1, len(resolved)))
@@ -316,7 +356,7 @@ class DeliveryAssembler:
                 source = safe_asset_path(self.asset_root, artifact.storage_path)
                 info = probe_file(source, ffprobe_path=self.ffprobe_path, ffmpeg_path=self.ffmpeg_path)
                 target = work / f"segment{index:03d}.mp4"
-                self._normalise_clip(
+                nb_frames = self._normalise_clip(
                     source,
                     target,
                     clip,
@@ -326,16 +366,23 @@ class DeliveryAssembler:
                     crf=crf,
                     has_audio=bool(info.has_audio),
                 )
-                segments.append(target)
+                segments.append((target, nb_frames))
 
-            # Absolute POSIX paths: FFmpeg resolves the concat list entries
-            # against its own working directory, not against this process.
-            def concat(paths: list[Path], target: Path, name: str) -> Path:
+            # Absolute POSIX paths + exact frame-count duration directives:
+            # MP4 mvhd/elst boxes quantise durations to 1 ms (timescale=1000) and
+            # audio tracks can differ slightly from the video frame grid; giving
+            # concat the exact CFR video duration (nb_frames / fps) keeps seam
+            # timestamps monotonic and avg_frame_rate exact without re-encoding.
+            def concat(
+                items: list[tuple[Path, int | None]], target: Path, name: str
+            ) -> tuple[Path, int | None]:
                 page_listing = work / f"{name}.txt"
-                page_listing.write_text(
-                    "\n".join(f"file '{segment.resolve().as_posix()}'" for segment in paths) + "\n",
-                    encoding="utf-8",
-                )
+                lines: list[str] = []
+                for segment, seg_frames in items:
+                    lines.append(f"file '{segment.resolve().as_posix()}'")
+                    if seg_frames is not None and seg_frames > 0 and fps > 0:
+                        lines.append(f"duration {seg_frames / fps:.6f}")
+                page_listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 self._run(
                     [
                         self.ffmpeg_path,
@@ -354,9 +401,14 @@ class DeliveryAssembler:
                         str(target),
                     ]
                 )
-                return target
+                total_frames = (
+                    sum(count for _, count in items if count is not None)
+                    if all(count is not None for _, count in items)
+                    else None
+                )
+                return target, total_frames
 
-            pages: list[Path] = []
+            pages: list[tuple[Path, int | None]] = []
             bound = max(1, int(page_size))
             if len(segments) > bound:
                 for index in range(0, len(segments), bound):
@@ -372,7 +424,7 @@ class DeliveryAssembler:
                 sources = segments
             if on_progress is not None:
                 on_progress("concat", norm_ceiling + 2, "正在拼接分集片段")
-            reel = concat(sources, work / "delivery.mp4", "concat")
+            reel, _ = concat(sources, work / "delivery.mp4", "concat")
             final = reel
             if subtitle_ass:
                 # The subtitles are composited here, at the very end.  The

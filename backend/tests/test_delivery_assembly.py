@@ -523,3 +523,226 @@ def test_delivery_media_refuses_tampered_file(studio):
     response = client.get(f"/api/v1/deliveries/{artifact_id}/media")
     assert response.status_code == 409
     assert response.json()["detail"] == "DELIVERY_FILE_HASH_MISMATCH"
+
+
+def _make_mismatched_av_clip(tmp_path, name: str, *, frames: int, audio_dur_s: float, ffmpeg: str) -> bytes:
+    """Synthetic H3-like 24fps video + 32kHz AAC audio with explicit A/V duration ratio."""
+    v_only = tmp_path / f"{name}_v.mp4"
+    a_only = tmp_path / f"{name}_a.m4a"
+    muxed = tmp_path / f"{name}.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x192:rate=24",
+            "-frames:v", str(frames),
+            "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
+            str(v_only),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-y",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=32000:duration={audio_dur_s:.6f}",
+            "-c:a", "aac", "-ar", "32000", "-ac", "2",
+            str(a_only),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-i", str(v_only), "-i", str(a_only), "-c", "copy", str(muxed)],
+        check=True,
+        capture_output=True,
+    )
+    return muxed.read_bytes()
+
+
+def _assert_clean_24fps_reel(reel_path, *, expected_frames: int, ffmpeg: str, ffprobe: str) -> None:
+    decode = subprocess.run(
+        [ffmpeg, "-v", "error", "-xerror", "-threads", "1", "-i", str(reel_path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert decode.returncode == 0, decode.stderr
+    assert decode.stderr.strip() == "", f"unexpected decode warning: {decode.stderr}"
+
+    probe = subprocess.run(
+        [
+            ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,nb_frames",
+            "-of", "json", str(reel_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    v_stream = json.loads(probe.stdout)["streams"][0]
+    assert v_stream["avg_frame_rate"] == "24/1"
+    assert int(v_stream["nb_frames"]) == expected_frames
+
+    for stream in ("v:0", "a:0"):
+        pkts = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-select_streams", stream,
+                "-show_entries", "packet=dts", "-of", "csv=p=0", str(reel_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip().splitlines()
+        dts_values = [int(line) for line in pkts if line.strip()]
+        assert len(dts_values) >= 2
+        assert all(dts_values[i] > dts_values[i - 1] for i in range(1, len(dts_values))), (
+            f"non-monotonic DTS in {stream}"
+        )
+
+
+def _seed_passed_job_bytes(session_factory, settings, project_id, shot_id, style_id, content: bytes):
+    digest = hashlib.sha256(content).hexdigest()
+    relative = f"artifacts/{project_id}/delivery-seam/{digest}.mp4"
+    target = settings.data_dir / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+    with session_factory.begin() as db:
+        job = Job(
+            project_id=project_id,
+            shot_id=shot_id,
+            shot_revision=1,
+            style_version_id=style_id,
+            request={},
+            idempotency_key=uuid4().hex,
+            status="PASSED",
+            quality_verification="real",
+            provider="comfyui",
+            generation_mode="Ref2VA",
+        )
+        db.add(job)
+        db.flush()
+        attempt = JobAttempt(
+            job_id=job.id,
+            attempt_no=1,
+            request_fingerprint=digest,
+            status="COMPLETED",
+            lease_owner="test-worker",
+            lease_expires_at=job.created_at,
+            output_path=relative,
+            output_sha256=digest,
+            output_bytes=len(content),
+        )
+        db.add(attempt)
+        db.flush()
+        artifact = MediaArtifact(
+            project_id=project_id,
+            job_id=job.id,
+            attempt_id=attempt.id,
+            artifact_kind="video",
+            storage_path=relative,
+            sha256=digest,
+            byte_size=len(content),
+            content_type="video/mp4",
+            is_mock=False,
+        )
+        db.add(artifact)
+        db.flush()
+        for gate_name in ("technical", "semantic", "audio", "style", "final"):
+            db.add(
+                QualityGate(
+                    job_id=job.id,
+                    attempt_id=attempt.id,
+                    artifact_id=artifact.id,
+                    gate_name=gate_name,
+                    status="passed",
+                    is_mock=False,
+                )
+            )
+        job.artifact_id = artifact.id
+        return job.id, attempt.id, artifact.id, relative, digest
+
+
+@pytest.mark.parametrize(
+    ("frames", "audio_dur_s", "page_size"),
+    [
+        # 107f / 4.458s previously triggered mvhd/elst rounding down to 4458ms -> 107 >= 107 DTS collision
+        (107, 4.458, 100),
+        # 107f / 4.479s matches H3 longer-audio ratio -> previously produced 986112/41215 avg_frame_rate
+        (107, 4.479, 2),
+        # 104f / 4.333s previously triggered 104 >= 104 DTS collision and 479232/19967 avg_frame_rate
+        (104, 4.333, 100),
+    ],
+)
+def test_delivery_assembler_keeps_monotonic_seam_dts_and_exact_24fps(
+    studio, tmp_path, frames, audio_dur_s, page_size
+):
+    from shine.media.assembly import DeliveryAssembler, DeliveryClip
+    from shine.media.probe import probe_file
+
+    client, factory, _, settings = studio
+    ffmpeg = shutil.which(settings.ffmpeg_path)
+    ffprobe = shutil.which(settings.ffprobe_path)
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/FFprobe not installed")
+
+    project = create_project(client)
+    style = freeze_style(client, project)
+    raw = _make_mismatched_av_clip(tmp_path, f"f{frames}_{int(audio_dur_s * 1000)}", frames=frames,
+                                   audio_dur_s=audio_dur_s, ffmpeg=ffmpeg)
+    clips: list[DeliveryClip] = []
+    for idx in range(3):
+        shot = create_shot(client, project, style["id"], title=f"Shot {idx + 1}")
+        job_id, attempt_id, artifact_id, rel, _sha = _seed_passed_job_bytes(
+            factory, settings, project, shot["id"], style["id"], raw
+        )
+        probed = probe_file(settings.data_dir / rel, ffprobe_path=ffprobe, ffmpeg_path=ffmpeg)
+        assert probed.duration_s is not None
+        clips.append(DeliveryClip(job_id, attempt_id, artifact_id, 0.0, probed.duration_s))
+
+    assembler = DeliveryAssembler(asset_root=settings.data_dir, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe)
+    with factory.begin() as db:
+        result = assembler.assemble(db, project, clips, fps=24.0, width=320, height=192, page_size=page_size)
+        reel_path = settings.data_dir / result.artifact.storage_path
+
+    _assert_clean_24fps_reel(reel_path, expected_frames=frames * 3, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def test_manual4_assembler_keeps_monotonic_seam_dts_and_exact_24fps(tmp_path):
+    from shine.manual4.delivery.assembler import M4ClipSpec, assemble_m4_episode_reel
+    from shine.manual4.materials.probe import probe_file
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/FFprobe not installed")
+
+    raw = _make_mismatched_av_clip(tmp_path, "m4_107_short", frames=107, audio_dur_s=4.458, ffmpeg=ffmpeg)
+    digest = hashlib.sha256(raw).hexdigest()
+    m4_root = tmp_path / "m4"
+    rel = "projects/p1/clips/shot.mp4"
+    clip_path = m4_root / rel
+    clip_path.parent.mkdir(parents=True, exist_ok=True)
+    clip_path.write_bytes(raw)
+    probed = probe_file(clip_path, ffprobe_path=ffprobe, ffmpeg_path=ffmpeg)
+    assert probed.duration_s is not None
+
+    clips = [
+        M4ClipSpec(
+            shot_id=f"s{i}",
+            shot_code=f"S{i}",
+            job_id=f"j{i}",
+            storage_path=rel,
+            expected_sha256=digest,
+            in_s=0.0,
+            out_s=probed.duration_s,
+            target_width=320,
+            target_height=192,
+        )
+        for i in range(3)
+    ]
+    out = assemble_m4_episode_reel(
+        m4_root, "p1", clips, out_filename="ep01.mp4", fps=24.0, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe
+    )
+    _assert_clean_24fps_reel(m4_root / out["storage_path"], expected_frames=321, ffmpeg=ffmpeg, ffprobe=ffprobe)
