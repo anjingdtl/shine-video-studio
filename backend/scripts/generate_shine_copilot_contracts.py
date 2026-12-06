@@ -413,9 +413,11 @@ def write_outputs(bundle: dict[str, Any], manifest: dict[str, Any], *, output_di
     artifact_path = (output_dir / "copilot_contracts.json") if output_dir else ARTIFACT
     manifest_path = (output_dir / "knowledge_manifest.json") if output_dir else MANIFEST
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    artifact_path.write_text(serialized(bundle), encoding="utf-8")
+    artifact_path.write_text(serialized(bundle), encoding="utf-8", newline="\n")
     manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
     print(
         f"wrote {artifact_path} app={bundle['app_version']} actions={len(bundle['capabilities'])} "

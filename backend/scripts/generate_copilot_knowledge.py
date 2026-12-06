@@ -65,7 +65,9 @@ def main(argv=None) -> int:
         return 0
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
     print(f"wrote {target} commit={manifest['source_commit']} digest={manifest['content_sha256'][:12]}")
     return 0

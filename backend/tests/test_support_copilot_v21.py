@@ -261,6 +261,38 @@ def test_generation_is_deterministic(tmp_path):
     assert manifest["content_sha256"] == manifest["content_sha256"]
 
 
+def test_generators_write_lf_line_endings(tmp_path):
+    out = tmp_path / "lf-out"
+    done = _generator("--output-dir", str(out), "--commit", NEW_COMMIT)
+    assert done.returncode == 0, done.stderr
+    for name in ("copilot_contracts.json", "knowledge_manifest.json"):
+        raw = (out / name).read_bytes()
+        assert b"\r" not in raw, f"{name} must use LF line endings"
+        assert raw.endswith(b"\n")
+
+    single_manifest = tmp_path / "single-manifest.json"
+    base_env = {**os.environ, "PYTHONPATH": str(BACKEND)}
+    done_legacy = subprocess.run(
+        [
+            sys.executable,
+            str(BACKEND / "scripts/generate_copilot_knowledge.py"),
+            "--output",
+            str(single_manifest),
+            "--commit",
+            NEW_COMMIT,
+        ],
+        cwd=REPO,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done_legacy.returncode == 0, done_legacy.stderr
+    raw_legacy = single_manifest.read_bytes()
+    assert b"\r" not in raw_legacy, "single-file manifest must use LF line endings"
+    assert raw_legacy.endswith(b"\n")
+
+
 def test_new_feature_declaration_reaches_the_runtime(tmp_path, monkeypatch, api):
     """新增功能 → 生成知识 → 生成控制合同 → 构建 → 加载 → 查询/执行合法能力."""
     out = tmp_path / "build"
