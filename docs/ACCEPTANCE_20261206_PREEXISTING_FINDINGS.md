@@ -134,9 +134,10 @@
   - `shards-20261206-124711-442`（首轮失败保留的 `bt-*`）：删除 **4897.3 MiB**（10,889 个文件，安全拆除 1 个测试目录链接，未进入目标），保留 8 份分片日志。
   - `manual/20261206-preexisting-findings`：规则脚本删除 190.8 MiB（373 个 pytest 临时文件），随后核实无重解析点与权重文件后移除本轮自建的合成视频与临时脚本（276.8 MiB）。
   - 演练（`cleanup-dryrun-scoped.log`）与执行（`cleanup-apply-scoped.log`）逐条一致：**合计经清理脚本删除 5088.1 MiB、0 错误**。
-- **量化核对**：清理后 `<测试根>` 真实总占盘 **1909.8 MiB（1.87 GiB）**，低于 ≤ 2 GiB 预算（`cleanup-after-measurement.log`）。本轮留存证据目录 `<测试根>\acceptance\20261206-preexisting-findings\evidence\`（约 0.1 MiB）与最终分片日志 `<测试根>\shards-20261206-130207-861\`。
+- **量化核对**：首轮定向清理本轮产物后 `<测试根>` 降为 1909.8 MiB（1.87 GiB）；按用户后续指示对 `<测试根>` 其余按规则可回收测试临时目录再执行一轮演练与清理（显式保护本机保留条目与全部证据、`backup-*` 目录），再回收 **277.4 MiB**（0 错误，演练与执行一致，`final-cleanup-{dryrun,apply,after}.log`）。最终 `<测试根>` 真实总占盘 **1632.7 MiB（1.59 GiB）**，复检可删量为 `0.0 MiB`，满足 ≤ 2 GiB 预算。本轮留存证据目录 `<测试根>\acceptance\20261206-preexisting-findings\evidence\` 与最终分片日志 `<测试根>\shards-20261206-130207-861\`。
 
 ### 4.2 日常配置与原入口交还复验（§5.3）
 
 - **`.env` 核对**：仓库根 `.env` SHA-256 为 `931b8bbaae2e803225acd56a00e512329509eb00f5f99025b9a98f355c25d5c8`，与开工基线逐字节一致。
 - **原入口实启核对**：经 `scripts/start_dev.ps1 -Update` 启动日常栈后核对（`handback-daily.json`）：API 端口 `8000`、Web 端口 `5173`（HTTP 200）、`worker_online=True`、待办 `0` / 运行中 `0`、数据目录与 SQLite 与基线一致、代码身份 `git:a592bbf5`、12 部原作品 ID 与标题与开工基线逐一吻合。
+- **按用户指示优雅停栈**：核对无在途任务后执行 `scripts/stop_shine.py --data-dir <日常数据目录>`（退出码 0）与 `scripts/release_residual_backends.py --data-dir <日常数据目录>`（退出码 0），确认 `run/processes.json` 与 `run/supervisor.json` 均已移除、端口 `8000 / 5173 / 8790` 均不再监听、仓库根 `.env` 校验值不变（`final-graceful-stop.log`、`final-release-backends.log`）。
