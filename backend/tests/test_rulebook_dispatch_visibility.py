@@ -242,7 +242,7 @@ def test_compile_preview_validates_rulebook_without_locking_project(api):
     assert rv["rulepack_locked"] is False
     assert rv["violations"] and rv["violations"][0]["rule_id"] == "H3_ENGLISH"
     assert rv["violations"][0]["affected_field"] == "compiled_prompt"
-    assert "雨巷暖灯下" in rv["violations"][0]["evidence"]
+    assert "CJK" in rv["violations"][0]["evidence"]
     assert rv["violations"][0]["remediation"]
     assert rv.get("next_step")
     assert any("H3_ENGLISH" in w for w in body.get("warnings") or [])

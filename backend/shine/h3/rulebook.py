@@ -714,14 +714,8 @@ class H3RulebookRegistry:
         # fluency and creative quality still need probabilistic review and are not auto-passed here.
         text = request.compiled_prompt or ""
         descriptive = QUOTED_OR_DIALOGUE.sub("", text)
-        cjk_hits = re.findall(r"[\u3400-\u9fff]+", descriptive)
-        if cjk_hits:
-            sample = "、".join(dict.fromkeys(hit[:20] for hit in cjk_hits[:3]))
-            reject(
-                "H3_ENGLISH",
-                "compiled_prompt",
-                f"CJK found outside dialogue or quoted visible text: {sample}",
-            )
+        if re.search(r"[\u3400-\u9fff]", descriptive):
+            reject("H3_ENGLISH", "compiled_prompt", "CJK found outside dialogue or quoted visible text")
         uses_raw_line = (
             replayed_variant == LEGACY_PRE_SANITIZE_COMPILER_VERSION
             or request.compiler_version in (*LEGACY_SEMANTIC_VERSIONS, LEGACY_PRE_SANITIZE_COMPILER_VERSION)
