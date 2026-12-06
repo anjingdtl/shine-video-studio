@@ -166,10 +166,15 @@
 ## 6. 发现的既有问题（本轮未修，如实上报）
 
 1. **派发被拒时原因对用户不可见。** 官方规则包在建任务时返回 `422`，其详情没有 `code` 字段；`production/runner.py::_create_series_for_batch` 只取 `detail["code"]`，于是运行停在 `BATCH_DISPATCH_REFUSED` 且原因为空，`production_series.py` 侧记录的 `SERIES_ITEM_JOB_BLOCKED` 消息为 `null`。用户只看到停拍，看不到 `H3_ENGLISH` 及违规字段。建议让这两处透传规则包报告（属于让既有裁决口的原因可见，不是新增检查）。
+   已于 `931026d5`（及 `a592bbf5`）收尾，见 [ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md](ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md)。
 2. **镜头编译预览不校验规则包。** `POST /api/v1/shots/{id}/compile` 在作品尚未锁定规则包时（锁在 `director/production/start` 时才建立）不做规则校验，中文画面描述可以通过预览、到派发才被拒。产品的剧组提示词要求英文，正常流程不会触发；手工在镜头规格里填写中文时会遇到。
+   已于 `e8a5489f` 收尾，见 [ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md](ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md)。
 3. **多镜成片装配的接缝时间戳。** `media/assembly.py` 先把每段归一再流复制拼接；对某些音视频时长比例的输入，接缝处会出现非递增的解码时间戳（成片平均帧率不是整 24，如 `986112/41087`）。解码完整通过，但时间轴不完全规整。离线复现脚本与日志：证据目录 `concat_repro.py`、`concat_frames.py` 及对应 `.log`。
+   已于 `8d79acce` 收尾，见 [ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md](ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md)。
 4. **生成器在 Windows 上写出 CRLF。** 两个 Copilot 生成器用文本模式写文件，与仓库 `.gitattributes` 的 `eol=lf` 约定不一致（提交时 Git 会归一，`--check` 不受影响）。本轮已把产物手工归一为 LF，生成器本身未改。
+   已于 `e38b7f3b` 收尾，见 [ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md](ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md)。
 5. **监督进程重启 Worker 后，启动器把活着的 Worker 判成死的。**（2026-12-06 提交后新发现）经原入口启动时提示「上一次运行没有留下完整的栈（缺 Worker）」并整套收尾重启，而一分钟前 `GET /api/v1/system/status` 显示 Worker 在线。读代码对得上的原因：`scripts/shine_supervisor.py::_start_worker` 在服务核验结束或 Worker 意外退出后重启 Worker 时，只更新进程记录里的 `pid`、`birth`、`owners`，留下上一个进程的 `start_time`；`scripts/start_shine.ps1` 判断 Worker 是否存活走 `scripts/shine_startup_guard.ps1::Test-ShineRecordedProcessAlive`，只拿 `start_time` 比对新进程的启动时间。后果是一键准备触发过运行合同核验之后，下一次双击入口会把活着的整套栈收尾重启。有任务在跑时会不会被打断，没有验证；根因由读代码得出，没有单独复现。
+   已于 `84eeddc8` 收尾，见 [ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md](ACCEPTANCE_20261206_PREEXISTING_FINDINGS.md)。
 
 **后续（2026-12-06）**：用户裁定这些另开一轮、由下一个 agent 收尾，提示词见 [NEXT_AGENT_PROMPT_20261206_PREEXISTING_FINDINGS.md](NEXT_AGENT_PROMPT_20261206_PREEXISTING_FINDINGS.md)（第 5 项按用户再次裁定并入，五项在同一份里）。截至本报告本次修订，五项一项都没有修。
 
