@@ -555,6 +555,57 @@ export type PromptRuleValidation = {
   violations: RuleViolationItem[]; warnings?: RuleViolationItem[]; next_step?: string | null;
 };
 
+export type ShotInspection = {
+  spatial: {
+    non_proportional: boolean;
+    scale: string;
+    landmarks: string[];
+    regions: Array<{ id: string; description: string }>;
+    formations: Array<{
+      id: string; label: string; region_id: string; facing: string; extent: string;
+      contact: string | null;
+      gaps: Array<{ target: string; band: string; note: string }>;
+    }>;
+    actors: Array<{
+      character: string; region_id: string; formation_id: string; position: string;
+      posture: string; facing: string; prop_state: string | null;
+      visible_in_opening: boolean; visible_in_shot: boolean;
+      gaze_target: string; zone: string; screen_facing: string;
+    }>;
+    movements: Array<{
+      subject: string; start_s: number; end_s: number;
+      from_position: string; to_position: string;
+      posture: string | null; facing: string; prop_state: string | null; movement: string;
+    }>;
+    camera_intent: Record<string, string>;
+    sub_shots: Array<{
+      index: number; start_s: number; visible_subjects: string[];
+      explicit_empty: boolean; inherited_legacy: boolean;
+    }>;
+  };
+  visibility: {
+    visible_subjects: string[];
+    offscreen_speakers: string[];
+    narrator_present: boolean;
+  };
+  prompt_inspector: {
+    compiler_version: string | null;
+    prompt_sha256: string | null;
+    manifest_sha256: string | null;
+    char_count: number;
+    estimated_tokens: number;
+    sections: Record<string, string>;
+    references: Array<{
+      label: string; asset_id: string; use_as: string;
+      role: string | null; asset_role: string | null;
+      entity_id: string | null; sha256: string | null; purpose: string;
+    }>;
+    hard_facts: Array<{ source_field: string; label: string; value: string }>;
+    soft_suggestions: Array<{ source_field: string; label: string; value: string }>;
+    omitted_facts: Array<{ source_field: string; reason: string }>;
+  };
+};
+
 export type PromptPreview = {
   shot_id: string; shot_revision: number; mode: string; compiled_prompt: string;
   sections: Record<string, string>; prompt_sha256: string; compiler_version: string;
@@ -562,6 +613,7 @@ export type PromptPreview = {
   rule_validation?: PromptRuleValidation | null;
   reference_manifest: Array<{ label: string; asset_id: string; sha256: string; use_as: string }>;
   style_version_id: string; style_hash: string;
+  inspection?: ShotInspection | null;
 };
 
 export type JobAttempt = {
@@ -1945,6 +1997,7 @@ export type ShotPromptView = {
   manual_status?: string | null;
   blocked?: { code?: string; message?: string };
   frozen: ShotPromptFrozen | null;
+  inspection?: ShotInspection | null;
 };
 
 export const fetchShotPrompt = (projectId: string, shotId: string, compiler = false) =>

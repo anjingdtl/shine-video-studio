@@ -278,16 +278,18 @@ class InternalCut(APIModel):
     beat_id: str = Field(default="", max_length=80)
     visual_description: str = Field(min_length=1, max_length=1000)
     #: Who is in the picture after the cut: this sub-shot's own visible
-    #: performers.  The opening sub-shot needs no such list, because its
-    #: performers are ``blocking.placements``.  Empty on a cut frozen before
-    #: the list existed.
-    characters: list[str] = Field(default_factory=list, max_length=12)
+    #: performers.  Three states are preserved:
+    #: - ``None``: unset / historical cut (inherits opening visible cast).
+    #: - ``[]``: explicitly empty picture after the cut (no characters visible).
+    #: - non-empty list: only these performers are visible after the cut.
+    characters: list[str] | None = Field(default=None, max_length=12)
 
     @model_serializer(mode="wrap")
     def _omit_empty_cast(self, handler):
-        # Keep historical ShotSpec bytes and hashes byte-identical when new fields are unset.
+        # Keep historical ShotSpec bytes and hashes byte-identical when unset (None),
+        # while preserving an explicit empty picture ([]).
         data = handler(self)
-        if isinstance(data, dict) and not self.characters:
+        if isinstance(data, dict) and self.characters is None:
             data.pop("characters", None)
         return data
 
@@ -669,19 +671,22 @@ class TemporalBeat(APIModel):
         max_length=300,
         description="Time-anchored physical Foley and diegetic environmental sound effects (strictly non-vocal).",
     )
-    #: Who performs this window's action: their canonical names.  The action
-    #: prose may then be anchored to exactly these performers, and a window
-    #: that stages nobody — weather, a crowd, an empty room — carries none.
-    #: Empty on a window frozen before the list existed.
-    subjects: list[str] = Field(default_factory=list, max_length=6)
+    #: Who performs this window's action: their canonical names.  Three states
+    #: are preserved:
+    #: - ``None``: unset / historical window.
+    #: - ``[]``: explicitly no character performs in this window (environment/crowd/prop).
+    #: - non-empty list: only these performers act in this window.
+    subjects: list[str] | None = Field(default=None, max_length=6)
 
     @model_serializer(mode="wrap")
     def _omit_empty_immersion_keys(self, handler):
         data = handler(self)
         if isinstance(data, dict):
-            for optional in ("world_reaction", "sfx", "subjects"):
+            for optional in ("world_reaction", "sfx"):
                 if not data.get(optional):
                     data.pop(optional, None)
+            if self.subjects is None:
+                data.pop("subjects", None)
         return data
 
 
@@ -775,27 +780,15 @@ class ShotSpec(APIModel):
         ):
             raise ValueError("every placed character must be listed in characters")
         # Everyone a sub-shot frames after a cut, and everyone a window names as
-        # its performer, is one of the shot's own characters: nobody is given a
-        # face in the picture who has no reference in the shot.
-        named = {name for cut in self.internal_cuts for name in cut.characters}
-        named |= {name for beat in self.timeline for name in beat.subjects}
+        # its performer, is one of the shot's own visible characters: nobody is
+        # given a face in the picture who has no reference in the shot.
+        # Off-screen dialogue speakers belong to sound only and need not be in
+        # ``characters`` (which holds the shot's visible cast).
+        named = {name for cut in self.internal_cuts for name in (cut.characters or ())}
+        named |= {name for beat in self.timeline for name in (beat.subjects or ())}
         unresolved = {name for name in named if self.character_tokens.get(name, name) not in self.characters}
         if unresolved:
             raise ValueError("every sub-shot performer must be listed in characters")
-        # A chorus line names several speakers in one field ("S1, S2"); every
-        # person it names has to be listed in the shot's characters.
-        from shine.asset_identity import split_character_names
-        from shine.h3.narrator import is_narrator_speaker
-
-        spoken: set[str] = set()
-        for line in self.dialogue:
-            spoken.update(
-                name
-                for name in split_character_names(line.speaker_id)
-                if not is_narrator_speaker(name)
-            )
-        if spoken and not spoken.issubset(set(self.characters)):
-            raise ValueError("every dialogue speaker must be listed in characters")
         return self
 
 

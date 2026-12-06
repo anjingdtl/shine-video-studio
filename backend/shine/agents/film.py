@@ -2843,7 +2843,7 @@ class FilmAgentDispatcher:
             stage_a_first_pass = False
             stage_a_t0 = time.monotonic()
             skeleton_board: dict[str, Any] = {}
-            framed_per_shot: list[list[str]] = []
+            framed_per_shot: list[list[str] | None] = []
             retry_note_a = ""
             salvage_notes_all: list[str] = []
             json_total = 0
@@ -3002,7 +3002,6 @@ class FilmAgentDispatcher:
                 )
                 for s in stub_shots
             }
-            beats_by_id = {b["id"]: b for b in continuity_engine.scene_beats(scene_payload)}
             raw_beats = [b for b in (scene_payload.get("beats") or []) if isinstance(b, dict)]
 
             def _shot_beat_details(shot_dict: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3059,8 +3058,11 @@ class FilmAgentDispatcher:
                             "scene_angle_end": (s.get("camera") or {}).get("scene_angle_end"),
                             "transition_motivation": s["transition_motivation"],
                             "handoff_cue": s.get("handoff_cue") or "",
-                            "framed_characters": chunk_framed[str(s["id"])] or list(
-                                beats_by_id.get(s["beat_ids"][0], {}).get("characters") or []
+                            # Explicit [] (empty/environment opening) MUST stay [] — never fall back to beat_cast.
+                            "framed_characters": (
+                                list(chunk_framed[str(s["id"])])
+                                if chunk_framed[str(s["id"])] is not None
+                                else []
                             ),
                             "has_internal_cut": bool(s.get("internal_cuts")),
                             "beat_details": _shot_beat_details(s),
@@ -3475,7 +3477,11 @@ class FilmAgentDispatcher:
                                 "scene_angle_end": (cur_shot.get("camera") or {}).get("scene_angle_end"),
                                 "transition_motivation": cur_shot["transition_motivation"],
                                 "handoff_cue": cur_shot.get("handoff_cue") or "",
-                                "framed_characters": framed_per_shot[s_idx],
+                                "framed_characters": (
+                                    list(framed_per_shot[s_idx])
+                                    if framed_per_shot[s_idx] is not None
+                                    else []
+                                ),
                                 "has_internal_cut": bool(cur_shot.get("internal_cuts")),
                                 "beat_details": _shot_beat_details(cur_shot),
                                 "world": opening_world(shots_list, s_idx),
@@ -3562,7 +3568,11 @@ class FilmAgentDispatcher:
                                     "scene_angle_end": (next_shot.get("camera") or {}).get("scene_angle_end"),
                                     "transition_motivation": next_shot["transition_motivation"],
                                     "handoff_cue": next_shot.get("handoff_cue") or "",
-                                    "framed_characters": framed_per_shot[s_idx + 1],
+                                    "framed_characters": (
+                                        list(framed_per_shot[s_idx + 1])
+                                        if framed_per_shot[s_idx + 1] is not None
+                                        else []
+                                    ),
                                     "has_internal_cut": bool(next_shot.get("internal_cuts")),
                                     "beat_details": _shot_beat_details(next_shot),
                                     "world": opening_world(shots_list, s_idx + 1),

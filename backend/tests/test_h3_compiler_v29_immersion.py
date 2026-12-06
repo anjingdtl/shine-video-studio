@@ -645,7 +645,7 @@ def test_every_released_version_keeps_its_exact_prompt_bytes():
     assert set(REPLAY_BASELINE) == set(replay_cases())
     assert LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION == "shine-h3-compiler/2.8.0"
     assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION == "shine-h3-compiler/2.9.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     for name, case in replay_cases().items():
         for version in REPLAY_VERSIONS:
             compiled = _compile(case, version)
@@ -1020,10 +1020,11 @@ def test_the_last_frame_opening_is_one_dense_anchor_that_keeps_what_matters():
                    "same side of fixed set landmarks", "strictly forward", "rewind", "replayed motion",
                    "reset lighting", "prop appearing without a visible continuous motion"):
         assert anchor in sentence, anchor
-    # The reference sections keep their wording, and so does everything after the opening sentence in 2.9.0.
+    # The reference sections keep their wording in 2.9.0; 2.21.0 updated subject/retention to "when visible".
     for section in ("subject_definitions", "summary", "retention_analysis"):
         assert compiled_v29.sections[section] == compiled_released.sections[section], section
-        assert compiled_current.sections[section] == compiled_released.sections[section], section
+    assert compiled_current.sections["summary"] == compiled_released.sections["summary"]
+    assert "identity reference for the first listed performer" in compiled_current.sections["subject_definitions"]
     assert v29_desc.split(". In frame:")[1] == released.split(". In frame:")[1]
 
 

@@ -482,7 +482,12 @@ def test_stage_a_refusal_retries_only_stage_a_without_wasting_stage_b(api, monke
             return {"prompt_story_facts": [f"Fact {i + 1}." for i in range(len(payload["locked_story_facts"]))]}
         if title == "SceneSkeleton":
             stage_a_calls["n"] += 1
-            return _skeleton_answer(bad_angles=stage_a_calls["n"] == 1)
+            sk = _skeleton_answer()
+            if stage_a_calls["n"] == 1:
+                # Inject a real Stage A hard refusal (MISSING_VISIBLE_CAST) to verify Stage A retries
+                # without wasting Stage B calls.
+                sk["shots"][0].pop("framed_characters", None)
+            return sk
         if title in {"DPBlockingGroupPatch", "PerformanceGroupPatch", "FoleyScenePatch"}:
             stage_b_calls["n"] += 1
             if title == "DPBlockingGroupPatch":
@@ -794,9 +799,16 @@ def test_stage_c_adjacent_targets_do_not_double_repair_b1(api, monkeypatch):
                 for s in payload["shots"]:
                     p = _default_b1_patch(s, s5_conflict=(s["shot_id"] == "S5"))
                     if s["shot_id"] == "S6":
-                        p["camera"]["move"] = "push_in"
-                        p["camera"]["motive"] = ""
-                        p["camera"]["movement"] = "Slow push toward {{C1}}."
+                        # Inject a real Stage B-1 hard refusal (PLACEMENT_NOT_IN_CAST) on S6
+                        # so S5 and S6 are adjacent Stage C local-repair targets.
+                        p["blocking"]["placements"].append({
+                            "character": "燕赤霞",
+                            "zone": "right_mg",
+                            "facing": "facing_left",
+                            "posture": "standing",
+                            "props": [],
+                            "gaze_target": "{{C1}}",
+                        })
                     patches.append(p)
                 return {"shots": patches}
             if is_retry and sids == ["S5"]:

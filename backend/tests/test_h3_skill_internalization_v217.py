@@ -63,7 +63,7 @@ def test_subject_views_share_one_semantic_label_but_keep_each_picture():
     compiled = H3PromptCompiler().compile(spec=spec, style=STYLE, manifest=manifest)
     definitions = compiled.sections["subject_definitions"]
     assert "shown in <Picture 1>, <Picture 2>" in definitions
-    assert "<Subject 3> is the second listed performer" in definitions
+    assert "<Subject 3> is the identity reference for the second listed performer" in definitions
     assert "<Subject 2>" not in compiled.prompt
     assert "<Subject 1> (S1)" in compiled.sections["detailed_description"]
     assert len(manifest) == 4 and manifest[1].label == "<Subject 2>"

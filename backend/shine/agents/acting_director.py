@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_serializer
 
 from shine.agents import continuity_engine as engine
 from shine.agents.crew_salvage import normalize_vocal_delivery
@@ -73,10 +73,17 @@ class ActingWindowPatch(APIModel):
     # empty, and a shot the pass cannot polish keeps what the scene director wrote.
     world_reaction: str = Field(default="", max_length=300)
     sfx: str = Field(default="", max_length=300)
-    #: Who performs this window's action: the shot's own ``{{Ck}}`` tokens.  A
-    #: window that stages nobody — weather, a crowd, an empty room — carries
-    #: none.  A shot frozen before the list existed carries none too.
-    subjects: list[str] = Field(default_factory=list, max_length=6)
+    #: Who performs this window's action: the shot's own ``{{Ck}}`` tokens.
+    #: Tri-state: ``None`` = unset/historical, ``[]`` = explicitly no character
+    #: performs (weather, crowd, empty room), non-empty = performers.
+    subjects: list[str] | None = Field(default=None, max_length=6)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_subjects(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and self.subjects is None:
+            data.pop("subjects", None)
+        return data
 
 
 class ActingDialoguePatch(APIModel):
@@ -507,36 +514,59 @@ def acting_director_system_prompt() -> str:
     )
 
 
-def _allowed_tokens_for_shot(shot: dict[str, Any], token_map: dict[str, str]) -> dict[str, str]:
-    """The tokens this shot's prose may name: everyone any picture of it may show.
+def _subshot_visible_names(shot: dict[str, Any], token_map: dict[str, str]) -> list[set[str]]:
+    """Visible character names per sub-shot (never expanded by off-screen speakers)."""
+    blocking = shot.get("blocking")
+    has_blocking = isinstance(blocking, dict) and blocking.get("placements") is not None
+    if has_blocking:
+        placed = {
+            engine._declared_name(pl.get("character"), token_map) or str(pl.get("character") or "").strip()
+            for pl in (blocking.get("placements") or [])
+            if isinstance(pl, dict) and str(pl.get("character") or "").strip()
+        } - {""}
+    elif shot.get("framed_characters") is not None:
+        placed = {
+            engine._declared_name(name, token_map) or str(name or "").strip()
+            for name in (shot.get("framed_characters") or [])
+            if str(name or "").strip()
+        } - {""}
+    else:
+        # Pure legacy ShotSpec without blocking/framed_characters falls back to characters.
+        placed = {
+            engine._declared_name(c, token_map) or str(c or "").strip()
+            for c in (shot.get("characters") or [])
+            if str(c or "").strip()
+        } - {""}
+    scopes: list[set[str]] = [placed]
+    for cut in shot.get("internal_cuts") or []:
+        if not isinstance(cut, dict):
+            continue
+        raw_chars = cut.get("characters")
+        if raw_chars is None:
+            # Legacy cut without characters inherits opening visible scope.
+            scopes.append(set(placed))
+        else:
+            scopes.append({
+                engine._declared_name(name, token_map) or str(name or "").strip()
+                for name in raw_chars
+                if str(name or "").strip()
+            } - {""})
+    return scopes
 
-    A performer who appears only after an internal cut is among them — that is
-    what lets the later picture name them instead of writing 'a man'.  Whoever
-    the shot may name is checked against each picture in turn by the verdict.
+
+def _allowed_tokens_for_shot(shot: dict[str, Any], token_map: dict[str, str]) -> dict[str, str]:
+    """The tokens this shot's visual prose may name: ONLY visible characters across its pictures.
+
+    Off-screen dialogue speakers belong to sound only and are NEVER added here.
+    A performer who appears only after an internal cut is among the shot's union
+    so the later picture may name them; each picture is validated against its own
+    sub-shot scope.
     """
-    placed = {
-        str(pl.get("character") or "").strip()
-        for pl in ((shot.get("blocking") or {}).get("placements") or [])
-        if isinstance(pl, dict) and str(pl.get("character") or "").strip()
-    }
-    speakers = {
-        str(line.get("speaker_id") or "").strip()
-        for line in (shot.get("dialogue") or [])
-        if isinstance(line, dict) and str(line.get("speaker_id") or "").strip()
-    }
-    after_cuts = {
-        str(name).strip()
-        for cut in shot.get("internal_cuts") or []
-        if isinstance(cut, dict)
-        for name in (cut.get("characters") or [])
-        if str(name or "").strip()
-    }
-    visible = (
-        placed | speakers | after_cuts
-        | {str(c).strip() for c in (shot.get("characters") or []) if str(c).strip()}
-    )
     if not token_map:
         return {}
+    visible: set[str] = set()
+    for scope in _subshot_visible_names(shot, token_map):
+        visible |= scope
     return {tok: name for tok, name in token_map.items() if name in visible}
 
 
@@ -726,11 +756,12 @@ def _salvage_one_shot_patch(raw_item: Any, *, idx: int) -> tuple[ActingShotPatch
             optional = str(w.get(key) or "").strip()[:300]
             if optional:
                 clean_window[key] = optional
-        # Who performs the window, when the model stated it.  A list, or one
-        # string the model joined with commas; never one comma-joined entry.
-        performing = _subject_names(w.get("subjects"))
-        if performing:
-            clean_window["subjects"] = performing
+        # Who performs the window, preserving tri-state:
+        # - key absent or None -> omit (subjects=None, legacy/unset)
+        # - explicit [] -> preserve [] (empty window, no performer)
+        # - non-empty -> normalized list of names/tokens
+        if "subjects" in w and w.get("subjects") is not None:
+            clean_window["subjects"] = _subject_names(w.get("subjects"))
         clean_windows.append(clean_window)
 
     if not clean_windows:
@@ -950,15 +981,15 @@ def apply_shot_patch(
             "expression": patch_win.expression.strip(),
             "camera": cam_text,
         }
-        # Who performs the window, as the cast list spells their names.  An
-        # empty list is no statement and is not written.
-        performing = [
-            name for name in (
-                str((token_map or {}).get(entry, entry)).strip() for entry in patch_win.subjects
-            ) if name
-        ]
-        if performing:
-            merged_window["subjects"] = performing
+        # Who performs the window, preserving tri-state:
+        # None = unset (omit); [] = explicitly no character performs (keep []);
+        # non-empty = resolved canonical names.
+        if patch_win.subjects is not None:
+            merged_window["subjects"] = [
+                name for name in (
+                    str((token_map or {}).get(entry, entry)).strip() for entry in patch_win.subjects
+                ) if name
+            ]
         # 2.9.0: the patch's own world reaction and sound win when they are usable;
         # otherwise the window keeps what the scene director wrote for it.
         for key, written in (("world_reaction", patch_win.world_reaction), ("sfx", patch_win.sfx)):
@@ -1189,11 +1220,15 @@ def stage_b2_performance_system_prompt() -> str:
         "distance: keep them so, at the stated distance.\n"
         "6. WHO IS IN EACH PICTURE: a shot with an internal cut is two pictures. visual_description paints the "
         "opening picture and names only the tokens of sub_shot_casts[0]; cut_visual_description paints the picture "
-        "after the cut and names only the tokens of sub_shot_casts[1]. A performer who appears only after the cut is "
-        "named there by their own token, exactly as the cast list spells it. In every window, subjects "
-        "lists the tokens that perform its action (a window that stages nobody lists none), and the window's action "
-        "begins with the same performers. Each picture holds only the performers named for it, and a cut changes "
-        "the camera while each performer keeps their own identity.\n"
+        "after the cut and names only the tokens of sub_shot_casts[1]. Off-screen dialogue speakers may appear in "
+        "dialogue_lines while staying strictly sound-only: omit them from visual {{Ck}} tokens and from body "
+        "actions/expressions in visual_description, cut_visual_description, and windows[] unless present in that "
+        "picture's allowed_tokens. "
+        "A performer who appears only after the cut is named there by their own token, exactly as the cast list "
+        "spells it. In every window, ALWAYS output subjects explicitly: list the tokens that perform its action, "
+        "or [] when no character performs in that window (environment, weather, landscape, crowd). Each picture "
+        "holds only the performers named for it, and a cut changes the camera while each performer keeps their own "
+        "identity.\n"
     )
 
 
@@ -1221,7 +1256,7 @@ def build_stage_b2_payload(
         scene_stage=None,
     )
     enriched_shots: list[dict[str, Any]] = []
-    for (shot, plan, _energies), row in zip(chunk_entries, base["shots"], strict=True):
+    for (shot, _plan, _energies), row in zip(chunk_entries, base["shots"], strict=True):
         cam = shot.get("camera") if isinstance(shot.get("camera"), dict) else {}
         cuts = [cut for cut in shot.get("internal_cuts") or [] if isinstance(cut, dict)]
         row["scene_angle"] = cam.get("scene_angle")
@@ -1240,37 +1275,19 @@ def build_stage_b2_payload(
             {**slot, "sub_shot": picture_of(float(slot.get("start_s") or 0))} for slot in row["window_slots"]
         ]
         if cuts:
-            # Who each picture may name.  A performer who appears only after the
-            # cut gets a token for the later picture and none for the earlier
-            # one, so the cut is a cut and never a performer turning into someone else.
-            # Both lists are read as cast names, however the shot spelled them.
-            placed = {
-                engine._declared_name(pl.get("character"), token_map) or str(pl.get("character") or "").strip()
-                for pl in ((shot.get("blocking") or {}).get("placements") or [])
-                if isinstance(pl, dict) and str(pl.get("character") or "").strip()
-            } - {""}
-
-            def speakers_between(start_s: float, end_s: float, *, lines: list[dict[str, Any]] = plan.adjusted_dialogue):
-                return {
-                    name
-                    for line in lines
-                    if start_s <= float(line.get("start_s") or 0) < end_s
-                    for name in engine.split_character_names(str(line.get("speaker_id") or ""))
-                    if name and not engine.is_narrator_speaker(name)
-                }
-
-            after_cut = {
-                engine._declared_name(name, token_map) or str(name or "").strip()
-                for name in (cuts[0].get("characters") or []) if str(name or "").strip()
-            } - {""}
+            # Who each picture may name — strictly visual visible scope, NEVER
+            # expanded by off-screen dialogue speakers.
+            scopes = _subshot_visible_names(shot, token_map)
+            opening_visible = scopes[0]
+            after_cut_visible = scopes[1] if len(scopes) > 1 else set()
             row["sub_shot_casts"] = [
                 {
                     "sub_shot": 1, "start_s": 0.0, "end_s": cut_start,
-                    "allowed_tokens": _tokens_of(placed | speakers_between(0.0, cut_start), token_map),
+                    "allowed_tokens": _tokens_of(opening_visible, token_map),
                 },
                 {
                     "sub_shot": 2, "start_s": cut_start, "end_s": duration,
-                    "allowed_tokens": _tokens_of(after_cut | speakers_between(cut_start, duration + 1.0), token_map),
+                    "allowed_tokens": _tokens_of(after_cut_visible, token_map),
                 },
             ]
         if beat_details_by_shot and row["shot_id"] in beat_details_by_shot:
@@ -1360,16 +1377,17 @@ def validate_performance_shot_patch(
     *,
     token_map: dict[str, str],
 ) -> str | None:
-    """Validate B-2 visual_description, cut_visual_description, timeline, and allowed_tokens."""
+    """Validate B-2 visual_description, cut_visual_description, timeline, and per-picture allowed_tokens."""
     base_err = validate_shot_patch(patch, shot, token_map=token_map)
     if base_err is not None:
         return base_err
-    allowed_tokens = set(_allowed_tokens_for_shot(shot, token_map))
+    scopes = _subshot_visible_names(shot, token_map)
+    opening_tokens = set(_tokens_of(scopes[0], token_map)) if token_map else set()
     if _CJK_RE.search(patch.visual_description):
         return "cjk_in_visual_description"
     if token_map:
         used = set(_CHAR_TOKEN_RE.findall(patch.visual_description))
-        disallowed = sorted(used - allowed_tokens)
+        disallowed = sorted(used - opening_tokens)
         if disallowed:
             return f"off_cast_token_visual:{','.join(disallowed)}"
     if shot.get("internal_cuts"):
@@ -1379,8 +1397,9 @@ def validate_performance_shot_patch(
         if _CJK_RE.search(cut_vis):
             return "cjk_in_cut_visual_description"
         if token_map:
+            cut_tokens = set(_tokens_of(scopes[1], token_map)) if len(scopes) > 1 else set()
             used_c = set(_CHAR_TOKEN_RE.findall(cut_vis))
-            disallowed_c = sorted(used_c - allowed_tokens)
+            disallowed_c = sorted(used_c - cut_tokens)
             if disallowed_c:
                 return f"off_cast_token_cut_visual:{','.join(disallowed_c)}"
     return None

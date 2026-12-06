@@ -33,6 +33,7 @@ from shine.h3.compiler import (
     COMPILER_VERSION,
     KNOWN_COMPILER_VERSIONS,
     LEGACY_2190_VERSIONS,
+    LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
     LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
@@ -529,8 +530,13 @@ def _without_new_facts(shot: ShotSpec) -> ShotSpec:
     })
 
 
-def _compile(shot: ShotSpec, manifest: list[ReferenceManifestItem] | None = None, *,
-             version: str = COMPILER_VERSION, mode: GenerationMode = GenerationMode.REF2VA):
+def _compile(
+    shot: ShotSpec,
+    manifest: list[ReferenceManifestItem] | None = None,
+    *,
+    version: str = LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
+    mode: GenerationMode = GenerationMode.REF2VA,
+):
     return H3PromptCompiler().compile(
         spec=shot, style=_style_en(), manifest=_manifest() if manifest is None else manifest,
         project_language="English", mode_hint=mode, compiler_version=version,
@@ -545,11 +551,12 @@ def _desc(shot: ShotSpec, **kwargs) -> str:
 
 
 def test_the_version_is_registered_and_219_becomes_a_released_version():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     assert V219 == "shine-h3-compiler/2.19.0"
-    assert KNOWN_COMPILER_VERSIONS[-2:] == (V219, COMPILER_VERSION)
+    assert KNOWN_COMPILER_VERSIONS[-3:] == (V219, LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION, COMPILER_VERSION)
     assert LEGACY_2190_VERSIONS[-1] == V219
-    assert COMPILER_VERSION not in LEGACY_2190_VERSIONS
+    assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION not in LEGACY_2190_VERSIONS
     for released in (LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
                      LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION, V219):
         assert released in LEGACY_2190_VERSIONS and released in KNOWN_COMPILER_VERSIONS

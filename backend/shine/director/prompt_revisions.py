@@ -232,6 +232,380 @@ def frozen_prompt_for(db, shot: Shot) -> tuple[ShotPromptRevision | None, str | 
     return (row, None) if row is not None else (None, None)
 
 
+def _reference_purpose(item: Any) -> str:
+    use_as = item.use_as.value if hasattr(item.use_as, "value") else str(getattr(item, "use_as", "") or "")
+    asset_role = str(getattr(item, "asset_role", "") or "").lower()
+    role = str(getattr(item, "role", "") or "").lower()
+    if use_as == "subject":
+        return "身份参考（仅在入画时保持外观，不要求每帧出现）"
+    if use_as == "picture":
+        if getattr(item, "frame_role", None):
+            return f"关键帧参考（{item.frame_role.value if hasattr(item.frame_role, 'value') else item.frame_role}）"
+        if role == "continuity_derivative":
+            return "连续性画面参考"
+        if asset_role == "prop":
+            return "道具外观参考"
+        if asset_role == "scene":
+            return "场景与环境参考"
+        return "构图/画面参考"
+    if use_as == "video":
+        return "运动/同场连续性参考"
+    if use_as == "audio":
+        return "音色/环境声参考"
+    return "参考素材"
+
+
+def derive_shot_inspection(
+    spec: Any,
+    manifest: list[Any] | None = None,
+    *,
+    compiled_prompt: str = "",
+    sections: dict[str, str] | None = None,
+    prompt_sha256: str | None = None,
+    compiler_version: str | None = None,
+) -> dict[str, Any]:
+    """Read-only spatial schematic + Prompt Inspector projection derived from ShotSpec + compiler output.
+
+    Strictly derived from existing frozen facts (``ShotSpec.world``, ``blocking``,
+    ``camera``, ``internal_cuts``, ``timeline``, ``dialogue``, ``ReferenceManifest``)
+    and the single ``H3PromptCompiler`` output. Never fabricates numeric coordinates,
+    never writes to the ledger, never calls an LLM, and never builds a second prompt.
+    """
+    from shine.asset_identity import split_character_names
+    from shine.h3.narrator import is_narrator_speaker
+    from shine.media.continuity import shot_framing_scale
+    from shine.schemas import DistanceBand
+
+    tokens = dict(getattr(spec, "character_tokens", None) or {})
+
+    def norm_name(raw: Any) -> str:
+        text = str(raw or "").strip()
+        return tokens.get(text, text) if text else ""
+
+    blocking = getattr(spec, "blocking", None)
+    placements = list(getattr(blocking, "placements", None) or []) if blocking is not None else []
+    state_changes = list(getattr(blocking, "state_changes", None) or []) if blocking is not None else []
+    cuts = list(getattr(spec, "internal_cuts", None) or [])
+    timeline = list(getattr(spec, "timeline", None) or [])
+    dialogue = list(getattr(spec, "dialogue", None) or [])
+    camera = dict(getattr(spec, "camera", None) or {})
+    world = getattr(spec, "world", None)
+
+    # 1. Per-subshot visibility (exact same M1 tri-state semantics as continuity_engine & H3PromptCompiler).
+    if blocking is not None:
+        opening_visible: list[str] = list(dict.fromkeys(
+            name for pl in placements if (name := norm_name(getattr(pl, "character", "")))
+        ))
+    else:
+        opening_visible = list(dict.fromkeys(
+            norm_name(name)
+            for entry in (getattr(spec, "characters", None) or [])
+            for name in split_character_names(entry)
+            if name and not is_narrator_speaker(name)
+        ))
+    opening_end = cuts[0].start_s if cuts else float("inf")
+    for beat in timeline:
+        if float(beat.start_s) < opening_end and beat.subjects:
+            for subj in beat.subjects:
+                n = norm_name(subj)
+                if n and n not in opening_visible:
+                    opening_visible.append(n)
+
+    sub_shots: list[dict[str, Any]] = [{
+        "index": 1,
+        "start_s": 0.0,
+        "visible_subjects": list(opening_visible),
+        "explicit_empty": blocking is not None and len(opening_visible) == 0,
+        "inherited_legacy": False,
+    }]
+    for idx, cut in enumerate(cuts, start=2):
+        raw_chars = getattr(cut, "characters", None)
+        if raw_chars is None:
+            sub_vis = list(opening_visible)
+            inherited = True
+            explicit_empty = False
+        else:
+            sub_vis = list(dict.fromkeys(n for c in raw_chars if (n := norm_name(c))))
+            inherited = False
+            explicit_empty = len(sub_vis) == 0
+        sub_shots.append({
+            "index": idx,
+            "start_s": float(cut.start_s),
+            "visible_subjects": sub_vis,
+            "explicit_empty": explicit_empty,
+            "inherited_legacy": inherited,
+        })
+
+    visible_subjects: list[str] = []
+    for sub in sub_shots:
+        for name in sub["visible_subjects"]:
+            if name not in visible_subjects:
+                visible_subjects.append(name)
+
+    narrator_present = False
+    offscreen_speakers: list[str] = []
+    for line in dialogue:
+        for sp in split_character_names(str(getattr(line, "speaker_id", "") or "")):
+            if not sp:
+                continue
+            if is_narrator_speaker(sp):
+                narrator_present = True
+            elif sp not in visible_subjects and sp not in offscreen_speakers:
+                offscreen_speakers.append(sp)
+
+    # 2. Spatial schematic view (non-proportional; unknown stays unknown).
+    placement_by_char: dict[str, Any] = {}
+    for pl in placements:
+        name = norm_name(getattr(pl, "character", ""))
+        if name and name not in placement_by_char:
+            placement_by_char[name] = pl
+
+    regions_out = [
+        {"id": r.id, "description": r.description}
+        for r in (world.regions if world is not None else [])
+    ]
+    formations_out = [
+        {
+            "id": f.id,
+            "label": f.label or f.id.replace("_", " "),
+            "region_id": f.region_id,
+            "facing": f.facing,
+            "extent": f.extent,
+            "contact": f.contact.value if f.contact is not None else None,
+            "gaps": [
+                {
+                    "target": g.target,
+                    "band": g.band.value if hasattr(g.band, "value") else str(g.band or "unknown"),
+                    "note": g.note,
+                }
+                for g in (f.gaps or [])
+            ],
+        }
+        for f in (world.formations if world is not None else [])
+    ]
+
+    actors_out: list[dict[str, Any]] = []
+    seen_actors: set[str] = set()
+    for wa in (world.actors if world is not None else []):
+        name = norm_name(wa.character)
+        if not name:
+            continue
+        seen_actors.add(name)
+        pl = placement_by_char.get(name)
+        actors_out.append({
+            "character": name,
+            "region_id": wa.region_id,
+            "formation_id": wa.formation_id,
+            "position": wa.position,
+            "posture": wa.posture or (getattr(pl, "posture", "") if pl is not None else ""),
+            "facing": wa.facing,
+            "prop_state": wa.prop_state or (getattr(pl, "prop_state", None) if pl is not None else None),
+            "visible_in_opening": name in opening_visible,
+            "visible_in_shot": name in visible_subjects,
+            "gaze_target": norm_name(getattr(pl, "gaze_target", "")) if pl is not None else "",
+            "zone": (pl.zone.value if hasattr(pl.zone, "value") else str(pl.zone)) if pl is not None else "",
+            "screen_facing": (
+                pl.facing.value if hasattr(pl.facing, "value") else str(pl.facing)
+            ) if pl is not None else "",
+        })
+    for name, pl in placement_by_char.items():
+        if name in seen_actors:
+            continue
+        seen_actors.add(name)
+        actors_out.append({
+            "character": name,
+            "region_id": "",
+            "formation_id": "",
+            "position": "",
+            "posture": getattr(pl, "posture", ""),
+            "facing": "",
+            "prop_state": getattr(pl, "prop_state", None),
+            "visible_in_opening": True,
+            "visible_in_shot": True,
+            "gaze_target": norm_name(getattr(pl, "gaze_target", "")),
+            "zone": pl.zone.value if hasattr(pl.zone, "value") else str(pl.zone),
+            "screen_facing": pl.facing.value if hasattr(pl.facing, "value") else str(pl.facing),
+        })
+
+    movements_out = [
+        {
+            "subject": norm_name(ch.subject),
+            "start_s": float(ch.start_s),
+            "end_s": float(ch.end_s),
+            "from_position": ch.from_position,
+            "to_position": ch.to_position,
+            "posture": ch.posture.value if hasattr(ch.posture, "value") else ch.posture,
+            "facing": ch.facing,
+            "prop_state": ch.prop_state,
+            "movement": ch.movement,
+        }
+        for ch in state_changes
+    ]
+
+    camera_intent_keys = (
+        "camera_setup", "shot_size", "scene_angle", "scene_angle_end",
+        "move", "camera_height", "focus_subject", "movement", "lens", "angle",
+    )
+    camera_intent = {
+        k: str(camera[k]).strip()
+        for k in camera_intent_keys
+        if str(camera.get(k) or "").strip()
+    }
+    if "focus_subject" in camera_intent:
+        camera_intent["focus_subject"] = norm_name(camera_intent["focus_subject"])
+
+    spatial = {
+        "non_proportional": True,
+        "scale": world.scale if world is not None else "",
+        "landmarks": list(world.landmarks) if world is not None else [],
+        "regions": regions_out,
+        "formations": formations_out,
+        "actors": actors_out,
+        "movements": movements_out,
+        "camera_intent": camera_intent,
+        "sub_shots": sub_shots,
+    }
+
+    # 3. Prompt Inspector grouping (hard facts vs soft suggestions vs omitted facts).
+    hard_facts: list[dict[str, str]] = [
+        {
+            "source_field": "spec.blocking.placements / internal_cuts.characters",
+            "label": "本镜可见人物",
+            "value": "、".join(visible_subjects) if visible_subjects else "[]（明确空画面）",
+        },
+    ]
+    if offscreen_speakers:
+        hard_facts.append({
+            "source_field": "spec.dialogue[].speaker_id",
+            "label": "画外说话者（仅声音，不入画）",
+            "value": "、".join(offscreen_speakers),
+        })
+    if world is not None:
+        if world.scale:
+            hard_facts.append({"source_field": "spec.world.scale", "label": "场景尺度", "value": world.scale})
+        for f in world.formations:
+            gap_desc = ", ".join(
+                f"→{g.target}: {g.band.value if hasattr(g.band, 'value') else g.band}"
+                for g in (f.gaps or [])
+            )
+            parts = [p for p in (f.region_id, f.contact.value if f.contact else "", gap_desc) if p]
+            hard_facts.append({
+                "source_field": f"spec.world.formations[{f.id}]",
+                "label": f"阵营 {f.label or f.id}",
+                "value": " · ".join(parts) if parts else "已登记",
+            })
+    for ch in movements_out:
+        desc = " ".join(p for p in (
+            f"{ch['from_position']}→{ch['to_position']}" if (ch["from_position"] or ch["to_position"]) else "",
+            ch["posture"] or "",
+            ch["prop_state"] or "",
+            ch["movement"],
+        ) if p)
+        hard_facts.append({
+            "source_field": "spec.blocking.state_changes",
+            "label": f"物理变化 {ch['subject']} ({ch['start_s']:g}–{ch['end_s']:g}s)",
+            "value": desc or "状态更新",
+        })
+    if dialogue:
+        hard_facts.append({
+            "source_field": "spec.dialogue",
+            "label": "对白台词",
+            "value": f"{len(dialogue)} 句（按时码冻结）",
+        })
+
+    soft_suggestions: list[dict[str, str]] = []
+    soft_labels = (
+        ("shot_size", "景别"),
+        ("camera_setup", "机位方案"),
+        ("scene_angle", "机位方向"),
+        ("angle", "摄影机角度"),
+        ("lens", "镜头焦段"),
+        ("move", "运镜方式"),
+        ("camera_height", "机位高度"),
+        ("focus_subject", "摄影主焦点"),
+        ("foreground_parallax", "前景视差"),
+    )
+    for key, zh_label in soft_labels:
+        val = str(camera.get(key) or "").strip()
+        if val:
+            if key == "focus_subject":
+                val = norm_name(val)
+            soft_suggestions.append({
+                "source_field": f"spec.camera.{key}",
+                "label": zh_label,
+                "value": val,
+            })
+
+    omitted_facts: list[dict[str, str]] = []
+    framing = shot_framing_scale(camera)
+    distant = world is not None and any(
+        gap.band in {DistanceBand.FAR, DistanceBand.VERY_FAR}
+        for formation in world.formations for gap in formation.gaps
+    )
+    if distant and framing in {"close", "medium close", "medium"}:
+        omitted_facts.append({
+            "source_field": "spec.world.formations",
+            "reason": f"当前为 {framing} 近/中景，远距离敌方/外围阵营保留在画外世界事实，不写入本镜画面描述。",
+        })
+    offscreen_world_actors = [a["character"] for a in actors_out if not a["visible_in_shot"]]
+    if offscreen_world_actors:
+        omitted_facts.append({
+            "source_field": "spec.world.actors",
+            "reason": (
+                f"画外人物（{'、'.join(offscreen_world_actors)}）"
+                "保留其世界位置与姿态，不写入本镜 In frame 站位。"
+            ),
+        })
+    if len(opening_visible) < 2 and camera.get("axis_rule"):
+        omitted_facts.append({
+            "source_field": "spec.camera.axis_rule",
+            "reason": "本镜开场少于 2 名可见人物，2.21.0 编译器省略无关的 180° 全局轴线套话以降低提示词负担。",
+        })
+
+    manifest_items = list(manifest or [])
+    references_out = [
+        {
+            "label": item.label,
+            "asset_id": item.asset_id,
+            "use_as": item.use_as.value if hasattr(item.use_as, "value") else str(item.use_as),
+            "role": item.role,
+            "asset_role": getattr(item, "asset_role", None),
+            "entity_id": item.entity_id,
+            "sha256": item.sha256,
+            "purpose": _reference_purpose(item),
+        }
+        for item in manifest_items
+    ]
+    manifest_sha256 = (
+        digest_of(reference_signature(manifest_items))
+        if manifest_items
+        else None
+    )
+    prompt_text = compiled_prompt or ""
+    estimated_tokens = max(1, round(len(prompt_text) / 4)) if prompt_text else 0
+
+    return {
+        "spatial": spatial,
+        "visibility": {
+            "visible_subjects": visible_subjects,
+            "offscreen_speakers": offscreen_speakers,
+            "narrator_present": narrator_present,
+        },
+        "prompt_inspector": {
+            "compiler_version": compiler_version,
+            "prompt_sha256": prompt_sha256,
+            "manifest_sha256": manifest_sha256,
+            "char_count": len(prompt_text),
+            "estimated_tokens": estimated_tokens,
+            "sections": dict(sections or {}),
+            "references": references_out,
+            "hard_facts": hard_facts,
+            "soft_suggestions": soft_suggestions,
+            "omitted_facts": omitted_facts,
+        },
+    }
+
+
 def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False) -> dict[str, Any]:
     """The prompt a person would edit: the compiler's preview plus the frozen row."""
     from shine.schemas import CreateJob
@@ -265,6 +639,14 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
             "compiler_version": request.compiler_version,
             "source": meta.get("source") or "compiler",
             "manual_status": meta.get("manual_status"),
+            "inspection": derive_shot_inspection(
+                spec,
+                request.reference_manifest,
+                compiled_prompt=request.compiled_prompt or "",
+                sections=request.compiled_prompt_sections,
+                prompt_sha256=request.prompt_sha256,
+                compiler_version=request.compiler_version,
+            ),
         })
     except HTTPException as exc:
         detail = exc.detail
@@ -280,6 +662,7 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
             "manual_status": None,
             "blocked": detail if isinstance(detail, dict) else {
                 "code": "PROMPT_PREVIEW_BLOCKED", "message": str(detail)},
+            "inspection": derive_shot_inspection(spec, None),
         })
     if frozen is not None:
         payload["frozen"] = {

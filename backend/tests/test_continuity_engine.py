@@ -206,26 +206,31 @@ def test_segments_stay_inside_the_ceiling_and_a_cut_leaves_two_readable_pictures
 def test_the_camera_moves_only_for_a_stated_reason_and_as_its_prose_says():
     rest = (SECOND_SHOT, LAST_SHOT)
     unmotivated = board(first_of(move="push_in", movement="A slow push-in."), *rest)
-    assert engine.review_scene_board(unmotivated, SCENE, CONTEXT).refusals == [
-        {"code": "CAMERA_MOVE_WITHOUT_MOTIVE", "shot_id": "S1", "move": "push_in"}]
+    v_unmot = engine.review_scene_board(unmotivated, SCENE, CONTEXT)
+    assert v_unmot.accepted
+    assert {"code": "CAMERA_MOVE_WITHOUT_MOTIVE", "shot_id": "S1", "move": "push_in"} in v_unmot.warnings
 
     contradicts = board(first_of(movement="A slow push-in as he listens."), *rest)
-    assert engine.review_scene_board(contradicts, SCENE, CONTEXT).refusals == [
-        {"code": "CAMERA_PROSE_MISMATCH", "shot_id": "S1", "move": "static"}]
+    v_contra = engine.review_scene_board(contradicts, SCENE, CONTEXT)
+    assert v_contra.accepted
+    assert {"code": "CAMERA_PROSE_MISMATCH", "shot_id": "S1", "move": "static"} in v_contra.warnings
 
     motivated = board(first_of(move="push_in", motive="he realises the watch has stopped",
                                movement="A slow small push-in as he listens."), *rest)
     assert engine.review_scene_board(motivated, SCENE, CONTEXT).accepted
 
-    # A segment that is already two pictures keeps the camera small.
+    # A segment with an internal cut and a large move emits an advisory warning (not a hard refusal).
     cut = {"start_s": 3.0, "beat_ids": ["B2"], "visual_description": "The guest."}
     with_cut = {"duration": 6.0, "cuts": [cut], "move": "crane", "motive": "to reveal the clock wall",
                 "movement": "A crane up to the clock wall."}
     crane = board(first_of(**with_cut), LAST_SHOT)
-    assert "CAMERA_MOVE_IN_CUT_SEGMENT" in codes(engine.review_scene_board(crane, SCENE, CONTEXT))
+    v_crane = engine.review_scene_board(crane, SCENE, CONTEXT)
+    assert "CAMERA_MOVE_IN_CUT_SEGMENT" not in codes(v_crane)
+    assert "CAMERA_MOVE_IN_CUT_SEGMENT" in {w["code"] for w in v_crane.warnings}
     small = board(first_of(**{**with_cut, "move": "push_in", "motive": "he realises it stopped",
                               "movement": "A slow push-in."}), LAST_SHOT)
-    assert "CAMERA_MOVE_IN_CUT_SEGMENT" not in codes(engine.review_scene_board(small, SCENE, CONTEXT))
+    warnings = {w["code"] for w in engine.review_scene_board(small, SCENE, CONTEXT).warnings}
+    assert "CAMERA_MOVE_IN_CUT_SEGMENT" not in warnings
 
 
 def test_only_a_stated_continuation_carries_the_previous_final_frame_forward():
@@ -324,7 +329,7 @@ def test_every_refusal_has_one_sentence_for_a_person_and_one_instruction_for_the
     # the three of who is in which picture (a sub-shot or window naming someone
     # the beats never show, a window performing someone its cut left out, a
     # physical change the board contradicts).
-    assert len(every) == len(set(every)) == 43
+    assert len(every) == len(set(every)) == 44
     assert all(engine.refusal_label(code) for code in every)
     assert engine.refusal_label("NOT_A_CODE") is None
     # Each refusal the engine can raise is told to the retry in the verdict's own words.
@@ -340,8 +345,7 @@ def test_every_refusal_has_one_sentence_for_a_person_and_one_instruction_for_the
              placement(GUEST, "right_fg", "facing_right")]}}), CONTEXT),
     ]:
         refused.update(codes(engine.review_scene_board(candidate, SCENE, context)))
-    assert refused >= {"DIALOGUE_NOT_IN_SCENE", "DIALOGUE_DROPPED", "CAMERA_MOVE_WITHOUT_MOTIVE",
-                       "AXIS_CHANGED_WITHOUT_BREAK"}
+    assert refused >= {"DIALOGUE_NOT_IN_SCENE", "DIALOGUE_DROPPED", "AXIS_CHANGED_WITHOUT_BREAK"}
     for code in refused:
         assert engine.repair_note(code, [{"code": code, "shot_id": "S1"}]) is not None
         assert "The previous answer" in engine.repair_note(code, [{"code": code, "shot_id": "S1"}])

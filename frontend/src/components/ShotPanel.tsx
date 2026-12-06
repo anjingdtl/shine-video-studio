@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ArrowUpRight, Clapperboard, Eye, Link2, Plus, Save, X } from 'lucide-react';
 import type { Asset, PromptPreview, Shot, StyleVersion } from '../api';
 import { continuityLabels, label, modeLabels, useAsLabels, useAsOptions } from '../constants';
+import { ShotSpatialPromptInspector } from './ShotSpatialPromptInspector';
 
 type DraftBinding = { asset_id: string; use_as: string; role: string; frame_role: string };
 type SaveBinding = { asset_id: string; use_as: string; role: string | null; frame_role: string | null; ordinal: number };
@@ -352,6 +353,7 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
         {preview.warnings.length > 0 && <div className="prompt-warnings">{preview.warnings.map((warning) => <span key={warning}>{warning}</span>)}</div>}
         <div className="label-row">{Object.entries(preview.labels).map(([slot, assetId]) => <code key={slot}>{slot} → {assetId.slice(0, 8)}</code>)}</div>
         <pre>{preview.compiled_prompt}</pre>
+        {preview.inspection && <ShotSpatialPromptInspector inspection={preview.inspection} />}
       </div>}
     </div>
   );

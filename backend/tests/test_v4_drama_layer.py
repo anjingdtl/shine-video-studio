@@ -482,11 +482,16 @@ def test_scene_board_surfaces_all_co_occurring_issues_in_one_retry(api):
             return answer
         attempts["count"] += 1
         if attempts["count"] == 1:
-            # Co-occurring: continuity refusal + CJK in props + unapproved asset id.
+            # Co-occurring: hard continuity refusal (PLACEMENT_NOT_IN_CAST) + CJK in props + unapproved asset id.
             bad = json.loads(json.dumps(answer))
-            bad["shots"][0]["camera"]["move"] = "push_in"
-            bad["shots"][0]["camera"]["motive"] = ""
-            bad["shots"][0]["camera"]["movement"] = "The camera pushes in."
+            bad["shots"][0]["blocking"]["placements"].append({
+                "character": "GhostExtra",
+                "zone": "right_mg",
+                "facing": "facing_left",
+                "posture": "standing",
+                "props": [],
+                "gaze_target": "{{C1}}",
+            })
             bad["shots"][0]["blocking"]["placements"][0]["props"] = ["铜钥匙"]
             bad["shots"][0]["asset_ids"] = ["nonexistent-id"]
             return bad
@@ -500,7 +505,7 @@ def test_scene_board_surfaces_all_co_occurring_issues_in_one_retry(api):
     assert len(board_calls) == 2
     # Retry 2 already received ALL co-occurring issues from attempt 1 in one note.
     retry_prompt = board_calls[1].system
-    assert "moved the camera without saying why" in retry_prompt
+    assert "GhostExtra" in retry_prompt
     assert "blocking.placements[0].props" in retry_prompt
     assert "nonexistent-id" in retry_prompt
 

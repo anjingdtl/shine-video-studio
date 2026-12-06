@@ -267,21 +267,23 @@ def test_stage_a_skeleton_l0_catches_empty_angles_and_focus_violations():
             ]
         }
 
-    # Empty explicit_angles MUST be caught by MISSING_REVERSE_ANGLE_COVERAGE.
+    # Empty explicit_angles and single front angle emit advisory MISSING_REVERSE_ANGLE_COVERAGE warnings.
     v_empty = engine.review_scene_board(_stub((None, None, None)), scene, ctx, stage="skeleton")
-    assert not v_empty.accepted
-    ref = next(r for r in v_empty.refusals if r["code"] == "MISSING_REVERSE_ANGLE_COVERAGE")
+    assert v_empty.accepted, v_empty.refusals
+    ref = next(w for w in v_empty.warnings if w["code"] == "MISSING_REVERSE_ANGLE_COVERAGE")
     assert ref["angles"] == ["unset"]
 
-    # Single front angle also caught.
+    # Single front angle also emits advisory warning.
     v_front = engine.review_scene_board(_stub(("front", "front", "front")), scene, ctx, stage="skeleton")
-    assert "MISSING_REVERSE_ANGLE_COVERAGE" in [r["code"] for r in v_front.refusals]
+    assert v_front.accepted, v_front.refusals
+    assert "MISSING_REVERSE_ANGLE_COVERAGE" in [w["code"] for w in v_front.warnings]
 
-    # Wrong focus_subject on single-speaker shot caught in skeleton stage.
+    # Wrong focus_subject on single-speaker shot emits advisory warning in skeleton stage.
     v_focus = engine.review_scene_board(
         _stub(("front", "reverse", "left"), focus_s2="{{C1}}"), scene, ctx, stage="skeleton"
     )
-    assert "SPEAKER_NOT_PRIMARY_FOCUS" in [r["code"] for r in v_focus.refusals]
+    assert v_focus.accepted, v_focus.refusals
+    assert "SPEAKER_NOT_PRIMARY_FOCUS" in [w["code"] for w in v_focus.warnings]
 
     # Valid skeleton passes stage="skeleton" even with empty Stage B prose fields.
     v_ok = engine.review_scene_board(_stub(("front", "reverse", "left")), scene, ctx, stage="skeleton")
@@ -470,7 +472,7 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
 
     rows, verdict = director.landing_rows(merged, scene, ctx)
     assert verdict.accepted, verdict.refusals
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
 
     style = StyleBible(
         photography_language="Restrained composition.",
@@ -522,7 +524,7 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
         mode_hint=GenerationMode.REF2VA,
     )
     assert compiled.sections["non_diegetic_music"] == "N/A"
-    assert "keep that exact reference appearance, face, hairstyle and outfit throughout" in compiled.prompt
+    assert "match face, hairstyle, age and outfit when visible" in compiled.prompt
     assert "夜深借宿。" in compiled.sections["detailed_description"]
     # Parse salvage smoke test for new Stage A/B contracts
     sk_parsed, _ = parse_with_salvage(
@@ -562,19 +564,21 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
     assert framed_hybrid == [["宁采臣"]]
     assert stub_hybrid["scene_stage"]["actors"][0]["character"] == "宁采臣"
 
-    # Narrator speaker in ShotSpec does not require '旁白' inside characters (aligned with read_board)
+    # Both narrator and off-screen character dialogue are allowed in ShotSpec without
+    # polluting ShotSpec.characters (which holds only visible on-screen cast).
     narr_spec = ShotSpec.model_validate({
         **spec.model_dump(mode="json"),
         "characters": ["宁采臣"],
         "dialogue": [{"speaker_id": "旁白", "text": "夜色渐深。", "start_s": 0.4, "end_s": 2.2}],
     })
     assert narr_spec.dialogue[0].speaker_id == "旁白"
-    with pytest.raises(ValueError, match="every dialogue speaker must be listed in characters"):
-        ShotSpec.model_validate({
-            **spec.model_dump(mode="json"),
-            "characters": ["宁采臣"],
-            "dialogue": [{"speaker_id": "燕赤霞", "text": "自便。", "start_s": 0.4, "end_s": 2.0}],
-        })
+    offscreen_spec = ShotSpec.model_validate({
+        **spec.model_dump(mode="json"),
+        "characters": ["宁采臣"],
+        "dialogue": [{"speaker_id": "燕赤霞", "text": "自便。", "start_s": 0.4, "end_s": 2.0}],
+    })
+    assert offscreen_spec.characters == ["宁采臣"]
+    assert offscreen_spec.dialogue[0].speaker_id == "燕赤霞"
 
     # Over-long placement posture (>200 chars) is clamped cleanly during salvage
     long_dp, clamp_notes = parse_with_salvage(
@@ -638,8 +642,8 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
     assert merged_axis["shots"][1]["blocking"]["axis"] == "courtyard_axis"
     assert any("axis_aligned_to_prev" in n for n in axis_notes)
 
-    # Single-speaker skeleton shot with focus_subject on silent watcher snaps to sole speaker,
-    # whereas insert_detail keeps prop focus intact.
+    # Stage A's explicit focus_subject is preserved untouched (never overwritten by sole speaker),
+    # and insert_detail keeps prop focus intact.
     sk_focus = director.SceneSkeleton.model_validate({
         "scene_stage": sk_two.scene_stage.model_dump(mode="json"),
         "shots": [
@@ -652,5 +656,5 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
         ],
     })
     stub_focus, _ = director.skeleton_to_board_stub(sk_focus, scene, ctx)
-    assert stub_focus["shots"][0]["camera"]["focus_subject"] == "宁采臣"
+    assert stub_focus["shots"][0]["camera"]["focus_subject"] == "燕赤霞"
     assert stub_focus["shots"][1]["camera"]["focus_subject"] == "gold ingot"

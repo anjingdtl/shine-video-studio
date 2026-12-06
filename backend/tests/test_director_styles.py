@@ -223,7 +223,7 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_legacy)
     assert all("director style" in item.sections["detailed_description"].lower() for item in compiled_legacy)
     assert len({item.prompt_sha256 for item in compiled_legacy}) == 6
-    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.20.0" for item in compiled_current)
+    assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.21.0" for item in compiled_current)
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_current)
     assert all("director style:" not in item.sections["detailed_description"].lower() for item in compiled_current)
 

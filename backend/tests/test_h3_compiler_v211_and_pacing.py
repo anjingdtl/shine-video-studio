@@ -11,7 +11,10 @@ from shine.agents.acting_director import acting_director_system_prompt, stage_b2
 from shine.agents.continuity_engine import FASTEST_SPEECH_RATIO, review_scene_board, scene_beats
 from shine.agents.scene_director import populate_shot_dialogue
 from shine.foundation.h3_audio import sanitize_positive_performance_text
-from shine.h3.compiler import COMPILER_VERSION, LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION
+from shine.h3.compiler import (
+    LEGACY_ACTING_V211_COMPILER_VERSION,
+    LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION,
+)
 from shine.h3.rulebook import recompile_for_provenance
 from shine.literary.drama import beat_speech_seconds, check_drama_scene, speech_rate_for_energy, spoken_seconds
 from shine.schemas import DialogueLine, TemporalBeat
@@ -155,9 +158,9 @@ def test_climax_exemption_is_local_to_reverse_angle_verdict(
     for shot in shots:
         _schedule(shot, beat_table)
     verdict = review_scene_board({"shots": shots}, scene, {}, stage="skeleton")
-    angles = [r for r in verdict.refusals if r["code"] == "MISSING_REVERSE_ANGLE_COVERAGE"]
+    angles = [w for w in verdict.warnings if w["code"] == "MISSING_REVERSE_ANGLE_COVERAGE"]
     assert bool(angles) is expected_angle_refusal
-    assert all(r["detail"] == "single_scene_angle_only" for r in angles)
+    assert all(w["detail"] == "single_scene_angle_only" for w in angles)
 
 
 @pytest.mark.parametrize("prompt", [acting_director_system_prompt(), stage_b2_performance_system_prompt()])
@@ -201,7 +204,7 @@ def test_v211_cleans_only_performance_and_keeps_spoken_tag_and_reference_contrac
     })
     case = {**case, "spec": spec, "manifest": [subject_li(), subject_an(), scene_front("<Picture 3>")]}
     legacy = _compile(case, LEGACY_CAMERA_WORLD_V210_COMPILER_VERSION)
-    current = _compile(case, COMPILER_VERSION)
+    current = _compile(case, LEGACY_ACTING_V211_COMPILER_VERSION)
     assert "without pausing" in legacy.prompt and "say it in one breath" in legacy.prompt
     assert "At the end of the line, the speaker's lips close." not in legacy.prompt
     detail = current.sections["detailed_description"]

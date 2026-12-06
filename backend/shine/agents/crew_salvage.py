@@ -1172,13 +1172,16 @@ def _normalize_name_list(
 ) -> None:
     """A list of performer names as the contract wants it.
 
-    A null reads as none, a string that joins names ('{{C1}}, {{C2}}', 'A and B')
-    as those names, and an over-long list keeps its cap.  A name is never
-    invented, dropped for being unknown, or rewritten.
+    Tri-state is preserved: an omitted key or explicit ``None`` stays ``None``
+    (unset/historical), ``[]`` stays ``[]`` (explicitly empty picture/window),
+    a string that joins names ('{{C1}}, {{C2}}', 'A and B') splits into those
+    names, and an over-long list keeps its cap.  A name is never invented,
+    dropped for being unknown, or rewritten.
     """
+    if field not in working:
+        return
     value = working.get(field)
     if value is None:
-        working[field] = []
         return
     if isinstance(value, str):
         value = [part for part in re.split(r"[,;、，]|\s+and\s+", value) if part.strip()]
@@ -1494,6 +1497,9 @@ def _normalize(data: Any, model: type[BaseModel] | None, notes: list[str],
     elif model.__name__ in _WINDOW_SUBJECT_MODELS:
         _fold_aliases(model.__name__, working, notes, path=path)
         _normalize_name_list(working, notes, path=path, field="subjects", cap=6)
+    if model.__name__ == "SkeletonShot":
+        _fold_aliases(model.__name__, working, notes, path=path)
+        _normalize_name_list(working, notes, path=path, field="framed_characters", cap=12)
     if model.__name__ in {"DirectedShot", "SkeletonShot"}:
         raw_motivation = working.get("transition_motivation")
         if isinstance(raw_motivation, str) and raw_motivation.strip():
@@ -1719,14 +1725,12 @@ def _replace_off_frame_tokens(text: str, off_cast_tokens: set[str], seen_tokens:
 def sanitize_off_frame_prose_tokens(board_dict: dict[str, Any], token_map: dict[str, str]) -> list[str]:
     """Strip ``{{Ck}}`` ONLY from explicit off-frame/off-screen gaze clauses naming unframed characters.
 
-    Uses the exact same framed-cast rule as ``continuity_engine.read_board``
-    (``blocking.placements[].character`` union non-narrator ``dialogue[].speaker_id``).
-    On-frame mentions (without ``off-frame``/``off-screen``) are untouched so
-    ``PROSE_CHARACTER_NOT_IN_CAST`` continues to refuse them.
+    Uses the exact same visible-cast rule as ``continuity_engine.read_board``:
+    opening picture from ``blocking.placements[].character`` and each post-cut
+    picture from ``internal_cuts[].characters`` (never expanding via off-screen
+    dialogue speakers).  On-frame mentions (without ``off-frame``/``off-screen``)
+    are untouched so ``PROSE_CHARACTER_NOT_IN_CAST`` continues to refuse them.
     """
-    from shine.asset_identity import split_character_names
-    from shine.h3.narrator import is_narrator_speaker
-
     shots = board_dict.get("shots")
     if not isinstance(shots, list) or not token_map:
         return []
@@ -1735,50 +1739,62 @@ def sanitize_off_frame_prose_tokens(board_dict: dict[str, Any], token_map: dict[
         if not isinstance(shot, dict):
             continue
         placed = {
-            str(pl.get("character") or "").strip()
+            token_map.get(str(pl.get("character") or "").strip(), str(pl.get("character") or "").strip())
             for pl in ((shot.get("blocking") or {}).get("placements") or [])
             if isinstance(pl, dict) and str(pl.get("character") or "").strip()
         }
-        speakers = {
-            name
-            for line in (shot.get("dialogue") or [])
-            if isinstance(line, dict)
-            for name in split_character_names(str(line.get("speaker_id") or ""))
-            if name and not is_narrator_speaker(name)
-        }
-        framed_set = placed | speakers
-        off_cast_tokens = {tok for tok, char in token_map.items() if char not in framed_set}
-        if not off_cast_tokens:
-            continue
+        cuts = [cut for cut in (shot.get("internal_cuts") or []) if isinstance(cut, dict)]
+        sub_framed: list[set[str]] = [placed]
+        for cut in cuts:
+            raw_chars = cut.get("characters")
+            if raw_chars is None:
+                sub_framed.append(set(placed))
+            else:
+                sub_framed.append({
+                    token_map.get(str(name or "").strip(), str(name or "").strip())
+                    for name in raw_chars
+                    if str(name or "").strip()
+                })
+
+        def _off_tokens(framed_names: set[str]) -> set[str]:
+            return {tok for tok, char in token_map.items() if char not in framed_names}
 
         def _scrub_field(
             container: dict[str, Any],
             key: str,
             label: str,
+            off_tokens: set[str],
             *,
             _idx: int = idx,
-            _off_cast_tokens: set[str] = off_cast_tokens,
         ) -> None:
+            if not off_tokens:
+                return
             val = container.get(key)
             if not isinstance(val, str) or "{{" not in val:
                 return
             seen: list[str] = []
-            cleaned = _replace_off_frame_tokens(val, _off_cast_tokens, seen)
+            cleaned = _replace_off_frame_tokens(val, off_tokens, seen)
             if cleaned != val:
                 container[key] = cleaned
                 for tok in seen:
                     notes.append(f"$.shots[{_idx}].{label}:off_frame_token_sanitized({tok})")
 
-        for top_key in ("visual_description", "entry_state", "exit_state"):
-            _scrub_field(shot, top_key, top_key)
+        opening_off = _off_tokens(sub_framed[0])
+        closing_off = _off_tokens(sub_framed[-1])
+        for top_key in ("visual_description", "entry_state"):
+            _scrub_field(shot, top_key, top_key, opening_off)
+        _scrub_field(shot, "exit_state", "exit_state", closing_off)
         cam = shot.get("camera")
         if isinstance(cam, dict):
-            _scrub_field(cam, "composition", "camera.composition")
-        for c_idx, cut in enumerate(shot.get("internal_cuts") or []):
-            if isinstance(cut, dict):
-                _scrub_field(cut, "visual_description", f"internal_cuts[{c_idx}].visual_description")
+            _scrub_field(cam, "composition", "camera.composition", opening_off)
+        for c_idx, cut in enumerate(cuts):
+            _scrub_field(cut, "visual_description", f"internal_cuts[{c_idx}].visual_description",
+                         _off_tokens(sub_framed[c_idx + 1]))
         for w_idx, win in enumerate(shot.get("timeline") or []):
             if isinstance(win, dict):
+                start = float(win.get("start_s") or 0)
+                pic = sum(1 for cut in cuts if float(cut.get("start_s") or 0) <= start)
+                win_off = _off_tokens(sub_framed[min(pic, len(sub_framed) - 1)])
                 for w_key in ("action", "expression"):
-                    _scrub_field(win, w_key, f"timeline[{w_idx}].{w_key}")
+                    _scrub_field(win, w_key, f"timeline[{w_idx}].{w_key}", win_off)
     return notes

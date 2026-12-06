@@ -91,10 +91,10 @@ def test_compiler_binds_the_cast_order_to_the_reference_images():
         characters=["阿德", "小米"],
     )
     compiled = H3PromptCompiler().compile(spec=spec, style=STYLE, manifest=manifest)
-    # 2.0.0 states the order once, without re-describing either face.
-    assert "Cast order: <Subject 1> (first), <Subject 2> (second); each person keeps exactly " \
-        "their own reference identity." in compiled.sections["detailed_description"]
-    assert ("<Subject 1> is the first listed performer, shown in <Picture 1>;"
+    # 2.21.0 states the order once, without re-describing either face or forcing every-frame presence.
+    assert "Cast identities: <Subject 1> (first), <Subject 2> (second); each keeps their reference " \
+        "identity when visible." in compiled.sections["detailed_description"]
+    assert ("<Subject 1> is the identity reference for the first listed performer, shown in <Picture 1>;"
             in compiled.sections["subject_definitions"])
     assert "Reference cast order (mandatory)" not in compiled.sections["detailed_description"]
     # The released 1.4.0 paragraph replays unchanged.

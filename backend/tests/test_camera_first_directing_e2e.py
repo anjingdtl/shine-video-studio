@@ -112,7 +112,7 @@ def _compile_and_verify(
     compiled = H3PromptCompiler().compile(
         spec=spec, style=_en_style(), manifest=manifest, project_language="Chinese", mode_hint=GenerationMode.REF2VA
     )
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     findings = review_h3_prompt(
         compiled.prompt,
         compiled.sections,
@@ -226,8 +226,8 @@ def test_phase2_prompts_teach_world_stage_camera_first_and_adaptive_density():
     assert "scene_stage" in sd_prompt
     assert "camera.camera_setup" in sd_prompt and "camera.focus_subject" in sd_prompt
     assert "gaze_target" in sd_prompt and "prop_state" in sd_prompt
-    assert "SPEAKER FOCUS AXIOM" in sd_prompt
-    assert "TRUE REVERSE-ANGLE COVERAGE" in sd_prompt
+    assert "a speaker is a sound fact and does NOT automatically become" in sd_prompt
+    assert "vary camera angles (front/reverse/left/right)" in sd_prompt
     assert "FACE-TO-FACE STAGING AXIOM" in sd_prompt
 
     ad_prompt = ad.acting_director_system_prompt()

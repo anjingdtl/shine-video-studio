@@ -2866,3 +2866,39 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .image-engine-param-group{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--muted)}
 .image-engine-param-field{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--ink)}
 .image-engine-param-field select{padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--ink)}
+
+/* ---- M3 只读俯视空间示意与 Prompt Inspector -------------------------------- */
+.shot-inspector-root{display:flex;flex-direction:column;gap:8px;margin:8px 0}
+.shot-inspector-card{border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--surface-2)}
+.shot-inspector-card>summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px;cursor:pointer;font-weight:600;font-size:var(--fs-caption)}
+.inspector-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:6px;font-size:11px;font-weight:500;border:1px solid var(--border);color:var(--muted);background:var(--surface)}
+.inspector-badge.ok{color:var(--ok-ink);border-color:var(--ok-line)}
+.inspector-badge.warn{color:var(--warn-2);border-color:var(--warn-line)}
+.inspector-body{display:flex;flex-direction:column;gap:8px;margin-top:8px;font-size:var(--fs-caption)}
+.inspector-meta-line{margin:0;color:var(--ink-2)}
+.inspector-empty{margin:0;color:var(--muted);font-style:italic}
+.inspector-block{display:flex;flex-direction:column;gap:4px}
+.inspector-chip-row{display:flex;flex-wrap:wrap;gap:6px}
+.inspector-chip{padding:2px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface);font-size:11px;color:var(--ink-2)}
+.inspector-list{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:3px}
+.inspector-gap-code{margin-right:6px;font-size:11px}
+.inspector-hash-row{display:flex;flex-wrap:wrap;gap:12px;font-size:11px;color:var(--muted)}
+.inspector-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.inspector-col{padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface)}
+.inspector-source{font-size:10px;color:var(--muted)}
+.inspector-section-pre{margin:4px 0 0;padding:6px;border-radius:6px;background:var(--surface);white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}
+.spatial-svg-wrap{display:flex;flex-direction:column;gap:6px}
+.spatial-svg{width:100%;max-height:220px;border:1px solid var(--border);border-radius:6px;background:var(--surface)}
+.spatial-watermark{font-size:10px;fill:var(--muted)}
+.spatial-region-box{fill:var(--surface-2);stroke:var(--border);stroke-width:1.2}
+.spatial-region-label{font-size:11px;font-weight:600;fill:var(--ink)}
+.spatial-gap-line{stroke:var(--accent);stroke-width:1.5}
+.spatial-gap-label{font-size:10px;font-weight:600;fill:var(--accent)}
+.spatial-formation-pill{fill:var(--surface);stroke:var(--accent);stroke-width:1}
+.spatial-formation-text{font-size:10px;fill:var(--ink)}
+.spatial-actor-visible{fill:var(--ok,#2e7d32);stroke:var(--surface);stroke-width:1.5}
+.spatial-actor-offscreen{fill:var(--muted);stroke:var(--surface);stroke-width:1.5;opacity:.65}
+.spatial-actor-label{font-size:10px;fill:var(--ink-2)}
+.spatial-camera-label{font-size:10px;fill:var(--muted)}
+.spatial-movements{font-size:11px;color:var(--ink-2)}
+.spatial-movements ul{margin:4px 0 0;padding-left:18px}

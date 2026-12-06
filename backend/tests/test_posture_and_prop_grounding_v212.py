@@ -510,7 +510,7 @@ def test_build_reference_manifest_trims_uninteracted_prop_and_keeps_active_prop(
 
 
 def test_compiler_v212_grounds_non_held_prop_while_replaying_v211_byte_identically():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     assert LEGACY_ACTING_V211_COMPILER_VERSION == "shine-h3-compiler/2.11.0"
     assert LEGACY_ACTING_V211_COMPILER_VERSION in LEGACY_2110_VERSIONS
     assert COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
@@ -582,7 +582,7 @@ def test_compiler_v212_grounds_non_held_prop_while_replaying_v211_byte_identical
         in detail
     )
     assert compiled.sections["non_diegetic_music"] == "N/A"
-    assert "keep that exact reference appearance, face, hairstyle and outfit throughout" in compiled.prompt
+    assert "match face, hairstyle, age and outfit when visible" in compiled.prompt
     assert _rulebook_violations(compiled, spec, base_manifest) == []
 
     # Wall bracket anchor variant works too.

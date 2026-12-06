@@ -1317,6 +1317,8 @@ def create_app(
         request, _assets, compiler_meta = make_render_request(
             db, project, shot, preview, enforce_rulepack=False,
         )
+        from shine.director.prompt_revisions import derive_shot_inspection
+
         db.rollback()
         return {
             "shot_id": shot.id,
@@ -1333,6 +1335,14 @@ def create_app(
             "reference_manifest": jsonable_encoder(request.reference_manifest),
             "style_version_id": request.style_version_id,
             "style_hash": request.style_hash,
+            "inspection": derive_shot_inspection(
+                request.shot_spec,
+                request.reference_manifest,
+                compiled_prompt=request.compiled_prompt or "",
+                sections=request.compiled_prompt_sections,
+                prompt_sha256=request.prompt_sha256,
+                compiler_version=request.compiler_version,
+            ),
         }
 
     @app.post("/api/v1/projects/{project_id}/jobs", status_code=201)

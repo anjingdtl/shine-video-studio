@@ -191,13 +191,13 @@ def scene_beats(scene: dict[str, Any]) -> list[dict[str, Any]]:
 class SubShot:
     """One picture of a render segment: the opening, or what an internal cut shows.
 
-    ``cast`` is who may be painted into this picture.  The opening picture takes
-    it from ``blocking.placements`` (who is in frame at 0.0s) plus whoever a
-    performance window names as its performer, which is how a performer enters
-    the frame without a cut.  A picture after a cut takes it from the cut's own
-    ``characters`` — that sub-shot's complete visible scope — plus its windows'
-    performers.  A cut frozen before it carried a cast leaves the picture the
-    whole shot's cast, exactly as every sub-shot was read before.
+    ``cast`` (aliased as ``visible_subjects``) is who may be painted into this
+    picture — NEVER expanded by off-screen dialogue speakers.
+    ``declared`` is tri-state:
+    - ``None``: field was omitted/unset (historical compatibility: an internal
+      cut inherits the opening picture's visible scope).
+    - ``[]``: explicitly declared empty picture (no characters visible).
+    - non-empty list: explicitly declared visible performers for this picture.
     """
 
     start_s: float
@@ -205,11 +205,15 @@ class SubShot:
     beat_ids: list[str]
     visual: str
     cast: list[str] = field(default_factory=list)
-    #: Who the board named for this picture in structure: the cut's own cast.
-    declared: list[str] = field(default_factory=list)
+    #: Who the board named for this picture in structure (tri-state: None / [] / [names]).
+    declared: list[str] | None = None
     #: Who its performance windows name as performers, each with the second its
     #: window opens on.
     performers: list[tuple[float, str]] = field(default_factory=list)
+
+    @property
+    def visible_subjects(self) -> list[str]:
+        return self.cast
 
 
 def _declared_name(raw: Any, token_map: dict[str, str] | None) -> str:
@@ -231,9 +235,14 @@ class ShotView:
     mode: str = "cut"
     motivation: str = ""
     beat_cast: list[str] = field(default_factory=list)
+    offscreen_speakers: list[str] = field(default_factory=list)
     anchor_shot_id: str | None = None
     carry_prev_tail: bool = False
     blocking_anchor: str = ""
+
+    @property
+    def visible_subjects(self) -> list[str]:
+        return self.cast
 
     @property
     def beat_ids(self) -> list[str]:
@@ -245,18 +254,16 @@ def read_board(
 ) -> tuple[list[ShotView], list[dict[str, Any]]]:
     """Normalise a board against its scene, or say why it cannot be read.
 
-    Reading never judges timing or staging; it only pairs each beat id with the
-    scene's beat and distinguishes two cast facts:
+    Reading never judges timing or staging; it pairs each beat id with the
+    scene's beat and cleanly separates three facts:
     * ``beat_cast``: everyone present in the scene beats covered by this shot
       (the legal whitelist for placements and dialogue);
-    * ``cast``: who actually appears in THIS shot's frame — the opening
-      ``blocking.placements``, each cut's own ``characters`` and whoever a
-      performance window names as its performer — or who speaks a non-narrator
-      line in it, ordered canonically by ``beat_cast``.  A single-character
-      close-up in a two-person dialogue scene must carry only that one framed
-      performer so downstream Subject bindings never pull an off-camera
-      character into the frame.  A speaker alone never puts a performer in a
-      picture: a voice from off-screen is a voice.
+    * ``cast`` / ``visible_subjects``: who actually appears in THIS shot's
+      pictures — the union of each sub-shot's visible performers, ordered
+      canonically by ``beat_cast``.  A speaker alone NEVER puts a performer in
+      a picture: an off-screen voice is sound only;
+    * ``offscreen_speakers``: non-narrator dialogue speakers in this shot who
+      are not in ``visible_subjects``.
     """
     beats = {beat["id"]: beat for beat in scene_beats(scene)}
     tokens = token_map or {}
@@ -298,9 +305,11 @@ def read_board(
                        key=lambda line: float(line.get("start_s") or 0))
         # Who stands in the opening picture, as the cast list spells each name:
         # the verdict speaks in cast names however a shot wrote a performer.
+        blocking = shot.get("blocking")
+        has_placements_list = isinstance(blocking, dict) and blocking.get("placements") is not None
         placed = list(dict.fromkeys(
             name
-            for placement in (shot.get("blocking") or {}).get("placements") or []
+            for placement in (blocking.get("placements") if isinstance(blocking, dict) else None) or []
             if isinstance(placement, dict)
             for name in (_declared_name(placement.get("character"), tokens),)
             if name
@@ -309,15 +318,34 @@ def read_board(
             name for line in lines for name in split_character_names(str(line.get("speaker_id") or ""))
             if name and not is_narrator_speaker(name)
         ))
-        # Who each picture may paint, as the board states it in structure.  The
-        # opening picture's cast is who stands in it at 0.0s; a later picture's
-        # is the cut's own list.  A window's performers belong to the picture
-        # that shows the seconds the window names.
-        for position, sub in enumerate(sub_shots):
-            named = placed if position == 0 else (cuts[position - 1].get("characters") or [])
-            sub.declared = list(dict.fromkeys(
-                name for name in (_declared_name(entry, tokens) for entry in named) if name
-            ))
+        # Tri-state declared scope per picture:
+        # - Opening (position 0): explicit framed_characters (if present on skeleton)
+        #   or blocking.placements (even when []); None only if neither exists.
+        # - Internal cut (position >= 1): cut["characters"] when present and not None
+        #   ([] = explicit empty picture); None when omitted/null (legacy compat).
+        if "framed_characters" in shot:
+            raw_framed = shot.get("framed_characters")
+            sub_shots[0].declared = (
+                None
+                if raw_framed is None
+                else list(dict.fromkeys(
+                    name for name in (_declared_name(entry, tokens) for entry in raw_framed) if name
+                ))
+            )
+        elif has_placements_list:
+            sub_shots[0].declared = list(placed)
+        else:
+            sub_shots[0].declared = None
+
+        for position in range(1, len(sub_shots)):
+            raw_cut_chars = cuts[position - 1].get("characters")
+            if raw_cut_chars is None:
+                sub_shots[position].declared = None
+            else:
+                sub_shots[position].declared = list(dict.fromkeys(
+                    name for name in (_declared_name(entry, tokens) for entry in raw_cut_chars) if name
+                ))
+
         for window in shot.get("timeline") or []:
             if isinstance(window, dict):
                 start = float(window.get("start_s") or 0)
@@ -327,23 +355,40 @@ def read_board(
                     for name in (_declared_name(entry, tokens) for entry in window.get("subjects") or [])
                     if name
                 )
-        framed_set = set(placed) | set(shot_speakers)
-        framed_set |= {name for sub in sub_shots for name in (*sub.declared, *(name for _s, name in sub.performers))}
-        if framed_set:
-            cast = [name for name in beat_cast if name in framed_set]
-            for name in [*placed, *shot_speakers, *(name for sub in sub_shots for name in sub.declared)]:
-                if name not in cast:
-                    cast.append(name)
+
+        # Derive each picture's visible_subjects (sub.cast) strictly from visual
+        # facts — NEVER from off-screen dialogue speakers, and NEVER falling back
+        # an explicit [] to beat_cast or whole-shot cast.
+        sub_shots[0].cast = list(dict.fromkeys([
+            *(sub_shots[0].declared or ()),
+            *(name for _s, name in sub_shots[0].performers),
+        ]))
+        for position in range(1, len(sub_shots)):
+            sub = sub_shots[position]
+            if sub.declared is not None:
+                # Explicit scope ([] stays [], [A] stays [A]).
+                sub.cast = list(sub.declared)
+            else:
+                # Legacy cut without characters: inherit opening visible scope + window performers.
+                sub.cast = list(dict.fromkeys([
+                    *sub_shots[0].cast,
+                    *(name for _s, name in sub.performers),
+                ]))
+
+        visible_set = {name for sub in sub_shots for name in sub.cast}
+        if visible_set:
+            cast = [name for name in beat_cast if name in visible_set]
+            for sub in sub_shots:
+                for name in sub.cast:
+                    if name not in cast:
+                        cast.append(name)
         else:
             cast = []
-        for sub in sub_shots:
-            # A picture the board stated a scope for keeps that scope; one it
-            # stated none for is read as the whole shot was before.
-            sub.cast = (
-                list(dict.fromkeys([*sub.declared, *(name for _s, name in sub.performers)]))
-                if sub.declared or sub.performers else list(cast)
-            )
-        views.append(ShotView(index, shot_id, duration, sub_shots, cast, lines, beat_cast=beat_cast))
+        offscreen_speakers = [name for name in shot_speakers if name not in visible_set]
+        views.append(ShotView(
+            index, shot_id, duration, sub_shots, cast, lines,
+            beat_cast=beat_cast, offscreen_speakers=offscreen_speakers,
+        ))
     return views, refusals
 
 
@@ -399,8 +444,8 @@ def english_prose_fields(board: dict[str, Any]) -> list[tuple[str, str]]:
         for place_index, placement in enumerate(blocking.get("placements") or []):
             fields.append((f"{root}.blocking.placements[{place_index}].posture",
                            str((placement or {}).get("posture") or "")))
-        fields += [(f"{root}.blocking.placements[{place_index}].props", str(prop))
-                   for prop in (placement or {}).get("props") or []]
+            fields += [(f"{root}.blocking.placements[{place_index}].props", str(prop))
+                       for prop in (placement or {}).get("props") or []]
         # A structured change carries English prose of its own: where the
         # performer starts and ends, what they face and how they move.
         fields += [(f"{root}.blocking.state_changes[{change_index}].{key}", str((change or {}).get(key) or ""))
@@ -979,7 +1024,7 @@ def review_scene_board(
         _judge_segment(verdict, view, shots[view.index], context.get("max_shot_seconds"),
                        str(scene.get("location") or "").strip(),
                        registered_locations=registered_locations)
-        _judge_cast(verdict, view, shots[view.index], token_map)
+        _judge_cast(verdict, view, shots[view.index], token_map, stage=stage, context=context)
         if stage == "full":
             _judge_prose_cast(
                 verdict, view, shots[view.index], token_map, scene_stage=scene_stage, beats=beats,
@@ -989,7 +1034,7 @@ def review_scene_board(
             cam = shots[view.index].get("camera") or {}
             move = str(cam.get("move") or "static")
             if len(view.sub_shots) > 1 and move in BIG_MOVES_IN_CUT_SEGMENT:
-                verdict.refusals.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
+                verdict.warnings.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
         _judge_speaker_focus(verdict, view, shots[view.index], token_map)
         _judge_confrontation_staging(
             verdict, view, shots[view.index], beats,
@@ -1103,9 +1148,48 @@ def _shot_visual_prose(shot: dict[str, Any]) -> str:
 
 
 def _judge_cast(
-    verdict: BoardVerdict, view: ShotView, shot: dict[str, Any], token_map: dict[str, str] | None = None,
+    verdict: BoardVerdict,
+    view: ShotView,
+    shot: dict[str, Any],
+    token_map: dict[str, str] | None = None,
+    *,
+    stage: Literal["full", "skeleton"] = "full",
+    context: dict[str, Any] | None = None,
 ) -> None:
-    allowed = view.beat_cast or view.cast
+    allowed = view.beat_cast
+    require_explicit = bool((context or {}).get("require_explicit_visibility"))
+    # Newly generated Stage A stubs carry explicit framed_characters / cut.characters keys
+    # (set to None when the model omitted them). Refuse missing explicit lists without
+    # breaking historical JSON where the keys are absent.
+    if ("framed_characters" in shot and shot["framed_characters"] is None) or (
+        require_explicit and view.sub_shots[0].declared is None
+    ):
+        verdict.refusals.append({
+            "code": "MISSING_VISIBLE_CAST",
+            "shot_id": view.id,
+            "field": "framed_characters",
+        })
+    cuts = [cut for cut in shot.get("internal_cuts") or [] if isinstance(cut, dict)]
+    for position, cut in enumerate(cuts, start=1):
+        if ("characters" in cut and cut["characters"] is None) or (
+            require_explicit and view.sub_shots[position].declared is None
+        ):
+            verdict.refusals.append({
+                "code": "MISSING_VISIBLE_CAST",
+                "shot_id": view.id,
+                "field": "internal_cuts[].characters",
+                "start_s": view.sub_shots[position].start_s,
+            })
+    if require_explicit and stage == "full":
+        for window in shot.get("timeline") or []:
+            if isinstance(window, dict) and window.get("subjects") is None:
+                verdict.refusals.append({
+                    "code": "MISSING_VISIBLE_CAST",
+                    "shot_id": view.id,
+                    "field": "timeline.subjects",
+                    "start_s": float(window.get("start_s") or 0),
+                })
+
     for placement in (shot.get("blocking") or {}).get("placements") or []:
         name = _declared_name(placement.get("character"), token_map)
         if name and name not in allowed:
@@ -1120,7 +1204,7 @@ def _judge_cast(
     # refusal names the second the picture or the window opens on.
     for position, sub in enumerate(view.sub_shots):
         # The opening picture's people are its placements, checked just above.
-        if position:
+        if position and sub.declared is not None:
             for name in dict.fromkeys(sub.declared):
                 if name not in allowed:
                     verdict.refusals.append({
@@ -1131,7 +1215,7 @@ def _judge_cast(
                         "detail": "sub_shot_cast",
                     })
         for start, name in sub.performers:
-            if name not in allowed and not (position and name in sub.declared):
+            if name not in allowed and not (position and sub.declared is not None and name in sub.declared):
                 verdict.refusals.append({
                     "code": "SUBSHOT_CAST_NOT_IN_CAST",
                     "shot_id": view.id,
@@ -1218,19 +1302,12 @@ def _judge_prose_cast(
     picture the board stated no scope for is read as the whole shot, as every
     picture was before.
     """
-    def picture_of(seconds: float) -> int:
-        return sum(1 for sub in view.sub_shots[1:] if sub.start_s <= seconds)
-
-    speakers: dict[int, set[str]] = {}
-    for line in view.lines:
-        speakers.setdefault(picture_of(float(line.get("start_s") or 0)), set()).update(
-            name for name in split_character_names(str(line.get("speaker_id") or ""))
-            if name and not is_narrator_speaker(name)
-        )
     for position, sub in enumerate(view.sub_shots):
         prose = _subshot_prose(shot, view, position)
         if prose.strip():
-            in_picture = set(sub.cast) | speakers.get(position, set())
+            # Visual prose may name ONLY characters visible in this picture —
+            # NEVER off-screen dialogue speakers (sound is validated separately).
+            in_picture = set(sub.visible_subjects)
             for token in dict.fromkeys(_CHAR_TOKEN_RE.findall(prose)):
                 character = token_map.get(token)
                 if not character or character not in in_picture:
@@ -1243,9 +1320,10 @@ def _judge_prose_cast(
                     if position:
                         refusal["start_s"] = sub.start_s
                     verdict.refusals.append(refusal)
-        if position and sub.declared:
-            # The cut stated its whole cast: a window inside this picture may
-            # not perform someone the cut did not put in it.
+        if position and sub.declared is not None:
+            # The cut stated its whole cast (including explicit [] for an empty
+            # picture): a window inside this picture may not perform someone the
+            # cut did not put in it.
             for start, name in sub.performers:
                 if name not in sub.declared:
                     verdict.refusals.append({
@@ -1352,7 +1430,7 @@ def _judge_speaker_focus(
             for other in other_chars
         )
         if targets_silent_char:
-            verdict.refusals.append({
+            verdict.warnings.append({
                 "code": "SPEAKER_NOT_PRIMARY_FOCUS",
                 "shot_id": view.id,
                 "detail": "focus_subject_not_speaker",
@@ -1389,7 +1467,7 @@ def _judge_speaker_focus(
     min_speaker_rank = min(speaker_ranks)
     closer_silent = [name for name, rank in silent_placements if rank < min_speaker_rank]
     if closer_silent:
-        verdict.refusals.append({
+        verdict.warnings.append({
             "code": "SPEAKER_NOT_PRIMARY_FOCUS",
             "shot_id": view.id,
             "detail": "silent_listener_closer_than_speaker",
@@ -1537,12 +1615,19 @@ def _judge_confrontation_staging(
     if not is_confrontation:
         return
 
-    verdict.refusals.append({
+    finding = {
         "code": "STAGING_BACK_TO_OPPONENT",
         "shot_id": view.id,
         "fg_chars": [str(p.get("character") or "").strip() for p in (front_fg or fg)],
         "bg_chars": [str(p.get("character") or "").strip() for p in deeper],
-    })
+    }
+    # Only hard-refuse when the world explicitly states the opposing bodies are
+    # in contact / close range (objective spatial contradiction); otherwise keep
+    # as an advisory warning so framing/depth choices are not over-locked.
+    if separation == "in_contact":
+        verdict.refusals.append(finding)
+    else:
+        verdict.warnings.append(finding)
 
 
 def _judge_world_facts(
@@ -1909,7 +1994,7 @@ def _judge_reverse_angle_coverage(
         )
 
     if single_angle_stuck or missing_focus:
-        verdict.refusals.append({
+        verdict.warnings.append({
             "code": "MISSING_REVERSE_ANGLE_COVERAGE",
             "shot_id": views[-1].id,
             "angles": sorted(explicit_angles) if explicit_angles else ["unset"],
@@ -1929,11 +2014,11 @@ def _judge_camera(verdict: BoardVerdict, view: ShotView, shot: dict[str, Any]) -
     move = str(camera.get("move") or "static")
     prose = str(camera.get("movement") or "").lower()
     if move != "static" and not str(camera.get("motive") or "").strip():
-        verdict.refusals.append({"code": "CAMERA_MOVE_WITHOUT_MOTIVE", "shot_id": view.id, "move": move})
+        verdict.warnings.append({"code": "CAMERA_MOVE_WITHOUT_MOTIVE", "shot_id": view.id, "move": move})
     if not any(word in prose for word in _MOVE_WORDS.get(move, ())):
-        verdict.refusals.append({"code": "CAMERA_PROSE_MISMATCH", "shot_id": view.id, "move": move})
+        verdict.warnings.append({"code": "CAMERA_PROSE_MISMATCH", "shot_id": view.id, "move": move})
     if len(view.sub_shots) > 1 and move in BIG_MOVES_IN_CUT_SEGMENT:
-        verdict.refusals.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
+        verdict.warnings.append({"code": "CAMERA_MOVE_IN_CUT_SEGMENT", "shot_id": view.id, "move": move})
 
 
 def _judge_coverage(verdict: BoardVerdict, views: list[ShotView], beats: dict[str, Any]) -> None:
@@ -2384,6 +2469,35 @@ _GENERIC_OFF_FRAME_RE = re.compile(
     r"off[- ]?(?:frame|screen)(?:\s+(?:left|right))?",
     flags=re.IGNORECASE,
 )
+_INTENTIONAL_AXIS_CROSS_RE = re.compile(
+    r"\b(?:cross(?:es|ing)?\s+(?:the\s+)?(?:180[- ]?deg(?:ree)?\s+)?(?:axis|line)"
+    r"|axis[- ]?cross(?:ing)?|intentional(?:ly)?\s+(?:reverse|cross|flip)"
+    r"|opposite\s+side\s+of\s+(?:the\s+)?(?:axis|line)|180[- ]?deg(?:ree)?\s+(?:flip|cross|reverse))\b"
+    r"|(?:有意越轴|主动越轴|越轴反打|跨轴机位)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_intentional_axis_cross(shot: dict[str, Any], view: ShotView) -> bool:
+    """True when the director explicitly intends a camera move or angle across the 180-degree line."""
+    if view.motivation in CONTINUE_MOTIVATIONS:
+        return False
+    cam = shot.get("camera") or {}
+    if str(cam.get("camera_setup") or "").strip().lower() == "dynamic_orbit":
+        return True
+    if str(cam.get("move") or "").strip().lower() == "orbit":
+        return True
+    intent_text = " ".join(
+        str(part or "")
+        for part in (
+            cam.get("motive"),
+            cam.get("angle"),
+            cam.get("composition"),
+            cam.get("movement"),
+            shot.get("handoff_cue"),
+        )
+    )
+    return bool(_INTENTIONAL_AXIS_CROSS_RE.search(intent_text))
 
 
 def _is_explicit_non_partner_gaze(gaze: str, other: str, token_map: dict[str, str]) -> bool:
@@ -2459,10 +2573,28 @@ def _judge_axis(
             for pl in (shot.get("blocking") or {}).get("placements") or []
             if isinstance(pl, dict) and str(pl.get("character") or "").strip()
         }
+        intentional_cross = _is_intentional_axis_cross(shot, view)
+        crossed = False
         for left, right in order:
             if left in sides and right in sides and sides[left] > sides[right]:
-                verdict.refusals.append({"code": "AXIS_ORDER_FLIPPED", "shot_id": view.id,
-                                         "left": left, "right": right})
+                if intentional_cross:
+                    verdict.warnings.append({
+                        "code": "INTENTIONAL_AXIS_CROSS",
+                        "shot_id": view.id,
+                        "left": left,
+                        "right": right,
+                    })
+                    crossed = True
+                else:
+                    verdict.refusals.append({"code": "AXIS_ORDER_FLIPPED", "shot_id": view.id,
+                                             "left": left, "right": right})
+        if crossed:
+            # The camera moved to the opposite side of the line; update the screen
+            # side order to the new vantage without treating it as physical teleportation.
+            order = {
+                (right, left) if (left in sides and right in sides and sides[left] > sides[right]) else (left, right)
+                for left, right in order
+            }
         if len(rows) > 2:
             continue
         for name, facing in facings.items():
@@ -2474,8 +2606,17 @@ def _judge_axis(
             away = (_FACING_LEFT if (name, other) in order
                     else _FACING_RIGHT if (other, name) in order else None)
             if away and facing in away:
-                verdict.refusals.append({"code": "AXIS_FACING_REVERSED", "shot_id": view.id,
-                                         "character": name, "faces": facing, "toward": other})
+                if intentional_cross:
+                    verdict.warnings.append({
+                        "code": "INTENTIONAL_AXIS_CROSS",
+                        "shot_id": view.id,
+                        "character": name,
+                        "faces": facing,
+                        "toward": other,
+                    })
+                else:
+                    verdict.refusals.append({"code": "AXIS_FACING_REVERSED", "shot_id": view.id,
+                                             "character": name, "faces": facing, "toward": other})
 
 
 def _report_props(verdict: BoardVerdict, views: list[ShotView], shots: list[dict[str, Any]]) -> None:
@@ -3737,6 +3878,7 @@ REFUSAL_LABELS = {
     "WORLD_FACT_UNRESOLVED": "场景世界事实引用了未定义的区域或群体编号",
     "SUBSHOT_CAST_NOT_IN_CAST": "镜内切后的子镜或表演时间窗点名了本镜节拍里没有的人物",
     "WINDOW_SUBJECT_NOT_VISIBLE": "表演时间窗点名的主体不在该子镜切点声明的可见演员里",
+    "MISSING_VISIBLE_CAST": "新生成的镜头、镜内切或表演时间窗缺少显式画面人物名单（空镜必须显式写 []）",
     "PHYSICAL_STATE_INVALID": "镜内物理状态变化的主体、起点或时间窗与本镜或前序镜头矛盾",
 }
 
@@ -3893,6 +4035,9 @@ _REPAIRS = {
                                   "picture ({where}: {character}). A window's subjects are the performers of the "
                                   "sub-shot it plays in: add the performer to that cut's characters, or give the "
                                   "action to someone the cut already shows.",
+    "MISSING_VISIBLE_CAST": "The previous answer omitted the explicit visible cast list ({where}: {field}). "
+                            "Always declare framed_characters on every shot, characters on every internal cut, "
+                            "and subjects on every timeline window — write [] explicitly when nobody is visible.",
     "PHYSICAL_STATE_INVALID": "The previous answer stated a physical change the board contradicts ({where}: "
                               "{character}, {detail}). A state_changes entry names a performer the scene stage "
                               "lists, starts them where the shots before put them, and lies inside its own shot; "

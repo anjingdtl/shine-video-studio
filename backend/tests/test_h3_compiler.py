@@ -374,11 +374,11 @@ def test_ref2va_emits_all_six_official_sections_and_stable_labels():
         "non_diegetic_music",
     ]
     assert compiled.prompt.index("subject_definitions:") < compiled.prompt.index("summary:")
-    # 2.1.0 binds the label to its presentation slot in one sentence and
-    # explicitly anchors face, hairstyle and outfit to the reference image.
+    # 2.21.0 binds the label to its presentation slot in one sentence and
+    # clarifies identity-when-visible semantics (never forcing every-frame presence).
     assert (
-        "<Subject 1> is the first listed performer (character), shown in <Picture 1>; "
-        "keep that exact reference appearance, face, hairstyle and outfit throughout."
+        "<Subject 1> is the identity reference for the first listed performer (character), shown in <Picture 1>; "
+        "match face, hairstyle, age and outfit when visible."
     ) in compiled.sections["subject_definitions"]
     assert "approved, locked" not in compiled.sections["subject_definitions"]
     assert "this exact face, hairstyle" not in compiled.sections["subject_definitions"]
@@ -388,7 +388,7 @@ def test_ref2va_emits_all_six_official_sections_and_stable_labels():
         "[reference generation + keyframe completion + audio reference]"
     )
     assert (
-        "<Subject 1>: fully_preserved - the same person in the same outfit in every frame."
+        "<Subject 1>: fully_preserved - same person and outfit when visible only."
         in compiled.sections["retention_analysis"]
     )
     # Released 2.0.0 replays its exact wording unchanged.
@@ -469,10 +469,10 @@ def test_ref2va_subject_definitions_cite_presentation_picture_slots():
     compiled = compile_prompt(manifest, shot=shot)
     definitions = compiled.sections["subject_definitions"]
     assert (
-        "<Subject 1> is the first listed performer (character), shown in <Picture 1>;"
+        "<Subject 1> is the identity reference for the first listed performer (character), shown in <Picture 1>;"
     ) in definitions
     assert (
-        "<Subject 2> is the second listed performer (character), shown in <Picture 2>;"
+        "<Subject 2> is the identity reference for the second listed performer (character), shown in <Picture 2>;"
     ) in definitions
     assert "<Picture 3> is the keyframe reference for [Shot 1]." in definitions
     assert "<Audio 1> is a reference for non-vocal ambience only." in definitions
@@ -952,7 +952,7 @@ def test_silent_shot_sanitizes_dialogue_ambience_and_anchors_project_language():
     assert "beneath the original dialogue" not in soundscape.lower()
     assert "Chinese-language world" in soundscape
     assert soundscape.endswith("this shot has no dialogue.")
-    assert "reference appearance" in silent.sections["subject_definitions"]
+    assert "identity reference" in silent.sections["subject_definitions"]
     for token in (*_PRIMING_VOCABULARY, "narration"):
         assert token not in silent.prompt.lower(), token
 
@@ -1154,7 +1154,7 @@ def test_the_released_140_compiler_keeps_its_exact_prompt_bytes():
     compiler = H3PromptCompiler()
     # 当前版本的哨兵：提升版本号必须是有意为之，并同时保证每个已发布版本的字节不变
     # （见 test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay）。
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     for name, (shot, manifest, style) in _v14_hash_fixtures().items():
         compiled = compiler.compile(
             spec=shot, style=style, manifest=manifest,
@@ -1300,7 +1300,7 @@ def test_the_thin_shell_keeps_the_contract_and_drops_the_meta_instructions():
     assert ("Reference labels used: <Subject 1>, <Subject 2>, <Subject 3>, <Picture 4>, <Audio 1>."
             in compiled.sections["summary"])
     assert (
-        "<Subject 1>: fully_preserved - the same person in the same outfit in every frame."
+        "<Subject 1>: fully_preserved - same person and outfit when visible only."
         in compiled.sections["retention_analysis"]
     )
     assert "([Shot 1] composition reference): partially_preserved" in compiled.sections["retention_analysis"]
@@ -1325,9 +1325,11 @@ def test_the_thin_shell_keeps_the_contract_and_drops_the_meta_instructions():
     for boilerplate in ("Visual style constraints from the frozen Style Bible", "Reference cast order (mandatory)",
                         "approved, locked reference"):
         assert boilerplate in legacy.prompt, boilerplate
-    assert ("Cast order: <Subject 1> (first), <Subject 2> (second), <Subject 3> (third); "
-            "each person keeps exactly their own reference identity."
-            in compiled.sections["detailed_description"])
+    assert (
+        "Cast identities: <Subject 1> (first), <Subject 2> (second), <Subject 3> (third); "
+        "each keeps their reference identity when visible."
+        in compiled.sections["detailed_description"]
+    )
     # No doubled full stop where a frozen dimension already ends with one.
     assert ".. " not in prompt and not prompt.endswith("..")
     # The same shot's shell is a fraction of what 1.4.0 spent on it.
@@ -1785,7 +1787,7 @@ def test_fact_scoping_lands_in_220_and_stored_210_requests_still_replay():
     current_260 = compile_prompt(manifest, shot=shot, style=en_style)
 
     # Current version is 2.14.0; earlier versions keep their exact released bytes.
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     assert current_260.compiler_version == COMPILER_VERSION
     assert acting_250.compiler_version == LEGACY_ACTING_V25_COMPILER_VERSION
     assert continuity_240.compiler_version == LEGACY_CONTINUITY_COLOR_V24_COMPILER_VERSION

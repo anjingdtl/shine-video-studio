@@ -17,6 +17,7 @@ import {
 } from '../api';
 import type { ImageStyleInput } from '../shared/StyleLoraAssemblyPanel';
 import { MaterialPromptLocks } from '../shared/MaterialPromptLocks';
+import { ShotSpatialPromptInspector } from './ShotSpatialPromptInspector';
 
 function describeError(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -195,6 +196,7 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
         onChange={(event) => setPrompt(event.target.value)}
         placeholder="integration_multimodal_description: ..." />
     </label>
+    {view?.inspection && <ShotSpatialPromptInspector inspection={view.inspection} />}
     {view && Object.keys(view.sections).length > 0 && <details className="editor-details">
       <summary>识别到的官方 section（{Object.keys(view.sections).length}）</summary>
       <ul className="spec-sections">

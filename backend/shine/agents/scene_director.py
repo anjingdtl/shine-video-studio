@@ -24,7 +24,7 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_serializer
 
 from shine.agents import continuity_engine as engine
 from shine.agents.crew_prompts import SHOT_STAGING_SCOPE
@@ -217,14 +217,22 @@ class DirectedCut(APIModel):
                     "do. Omit speech.")
     camera: str = Field(default="", max_length=200)
     #: Who is in the picture after the cut — this sub-shot's whole visible
-    #: scope, and nobody the shot shows only before the cut.  The performers of
-    #: the cut's own beats, as Stage A frames them; Stage B-2 may then name them
-    #: by token where before it could only write 'a man'.
-    characters: list[str] = Field(
-        default_factory=list, max_length=12,
-        description="Performers visible after this cut (names or {{Ck}} tokens), from the cut's beats. Someone who "
-                    "leaves at the cut or was only in the opening picture is not listed.",
+    #: scope, and nobody the shot shows only before the cut.  Tri-state:
+    #: - ``None``: legacy/unset (inherits opening visible cast).
+    #: - ``[]``: explicitly empty picture after the cut (no characters visible).
+    #: - non-empty list: only these performers are visible after the cut.
+    characters: list[str] | None = Field(
+        default=None, max_length=12,
+        description="Explicit list of performers visible after this cut (bare cast names or {{Ck}} tokens). "
+                    "Use [] for an empty picture with no characters. Never add off-screen speakers.",
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_characters(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and self.characters is None:
+            data.pop("characters", None)
+        return data
 
 
 class DirectedShot(APIModel):
@@ -381,14 +389,25 @@ class SkeletonCut(APIModel):
     start_s: float = Field(gt=0, lt=15, allow_inf_nan=False)
     beat_ids: list[str] = Field(min_length=1, max_length=6)
     line_indices: list[int] | None = Field(default=None, max_length=20)
-    #: Who is in the picture after the cut.  Stage A's own fact, because it
-    #: follows from which beats the cut shows: the opening picture's performers
-    #: are ``framed_characters``, this picture's are these.
-    characters: list[str] = Field(
-        default_factory=list, max_length=12,
-        description="Performers visible after this cut (names or {{Ck}} tokens), from the cut's beat_ids. Empty when "
-                    "the picture shows the same performers as the opening picture.",
+    #: Who is in the picture after the cut.  Stage A's own fact, tri-state:
+    #: - ``None``: unset (refused on new Stage A output; legacy fallback on old JSON).
+    #: - ``[]``: explicitly empty picture after the cut (no characters visible).
+    #: - non-empty list: complete visible cast after the cut.
+    characters: list[str] | None = Field(
+        default=None, max_length=12,
+        description=(
+            "Explicit complete list of performers visible after this cut (bare cast names or {{Ck}} tokens). "
+            "Use [] when the picture after the cut is empty; if the same people remain visible, "
+            "list them explicitly."
+        ),
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_characters(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and self.characters is None:
+            data.pop("characters", None)
+        return data
 
 
 class SkeletonShot(APIModel):
@@ -407,7 +426,18 @@ class SkeletonShot(APIModel):
     carry_prev_tail: bool = False
     blocking_anchor: str = Field(default="", max_length=240)
     handoff_cue: str = Field(default="", max_length=300)
-    framed_characters: list[str] = Field(default_factory=list, max_length=12)
+    framed_characters: list[str] | None = Field(
+        default=None, max_length=12,
+        description="Explicit complete list of performers visible in the opening picture (bare cast names). "
+                    "Use [] for an empty/environment shot; never add off-screen dialogue speakers.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_framed_characters(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and self.framed_characters is None:
+            data.pop("framed_characters", None)
+        return data
     asset_ids: list[str] = Field(default_factory=list, max_length=12)
     internal_cuts: list[SkeletonCut] = Field(default_factory=list, max_length=1)
     line_indices: list[int] | None = Field(default=None, max_length=20)
@@ -817,7 +847,9 @@ def build_halo_context(skeleton_shots: list[dict[str, Any]], chunk_indices: list
             "scene_angle": cam.get("scene_angle") or shot.get("scene_angle"),
             "scene_angle_end": cam.get("scene_angle_end") or shot.get("scene_angle_end"),
             "transition_motivation": str(shot.get("transition_motivation") or ""),
-            "framed_characters": list(shot.get("framed_characters") or []),
+            "framed_characters": (
+                list(shot["framed_characters"]) if shot.get("framed_characters") is not None else None
+            ),
         }
 
     first_i = chunk_indices[0]
@@ -834,7 +866,7 @@ def skeleton_to_board_stub(
     *,
     prompt_style: dict[str, Any] | None = None,
     prompt_story_facts: list[str] | None = None,
-) -> tuple[dict[str, Any], list[list[str]]]:
+) -> tuple[dict[str, Any], list[list[str] | None]]:
     """Convert Stage A ``SceneSkeleton`` + deterministic mechanical fields into a board stub.
 
     Returns ``(board_stub, framed_characters_per_shot)`` ready for
@@ -859,13 +891,19 @@ def skeleton_to_board_stub(
                     stage_stance_by_char[actor["character"]] = raw_stance[:180]
 
     stub_shots: list[dict[str, Any]] = []
-    framed_per_shot: list[list[str]] = []
+    framed_per_shot: list[list[str] | None] = []
     for sk_shot in raw.get("shots") or []:
-        framed: list[str] = []
-        for c in sk_shot.get("framed_characters") or []:
-            cname = normalize_cast_name(c, token_map)
-            if cname and cname not in framed:
-                framed.append(cname)
+        raw_framed = sk_shot.get("framed_characters")
+        if raw_framed is None:
+            framed: list[str] | None = None
+            placed_names: list[str] = []
+        else:
+            framed = []
+            for c in raw_framed:
+                cname = normalize_cast_name(c, token_map)
+                if cname and cname not in framed:
+                    framed.append(cname)
+            placed_names = list(framed)
         framed_per_shot.append(framed)
         base_shot: dict[str, Any] = {
             "id": str(sk_shot["id"]),
@@ -875,6 +913,7 @@ def skeleton_to_board_stub(
             "asset_ids": list(sk_shot.get("asset_ids") or []),
             "location": str(sk_shot.get("location") or scene_loc),
             "line_indices": sk_shot.get("line_indices"),
+            "framed_characters": framed,
             "camera": {
                 "composition": "Pending Stage B-1 composition.",
                 "move": "static",
@@ -898,7 +937,7 @@ def skeleton_to_board_stub(
                         "posture": stage_stance_by_char.get(name, "standing"),
                         "props": [],
                     }
-                    for idx, name in enumerate(framed)
+                    for idx, name in enumerate(placed_names)
                 ],
             },
             "environment": {"depth": "Pending.", "light": "Pending.", "micro_motion": "Pending."},
@@ -922,13 +961,17 @@ def skeleton_to_board_stub(
                     "beat_ids": list(c.get("beat_ids") or []),
                     "visual_description": "Pending Stage B-2 cut prose.",
                     "camera": "",
-                    # Stage A's own fact about who the later picture shows,
-                    # read as the names the cast list uses.
-                    "characters": [
-                        name for name in (
-                            normalize_cast_name(entry, token_map) for entry in (c.get("characters") or [])
-                        ) if name
-                    ],
+                    # Stage A's own tri-state fact about who the later picture shows:
+                    # None = omitted (refused on new skeleton), [] = explicitly empty picture.
+                    "characters": (
+                        None
+                        if c.get("characters") is None
+                        else [
+                            name for name in (
+                                normalize_cast_name(entry, token_map) for entry in c["characters"]
+                            ) if name
+                        ]
+                    ),
                     **({"line_indices": c["line_indices"]} if c.get("line_indices") is not None else {}),
                 }
                 for c in (sk_shot.get("internal_cuts") or [])
@@ -942,37 +985,6 @@ def skeleton_to_board_stub(
             beats_by_id=beats_by_id,
             max_shot_seconds=max_shot_s,
         )
-        # Deterministic single-speaker focus alignment (never suppress speaker behind silent watcher).
-        cam_setup = str((filled.get("camera") or {}).get("camera_setup") or "").strip().lower()
-        speakers = list(dict.fromkeys(
-            name
-            for line in (filled.get("dialogue") or [])
-            for name in engine.split_character_names(str((line or {}).get("speaker_id") or ""))
-            if name and not engine.is_narrator_speaker(name)
-        ))
-        if len(speakers) == 1 and cam_setup != "insert_detail":
-            sole_speaker = speakers[0]
-            cast_pool = list(dict.fromkeys(
-                list(token_map.values())
-                + framed
-                + [
-                    name
-                    for b in beats_by_id.values()
-                    for bline in (b.get("lines") or [])
-                    for name in engine.split_character_names(str((bline or {}).get("speaker_id") or ""))
-                    if name and not engine.is_narrator_speaker(name)
-                ]
-            ))
-            focus_raw = str((filled.get("camera") or {}).get("focus_subject") or "").strip()
-            points_to_silent = bool(focus_raw) and not engine._text_matches_character(
-                focus_raw, sole_speaker, token_map
-            ) and any(
-                engine._text_matches_character(focus_raw, other, token_map)
-                for other in cast_pool
-                if other and not engine._text_matches_character(other, sole_speaker, token_map)
-            )
-            if not focus_raw or points_to_silent:
-                filled["camera"]["focus_subject"] = sole_speaker
         # Drop temporary line_indices hints before strict SceneShotBoard validation.
         filled.pop("line_indices", None)
         for cut in filled.get("internal_cuts") or []:
@@ -1213,17 +1225,12 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "stands where, whether the sides have met — outranks any wish for a fuller composition. "
         "(2) CAMERA MOVES AROUND THE FIXED WORLD TO SERVE FOCUS: for every shot choose camera.camera_setup from "
         "{establishing_wide, flank_axis_two_shot, single_focus, reverse_focus, ots_focus, dynamic_orbit, "
-        "insert_detail} and set camera.focus_subject to the shot's primary target (e.g. {{C1}}, {{C2}}, or core prop; "
-        "on a single-speaker shot set camera.focus_subject to the speaker, never a silent listener — a core prop "
-        "is only for a prop-focus beat/insert_detail). "
-        "SPEAKER FOCUS AXIOM: when only one character speaks in a shot, NEVER put a silent listener in foreground (fg) "
-        "ahead of a midground/background (mg/bg) speaker — cut to single_focus or reverse_focus framing ONLY the "
-        "speaker (camera.focus_subject = speaker). "
-        "TRUE REVERSE-ANGLE COVERAGE: in any 4+ shot confrontation or multi-speaker exchange, NEVER keep 100% of "
-        "shots on scene_angle='front'; alternate scene_angle across front/reverse/left/right (using reverse_focus + "
-        "scene_angle='reverse' for the opposing side) and give EVERY speaking character dedicated focal coverage. "
-        "A sustained single_focus close-up can carry a solo erupt climax on one angle; alternating exchanges "
-        "still need reverse angles. "
+        "insert_detail} and set camera.focus_subject to the shot's primary visual target (e.g. {{C1}}, {{C2}}, "
+        "or a core prop). Off-screen dialogue, reaction close-ups, silent-listener shots, and empty landscape "
+        "shots with off-screen voices are all valid: a speaker is a sound fact and does NOT automatically become "
+        "visible on frame or force camera.focus_subject. "
+        "In multi-shot confrontations or exchanges, vary camera angles (front/reverse/left/right) and coverage "
+        "when the drama calls for it rather than mechanically forcing reverse angles on every speaker. "
         "FACE-TO-FACE STAGING AXIOM (for bodies that are in contact or within reach of each other): in hand-to-hand "
         "standoffs, charges that have landed, or blade clashes, NEVER stage a false depth split (fg character facing "
         "camera/three-quarter while opponent is behind in mg/bg) unless using ots_focus with fg back_to_camera — put "
@@ -1334,10 +1341,12 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "nothing) records ONLY what changes while the shot runs — subject, start_s/end_s, from_position/"
         "to_position as a landmark-relative place (never a screen zone), and only the posture/facing/prop_state/"
         "movement fields that change — for a performer out of frame as readily as one in it, because the next "
-        "shot finds everyone where this left them. Each timeline window that performs names its performers in "
-        "subjects (bare cast names; a window of the place alone leaves it empty), and when a shot has "
-        "internal_cuts, internal_cuts[].characters names ONLY who is in the picture after the cut (the server "
-        "refuses a picture or a window that shows a name outside its scope). blocking.axis "
+        "shot finds everyone where this left them. Each timeline window explicitly lists its performers in "
+        "subjects (bare cast names; a window of the place alone leaves it empty as []), and when a shot has "
+        "internal_cuts, internal_cuts[].characters explicitly names ONLY who is in the picture after the cut "
+        "([] means an empty picture after the cut; list the full visible names again if the same people remain "
+        "on screen — never add an off-screen speaker; the server refuses a picture or a window that shows a name "
+        "outside its scope). blocking.axis "
         "labels the spatial group with a short "
         "constant identifier (such as 'group_1', never a per-shot angle description): reuse the exact same string "
         "across every shot of that arrangement, and change it only at a cut whose motivation is "
@@ -1521,19 +1530,21 @@ def stage_a_skeleton_prompt(
         "4. STAGING ISOLATION & REVEALS: obey beat staging_isolation ('separate_subzone' excludes uninvolved/unaware "
         "targets from framed_characters; 'concealed_observer' excludes hidden observer from unaware subject's shot "
         "unless wide/split) and obey reveal_visibility ('public' reveals with >=2 cast need a reaction beat/shot).\n"
-        "5. REVERSE-ANGLE & SPEAKER FOCUS AXIOMS: "
-        "(a) SPEAKER FOCUS LOCK: Whenever a shot has dialogue from ONE speaker (even if another character "
-        "silently watches from a window), focus_subject MUST name that speaking character (or their {{Ck}} token) "
-        "— NEVER set focus_subject to a silent watcher; framed_characters must list ONLY bare Chinese cast names "
-        "(never append {{C1}} tokens) visible on-frame in the FIRST picture; internal_cuts[].characters lists the "
-        "same way ONLY who is in the picture AFTER that cut (performers and anyone the frame keeps; a character "
-        "the cut leaves out of frame is not listed; leave it empty ONLY when the second picture shows exactly the "
-        "same people — the server refuses a second picture or a time window that shows a name outside its scope); "
-        "(b) In >=3-shot scenes with >=2 interacting characters, vary the scene_angle across "
-        "{front, reverse, left, right} and give EVERY speaking rival dedicated focal coverage "
-        "(single_focus / reverse_focus / ots_focus). A sustained single_focus close-up can hold one angle "
-        "for a solo erupt climax; alternating exchanges still need reverse angles. Use left or right "
-        "three-quarter coverage when it reveals a meaningful action while preserving the established axis.\n"
+        "5. EXPLICIT VISIBLE CAST & COVERAGE: "
+        "(a) VISIBLE CAST ONLY (NO AUTO-INJECTED SPEAKERS): framed_characters MUST be explicitly provided on EVERY "
+        "shot and list ONLY bare Chinese cast names (never append {{C1}} tokens) actually visible on-frame in the "
+        "OPENING picture — output [] for an empty/environment shot with nobody on screen, and NEVER auto-fill "
+        "framed_characters from beat characters or dialogue speakers (an off-screen speaker is sound-only and stays "
+        "out of framed_characters unless on screen). focus_subject is the director's intended visual target "
+        "(reaction shots, close-ups with off-screen speakers, and empty shots are all valid — never force a sole "
+        "speaker to overwrite focus_subject). internal_cuts[].characters MUST be explicitly provided on EVERY "
+        "internal cut and list the same way ONLY who is in the picture AFTER that cut (output [] ONLY for an "
+        "explicitly empty picture after the cut; if the same people remain visible after the cut, list their names "
+        "again — [] NEVER means 'same as opening'; the server refuses a second picture or a time window that shows "
+        "a name outside its scope); "
+        "(b) In multi-shot scenes with >=2 interacting characters, vary scene_angle across {front, reverse, left, "
+        "right} and choose single_focus / reverse_focus / ots_focus / establishing_wide to serve the scene's drama "
+        "(reverse angles are a cinematic option, not a rigid rule for every speaker).\n"
         "6. LOCATION & BOUNDARY: leave shot.location empty to inherit scene location (only name another "
         "registered_locations entry on a physical space switch with time_or_space_jump/establishing_reset). "
         f"{opening} {asset_clause}"
@@ -1560,14 +1571,16 @@ def stage_b1_dp_blocking_prompt(*, continuity_predecessor: bool = False) -> str:
         "1. PURE ENGLISH PROSE: every field you write MUST be English (only blocking.placements[].character copies "
         "bare canonical Chinese cast name without {{C1}} tokens). Use {{Ck}} tokens in entry_state/exit_state/"
         "composition ONLY for characters placed in that shot's blocking.placements[].\n"
-        "2. FRAMED CAST & 180-DEGREE AXIS: blocking.placements[] MUST match that shot's framed_characters (and "
-        "speakers) only — never put an off-frame or separate_subzone character in placements[]. Always set "
+        "2. FRAMED CAST & 180-DEGREE AXIS: blocking.placements[] MUST match that shot's framed_characters ONLY "
+        "(if framed_characters is [], placements[] MUST be []) — NEVER add an off-screen dialogue speaker, unseen "
+        "listener, or separate_subzone character to placements[] just because they speak in dialogue! Off-screen "
+        "speech, off-screen reactions, ambience, narration, and empty shots are all valid. Always set "
         "blocking.axis to 'group_1' (or context.previous_shot_blocking.axis verbatim on Shot 1 when "
-        "continuous_action/emotional_hold); never invent per-shot axis names and never flip left/right screen "
-        "order without establishing_reset / time_or_space_jump / match_on_action. "
-        "In single-speaker shots NEVER place a silent listener in fg ahead of a mg/bg speaker. "
-        "In confrontations NEVER put a front-facing fg character with their back to an mg/bg "
-        "opponent unless ots_focus with back_to_camera.\n"
+        "continuous_action/emotional_hold); never invent per-shot axis names and preserve left/right continuity "
+        "during continuous exchanges unless establishing_reset / time_or_space_jump / match_on_action or an "
+        "explicit camera-angle design changes perspective. "
+        "In close confrontations avoid putting a front-facing fg character with their back to an mg/bg "
+        "opponent unless ots_focus with back_to_camera or world layout dictates it.\n"
         "3. PROP ANCHORS & POSTURE PERSISTENCE: honor beat prop_anchors (exact surface e.g. stone step vs table vs "
         "windowsill) and track prop_state ('held'|'drawn'|'planted_or_placed'|'concealed') consistently across "
         "entry_state, placements, and exit_state. posture describes <=180-char 0.0s static pose ONLY (never multi-step "
@@ -1752,6 +1765,8 @@ def classify_shot_refusals(
             _mark(sid, "b1")
         elif code in b2_codes:
             _mark(sid, "b2")
+        elif code == "MISSING_VISIBLE_CAST" and ref.get("field") == "timeline.subjects":
+            _mark(sid, "b2")
         elif code == "SUBSHOT_CAST_NOT_IN_CAST" and ref.get("detail") == "window_performer":
             # B-2 names the performers of its windows.  (A cut's own cast is
             # Stage A's, refused already at the skeleton stage.)
@@ -1907,6 +1922,8 @@ def merge_chunked_shotboard(
                         win.pop("sfx", None)
             shot["timeline"] = timeline
 
+        # Strip Stage A skeleton-only transport field before strict SceneShotBoard validation.
+        shot.pop("framed_characters", None)
         merged_shots.append(shot)
 
     if not strict_ownership and merged_shots:
@@ -2134,19 +2151,21 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
                      if str(part or "").strip()]
             landed = {"start_s": float(cut["start_s"]), "beat_id": ",".join(cut.get("beat_ids") or []),
                       "visual_description": ". ".join(parts)[:1000] + "."}
-            # Who the later picture shows, when the board stated it.
-            framed = as_named(cut.get("characters"))
-            if framed:
-                landed["characters"] = framed
+            # Who the later picture shows, preserving tri-state:
+            # None = legacy/unset (omitted); [] = explicit empty picture (kept).
+            raw_cut_chars = cut.get("characters")
+            if raw_cut_chars is not None:
+                landed["characters"] = as_named(raw_cut_chars)
             cuts.append(landed)
-        # The performers of each window, when the board stated them.
+        # The performers of each window, preserving tri-state:
+        # None = legacy/unset (omitted); [] = explicit no-performer window (kept).
         timeline = []
         for window in shot.get("timeline") or []:
             row = dict(window) if isinstance(window, dict) else window
             if isinstance(row, dict):
-                performing = as_named(row.get("subjects"))
-                if performing:
-                    row["subjects"] = performing
+                raw_subjects = row.get("subjects")
+                if raw_subjects is not None:
+                    row["subjects"] = as_named(raw_subjects)
                 else:
                     row.pop("subjects", None)
             timeline.append(row)

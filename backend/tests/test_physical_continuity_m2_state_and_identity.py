@@ -909,18 +909,25 @@ def test_a_window_after_the_cut_may_not_perform_somebody_the_cut_left_out():
 
 
 def test_a_cut_that_carries_no_cast_leaves_the_later_picture_the_whole_shot():
-    """A cut written before it carried its own cast: the later picture is read as every picture was."""
+    """A legacy cut written before it carried its own cast inherits the opening visible scope,
+    without expanding via off-screen dialogue speakers."""
     old = _cut_shot(cut_cast=(), first_subjects=(), cut_subjects=(),
-                    cut_visual=f"{C1} looks up at {C3} in the doorway.")
+                    cut_visual=f"{C3} pauses in the doorway as an off-screen voice answers.",
+                    cut_action=f"{C3} pauses in the doorway.",
+                    exit_=f"{C3} stays in the doorway.")
     verdict = _review([old], _door_scene())
     assert verdict.accepted, verdict.refusals
-    assert [sub.cast for sub in verdict.views[0].sub_shots] == [[XIAO], [XIAO, NING]]
+    assert [sub.cast for sub in verdict.views[0].sub_shots] == [[XIAO], [XIAO]]
+    assert verdict.views[0].offscreen_speakers == [NING]
     rows, _ = director.landing_rows({"shots": [old]}, _door_scene(), CTX)
     assert "characters" not in _landed(rows[0]).internal_cuts[0].model_dump(mode="json")
 
     # The opening picture is still only who stands in it: he is not painted before his line.
     early = _cut_shot(cut_cast=(), first_subjects=(), cut_subjects=(),
-                      first_visual=f"{C3} stands in the doorway while {C1} watches from the table.")
+                      first_visual=f"{C3} stands in the doorway while {C1} watches from the table.",
+                      cut_visual=f"{C3} pauses in the doorway.",
+                      cut_action=f"{C3} pauses in the doorway.",
+                      exit_=f"{C3} stays in the doorway.")
     assert _cast_refusals(_review([early], _door_scene()), "PROSE_CHARACTER_NOT_IN_CAST") == [
         ("S1", NING, None, None),
     ]
@@ -985,14 +992,19 @@ def test_a_crowd_the_stage_states_excuses_the_words_man_and_woman():
 def test_a_voice_from_off_screen_is_a_voice_and_never_a_performer():
     scene = _door_scene(off_screen_line=True)
     heard = _cut_shot(off_screen_line=True, duration=9.0,
-                      cut_visual=f"{C1} looks up as {C3} calls again from beyond the door.")
+                      cut_visual=f"{C1} looks up as an off-screen voice calls again from beyond the door.")
     verdict = _review([heard], scene)
     assert verdict.accepted, verdict.refusals
     assert verdict.views[0].cast == [XIAO, NING]
 
+    # Painting the off-screen speaker's token {{C3}} into visual prose is refused.
+    leaked = _cut_shot(off_screen_line=True, duration=9.0,
+                       cut_visual=f"{C1} looks up as {C3} calls again from beyond the door.")
+    assert _cast_refusals(_review([leaked], scene), "PROSE_CHARACTER_NOT_IN_CAST") == [("S1", XIAO, None, CUT_AT)]
+
     # The same voice written as the window's performer puts her in a picture she is not in.
     performed = _cut_shot(off_screen_line=True, duration=9.0, cut_subjects=(C1, C3),
-                          cut_visual=f"{C1} looks up as {C3} calls again from beyond the door.")
+                          cut_visual=f"{C1} looks up as an off-screen voice calls again from beyond the door.")
     verdict = _review([performed], scene)
     assert _cast_refusals(verdict, "WINDOW_SUBJECT_NOT_VISIBLE") == [("S1", XIAO, None, CUT_AT)]
 
@@ -1344,7 +1356,7 @@ def test_the_b2_payload_tells_each_picture_which_tokens_it_may_name():
 
 def test_the_prompts_tell_each_stage_what_it_owns():
     architect = stage_a_skeleton_prompt(max_shot_seconds=10.0, continuity_predecessor=False)
-    assert "internal_cuts[].characters lists the" in architect
+    assert "internal_cuts[].characters MUST be explicitly provided" in architect
     assert "ONLY who is in the picture AFTER that cut" in architect
 
     dp = stage_b1_dp_blocking_prompt()
@@ -1363,7 +1375,7 @@ def test_the_prompts_tell_each_stage_what_it_owns():
                                    translation_supplied=False, narration_allowed=False)
     assert "Who moves, and who is in each picture" in single
     assert "blocking.state_changes[]" in single and "internal_cuts[].characters" in single
-    assert "a window of the place alone leaves it empty" in single
+    assert "a window of the place alone leaves it empty as []" in single
 
 
 def _with_blocking(blocking):
@@ -1436,7 +1448,7 @@ def test_salvage_reads_performer_lists_written_as_null_strings_or_too_long():
     shot["timeline"][1]["subjects"] = [f"路人{index}" for index in range(9)]
     patched, notes = parse_with_salvage(board, SceneShotBoard)
     landed = patched.shots[0]
-    assert landed.internal_cuts[0].characters == []
+    assert landed.internal_cuts[0].characters is None
     assert [list(beat.subjects) for beat in landed.timeline] == [
         [C3, C1], [f"路人{index}" for index in range(6)],
     ]

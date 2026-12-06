@@ -121,7 +121,7 @@ def test_character_placement_world_fields_omit_when_empty_and_replay_290():
 
     # Every released version <= 2.9.0 replays byte-identically and ignores new 2.10 fields.
     assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION in REPLAY_VERSIONS
-    assert COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     for name, case in replay_cases().items():
         for ver in REPLAY_VERSIONS:
             compiled = H3PromptCompiler().compile(
@@ -321,7 +321,7 @@ def test_compiler_210_camera_first_eliminates_lens_bait_and_shields_internal_key
         spec=spec, style=STYLE, manifest=manifest, project_language="Chinese", mode_hint=GenerationMode.REF2VA
     )
     desc = compiled.sections["detailed_description"]
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.20.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     # Camera-first: camera vantage comes BEFORE In frame: and It opens on.
     assert desc.index("Camera positioned on the flank of the confrontation axis") < desc.index("In frame:")
     assert desc.index("In frame:") < desc.index("It opens on")
@@ -610,11 +610,11 @@ def test_axiom_1_speaker_not_primary_focus_refuses_fg_suppression_and_wrong_focu
         motivation="establishing_reset",
     )
     v1 = engine.review_scene_board({"shots": [suppressed]}, scene, _ctx())
-    assert not v1.accepted
-    assert any(r["code"] == "SPEAKER_NOT_PRIMARY_FOCUS" for r in v1.refusals)
-    assert engine.repair_note("SPEAKER_NOT_PRIMARY_FOCUS", v1.refusals)
+    assert v1.accepted, v1.refusals
+    assert any(w["code"] == "SPEAKER_NOT_PRIMARY_FOCUS" for w in v1.warnings)
+    assert engine.repair_note("SPEAKER_NOT_PRIMARY_FOCUS", v1.warnings)
 
-    # focus_subject pointing to silent Li while An speaks -> REFUSED SPEAKER_NOT_PRIMARY_FOCUS
+    # focus_subject pointing to silent Li while An speaks -> advisory warning (not blocking)
     wrong_focus = _make_shot(
         "S1",
         "B1",
@@ -628,7 +628,8 @@ def test_axiom_1_speaker_not_primary_focus_refuses_fg_suppression_and_wrong_focu
         motivation="establishing_reset",
     )
     v2 = engine.review_scene_board({"shots": [wrong_focus]}, scene, _ctx())
-    assert any(r["code"] == "SPEAKER_NOT_PRIMARY_FOCUS" for r in v2.refusals)
+    assert v2.accepted, v2.refusals
+    assert any(w["code"] == "SPEAKER_NOT_PRIMARY_FOCUS" for w in v2.warnings)
 
     # Clean reverse_focus on speaker An -> ACCEPTED
     good_focus = _make_shot(
@@ -694,11 +695,11 @@ def test_axiom_2_missing_reverse_angle_coverage_blocks_all_front_or_zero_rival_f
         ),
     ]
     v_bad = engine.review_scene_board({"shots": all_front}, scene, _ctx())
-    assert not v_bad.accepted
-    ref = next(r for r in v_bad.refusals if r["code"] == "MISSING_REVERSE_ANGLE_COVERAGE")
+    assert v_bad.accepted, v_bad.refusals
+    ref = next(w for w in v_bad.warnings if w["code"] == "MISSING_REVERSE_ANGLE_COVERAGE")
     assert ref["angles"] == ["front"]
     assert ref["missing_focus"] == ["安守忠"]
-    assert engine.repair_note("MISSING_REVERSE_ANGLE_COVERAGE", v_bad.refusals)
+    assert engine.repair_note("MISSING_REVERSE_ANGLE_COVERAGE", v_bad.warnings)
 
     # Cut S2 to reverse_focus on An with scene_angle="reverse" -> ACCEPTED
     good_shots = [
@@ -740,8 +741,9 @@ def test_axiom_3_staging_back_to_opponent_refuses_false_depth_and_allows_flank_o
         motivation="establishing_reset",
     )
     v_bad = engine.review_scene_board({"shots": [false_depth]}, scene, _ctx())
-    assert any(r["code"] == "STAGING_BACK_TO_OPPONENT" for r in v_bad.refusals)
-    assert engine.repair_note("STAGING_BACK_TO_OPPONENT", v_bad.refusals)
+    assert v_bad.accepted, v_bad.refusals
+    assert any(w["code"] == "STAGING_BACK_TO_OPPONENT" for w in v_bad.warnings)
+    assert engine.repair_note("STAGING_BACK_TO_OPPONENT", v_bad.warnings)
 
     # Same-depth flank_axis_two_shot -> ACCEPTED
     flank_ok = _make_shot(

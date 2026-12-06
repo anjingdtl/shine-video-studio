@@ -170,7 +170,9 @@ def test_the_same_picture_without_a_stated_world_keeps_the_old_false_depth_rule(
     # behind a foreground performer who faces the lens, so it refuses as before.
     near = (_placement(SONG, "left_fg", "three_quarter_right"), _placement(JIN, "right_bg", "facing_left"))
     board = _board(_stage(with_world=False), _shot("S3", ["B3"], near, "establishing_wide", scene_angle="left"))
-    assert "STAGING_BACK_TO_OPPONENT" in _codes(_review(board, _scene()))
+    verdict = _review(board, _scene())
+    assert verdict.accepted, verdict.refusals
+    assert "STAGING_BACK_TO_OPPONENT" in {w["code"] for w in verdict.warnings}
 
     # With the distance stated, that same staging is what the world looks like.
     board["scene_stage"] = _stage()

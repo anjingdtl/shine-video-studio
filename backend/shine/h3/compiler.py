@@ -185,7 +185,12 @@ LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION = "shine-h3-compiler/2.18.0"
 LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION = "shine-h3-compiler/2.19.0"
 # 2.20.0: physical continuity — the world's own distances, who performs each window,
 # and who is in the picture after each in-shot cut, all read off what the shot froze.
-COMPILER_VERSION = "shine-h3-compiler/2.20.0"
+LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION = "shine-h3-compiler/2.20.0"
+# 2.21.0: director expression & spatial convergence — Subject defines identity only
+# ("whenever visible", never forcing every-frame presence), off-screen speakers stay
+# sound-only, empty frames stay character-free, FormationGap.note adds non-redundant
+# qualitative terrain context, and close/MCU framing stays protected from distant armies.
+COMPILER_VERSION = "shine-h3-compiler/2.21.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -214,6 +219,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION,
     LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
+    LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -332,6 +338,12 @@ LEGACY_2190_VERSIONS = (
     *LEGACY_2180_VERSIONS,
     LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
 )
+#: Versions that keep the pre-2.21.0 wording (every-frame subject retention,
+#: legacy off-screen speaker handling, and 2.20.0 world/camera prose).
+LEGACY_2200_VERSIONS = (
+    *LEGACY_2190_VERSIONS,
+    LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -446,6 +458,10 @@ class _Context:
     #: every window by their real label, and say who is in each picture after an
     #: in-shot cut.  A shot that froze none of that compiles as it did in 2.19.0.
     physical_continuity_v220: bool = False
+    #: 2.21.0+: Subject defines identity when visible (not every frame), off-screen
+    #: speakers stay sound-only, empty frames stay character-free, non-redundant
+    #: FormationGap.note enters world sentences, and soft camera suggestions stay lean.
+    director_convergence_v221: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -781,6 +797,80 @@ def _label_for_character(character: str, ctx: _Context) -> str | None:
     return next(iter(labels)) if len(labels) == 1 else None
 
 
+def _visible_characters_at(ctx: _Context, seconds: float) -> set[str]:
+    """Characters visible on screen at ``seconds`` in 2.21.0+ (never expanded by off-screen speakers)."""
+    from shine.asset_identity import split_character_names
+
+    spec = ctx.spec
+    tokens = spec.character_tokens or {}
+    cuts = list(spec.internal_cuts)
+    block_idx = sum(1 for cut in cuts if cut.start_s <= seconds)
+
+    def _norm(raw: str) -> str:
+        text = str(raw or "").strip()
+        return tokens.get(text, text) if text else ""
+
+    if spec.blocking is not None:
+        opening = {
+            _norm(str(_placement_attr(pl, "character", "") or ""))
+            for pl in _blocking_placements(spec.blocking)
+            if str(_placement_attr(pl, "character", "") or "").strip()
+        }
+    else:
+        opening = {
+            _norm(name)
+            for entry in (spec.characters or ())
+            for name in split_character_names(entry)
+            if name and not is_narrator_speaker(name)
+        }
+    opening_end = cuts[0].start_s if cuts else float("inf")
+    for beat in spec.timeline:
+        if beat.start_s < opening_end and beat.subjects:
+            opening |= {_norm(s) for s in beat.subjects if str(s or "").strip()}
+    opening.discard("")
+    if block_idx == 0:
+        return opening
+    cut = cuts[block_idx - 1]
+    if cut.characters is not None:
+        return {_norm(c) for c in cut.characters if str(c or "").strip()} - {""}
+    # Legacy cut with omitted characters inherits opening visible cast + its window subjects.
+    inherited = set(opening)
+    cut_start = cut.start_s
+    cut_end = cuts[block_idx].start_s if block_idx < len(cuts) else float("inf")
+    for beat in spec.timeline:
+        if cut_start <= beat.start_s < cut_end and beat.subjects:
+            inherited |= {_norm(s) for s in beat.subjects if str(s or "").strip()}
+    inherited.discard("")
+    return inherited
+
+
+def _shot_visible_characters(ctx: _Context) -> set[str]:
+    """Union of visible characters across every sub-shot of the shot (2.21.0+)."""
+    visible = set(_visible_characters_at(ctx, 0.0))
+    for cut in ctx.spec.internal_cuts:
+        visible |= _visible_characters_at(ctx, cut.start_s)
+    return visible
+
+
+def _shot_explicitly_empty(ctx: _Context) -> bool:
+    """True only when the shot explicitly declared an empty cast (not a legacy minimal spec)."""
+    if _shot_visible_characters(ctx):
+        return False
+    spec = ctx.spec
+    if spec.blocking is not None and len(_blocking_placements(spec.blocking)) == 0:
+        return True
+    if spec.timeline and all(beat.subjects is not None and len(beat.subjects) == 0 for beat in spec.timeline):
+        return True
+    return False
+
+
+def _character_in_set(character: str, names: set[str]) -> bool:
+    return any(
+        character == item or character_reference_matches(character, item)
+        for item in names
+    )
+
+
 def _validate_dialogue(ctx: _Context, mode: GenerationMode) -> None:
     dialogue: list[DialogueLine] = sorted(ctx.spec.dialogue, key=lambda item: item.start_s)
     previous_end = -1.0
@@ -793,12 +883,15 @@ def _validate_dialogue(ctx: _Context, mode: GenerationMode) -> None:
     if ctx.spec.duration_target_s > 15 or ctx.spec.duration_target_s < 4:
         raise PromptCompilationError("H3_DURATION", "H3 supports 4 to 15 second clips")
     if len(ctx.speaker_order) and mode == GenerationMode.REF2VA:
+        visible_shot_cast = _shot_visible_characters(ctx) if ctx.director_convergence_v221 else None
         for speaker in ctx.speaker_order:
             # A narrator talks over the picture and is never visible in it, so
-            # it owns no face to keep consistent.  Requiring a subject image
-            # here would force a fake "narrator portrait" into every narrated
-            # shot; the prompt still states the narrator never appears.
+            # it owns no face to keep consistent.  In 2.21.0+, an off-screen
+            # character speaker who is not in the shot's visible cast likewise
+            # belongs to sound only and does not require a Subject portrait.
             if is_narrator_speaker(speaker):
+                continue
+            if visible_shot_cast is not None and not _character_in_set(speaker, visible_shot_cast):
                 continue
             if not _label_for_character(speaker, ctx):
                 raise PromptCompilationError(
@@ -859,13 +952,34 @@ def _delivery_modifier(line: DialogueLine) -> str:
 def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
     language = _language_tag(line.text, ctx.project_language)
     speakers = _speakers_of(line)
-    labels = [label for label in (_label_for_character(speaker, ctx) for speaker in speakers) if label]
-    if labels:
-        subject = ", ".join(labels)
-    elif all(is_narrator_speaker(speaker) for speaker in speakers):
-        subject = "The off-screen narrator"
+    visible_here = _visible_characters_at(ctx, line.start_s) if ctx.director_convergence_v221 else None
+    all_narrator = all(is_narrator_speaker(speaker) for speaker in speakers)
+    offscreen_character = (
+        ctx.director_convergence_v221
+        and not all_narrator
+        and visible_here is not None
+        and all(
+            is_narrator_speaker(sp) or not _character_in_set(sp, visible_here)
+            for sp in speakers
+        )
+    )
+    if offscreen_character:
+        labels: list[str] = []
+        subject = "An off-screen voice"
     else:
-        subject = "The speaker"
+        labels = [
+            label for label in (
+                _label_for_character(speaker, ctx)
+                for speaker in speakers
+                if visible_here is None or _character_in_set(speaker, visible_here)
+            ) if label
+        ]
+        if labels:
+            subject = ", ".join(labels)
+        elif all_narrator:
+            subject = "The off-screen narrator"
+        else:
+            subject = "The speaker"
     speaker = ", ".join(ctx.speaker_labels[name] for name in speakers)
     spoken_line = (
         line.text if (ctx.legacy_semantics or ctx.pre_sanitize)
@@ -888,17 +1002,25 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
             f"At {_format_timestamp(line.start_s)}, {subject} ({speaker}) says: "
             f"<d>[{language}] {spoken_line}</d>"
         )
-    if ctx.camera_world_v210:
-        bound_subjects = _subjects(ctx)
-        if len(bound_subjects) >= 2 and len(labels) == 1:
+    if ctx.camera_world_v210 and not offscreen_character:
+        visible_count = (
+            len(visible_here) if (ctx.director_convergence_v221 and visible_here is not None)
+            else len(_subjects(ctx))
+        )
+        if visible_count >= 2 and len(labels) == 1:
             sentence += f" while the silent performer keeps mouth firmly closed and gaze fixed on {labels[0]}"
     if ctx.acting_v211:
-        visible_voices = sum(not is_narrator_speaker(name) for name in speakers)
-        if visible_voices:
-            lips = "the speaker's lips" if visible_voices == 1 else "the speakers' lips"
-            sentence += f". At the end of the line, {lips} close."
-    if ctx.voiceover_lips_v217 and all(is_narrator_speaker(name) for name in speakers):
-        sentence += ". The visible performers continue the pictured action while keeping lips closed."
+        if offscreen_character:
+            if visible_here:
+                sentence += ". The visible performers keep their lips closed while the off-screen voice speaks."
+        else:
+            visible_voices = sum(not is_narrator_speaker(name) for name in speakers)
+            if visible_voices:
+                lips = "the speaker's lips" if visible_voices == 1 else "the speakers' lips"
+                sentence += f". At the end of the line, {lips} close."
+    if ctx.voiceover_lips_v217 and all_narrator:
+        if not ctx.director_convergence_v221 or (visible_here is not None and len(visible_here) > 0):
+            sentence += ". The visible performers continue the pictured action while keeping lips closed."
     return sentence
 
 
@@ -1054,6 +1176,20 @@ def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
                 if pl_lbl == focal_lbl:
                     break
         gaze_resolved = _resolve_world_target_text(gaze_raw, ctx) if gaze_raw else ""
+        if ctx is not None and ctx.director_convergence_v221:
+            camera_action = "Camera opens on" if _same_scene_cut_scene_plate(ctx) else "Camera frames"
+            if not gaze_resolved:
+                return f"{camera_action} {focal_lbl}"
+            if gaze_resolved.lower().startswith(("off-frame", "off frame")):
+                look_clause = gaze_resolved
+            elif "off-frame" in gaze_resolved.lower():
+                cleaned_target = re.sub(r"\s*off-frame\b", "", gaze_resolved, flags=re.IGNORECASE).strip()
+                look_clause = f"off-frame toward {cleaned_target}" if cleaned_target else "off-frame"
+            elif re.fullmatch(r"<Subject \d+>", gaze_resolved):
+                look_clause = f"toward {gaze_resolved}"
+            else:
+                look_clause = f"off-frame toward {gaze_resolved}"
+            return f"{camera_action} {focal_lbl}, capturing them looking {look_clause} without turning to the lens"
         if not gaze_resolved:
             look_clause = "off-frame toward the opposing counterpart"
         elif gaze_resolved.lower().startswith(("off-frame", "off frame")):
@@ -1094,6 +1230,11 @@ def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
         )
 
     if setup == "establishing_wide":
+        if ctx is not None and ctx.director_convergence_v221 and not _visible_characters_at(ctx, 0.0):
+            return (
+                "Camera takes a wide establishing vantage across the setting, grounding spatial landmarks and "
+                "scale with no characters in frame"
+            )
         return (
             "Camera takes a wide establishing vantage across the set, grounding spatial positions and "
             "scale while performers orient toward their counterparts"
@@ -1107,6 +1248,21 @@ def _camera_setup_sentence(spec: ShotSpec, ctx: _Context | None) -> str:
         )
 
     return ""
+
+
+_DEFAULT_MOVE_PROSE_V221 = {
+    "static": "The camera holds still",
+    "push_in": "The camera pushes in smoothly",
+    "pull_back": "The camera pulls back smoothly",
+    "pan": "The camera pans smoothly",
+    "tilt": "The camera tilts smoothly",
+    "track": "The camera tracks smoothly",
+    "handheld": "The camera moves with subtle handheld presence",
+    "crane": "The camera glides on a crane move",
+    "orbit": "The camera orbits around the focal area",
+    "zoom": "The lens zooms smoothly",
+    "whip_pan": "The camera executes a brisk whip pan",
+}
 
 
 def _camera_narrative(
@@ -1131,6 +1287,8 @@ def _camera_narrative(
     camera = spec.camera or {}
     if not camera:
         return ""
+    v221 = ctx is not None and ctx.director_convergence_v221
+    skip_axis_rule = v221 and len(_visible_characters_at(ctx, 0.0)) < 2
     order = ("composition", "shot_size", "movement", "angle", "axis_rule", "lens", "lighting")
     prose: list[str] = []
     if camera_world_v210:
@@ -1138,7 +1296,12 @@ def _camera_narrative(
         if setup_sentence:
             prose.append(setup_sentence)
     for key in order:
+        if key == "axis_rule" and skip_axis_rule:
+            continue
         value = str(camera.get(key) or "").strip().rstrip(".")
+        if key == "movement" and not value and v221:
+            move_key = str(camera.get("move") or "").strip().lower()
+            value = _DEFAULT_MOVE_PROSE_V221.get(move_key, "")
         if value:
             prose.append(value)
     if scene_angle_v27:
@@ -1453,6 +1616,16 @@ def _performance_sentence(ctx: _Context) -> str:
     """The positive performance contract of the shot (never a list of forbidden acts)."""
     if ctx.legacy_audio:
         return ""
+    if ctx.director_convergence_v221 and _shot_explicitly_empty(ctx):
+        if ctx.spec.dialogue:
+            return (
+                "Deliver only the timed off-screen dialogue blocks below, exactly as written; "
+                "the pictured setting stays empty of characters while ambient world motion continues naturally."
+            )
+        return (
+            "The pictured setting contains no characters; environmental motion, light, and physical "
+            "details unfold naturally with full weight and non-vocal sound."
+        )
     if ctx.spec.dialogue:
         if ctx.legacy_sound:
             return (
@@ -1556,16 +1729,30 @@ def _id_words(identifier: str) -> str:
     return str(identifier or "").strip().replace("_", " ").strip()
 
 
+_REDUNDANT_GAP_NOTE_RE = re.compile(
+    r"^(?:very\s+)?(?:far|distant|close|near|nearby|adjacent|medium|medium\s+range|apart|far\s+apart|very\s+far\s+apart)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _qualitative_gap_note(note: object, band_phrase: str, ctx: _Context) -> str:
+    """Optional non-redundant qualitative terrain/spacing note from ``FormationGap.note`` (2.21.0+)."""
+    cleaned = _world_text(note, ctx)
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower().strip()
+    if _REDUNDANT_GAP_NOTE_RE.fullmatch(lowered) or lowered in band_phrase.lower():
+        return ""
+    return cleaned
+
+
 def _world_sentences(ctx: _Context) -> list[str]:
     """The scene's own scale, landmarks and bodies of people, as the shot froze them.
 
     2.20.0 reads what the board stated about the world apart from any camera:
     how large the space is and how far one body of people stands from another.
-    A distance is stated as a fact to be filmed, never one to be closed for a
-    tighter composition.  Nothing here says who is in the picture: where the
-    shot keeps a performer is the placement line's to say, so an off-screen
-    performer is never forced into frame by a stage fact.  A shot that froze no
-    world, or one replayed at an older version, says none of it.
+    2.21.0 additionally protects medium-close framing from off-screen distant
+    armies and weaves non-redundant ``FormationGap.note`` clauses into distances.
     """
     world = ctx.spec.world
     if not ctx.physical_continuity_v220 or world is None:
@@ -1576,7 +1763,8 @@ def _world_sentences(ctx: _Context) -> list[str]:
     framing = shot_framing_scale(camera)
     distant = any(gap.band in {DistanceBand.FAR, DistanceBand.VERY_FAR}
                   for formation in world.formations for gap in formation.gaps)
-    if distant and framing in {"close", "medium"}:
+    tight_scales = {"close", "medium close", "medium"} if ctx.director_convergence_v221 else {"close", "medium"}
+    if distant and framing in tight_scales:
         # Naming an off-screen formation's appearance gives the renderer a
         # second composition to produce. The visible actor's position still
         # comes through the placement line; the gap stays outside this frame.
@@ -1621,7 +1809,12 @@ def _world_sentences(ctx: _Context) -> list[str]:
             if not (target := named(gap.target)):
                 continue
             named_distant = named_distant or gap.band in {DistanceBand.FAR, DistanceBand.VERY_FAR}
-            parts.append(f"{_DISTANCE_PHRASE[gap.band]} {target}")
+            gap_clause = f"{_DISTANCE_PHRASE[gap.band]} {target}"
+            if ctx.director_convergence_v221:
+                extra_note = _qualitative_gap_note(gap.note, _DISTANCE_PHRASE[gap.band], ctx)
+                if extra_note:
+                    gap_clause += f" ({extra_note})"
+            parts.append(gap_clause)
         if formation.contact is not None:
             parts.append(_CONTACT_PHRASE.get(formation.contact, ""))
         if body := ", ".join(part for part in parts if part):
@@ -1699,7 +1892,7 @@ def _solo_performer_sentence(ctx: _Context) -> str:
         return ""
     label = subjects[0].label
     tokens = ctx.spec.character_tokens
-    performers = {tokens.get(name, name) for beat in ctx.spec.timeline for name in beat.subjects}
+    performers = {tokens.get(name, name) for beat in ctx.spec.timeline for name in (beat.subjects or ())}
     if {_label_for_character(name, ctx) for name in performers} != {label}:
         return ""
     return (
@@ -1712,6 +1905,8 @@ def _placement_sentence(ctx: _Context) -> str:
     """Where every placed performer stands, anchored in the shot's first action sentence."""
     raw_placements = _blocking_placements(ctx.spec.blocking)
     if not raw_placements:
+        if ctx.director_convergence_v221 and ctx.spec.blocking is not None and not _visible_characters_at(ctx, 0.0):
+            return "In frame: no characters appear in the opening picture."
         return ""
     placements: list[str] = []
     facing_map = _FACING_PHRASE_V210 if ctx.camera_world_v210 else _FACING_PHRASE
@@ -2178,7 +2373,9 @@ def _shot_text_thin(ctx: _Context) -> str:
         # Every later picture opens on a clean cut and names its own cast, so the
         # model never carries the previous picture's people across the cut.
         opening = f"[Shot {index + 1}] At {_format_timestamp(cut.start_s)}, "
-        if framed := _sub_shot_performers(list(cut.characters), ctx):
+        if ctx.director_convergence_v221 and cut.characters is not None and len(cut.characters) == 0:
+            opening += "a clean hard cut to an empty frame with no characters visible. "
+        elif framed := _sub_shot_performers(list(cut.characters or ()), ctx):
             opening += f"a clean hard cut: this picture shows {framed}. "
         blocks[index].append(
             opening + _resolve_character_tokens(cut.visual_description.strip(), ctx)
@@ -2867,10 +3064,16 @@ def _subject_definitions(ctx: _Context) -> str:
                         if ctx.subject_aliases.get(view.label) == item.label
                     )
                     appearance = ", ".join(pictures)
-                    lines.append(
-                        f"{item.label} is {identity}, shown in {appearance}; "
-                        "keep that exact reference appearance, face, hairstyle and outfit throughout."
-                    )
+                    if ctx.director_convergence_v221:
+                        lines.append(
+                            f"{item.label} is the identity reference for {identity}, shown in {appearance}; "
+                            "match face, hairstyle, age and outfit when visible."
+                        )
+                    else:
+                        lines.append(
+                            f"{item.label} is {identity}, shown in {appearance}; "
+                            "keep that exact reference appearance, face, hairstyle and outfit throughout."
+                        )
                 else:
                     lines.append(
                         f"{item.label} is {identity}, shown in <Picture {positions[id(item)]}>; "
@@ -3045,6 +3248,8 @@ def _cast_order(ctx: _Context) -> str:
         return ""
     if ctx.thin_shell:
         cast = ", ".join(f"{item.label} ({_ordinal(index)})" for index, item in enumerate(subjects))
+        if ctx.director_convergence_v221:
+            return f"Cast identities: {cast}; each keeps their reference identity when visible."
         return f"Cast order: {cast}; each person keeps exactly their own reference identity."
     cast = ", ".join(
         f"{item.label} ({_ordinal(index)})" for index, item in enumerate(subjects)
@@ -3129,7 +3334,17 @@ def _retention(ctx: _Context) -> str:
             )
             if ctx.thin_shell:
                 if ctx.anchored_v21:
-                    if is_ssc_shot:
+                    if ctx.director_convergence_v221:
+                        if is_ssc_shot:
+                            lines.append(
+                                f"{item.label}: {marker} - same face, hair, and outfit when visible, "
+                                "integrated into live scene lighting."
+                            )
+                        else:
+                            lines.append(
+                                f"{item.label}: {marker} - same person and outfit when visible only."
+                            )
+                    elif is_ssc_shot:
                         lines.append(
                             f"{item.label}: {marker} - the same person's face, hair, and outfit in every frame, "
                             "integrated directly inside the live scene lighting and environment from 0.0s."
@@ -3389,6 +3604,9 @@ class H3PromptCompiler:
             ),
             physical_continuity_v220=(
                 mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2190_VERSIONS
+            ),
+            director_convergence_v221=(
+                mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2200_VERSIONS
             ),
         )
         if language_fallback:
