@@ -333,6 +333,22 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
           <div><b>H3 提示词预览</b><span title={`提示词校验码 ${preview.prompt_sha256.slice(0, 16)}…`}>生成方式：{label(modeLabels, preview.mode)} · 编译版本 {preview.compiler_version}</span></div>
           <button className="icon-button tiny" onClick={() => setPreview(null)}><X size={13} /></button>
         </div>
+        {preview.rule_validation && !preview.rule_validation.passed && (
+          <div className="required-action">
+            <b>规则预检提示（共 {preview.rule_validation.violations.length} 项）</b>
+            <ul className="rule-violation-list">
+              {preview.rule_validation.violations.map((v, index) => (
+                <li key={`${v.rule_id}-${v.affected_field}-${index}`}>
+                  <code>{v.rule_id}</code>
+                  {v.affected_field ? `（${v.affected_field}）` : ''}
+                  {v.evidence ? `：${v.evidence}` : ''}
+                  {v.remediation ? ` — ${v.remediation}` : ''}
+                </li>
+              ))}
+            </ul>
+            {preview.rule_validation.next_step && <p>{preview.rule_validation.next_step}</p>}
+          </div>
+        )}
         {preview.warnings.length > 0 && <div className="prompt-warnings">{preview.warnings.map((warning) => <span key={warning}>{warning}</span>)}</div>}
         <div className="label-row">{Object.entries(preview.labels).map(([slot, assetId]) => <code key={slot}>{slot} → {assetId.slice(0, 8)}</code>)}</div>
         <pre>{preview.compiled_prompt}</pre>

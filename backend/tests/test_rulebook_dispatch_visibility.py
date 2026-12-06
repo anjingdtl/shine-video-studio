@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from shine.comfyops.production_series import _record_item_creation_failure
 from shine.h3.rulebook import H3RulebookRegistry
-from shine.models import AuditEvent, ProductionSeries, ProductionSeriesItem
+from shine.models import AuditEvent, ProductionSeries, ProductionSeriesItem, ProjectRuleLock
 from shine.production.models import (
     ProductionRun,
     ProductionRunBatch,
@@ -224,3 +224,63 @@ def test_series_item_job_blocked_records_rule_report_message_and_details(api):
         assert "维护人员" not in blockers[0]["next_step"]
         assert blockers[0].get("violations")
         assert blockers[0]["violations"][0]["affected_field"] == "compiled_prompt"
+
+
+def test_compile_preview_validates_rulebook_without_locking_project(api):
+    """未锁定规则包时，镜头编译预览也走同一规则裁决并返回违规字段与整改提示，且不偷偷建规则锁。"""
+    client, factory, _settings = api
+    studio = _rule_studio(client, factory, beats=["雨巷暖灯下撑伞前行"], lock_rulepack=False)
+    project_id = studio["project"]
+    shot_id = studio["shots"][0]["id"]
+
+    res = client.post(f"/api/v1/shots/{shot_id}/compile")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    rv = body.get("rule_validation")
+    assert rv is not None
+    assert rv["passed"] is False
+    assert rv["rulepack_locked"] is False
+    assert rv["violations"] and rv["violations"][0]["rule_id"] == "H3_ENGLISH"
+    assert rv["violations"][0]["affected_field"] == "compiled_prompt"
+    assert "雨巷暖灯下" in rv["violations"][0]["evidence"]
+    assert rv["violations"][0]["remediation"]
+    assert rv.get("next_step")
+    assert any("H3_ENGLISH" in w for w in body.get("warnings") or [])
+
+    with factory() as db:
+        assert db.get(ProjectRuleLock, project_id) is None
+
+
+def test_compile_preview_reports_pass_and_keeps_job_enforcement_intact(api):
+    """合规镜头预览通过；已锁规则包的违规镜头预览只提示 200，建任务仍由原裁决口 422 拒绝。"""
+    client, factory, _settings = api
+    studio_ok = _rule_studio(
+        client,
+        factory,
+        beats=["A watchmaker adjusts a brass clock under warm lamplight."],
+        lock_rulepack=False,
+    )
+    ok_res = client.post(f"/api/v1/shots/{studio_ok['shots'][0]['id']}/compile")
+    assert ok_res.status_code == 200, ok_res.text
+    ok_rv = ok_res.json()["rule_validation"]
+    assert ok_rv["passed"] is True
+    assert ok_rv["rulepack_locked"] is False
+    assert ok_rv["violations"] == []
+    with factory() as db:
+        assert db.get(ProjectRuleLock, studio_ok["project"]) is None
+
+    studio_locked = _rule_studio(client, factory, beats=["雨巷暖灯下撑伞前行"], lock_rulepack=True)
+    locked_shot_id = studio_locked["shots"][0]["id"]
+    preview_res = client.post(f"/api/v1/shots/{locked_shot_id}/compile")
+    assert preview_res.status_code == 200, preview_res.text
+    locked_rv = preview_res.json()["rule_validation"]
+    assert locked_rv["passed"] is False
+    assert locked_rv["rulepack_locked"] is True
+    assert locked_rv["violations"][0]["rule_id"] == "H3_ENGLISH"
+
+    job_res = client.post(
+        f"/api/v1/projects/{studio_locked['project']}/jobs",
+        json={"shot_id": locked_shot_id, "provider": "mock"},
+    )
+    assert job_res.status_code == 422, job_res.text
+    assert job_res.json()["detail"]["violations"][0]["rule_id"] == "H3_ENGLISH"

@@ -1587,6 +1587,7 @@ def make_render_request(
     idempotency_key: str | None = None,
     ignore_manual_prompt: bool = False,
     require_ref2va: bool | None = None,
+    enforce_rulepack: bool = True,
     settings: Any = None,
 ) -> tuple[RenderRequest, list[Asset], dict[str, Any]]:
     if not project.frozen_style_version_id:
@@ -2100,11 +2101,31 @@ def make_render_request(
             )
     # V1.1 projects explicitly freeze their rule pack. Legacy jobs retain the
     # original pinned compiler and are never silently enrolled in a new policy.
-    if pack:
+    rule_validation_meta: dict[str, Any] | None = None
+    rule_warning_lines: list[str] = []
+    if pack and enforce_rulepack:
         render_request = render_request.model_copy(update={"rulepack_id": pack.id, "rulepack_hash": pack.sha256})
         report = registry.validate(render_request, pack)
         if not report.passed:
             raise HTTPException(status_code=422, detail=report.model_dump(mode="json"))
+        rule_validation_meta = {**report.model_dump(mode="json"), "rulepack_locked": True, "next_step": None}
+    elif not enforce_rulepack:
+        from shine.h3.rulebook import summarize_rule_report
+
+        eval_pack = pack or registry.builtin_pack()
+        eval_request = render_request.model_copy(
+            update={"rulepack_id": eval_pack.id, "rulepack_hash": eval_pack.sha256}
+        )
+        report = registry.validate(eval_request, eval_pack)
+        dumped = report.model_dump(mode="json")
+        summary = summarize_rule_report(dumped) if not report.passed else None
+        rule_validation_meta = {
+            **dumped,
+            "rulepack_locked": pack is not None,
+            "next_step": summary["next_step"] if summary else None,
+        }
+        if summary:
+            rule_warning_lines.append(summary["message"])
     if not stored and bindings:
         # A request may not create shot bindings as a side effect.  The
         # reference set a shot renders with is an explicit, auditable decision;
@@ -2129,9 +2150,10 @@ def make_render_request(
     stale_warning = [manual_status] if manual_status else []
     compiler_meta = {
         "mode": compiled.mode.value,
-        "warnings": [*compiled.warnings, *transfer_warning_lines, *stale_warning],
+        "warnings": [*compiled.warnings, *transfer_warning_lines, *stale_warning, *rule_warning_lines],
         "labels": compiled.labels,
         "rule_version": compiled.rule_version,
+        "rule_validation": rule_validation_meta,
         "source": resolution.source,
         "manual_prompt": resolution.manual,
         "manual_status": manual_status,

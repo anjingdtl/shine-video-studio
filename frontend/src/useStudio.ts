@@ -575,7 +575,13 @@ export function useStudio() {
   async function previewShot(shotId: string) {
     await withBusy(async () => {
       const result = await api<PromptPreview>(`/shots/${shotId}/compile`, { method: 'POST' });
-      setPreview(result); report(`已生成 H3 提示词预览（方式：${result.mode}），仅供检查，不会提交。`);
+      setPreview(result);
+      const count = result.rule_validation && !result.rule_validation.passed
+        ? result.rule_validation.violations.length
+        : 0;
+      report(count > 0
+        ? `已生成 H3 提示词预览（方式：${result.mode}），发现 ${count} 项规则提示，开拍前请先修改。`
+        : `已生成 H3 提示词预览（方式：${result.mode}），仅供检查，不会提交。`);
     });
   }
 

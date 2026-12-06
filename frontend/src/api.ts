@@ -550,10 +550,16 @@ export type Shot = {
   bindings: Binding[];
 };
 
+export type PromptRuleValidation = {
+  rulepack_id: string; rulepack_hash: string; rulepack_locked: boolean; passed: boolean;
+  violations: RuleViolationItem[]; warnings?: RuleViolationItem[]; next_step?: string | null;
+};
+
 export type PromptPreview = {
   shot_id: string; shot_revision: number; mode: string; compiled_prompt: string;
   sections: Record<string, string>; prompt_sha256: string; compiler_version: string;
   rule_version: string; labels: Record<string, string>; warnings: string[];
+  rule_validation?: PromptRuleValidation | null;
   reference_manifest: Array<{ label: string; asset_id: string; sha256: string; use_as: string }>;
   style_version_id: string; style_hash: string;
 };

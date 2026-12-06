@@ -1314,7 +1314,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="Shot not found")
         project = require_project(db, shot.project_id)
         preview = CreateJob(shot_id=shot.id)
-        request, _assets, compiler_meta = make_render_request(db, project, shot, preview)
+        request, _assets, compiler_meta = make_render_request(
+            db, project, shot, preview, enforce_rulepack=False,
+        )
         db.rollback()
         return {
             "shot_id": shot.id,
@@ -1327,6 +1329,7 @@ def create_app(
             "rule_version": request.rule_version,
             "labels": compiler_meta.get("labels", {}),
             "warnings": compiler_meta.get("warnings", []),
+            "rule_validation": compiler_meta.get("rule_validation"),
             "reference_manifest": jsonable_encoder(request.reference_manifest),
             "style_version_id": request.style_version_id,
             "style_hash": request.style_hash,

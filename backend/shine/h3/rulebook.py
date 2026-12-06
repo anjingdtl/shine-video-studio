@@ -432,6 +432,11 @@ class H3RulebookRegistry:
     def __init__(self, cache_root: Path | None = None):
         self.cache_root = cache_root
 
+    def builtin_pack(self) -> RulePack:
+        """In-memory view of the official built-in rule pack (never writes DB or locks)."""
+        manifest = builtin_manifest()
+        return RulePack(id=PACK_ID, manifest=manifest, sha256=digest(manifest), approved_at=utcnow())
+
     def ensure_builtin(self, db: Session) -> RulePack:
         pack = db.get(RulePack, PACK_ID)
         if pack is None:
