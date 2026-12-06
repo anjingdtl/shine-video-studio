@@ -5,6 +5,16 @@ const LMS = 'h3-lms-sharpness-v1';
 
 export type SecondPassMode = 'off' | typeof STANDARD | typeof LMS;
 
+/** Only for the moment before the server's option matrix arrives, or a frozen config that
+ *  predates the field.  The default itself is the server's fact; a backend test pins this
+ *  fallback to the contract's default so the two cannot drift apart. */
+export const LMS_FALLBACK_STRENGTH = 0.8;
+
+/** The default strength is read from the server's option matrix, never re-declared here. */
+export function lmsDefaultStrength(options?: SecondPassOptions | null): number {
+  return options?.recipe_options?.[LMS]?.lms_strength?.default ?? LMS_FALLBACK_STRENGTH;
+}
+
 export function readSecondPassMode(mode: unknown, enabled?: boolean): SecondPassMode {
   if (mode === 'off' || mode === STANDARD || mode === LMS) return mode;
   return enabled ? STANDARD : 'off';
@@ -18,7 +28,7 @@ export function buildSecondPass(mode: SecondPassMode, strength: number, standard
 
 export function secondPassLabel(config?: SecondPassConfig | null): string {
   if (!config?.enabled) return '';
-  return config.recipe_id === LMS ? `LMS 细节精修（${config.lms_strength ?? 1}）` : '标准二采';
+  return config.recipe_id === LMS ? `LMS 细节精修（${config.lms_strength ?? LMS_FALLBACK_STRENGTH}）` : '标准二采';
 }
 
 export function SecondPassSelector({ mode, strength, standardScale = 1, variantId, options, disabled, onMode,

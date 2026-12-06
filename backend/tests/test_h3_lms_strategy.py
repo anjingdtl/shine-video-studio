@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 
-from shine.comfy.graph_compiler import LMS_REQUIRED_NODES, LMS_SECOND_PASS_RECIPE, SecondPassSpec
+from shine.comfy.graph_compiler import (
+    LMS_DEFAULT_STRENGTH,
+    LMS_REQUIRED_NODES,
+    LMS_SECOND_PASS_RECIPE,
+    SecondPassSpec,
+)
 from shine.comfyops import deployment, setup_reconcile, setup_summary
 from shine.comfyops.capability import CAPABILITY_H3_LMS, LMS_CATALOG, catalog_capability
 from shine.comfyops.mode_capabilities import probe_optional_capabilities
+from shine.comfyops.models import ModelPackage
 from shine.strategy import DEFAULT_STRATEGY, GenerationStrategy, SecondPassConfig, strategy_blockers, strategy_options
 from tests.conftest import make_studio
 
@@ -35,12 +43,40 @@ def test_lms_identity_uses_the_locked_closure_and_effective_strength():
                 & {row["component_id"] for row in deployment.load_default_catalog()["components"]})
     first = GenerationStrategy(second_pass=SecondPassConfig(enabled=True, recipe_id=LMS_SECOND_PASS_RECIPE))
     second = GenerationStrategy(second_pass=SecondPassConfig(enabled=True, recipe_id=LMS_SECOND_PASS_RECIPE,
-                                                             lms_strength=0.8, denoise=0.9))
-    assert first.second_pass_spec().canonical_dict()["lms_strength"] == 1.0
-    assert second.second_pass_spec().canonical_dict()["lms_strength"] == 0.8
+                                                             lms_strength=1.0, denoise=0.9))
+    assert first.second_pass_spec().canonical_dict()["lms_strength"] == LMS_DEFAULT_STRENGTH
+    assert second.second_pass_spec().canonical_dict()["lms_strength"] == 1.0
     assert first.strategy_sha256() != second.strategy_sha256()
     assert set(first.second_pass_spec().canonical_dict()["weights"]) == {"h3_lms_accelerator", "h3_lms_sharpness"}
     assert second.second_pass.denoise == 0.25
+    # A stored LMS contract always carries the strength it was frozen with; the default
+    # only fills a missing one, so nothing frozen moves when the default changes.
+    assert first.model_dump()["second_pass"]["lms_strength"] == LMS_DEFAULT_STRENGTH
+
+
+def test_the_default_strength_is_one_value_everywhere():
+    assert LMS_DEFAULT_STRENGTH == 0.8
+    recipe = strategy_options(None)["second_pass"]["recipe_options"][LMS_SECOND_PASS_RECIPE]
+    assert recipe["lms_strength"]["default"] == LMS_DEFAULT_STRENGTH
+    spec = SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE).canonical_dict()
+    assert spec["lms_strength"] == LMS_DEFAULT_STRENGTH
+    # The UI reads the default from the option matrix; its pre-load fallback must not drift.
+    frontend = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "shared"
+                / "SecondPassSelector.tsx").read_text(encoding="utf-8")
+    assert f"LMS_FALLBACK_STRENGTH = {LMS_DEFAULT_STRENGTH}" in frontend
+
+
+def test_lms_weight_is_registered_under_its_verified_upstream_terms():
+    catalog = deployment.load_deployment_catalog(LMS_CATALOG)
+    lms = next(row for row in catalog["components"] if row["role"] == "h3_lms_sharpness")
+    # The author grants this LoRA no separate licence: LICENSES.md keeps every other LoRA
+    # under its applicable upstream terms (the declared MiniMax H3 base model licence), and
+    # the repository calls its LoRAs research models.  The pins are unchanged by this.
+    assert lms["license_id"] == "mixed-asset-licenses+minimax-h3-community-license-agreement"
+    assert lms["usage"] == "research"
+    assert lms["license_url"] == (f"https://huggingface.co/{lms['origin_repo']}/blob/"
+                                  f"{lms['origin_revision']}/LICENSES.md")
+    assert lms["files"][0]["sha256"] == "16f3195bc6bffa431c0598dc2031e520ba058b4fcbc9f104db9e3fdfdeacf60c"
 
 
 def test_disabled_recipe_never_reads_lms_setup_facts(monkeypatch):
@@ -87,6 +123,12 @@ def test_lms_uses_its_own_verified_resources_on_the_selected_instance(tmp_path, 
             assert strategy_blockers(strategy, db, settings)[0]["code"] == "LMS_BACKEND_UNAVAILABLE"
             receipt = setup_reconcile.reconcile_installation(db, settings, path=str(root), capability=CAPABILITY_H3_LMS)
             assert receipt["complete"] and receipt["downloaded_bytes"] == 0
+            # The preparation is what registers the licence in an environment: each package
+            # row carries the catalog's terms, read from the same file the test pinned above.
+            registered = {row.id: (row.payload["license_id"], row.payload["license_url"])
+                          for row in db.scalars(select(ModelPackage))}
+            assert registered == {row["component_id"]: (row["license_id"], row["license_url"])
+                                  for row in catalog["components"]}
             options = strategy_options(db, settings)["second_pass"]
             assert not options["supported"]  # standard 3D refine is missing
             assert options["recipe_options"][LMS_SECOND_PASS_RECIPE]["supported"]

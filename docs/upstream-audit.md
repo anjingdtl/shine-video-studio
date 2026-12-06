@@ -554,3 +554,50 @@ Shine 复用 ComfyUI 的 `LoraLoaderModelOnly` 节点和 `extra_model_paths` 配
 - Anything2Real 和 Multiple-Angles 的钉定模型卡声明 Apache 2.0。Multiple-Angles 使用 `<mva>` 开头的相机指令。[Anything2Real 作者模型库](https://huggingface.co/WarmBloodAban/Qwen-Image-2.1-LoRAs/tree/c4ab5473bfdf585fc19cfd1e280f79d2b0c79947)、[Multiple-Angles 作者模型卡](https://huggingface.co/akhaliq/Qwen-Image-2.1-Multiple-Angles-LoRA/blob/175b29b6eb41307473eebc363fca8fc198216b60/README.md)
 
 图谱复用既有 Qwen-Image-2.1 适配器和 ComfyUI 公开节点合同。本机 ComfyUI revision 为 `b0b743566f65daafc423b4fea8a2fbda94b3384a`。包含 LoRA 的图谱在 `QwenImage21Cache` 前串联模型补丁。Shine 仓库交付部署清单和配方。RTX 5080 的节点、推理和视觉结果见本轮验收记录。[ComfyUI 节点实现](https://github.com/Comfy-Org/ComfyUI/blob/b0b743566f65daafc423b4fea8a2fbda94b3384a/nodes.py)
+
+## 2026-12-06 H3 LMS 细节精修 LoRA 的上游与许可核实
+
+Shine 把 LMS Sharpness LoRA 作为可选、默认关闭的二次精修配方接入：权重只经既有受控下载器按需获取，
+上游代码与 UI 工作流都没有复制进仓库。安装清单是 `config/deployment/h3-lms-sharpness-windows-x64.json`，
+其中来源、修订、字节数与 SHA-256 沿用 2026-12-05 接入时钉住的值，本轮没有改动；本轮补做的是许可核实与登记。
+
+**来源与钉点**（与接入时一致）
+
+- 作者仓库 `Alissonerdx/Minimax-H3-ComfyUI`，revision `6121334513f6d8d406f2d36118a3845d602c13e2`
+  （lastModified `2026-10-12T20:58:19Z`，未设访问门禁）
+- LMS 权重 `loras/minimax_h3_lms_v1.0_r64.safetensors`，`1,239,664,536` 字节，
+  SHA-256 `16f3195bc6bffa431c0598dc2031e520ba058b4fcbc9f104db9e3fdfdeacf60c`
+- Turbo 加速权重来自 `Comfy-Org/MiniMax-H3@e5eb578a89295337b8ff433a035929ce0279e0b6`，
+  许可 `minimax-h3-community-license-agreement`（本轮未改）
+- 上游指南 `docs/lms.md` 本轮重新取回，SHA-256 `d3f165b8f50b536298a9b34dd4e842e0908d929266b48bf5980ce23533771bdb`，
+  与清单 `dependency_policy.upstream_guide_sha256` 钉住的值逐字节一致
+
+**许可原文**（2026-12-06 取回；当时本机可直连 `huggingface.co`，`raw` 地址返回 200）
+
+| 文件 | SHA-256 | 与本权重有关的原文 |
+| --- | --- | --- |
+| `README.md`（模型卡） | `dd391da25e447570a8cfa11730738cdeb5c4e42922ab10cf71f07a02c38b0ecd` | `license: other`、`license_name: mixed-asset-licenses`、`license_link` 指向 `LICENSES.md`、`base_model: MiniMaxAI/MiniMax-H3`；"These are research models, not finished tools."；"Licenses are specified by asset. … it does not apply to the other LoRAs, workflows, docs, or examples. Check each asset's applicable terms before use." |
+| `LICENSES.md` | `09c0e2f7dd958e815608be32fe9c774a76455c46322f2c405cd20dc68daafdf3` | 自定义的 Character Swap 许可只覆盖两个 Character Swap 权重；"This custom license does not cover the workflow JSON, documentation, example videos, ComfyUI or MiniMax H3 base-model files, or any other LoRA in this repository. Those assets retain their own applicable licenses and upstream terms." |
+| `LICENSE_CHARACTER_SWAP.md` | `05f40d615a6da3270b6997a8f02fbc3f9196de5b329878a307546499f24d427b` | 开头写明不许可 "MiniMax H3, ComfyUI, this repository's workflow, documentation, example videos, or other models"，"Their respective terms continue to apply"。**不适用于 LMS**，读它只为确认范围 |
+| `docs/lms.md` | `d3f165b8f50b536298a9b34dd4e842e0908d929266b48bf5980ce23533771bdb` | 没有许可或用途条款；作者建议的起点是 LoRA 强度 1.0 |
+| `MiniMaxAI/MiniMax-H3` 的 `LICENSE`（`main`，取回时点 2026-12-06） | `59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44` | MiniMax H3 COMMUNITY LICENSE AGREEMENT：适用地域为全球但排除欧盟、英国、韩国、美国；"Model Derivatives" 包括 "any modification of MiniMax H3" 与 "any work based on MiniMax H3"；第 III 节规定对修改件与 Model Derivatives "you may not impose additional or different terms and conditions on the use, reproduction, or distribution"；第 IV 节是商业条款（年收入超过 2000 万美元须另行书面授权；商业产品界面须显著标注 "MiniMax H3"） |
+
+**核实结论**（对原文的事实读法，不构成法律意见）
+
+1. 作者没有为 LMS 权重单独授牌。仓库级声明是 `other / mixed-asset-licenses`；`LICENSES.md` 把 LMS 在内的
+   其他 LoRA 排除在自定义许可之外，交由「各自适用的许可与上游条款」。
+2. 这个权重的适用上游条款是《MiniMax H3 社区许可协议》：作者声明其基座为 `MiniMaxAI/MiniMax-H3`，
+   协议对 "Model Derivatives" 的定义覆盖对基座的修改与基于基座的作品，并且不允许对它们的使用附加不同条款。
+3. 用途：作者称其 LoRA 为研究模型；本仓库对全部 MiniMax H3 系权重一律登记 `research`，LMS 沿用同一口径。
+   协议本身含商业条款，是否按商业用途登记是用户的决定，本轮不改。
+
+**登记**
+
+- 目录清单里 LMS 组件的 `license_id` 由占位的 `UNVERIFIED_ASSET_TERMS` 改为
+  `mixed-asset-licenses+minimax-h3-community-license-agreement`；`license_url` 仍指向该修订版的
+  `LICENSES.md`；`usage` 保持 `research`。`backend/tests/test_h3_lms_strategy.py` 锁住这一登记。
+- 许可字段在产品里属于包的内容身份（`comfyops/deployment.py` 中 `DECLARATION_FIELDS` 之外的字段都是
+  内容）。按 `register_catalog_packages` 的规则，已经用旧占位登记过该包的库，下次整备会得到
+  `CATALOG_COMPONENT_CHANGED`。权重钉点、校验回执（`component_identity` 只含修订与文件）与冻结图哈希
+  （`lms_recipe_identity()` 不含许可）都不含许可字段，所以已核验的字节不需要重新下载。
+- 权重不随安装包分发。是否放开由用户决定，见 [验收报告](ACCEPTANCE_20261205_H3_LMS_SHARPNESS.md) 第 10 节。

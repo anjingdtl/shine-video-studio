@@ -25,6 +25,7 @@ from shine.comfy.graph_compiler import (
     BASELINE_ACCELERATOR_ID,
     INT8_VARIANT_ID,
     LATENT_UPSCALER,
+    LMS_DEFAULT_STRENGTH,
     LMS_SECOND_PASS_RECIPE,
     MAX_STYLE_LORAS,
     PDD_FILE,
@@ -59,7 +60,7 @@ class SecondPassConfig(BaseModel):
         if self.enabled and self.recipe_id == LMS_SECOND_PASS_RECIPE:
             if self.latent_scale != 1.0:
                 raise ValueError("LMS_SCALE_MUST_BE_ONE: LMS 保持首采分辨率，请将倍率设为 1.0。")
-            self.lms_strength = 1.0 if self.lms_strength is None else self.lms_strength
+            self.lms_strength = LMS_DEFAULT_STRENGTH if self.lms_strength is None else self.lms_strength
             self.denoise = 0.25  # historical standard default, unused by the LMS sampler
         return self
 
@@ -466,7 +467,8 @@ def strategy_options(db, settings=None) -> dict:
                 LMS_SECOND_PASS_RECIPE: {
                     "supported": not lms_blockers, "blockers": lms_blockers,
                     "variant_ids": [INT8_VARIANT_ID],
-                    "experimental": True, "lms_strength": {"min_exclusive": 0.0, "max": 1.0, "default": 1.0},
+                    "experimental": True,
+                    "lms_strength": {"min_exclusive": 0.0, "max": 1.0, "default": LMS_DEFAULT_STRENGTH},
                 },
             },
         },

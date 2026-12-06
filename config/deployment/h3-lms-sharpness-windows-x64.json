@@ -12,7 +12,7 @@
       "origin_repo": "Alissonerdx/Minimax-H3-ComfyUI",
       "origin_revision": "6121334513f6d8d406f2d36118a3845d602c13e2",
       "origin_kind": "huggingface-lfs",
-      "license_id": "UNVERIFIED_ASSET_TERMS",
+      "license_id": "mixed-asset-licenses+minimax-h3-community-license-agreement",
       "license_url": "https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI/blob/6121334513f6d8d406f2d36118a3845d602c13e2/LICENSES.md",
       "usage": "research",
       "destination_family": "loras",

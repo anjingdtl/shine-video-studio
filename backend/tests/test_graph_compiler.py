@@ -80,7 +80,9 @@ def test_lms_frozen_graph_retains_strength_and_reconciles_only_its_own_vram_form
     spec = SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE, lms_strength=0.8)
     options = {"second_pass": spec, "image_count": 1}
     original = compile_ref2va_workflow(**options, low_vram_attention=False)
-    revised = compile_ref2va_workflow(image_count=1, second_pass=SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE))
+    # Another strength is another recipe; it is never a VRAM form of the frozen graph.
+    revised = compile_ref2va_workflow(
+        image_count=1, second_pass=SecondPassSpec(recipe_id=LMS_SECOND_PASS_RECIPE, lms_strength=1.0))
     assert original.recipe_sha256 != revised.recipe_sha256
     assert low_vram_attention_form_of_graph(original.graph_sha256, **options) is False
     assert low_vram_attention_form_of_graph(revised.graph_sha256, **options) is None

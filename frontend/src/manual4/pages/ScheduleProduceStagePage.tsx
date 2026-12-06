@@ -38,7 +38,7 @@ import {
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
-import { buildSecondPass, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
+import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
 
 type Props = {
@@ -71,7 +71,8 @@ type M4ScheduleConfigSnapshot = {
   seed: number;
   secondPassMode: SecondPassMode;
   secondPassScale: number;
-  lmsStrength: number;
+  /** 只存人选过的 LMS 强度；没人动过滑杆时不出现在快照里，取服务端的默认值。 */
+  lmsStrengthChoice?: number;
   upscaleEnabled: boolean;
   styleLoras: StyleLoraConfig[];
 };
@@ -128,8 +129,8 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
       secondPassMode: readSecondPassMode(parsed.secondPassMode, parsed.secondPassEnabled === true),
       secondPassScale: typeof parsed.secondPassScale === 'number' && parsed.secondPassScale >= 1 && parsed.secondPassScale <= 2
         ? parsed.secondPassScale : 1,
-      lmsStrength: typeof parsed.lmsStrength === 'number' && parsed.lmsStrength > 0 && parsed.lmsStrength <= 1
-        ? parsed.lmsStrength : 1,
+      lmsStrengthChoice: typeof parsed.lmsStrengthChoice === 'number' && parsed.lmsStrengthChoice > 0
+        && parsed.lmsStrengthChoice <= 1 ? parsed.lmsStrengthChoice : undefined,
       upscaleEnabled: Boolean(parsed.upscaleEnabled),
       styleLoras: sanitizeM4Loras(parsed.styleLoras),
     };
@@ -226,7 +227,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   const [seed, setSeed] = useState(initialSnapshotRef.current?.seed ?? 77);
   const [secondPassMode, setSecondPassMode] = useState<SecondPassMode>(initialSnapshotRef.current?.secondPassMode ?? 'off');
   const [secondPassScale, setSecondPassScale] = useState(initialSnapshotRef.current?.secondPassScale ?? 1);
-  const [lmsStrength, setLmsStrength] = useState(initialSnapshotRef.current?.lmsStrength ?? 1);
+  const [lmsStrengthChoice, setLmsStrengthChoice] = useState<number | null>(initialSnapshotRef.current?.lmsStrengthChoice ?? null);
+  // 没人选过强度时取服务端选项矩阵里的默认值（唯一定义在后端合同），前端不另写一个数。
+  const lmsStrength = lmsStrengthChoice ?? lmsDefaultStrength(state?.options.second_pass);
   const [upscaleEnabled, setUpscaleEnabled] = useState(initialSnapshotRef.current?.upscaleEnabled ?? false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(initialSnapshotRef.current?.styleLoras ?? []);
   const [snapshotPreview, setSnapshotPreview] = useState<{
@@ -252,11 +255,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       seed,
       secondPassMode,
       secondPassScale,
-      lmsStrength,
+      lmsStrengthChoice: lmsStrengthChoice ?? undefined,
       upscaleEnabled,
       styleLoras,
     });
-  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassMode, secondPassScale, lmsStrength, upscaleEnabled, styleLoras]);
+  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassMode, secondPassScale, lmsStrengthChoice, upscaleEnabled, styleLoras]);
 
   const markEdited = () => {
     hasPersistedOrEditedRef.current = true;
@@ -291,7 +294,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             cfg.second_pass?.enabled));
           if (cfg.second_pass?.enabled) {
             setSecondPassScale(cfg.second_pass.latent_scale ?? 1);
-            setLmsStrength(cfg.second_pass.lms_strength ?? 1);
+            setLmsStrengthChoice(typeof cfg.second_pass.lms_strength === 'number' && cfg.second_pass.lms_strength > 0
+              && cfg.second_pass.lms_strength <= 1 ? cfg.second_pass.lms_strength : null);
           }
           setUpscaleEnabled(Boolean(cfg.upscale && cfg.upscale.enabled));
           setStyleLoras(sanitizeM4Loras(cfg.style_loras));
@@ -1208,12 +1212,13 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               mode={activeRun?.config
                 ? readSecondPassMode(frozenSecondPass?.enabled ? frozenSecondPass.recipe_id : 'off', frozenSecondPass?.enabled)
                 : secondPassMode}
-              strength={activeRun?.config ? frozenSecondPass?.lms_strength ?? 1 : lmsStrength}
+              strength={activeRun?.config
+                ? frozenSecondPass?.lms_strength ?? lmsDefaultStrength(state?.options.second_pass) : lmsStrength}
               standardScale={activeRun?.config ? frozenSecondPass?.latent_scale ?? 1 : secondPassScale}
               variantId={activeRun?.config?.variant_id ?? variantId} options={state?.options.second_pass}
               disabled={hasActiveRun || Boolean(busyKey)}
               onMode={(mode) => { markEdited(); setSecondPassMode(mode); }}
-              onStrength={(strength) => { markEdited(); setLmsStrength(strength); }}
+              onStrength={(strength) => { markEdited(); setLmsStrengthChoice(strength); }}
               onGoSetup={onGoSetup}
             />
             <label className="m4-toolbar">

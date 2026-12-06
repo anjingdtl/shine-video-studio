@@ -78,6 +78,9 @@ PDD_FILE = "MiniMax-H3-Ref2VA-Acc-8Step.safetensors"
 LATENT_UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 STANDARD_SECOND_PASS_RECIPE = "h3-tail-refine-v1"
 LMS_SECOND_PASS_RECIPE = "h3-lms-sharpness-v1"
+#: The strength an LMS pass applies when the caller names none.  One value for
+#: the contract normalizer, the option matrix the UI reads and the compiler.
+LMS_DEFAULT_STRENGTH = 0.8
 LMS_REQUIRED_NODES = frozenset({
     "BasicScheduler", "CFGGuider", "CLIPTextEncode", "EmptyMiniMaxH3LatentAV",
     "GetImageSize", "LoraLoaderModelOnly", "MiniMaxH3AddGuide", "MiniMaxLowVRAMAttention",
@@ -452,7 +455,7 @@ class SecondPassSpec:
             return {
                 "recipe_id": self.recipe_id,
                 "latent_scale": 1.0,
-                "lms_strength": 1.0 if self.lms_strength is None else self.lms_strength,
+                "lms_strength": LMS_DEFAULT_STRENGTH if self.lms_strength is None else self.lms_strength,
                 **lms_recipe_identity(),
             }
         return {
@@ -836,7 +839,7 @@ def compile_ref2va_workflow(
             )
     lms = second_pass is not None and second_pass.recipe_id == LMS_SECOND_PASS_RECIPE
     if lms:
-        strength = 1.0 if second_pass.lms_strength is None else second_pass.lms_strength
+        strength = LMS_DEFAULT_STRENGTH if second_pass.lms_strength is None else second_pass.lms_strength
         if not 0 < strength <= 1.0 or second_pass.latent_scale != 1.0:
             raise GraphCompileError("LMS_PARAMETERS_INVALID", "LMS 强度须在 (0, 1] 内，且保持首采分辨率。")
     elif second_pass is not None:

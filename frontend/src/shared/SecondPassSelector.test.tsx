@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
-import { buildSecondPass, readSecondPassMode, SecondPassSelector } from './SecondPassSelector';
+import {
+  buildSecondPass, LMS_FALLBACK_STRENGTH, lmsDefaultStrength, readSecondPassMode, SecondPassSelector,
+} from './SecondPassSelector';
 
 it('preserves the selected LMS recipe when it needs setup and maps zero strength to off', () => {
   const onMode = vi.fn();
@@ -21,4 +23,24 @@ it('preserves the selected LMS recipe when it needs setup and maps zero strength
   expect(onMode).toHaveBeenCalledWith('off');
   expect(buildSecondPass(recipe, 0.8, 1.5)).toEqual({ enabled: true, recipe_id: recipe, lms_strength: 0.8, latent_scale: 1 });
   expect(readSecondPassMode(undefined, true)).toBe('h3-tail-refine-v1');
+});
+
+it('takes the default strength from the server option matrix and only falls back before it arrives', () => {
+  const recipe = 'h3-lms-sharpness-v1';
+  const variantId = 'h3-ref2va-int8-convrot';
+  const options = { supported: true, recipes: [recipe], blockers: [], recipe_options: {
+    [recipe]: { supported: true, variant_ids: [variantId], lms_strength: { min_exclusive: 0, max: 1, default: 0.8 } },
+  } };
+
+  // A caller that chose nothing hands the server's default to the slider and the request.
+  expect(lmsDefaultStrength(options)).toBe(0.8);
+  expect(buildSecondPass(recipe, lmsDefaultStrength(options)).lms_strength).toBe(0.8);
+  render(<SecondPassSelector mode={recipe} strength={lmsDefaultStrength(options)} variantId={variantId}
+    options={options} onMode={vi.fn()} onStrength={vi.fn()} />);
+  screen.getByText('LMS 强度 0.80');
+
+  // Without the matrix (still loading) the fallback is the same number, never the old 1.0.
+  expect(lmsDefaultStrength(undefined)).toBe(LMS_FALLBACK_STRENGTH);
+  expect(lmsDefaultStrength({ supported: false })).toBe(0.8);
+  expect(lmsDefaultStrength(null)).toBe(0.8);
 });

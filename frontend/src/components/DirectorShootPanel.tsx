@@ -37,7 +37,7 @@ import { GuideTip } from './GuideTip';
 import { ArmedButton } from './ArmedButton';
 import { RequiredAction } from './RequiredAction';
 import { rememberShootStrategy, storedShootStrategy } from '../productionProfile';
-import { buildSecondPass, readSecondPassMode, secondPassLabel, SecondPassSelector } from '../shared/SecondPassSelector';
+import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector } from '../shared/SecondPassSelector';
 
 function packageBlockers(error: unknown) {
   if (!(error instanceof ApiError)
@@ -204,6 +204,13 @@ const FALLBACK_OPTIONS: StrategyOptions = {
   upscale: [],
 };
 
+/** 只记住人选过的 LMS 强度。旧版本在没人动过滑杆时也会把当时的默认值写进存储，
+ *  所以换了一个键：读不到人选的值就回服务端的默认值。 */
+function chosenLmsStrength(stored: Record<string, unknown> | null): number | null {
+  return typeof stored?.lmsStrengthChoice === 'number' && stored.lmsStrengthChoice > 0 && stored.lmsStrengthChoice <= 1
+    ? stored.lmsStrengthChoice : null;
+}
+
 function sanitizeStoredLoras(raw: unknown): StyleLoraConfig[] {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -256,13 +263,14 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   const [orientation, setOrientation] = useState<Orientation>(stored?.orientation === 'portrait' ? 'portrait' : 'landscape');
   const [resolutionScale, setResolutionScale] = useState(typeof stored?.resolutionScale === 'number' ? stored.resolutionScale : 1.0);
   const [secondPassMode, setSecondPassMode] = useState(() => readSecondPassMode(stored?.secondPassMode, stored?.secondPass === true));
-  const [lmsStrength, setLmsStrength] = useState(typeof stored?.lmsStrength === 'number'
-    && stored.lmsStrength > 0 && stored.lmsStrength <= 1 ? stored.lmsStrength : 1);
+  // 没人选过强度时取服务端选项矩阵里的默认值（唯一定义在后端合同），前端不另写一个数。
+  const [lmsStrengthChoice, setLmsStrengthChoice] = useState<number | null>(() => chosenLmsStrength(stored));
+  const lmsStrength = lmsStrengthChoice ?? lmsDefaultStrength(options.second_pass);
   const [upscale, setUpscale] = useState(typeof stored?.upscale === 'boolean' ? stored.upscale : false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(() => sanitizeStoredLoras(stored?.styleLoras));
   useEffect(() => {
-    rememberShootStrategy(projectId, { variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrength, upscale, styleLoras });
-  }, [projectId, variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrength, upscale, styleLoras]);
+    rememberShootStrategy(projectId, { variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras });
+  }, [projectId, variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras]);
 
   const selectedVariantLoraSupported = useMemo(() => {
     const found = options.model_variants.find((row) => row.variant_id === variantId);
@@ -729,7 +737,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           </div>
           <SecondPassSelector mode={secondPassMode} strength={lmsStrength} variantId={variantId}
             options={options.second_pass} disabled={running || busy !== ''} onMode={setSecondPassMode}
-            onStrength={setLmsStrength} onGoSetup={onGoSetup} />
+            onStrength={setLmsStrengthChoice} onGoSetup={onGoSetup} />
           <div className="strategy-row">
             <span className="strategy-label">高清视频</span>
             {options.upscale.length === 0 && (
