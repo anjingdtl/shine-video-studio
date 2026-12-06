@@ -41,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -494,6 +495,18 @@ def _mark_worker_stopped(data_dir: Path) -> None:
             m4_engine.dispose()
 
 
+def _birth_to_iso(birth: str | None) -> str | None:
+    """Convert a Windows FILETIME UTC birth string into an ISO 8601 timestamp."""
+    if not birth:
+        return None
+    try:
+        ticks = int(birth)
+    except (TypeError, ValueError):
+        return None
+    unix_s = (ticks - 116444736000000000) / 10_000_000
+    return datetime.fromtimestamp(unix_s, tz=timezone.utc).astimezone().isoformat()
+
+
 def _start_worker(data_dir: Path) -> tuple[int, dict]:
     global _WORKER_HELD_STOP
     import stop_shine
@@ -550,8 +563,13 @@ def _start_worker(data_dir: Path) -> tuple[int, dict]:
             if entry is None:
                 entry = {"name": worker_name}
                 manifest.setdefault("processes", []).append(entry)
-            entry.update(pid=proc.pid, birth=birth, owners=owners,
-                         command=f"{sys.executable} -m {module_name}")
+            entry.update(
+                pid=proc.pid,
+                birth=birth,
+                start_time=_birth_to_iso(birth),
+                owners=owners,
+                command=f"{sys.executable} -m {module_name}",
+            )
             pids[worker_name] = proc.pid
         path = data_dir / "run" / "processes.json"
         tmp = path.with_suffix(f".new-{os.getpid()}")

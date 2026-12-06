@@ -66,16 +66,39 @@ function Exit-ShineStartupGuard($Guard) {
 }
 
 function Test-ShineRecordedProcessAlive($Entry) {
-    # The recorded pid is only trusted together with its recorded birth.
-    # A manifest read back through ConvertFrom-Json turns the ISO 8601
-    # start_time string into a [datetime] object; comparing that with -eq
-    # against a string silently formats it with the current culture and
-    # made every live worker look dead.  Normalise both sides to the
-    # round-trip format before comparing.
-    if (-not $Entry -or -not $Entry.pid) { return $false }
+    # Single OS birth identity fact shared with shine_supervisor.py (_worker_state)
+    # and stop_shine.py: verify recorded owners[].birth or birth (Windows FILETIME
+    # UTC ticks) against the live process so supervisor-restarted Workers match the
+    # launcher's liveness check. Fall back to start_time only for legacy records
+    # without birth fields.
+    if (-not $Entry) { return $false }
+    $owners = @()
+    if ($Entry.PSObject.Properties['owners'] -and $Entry.owners) {
+        $owners = @($Entry.owners | Where-Object { $_ -and $_.pid -and $_.birth })
+    }
+    if ($owners.Count -gt 0) {
+        foreach ($owner in $owners) {
+            $proc = Get-Process -Id ([int]$owner.pid) -ErrorAction SilentlyContinue
+            if (-not $proc) { continue }
+            try {
+                if ($proc.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() -eq [string]$owner.birth) {
+                    return $true
+                }
+            } catch { }
+        }
+        return $false
+    }
+    if (-not $Entry.pid) { return $false }
     $process = Get-Process -Id ([int]$Entry.pid) -ErrorAction SilentlyContinue
     if (-not $process) { return $false }
-    if ($Entry.start_time) {
+    if ($Entry.PSObject.Properties['birth'] -and $Entry.birth) {
+        try {
+            return ($process.StartTime.ToUniversalTime().ToFileTimeUtc().ToString() -eq [string]$Entry.birth)
+        } catch {
+            return $false
+        }
+    }
+    if ($Entry.PSObject.Properties['start_time'] -and $Entry.start_time) {
         $recorded = $Entry.start_time
         if ($recorded -is [datetime]) { $recorded = $recorded.ToString('o') }
         return ($process.StartTime.ToString('o') -eq [string]$recorded)

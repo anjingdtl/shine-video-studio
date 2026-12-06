@@ -211,3 +211,43 @@ Write-Output ('ALIVE=' + (Test-ShineRecordedProcessAlive $entry))
     # The regression is only meaningful when the engine really parsed the date.
     assert "TYPE_DATETIME" in lines or "TYPE_STRING" in lines
     assert "ALIVE=True" in lines
+
+
+def test_recorded_process_aliveness_uses_birth_when_start_time_is_stale():
+    """After supervisor restarts a Worker, birth/owners are authoritative even if start_time is stale."""
+    import json
+
+    from shine.comfyops.installer import process_identity
+
+    pid = os.getpid()
+    live_birth = process_identity(pid)
+    assert live_birth
+    live_json = json.dumps({
+        "pid": pid,
+        "start_time": "2026-01-01T00:00:00.0000000+08:00",
+        "birth": live_birth,
+        "owners": [{"pid": pid, "birth": live_birth}],
+    })
+    recycled_json = json.dumps({
+        "pid": pid,
+        "start_time": "2026-01-01T00:00:00.0000000+08:00",
+        "birth": "1",
+        "owners": [{"pid": pid, "birth": "1"}],
+    })
+    command = (
+        f". '{REPO / 'scripts' / 'shine_startup_guard.ps1'}'\n"
+        f"$live = '{live_json}' | ConvertFrom-Json\n"
+        f"$recycled = '{recycled_json}' | ConvertFrom-Json\n"
+        "Write-Output ('LIVE=' + (Test-ShineRecordedProcessAlive $live))\n"
+        "Write-Output ('RECYCLED=' + (Test-ShineRecordedProcessAlive $recycled))\n"
+    )
+    result = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.strip().splitlines()
+    assert "LIVE=True" in lines
+    assert "RECYCLED=False" in lines

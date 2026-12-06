@@ -121,6 +121,31 @@ def test_a_live_worker_process_is_recognised(tmp_path):
     assert report["worker"] is True
 
 
+def test_a_supervisor_restarted_worker_with_updated_birth_is_recognised(tmp_path):
+    from shine.comfyops.installer import process_identity
+
+    pid = os.getpid()
+    birth = process_identity(pid)
+    assert birth
+    record = {
+        "api_port": 1,
+        "web_port": 2,
+        "processes": [
+            {"name": "api", "pid": 999999, "listener_pid": 999999},
+            {"name": "web", "pid": 999999, "listener_pid": 999999},
+            {
+                "name": "worker",
+                "pid": pid,
+                "start_time": "2026-01-01T00:00:00.0000000+08:00",
+                "birth": birth,
+                "owners": [{"pid": pid, "birth": birth}],
+            },
+        ],
+    }
+    report = run_harness(tmp_path, record)
+    assert report["worker"] is True
+
+
 def test_a_stack_started_without_a_worker_is_not_reported_as_broken(tmp_path):
     record = {
         "api_port": 1,
