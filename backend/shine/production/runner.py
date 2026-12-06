@@ -130,8 +130,30 @@ def _batch_plan(
                         "episode_id": episode.episode_id,
                         "position": index,
                         "shots": [
-                            [shot["shot_id"], shot["revision"], shot["spec_sha256"],
-                             [binding["asset_id"] for binding in shot.get("bindings", [])]]
+                            (
+                                [
+                                    shot["shot_id"],
+                                    shot["revision"],
+                                    shot["spec_sha256"],
+                                    [binding["asset_id"] for binding in shot.get("bindings", [])],
+                                    {
+                                        "mode": shot["generation"].get("mode"),
+                                        "effective_strategy_sha256": (
+                                            shot["generation"].get("effective_strategy_sha256")
+                                        ),
+                                        "reference_manifest_sha256": (
+                                            shot["generation"].get("reference_manifest_sha256")
+                                        ),
+                                    },
+                                ]
+                                if isinstance(shot.get("generation"), dict)
+                                else [
+                                    shot["shot_id"],
+                                    shot["revision"],
+                                    shot["spec_sha256"],
+                                    [binding["asset_id"] for binding in shot.get("bindings", [])],
+                                ]
+                            )
                             for shot in current
                         ],
                     }
@@ -601,17 +623,53 @@ def _create_series_for_batch(
     profile = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
     if profile is None and frozen_strategy is None:
         raise RunBlocked("WORKFLOW_PROFILE_MISSING")
+
+    from shine.director.package import (
+        frozen_shot_generation_for_package,
+        package_has_frozen_shot_generations,
+    )
+
+    frozen_generation_by_shot: dict[str, dict[str, Any]] = {}
+    if package is not None and package_has_frozen_shot_generations(package):
+        for shot_id in batch.shot_ids:
+            gen, is_legacy = frozen_shot_generation_for_package(db, package, shot_id)
+            if gen is None and not is_legacy and frozen_strategy is not None:
+                raise RunBlocked("SHOT_GENERATION_CONTRACT_MISSING", shot_id)
+            if gen is not None:
+                frozen_generation_by_shot[shot_id] = gen
+
     if frozen_strategy is not None:
         # Validate the frozen contract once more at dispatch: a strategy that
         # stopped being available on this machine must not silently start a
-        # run under a substituted variant.
+        # run under a substituted variant. For new packages with per-shot
+        # frozen contracts, check each shot's projected effective_strategy.
         from shine.strategy import GenerationStrategy, strategy_blockers
 
         try:
             strategy_contract = GenerationStrategy.model_validate(frozen_strategy)
         except ValueError as exc:
             raise RunBlocked("STRATEGY_CONTRACT_INVALID") from exc
-        if strategy_blockers(strategy_contract, db, settings):
+        if frozen_generation_by_shot:
+            checked_shas: set[str] = set()
+            for shot_id, gen in frozen_generation_by_shot.items():
+                mode_res = gen.get("mode_resolution") or {}
+                if isinstance(mode_res, dict) and mode_res.get("blocked_code"):
+                    raise RunBlocked(str(mode_res["blocked_code"]), shot_id)
+                raw_eff = gen.get("effective_strategy")
+                if raw_eff is None:
+                    raise RunBlocked("SHOT_GENERATION_CONTRACT_MISSING", shot_id)
+                try:
+                    eff_contract = GenerationStrategy.model_validate(raw_eff)
+                except ValueError as exc:
+                    raise RunBlocked("STRATEGY_CONTRACT_INVALID", shot_id) from exc
+                eff_sha = eff_contract.strategy_sha256()
+                if gen.get("effective_strategy_sha256") and eff_sha != gen.get("effective_strategy_sha256"):
+                    raise RunBlocked("SHOT_GENERATION_CONTRACT_TAMPERED", shot_id)
+                if eff_sha not in checked_shas:
+                    checked_shas.add(eff_sha)
+                    if strategy_blockers(eff_contract, db, settings):
+                        raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH", shot_id) from None
+        elif strategy_blockers(strategy_contract, db, settings):
             raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH") from None
     project = db.get(Project, run.project_id)
     if project is None:
@@ -653,8 +711,11 @@ def _create_series_for_batch(
     # derives the reference outside the write transaction.
     defer_first = ShotSpec.model_validate(in_order[0].spec).continuity.mode.value != "cut"
     try:
-        series, _job = create_series(db, project, in_order, body=body, settings=settings, offline=False,
-                                     defer_first=defer_first)
+        series, _job = create_series(
+            db, project, in_order, body=body, settings=settings, offline=False,
+            defer_first=defer_first,
+            frozen_generation_by_shot=frozen_generation_by_shot or None,
+        )
     except HTTPException as exc:
         from shine.h3.rulebook import summarize_rule_report
 
@@ -1605,7 +1666,15 @@ def _resume_safe_pre_submit_series(
                     return False
                 if contract.strategy_sha256() != binding_pin.get("strategy_sha256"):
                     return False
-                if strategy_blockers(contract, db):
+                pinned_shot_entry = pinned_shots.get(shot.id) or {}
+                pinned_gen = pinned_shot_entry.get("generation") if isinstance(pinned_shot_entry, dict) else None
+                check_contract = contract
+                if isinstance(pinned_gen, dict) and pinned_gen.get("effective_strategy") is not None:
+                    try:
+                        check_contract = GenerationStrategy.model_validate(pinned_gen["effective_strategy"])
+                    except ValueError:
+                        return False
+                if strategy_blockers(check_contract, db):
                     return False
         else:
             return False

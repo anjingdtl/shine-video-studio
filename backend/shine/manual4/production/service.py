@@ -16,13 +16,16 @@ from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
     FL2VA_DEFAULT_ACCELERATOR_ID,
     FL2VA_VARIANT_ID,
+    GenerationStrategy,
     M4GraphCompileError,
     StyleLoraError,
     StyleLoraSpec,
+    UpscaleConfig,
     apply_style_lora_triggers,
     compile_m4_h3_workflow,
     evaluate_style_lora_selection,
     fl2va_machine_readiness_for_platform,
+    project_strategy_for_shot_mode,
     resolve_shot_generation_mode,
     verified_variants_catalog,
 )
@@ -373,6 +376,7 @@ def get_production_state(
             valid_frozen, invalid_reason = validate_frozen_prompt_for_shot(m4_db, sh, frozen or invalidated)
             lj = latest_job_by_shot.get(sh.id)
             seed_text, seed_origin = resolve_stage1_seed_prompt(stage1_payload_map.get(sh.shot_code), sh)
+            is_fl2va_preview = mode_res.mode.value in {"I2VA", "FL2VA"}
             shots_by_ep.setdefault(sh.episode_id, []).append(
                 {
                     "id": sh.id,
@@ -388,6 +392,9 @@ def get_production_state(
                     "generation_mode_override": mode_override,
                     "resolved_generation_mode": mode_res.mode.value,
                     "mode_resolution": mode_res.to_dict(),
+                    "effective_variant_id": FL2VA_VARIANT_ID if is_fl2va_preview else None,
+                    "effective_accelerator_id": FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_preview else None,
+                    "second_pass_supported": not is_fl2va_preview,
                     "frame_roles": frame_roles,
                     "anchor_shot_id": sh.anchor_shot_id,
                     "carry_prev_tail": bool(sh.carry_prev_tail),
@@ -806,34 +813,7 @@ def _build_snapshot_payload(
     if confirmed is None:
         raise HTTPException(409, {"code": "M4_STORYBOARD_NOT_CONFIRMED", "message": "请先在①确认分镜计划。"})
 
-    resolved_loras: tuple[StyleLoraSpec, ...] = ()
     raw_loras = list(style_loras or [])
-    if raw_loras:
-        if platform_db is not None:
-            try:
-                resolved_loras = evaluate_style_lora_selection(
-                    platform_db,
-                    settings,
-                    raw_loras,
-                    variant_id=variant_id,
-                )
-            except StyleLoraError as exc:
-                raise HTTPException(
-                    exc.http_status,
-                    {"code": exc.code, "message": exc.message, "details": exc.details},
-                ) from exc
-        else:
-            resolved_loras = tuple(
-                StyleLoraSpec(
-                    lora_id=str(item.get("lora_id") or ""),
-                    lora_name=str(item.get("lora_name") or ""),
-                    sha256=str(item.get("sha256") or "").lower(),
-                    strength_model=float(item.get("strength_model", 0.65)),
-                    trigger_word=str(item.get("trigger_word") or ""),
-                )
-                for item in raw_loras
-            )
-
     selected_shots = _resolve_scope_shots(m4_db, project, confirmed, scope_kind, scope_target_ids)
     # Build authoritative immediate-predecessor map within each episode so non-contiguous
     # multi-shot selections (e.g. shots 1 & 3) resolve last_frame from the true prior shot.
@@ -848,13 +828,30 @@ def _build_snapshot_payload(
         prev_shot_id_in_ep[csh.id] = last_by_ep.get(csh.episode_id)
         last_by_ep[csh.episode_id] = csh.id
 
+    normalized_upscale = _normalize_upscale_config(upscale)
     try:
         second_pass_config = SecondPassConfig.model_validate(second_pass or {})
+        base_strategy = GenerationStrategy(
+            generation_mode="Ref2VA",
+            model_variant_id=variant_id,
+            accelerator_id=accelerator_id,
+            second_pass=second_pass_config,
+            upscale=UpscaleConfig.model_validate(normalized_upscale) if normalized_upscale else UpscaleConfig(),
+        )
     except ValueError as exc:
         raise HTTPException(422, {"code": "STRATEGY_INVALID", "message": str(exc)[:500]}) from exc
     sp_spec = second_pass_config.to_spec()
     if sp_spec and sp_spec.recipe_id == LMS_SECOND_PASS_RECIPE:
         second_pass = second_pass_config.model_dump(mode="json")
+
+    fl2va_ready_now = (
+        bool(fl2va_machine_readiness_for_platform(platform_db, settings).get("available"))
+        if platform_db is not None
+        else False
+    )
+    resolved_loras_by_variant: dict[str, tuple[StyleLoraSpec, ...]] = {}
+    projected_strategies_for_gate: dict[str, tuple[str, dict[str, Any], tuple[StyleLoraSpec, ...]]] = {}
+    resolved_loras: tuple[StyleLoraSpec, ...] = ()
 
     items: list[dict[str, Any]] = []
     for idx, sh in enumerate(selected_shots):
@@ -955,11 +952,6 @@ def _build_snapshot_payload(
         has_continuity_source = sh.continuity_mode == "last_frame" and (
             in_batch_prev or resolved_prev_job_id is not None
         )
-        fl2va_ready_now = (
-            bool(fl2va_machine_readiness_for_platform(platform_db, settings).get("available"))
-            if platform_db is not None
-            else False
-        )
         prev_sh_obj = m4_db.get(M4Shot, true_prev_shot_id) if true_prev_shot_id else None
         prev_sh_manifest = build_shot_reference_manifest(m4_db, prev_sh_obj) if prev_sh_obj is not None else None
         mode_res, _mode_override, frame_roles = _resolve_m4_shot_mode(
@@ -984,19 +976,71 @@ def _build_snapshot_payload(
             )
         shot_mode = mode_res.mode.value
         is_fl2va_shot = shot_mode in {"I2VA", "FL2VA"}
-        if is_fl2va_shot and sp_spec is not None:
-            raise HTTPException(
-                409,
-                {
-                    "code": "SECOND_PASS_UNSUPPORTED_FOR_MODE",
-                    "shot_id": sh.id,
-                    "shot_code": sh.shot_code,
-                    "generation_mode": shot_mode,
-                    "message": f"镜头 {sh.shot_code} 使用 {shot_mode} 模式，第一期二次精修仅支持 Ref2VA 模式。",
-                },
-            )
-        eff_variant_id = FL2VA_VARIANT_ID if is_fl2va_shot else variant_id
-        eff_accelerator_id = FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id
+        # Shared projection semantics with 7-stage: second_pass / LMS is Ref2VA-only
+        # and is excluded per-shot on I2VA/FL2VA with explicit reasons rather than
+        # blocking the whole batch.
+        projection = project_strategy_for_shot_mode(base_strategy, shot_mode)  # type: ignore[arg-type]
+        eff_strategy = projection.effective_strategy
+        eff_variant_id = projection.variant_id
+        eff_accelerator_id = projection.accelerator_id
+        eff_sp_spec = eff_strategy.second_pass_spec()
+
+        shot_resolved_loras: tuple[StyleLoraSpec, ...] = ()
+        if raw_loras:
+            if eff_variant_id in resolved_loras_by_variant:
+                shot_resolved_loras = resolved_loras_by_variant[eff_variant_id]
+            elif platform_db is not None:
+                try:
+                    shot_resolved_loras = evaluate_style_lora_selection(
+                        platform_db,
+                        settings,
+                        raw_loras,
+                        variant_id=eff_variant_id,
+                    )
+                except StyleLoraError as exc:
+                    raise HTTPException(
+                        exc.http_status,
+                        {
+                            "code": exc.code,
+                            "message": exc.message,
+                            "details": exc.details,
+                            "shot_id": sh.id,
+                            "shot_code": sh.shot_code,
+                            "generation_mode": shot_mode,
+                        },
+                    ) from exc
+                resolved_loras_by_variant[eff_variant_id] = shot_resolved_loras
+            else:
+                if eff_variant_id != "h3-ref2va-int8-convrot":
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "VARIANT_LORA_UNSUPPORTED",
+                            "message": f"模型变体 {eff_variant_id} 暂不支持挂载风格 LoRA（V1 仅在 INT8 主线启用）。",
+                            "details": {"variant_id": eff_variant_id},
+                            "shot_id": sh.id,
+                            "shot_code": sh.shot_code,
+                            "generation_mode": shot_mode,
+                        },
+                    )
+                shot_resolved_loras = tuple(
+                    StyleLoraSpec(
+                        lora_id=str(item.get("lora_id") or ""),
+                        lora_name=str(item.get("lora_name") or ""),
+                        sha256=str(item.get("sha256") or "").lower(),
+                        strength_model=float(item.get("strength_model", 0.65)),
+                        trigger_word=str(item.get("trigger_word") or ""),
+                    )
+                    for item in raw_loras
+                )
+                resolved_loras_by_variant[eff_variant_id] = shot_resolved_loras
+            if not resolved_loras:
+                resolved_loras = shot_resolved_loras
+
+        projected_strategies_for_gate.setdefault(
+            projection.effective_strategy_sha256,
+            (shot_mode, eff_strategy.model_dump(mode="json"), shot_resolved_loras),
+        )
         extra_last_frame = 1 if (has_continuity_source and not is_fl2va_shot) else 0
         guide_slot = (img_count + 1) if (has_continuity_source and not is_fl2va_shot) else None
         try:
@@ -1004,14 +1048,14 @@ def _build_snapshot_payload(
                 generation_mode=shot_mode,
                 variant_id=eff_variant_id,
                 accelerator_id=eff_accelerator_id,
-                second_pass=None if is_fl2va_shot else sp_spec,
+                second_pass=eff_sp_spec,
                 aspect_ratio=sh.aspect_ratio,
                 resolution_scale=resolution_scale,
                 image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
                 audio_count=0 if is_fl2va_shot else aud_count,
                 video_count=0 if is_fl2va_shot else vid_count,
                 first_frame_guide_slot=guide_slot,
-                style_loras=resolved_loras,
+                style_loras=shot_resolved_loras,
             )
         except M4GraphCompileError as exc:
             raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
@@ -1038,7 +1082,7 @@ def _build_snapshot_payload(
                 )
 
         width, height = frame_size(sh.aspect_ratio, resolution_scale)
-        effective_prompt_text = apply_style_lora_triggers(latest_prompt.prompt_text, resolved_loras)
+        effective_prompt_text = apply_style_lora_triggers(latest_prompt.prompt_text, shot_resolved_loras)
         effective_prompt_sha = hashlib.sha256(effective_prompt_text.encode("utf-8")).hexdigest()
         snap_alignment = evaluate_prompt_reference_alignment(
             latest_prompt.prompt_text,
@@ -1061,6 +1105,10 @@ def _build_snapshot_payload(
                 "generation_mode": shot_mode,
                 "variant_id": eff_variant_id,
                 "accelerator_id": eff_accelerator_id,
+                "effective_strategy_sha256": projection.effective_strategy_sha256,
+                "second_pass_applied": bool(eff_sp_spec is not None),
+                "excluded_features": [dict(x) for x in projection.excluded_features],
+                "strategy_warnings": list(projection.warnings),
                 "frame_roles": frame_roles,
                 "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
                 "mode_resolution": mode_res.to_dict(),
@@ -1085,39 +1133,41 @@ def _build_snapshot_payload(
             }
         )
 
-    normalized_upscale = _normalize_upscale_config(upscale)
     if platform_db is not None and provider == "comfyui":
         from shine.foundation.environment import h3_strategy_blockers
 
-        try:
-            live_blockers = h3_strategy_blockers(
-                variant_id=variant_id,
-                accelerator_id=accelerator_id,
-                second_pass=second_pass,
-                upscale=normalized_upscale,
-                style_loras=[spec.canonical_dict() for spec in resolved_loras] if resolved_loras else None,
-                db=platform_db,
-                settings=settings,
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                422,
-                {"code": "STRATEGY_INVALID", "message": "生产策略合同不合法。", "details": str(exc)[:500]},
-            ) from exc
-        if live_blockers:
-            first_msg = str(
-                live_blockers[0].get("detail")
-                or live_blockers[0].get("message")
-                or "所选生产策略在本机不可用，不会替换成其他方案。"
-            )
-            raise HTTPException(
-                409,
-                {
-                    "code": "STRATEGY_BLOCKED",
-                    "message": first_msg,
-                    "blockers": live_blockers,
-                },
-            )
+        for _sha, (gate_mode, eff_payload, gate_loras) in projected_strategies_for_gate.items():
+            try:
+                live_blockers = h3_strategy_blockers(
+                    generation_mode=gate_mode,
+                    variant_id=str(eff_payload["model_variant_id"]),
+                    accelerator_id=str(eff_payload["accelerator_id"]),
+                    second_pass=eff_payload.get("second_pass"),
+                    upscale=normalized_upscale,
+                    style_loras=[spec.canonical_dict() for spec in gate_loras] if gate_loras else None,
+                    db=platform_db,
+                    settings=settings,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    422,
+                    {"code": "STRATEGY_INVALID", "message": "生产策略合同不合法。", "details": str(exc)[:500]},
+                ) from exc
+            if live_blockers:
+                first_msg = str(
+                    live_blockers[0].get("detail")
+                    or live_blockers[0].get("message")
+                    or "所选生产策略在本机不可用，不会替换成其他方案。"
+                )
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "STRATEGY_BLOCKED",
+                        "message": first_msg,
+                        "generation_mode": gate_mode,
+                        "blockers": live_blockers,
+                    },
+                )
 
     config_json: dict[str, Any] = {
         "variant_id": variant_id,
@@ -1143,6 +1193,10 @@ def _build_snapshot_payload(
                 {
                     "shot_id": i["shot_id"],
                     "shot_revision": i["shot_revision"],
+                    "generation_mode": i["generation_mode"],
+                    "variant_id": i["variant_id"],
+                    "accelerator_id": i["accelerator_id"],
+                    "effective_strategy_sha256": i["effective_strategy_sha256"],
                     "prompt_sha256": i["prompt_sha256"],
                     "reference_manifest_sha256": i["reference_manifest_sha256"],
                     "recipe_sha256": i["recipe_sha256"],

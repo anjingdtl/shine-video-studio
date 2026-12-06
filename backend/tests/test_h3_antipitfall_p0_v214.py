@@ -230,7 +230,7 @@ def test_camera_positive_sanitizer_rewrites_bare_negations_and_preserves_replace
 
 
 def test_compiler_214_guardrails_and_exact_213_and_earlier_replay():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.22.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
     assert LEGACY_ANTIPITFALL_V214_COMPILER_VERSION in LEGACY_2140_VERSIONS
     assert LEGACY_ANTIPITFALL_V214_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
     assert LEGACY_IMAGE_ONLY_STYLE_V213_COMPILER_VERSION == "shine-h3-compiler/2.13.0"

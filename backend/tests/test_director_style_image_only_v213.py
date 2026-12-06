@@ -438,7 +438,7 @@ def test_landed_shot_omits_director_camera_and_ambience_and_h3_213_replays_v212_
     assert shot["spec"]["director_style_technique_ids"] == []
 
     # Compiler 2.13.0+ version constants & stripping of legacy camera["director_style"].
-    assert COMPILER_VERSION == "shine-h3-compiler/2.22.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION == "shine-h3-compiler/2.12.0"
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION in LEGACY_2120_VERSIONS
     assert LEGACY_GROUNDING_V212_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS

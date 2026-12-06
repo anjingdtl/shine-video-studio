@@ -99,7 +99,14 @@ from shine.h3.mode_policy import (
 )
 from shine.h3.mode_policy import allows as allows_generation_mode
 from shine.quality.technical import TechnicalExpectations, TechnicalQC
-from shine.strategy import SecondPassConfig, StyleLoraConfig  # the contract both lines reach via this facade
+from shine.strategy import (  # the contract both lines reach via this facade
+    GenerationStrategy,
+    SecondPassConfig,
+    ShotStrategyProjection,
+    StyleLoraConfig,
+    UpscaleConfig,
+    project_strategy_for_shot_mode,
+)
 
 MAX_IMAGE_SLOTS = IMAGE_REFERENCE_LIMIT
 MAX_AUDIO_SLOTS = AUDIO_REFERENCE_LIMIT
@@ -1249,7 +1256,12 @@ __all__ = [
     "MAX_VIDEO_SLOTS",
     "ModePolicyError",
     "ModeResolution",
+    "GenerationStrategy",
     "SecondPassConfig",
+    "ShotStrategyProjection",
+    "StyleLoraConfig",
+    "UpscaleConfig",
+    "project_strategy_for_shot_mode",
     "SecondPassSpec",
     "StyleLoraConfig",
     "StyleLoraError",

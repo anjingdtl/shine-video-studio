@@ -797,6 +797,9 @@ export type M4ProductionShot = {
   generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   resolved_generation_mode?: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   mode_resolution?: M4ShotModeResolution | null;
+  effective_variant_id?: string | null;
+  effective_accelerator_id?: string | null;
+  second_pass_supported?: boolean;
   frame_roles?: Record<string, 'first_frame' | 'last_frame'>;
   stage1_source_prompt?: string | null;
   stage1_prompt_origin?: 'source_prompt' | 'storyboard_summary' | null;

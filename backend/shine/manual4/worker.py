@@ -986,6 +986,21 @@ def _execute_single_job(
             else os.getenv("SHINE_H3_OOM_LOW_VRAM_RETRY", "1").strip().lower() not in {"0", "false", "no", "off"}
         )
 
+        shot_generation_mode = str(snap_item.get("generation_mode") or "Ref2VA").strip()
+        is_fl2va_shot = shot_generation_mode in {"I2VA", "FL2VA"}
+        eff_variant_id = str(snap_item.get("variant_id") or (FL2VA_VARIANT_ID if is_fl2va_shot else variant_id))
+        eff_accelerator_id = str(
+            snap_item.get("accelerator_id") or (FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id)
+        )
+        shot_second_pass_spec = (
+            None
+            if (is_fl2va_shot or snap_item.get("second_pass_applied") is False)
+            else sp_spec
+        )
+        raw_frame_roles = snap_item.get("frame_roles")
+        shot_frame_roles = dict(raw_frame_roles) if isinstance(raw_frame_roles, dict) else {}
+        uses_continuity_first = bool(snap_item.get("uses_continuity_first_frame"))
+
         resolved_loras: tuple[StyleLoraSpec, ...] = ()
         if raw_style_loras:
             if video_stub is None and comfy_client is not None and object_info is None:
@@ -996,7 +1011,7 @@ def _execute_single_job(
                         pdb,
                         settings,
                         raw_style_loras,
-                        variant_id=variant_id,
+                        variant_id=eff_variant_id,
                         object_info=object_info,
                     )
             else:
@@ -1010,16 +1025,6 @@ def _execute_single_job(
                     )
                     for item in raw_style_loras
                 )
-
-        shot_generation_mode = str(snap_item.get("generation_mode") or "Ref2VA").strip()
-        is_fl2va_shot = shot_generation_mode in {"I2VA", "FL2VA"}
-        eff_variant_id = str(snap_item.get("variant_id") or (FL2VA_VARIANT_ID if is_fl2va_shot else variant_id))
-        eff_accelerator_id = str(
-            snap_item.get("accelerator_id") or (FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id)
-        )
-        raw_frame_roles = snap_item.get("frame_roles")
-        shot_frame_roles = dict(raw_frame_roles) if isinstance(raw_frame_roles, dict) else {}
-        uses_continuity_first = bool(snap_item.get("uses_continuity_first_frame"))
 
         guide_slot = (
             None
@@ -1051,7 +1056,7 @@ def _execute_single_job(
                 generation_mode=shot_generation_mode,
                 variant_id=eff_variant_id,
                 accelerator_id=eff_accelerator_id,
-                second_pass=None if is_fl2va_shot else sp_spec,
+                second_pass=shot_second_pass_spec,
                 image_count=stub_img_count,
                 audio_count=0 if is_fl2va_shot else len(aud_items),
                 video_count=0 if is_fl2va_shot else total_vid_count,
@@ -1244,7 +1249,7 @@ def _execute_single_job(
                 references=eff_refs,
                 variant_id=eff_variant_id,
                 accelerator_id=eff_accelerator_id,
-                second_pass=None if is_fl2va_shot else sp_spec,
+                second_pass=shot_second_pass_spec,
                 idempotency_key=idempotency_key,
                 recipe_sha256=snap_item.get("recipe_sha256"),
                 extra_data={"shine_line": "manual4", "job_id": job_id, "run_id": run_info["id"]},

@@ -15,7 +15,7 @@ from shine.foundation.h3_audio import (
     sanitize_positive_performance_text,
     strip_h3_markdown_formatting,
 )
-from shine.h3.film_type import film_type_sentence
+from shine.h3.film_type import empty_shot_film_type_sentence, film_type_sentence
 from shine.h3.narrator import is_narrator_speaker, narrator_sentence
 from shine.h3.spoken_language import (
     DEFAULT_SPOKEN_LANGUAGE,
@@ -195,7 +195,14 @@ LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION = "shine-h3-compiler/2.21.0"
 # <Video> labels in I2VA/FL2VA prose, empty-environment I2VA first-frame crowd-free lock,
 # and pixel-locked tail-frame continuity phrasing. Ref2VA stays byte-identical to 2.21.0,
 # and all 29 historical versions (1.2.1..2.21.0) replay byte-for-byte unchanged.
-COMPILER_VERSION = "shine-h3-compiler/2.22.0"
+LEGACY_FL2VA_V222_COMPILER_VERSION = "shine-h3-compiler/2.22.0"
+# 2.23.0: RTX 5080 real-machine A/B fix for unpopulated I2VA / FL2VA empty-environment shots —
+# omit performer acting prose, global Blocking/Editing rhythm/Color palette/Lighting overrides,
+# human-performer film-type wording, FL2VA "and posture", and action-impact Foley in empty
+# I2VA/FL2VA scenes so locked empty plates stay free of hallucinated people or light sources.
+# Ref2VA stays byte-identical to 2.21.0/2.22.0, and all 30 historical versions (1.2.1..2.22.0)
+# replay byte-for-byte unchanged.
+COMPILER_VERSION = "shine-h3-compiler/2.23.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -226,6 +233,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
     LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
     LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
+    LEGACY_FL2VA_V222_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -355,6 +363,11 @@ LEGACY_2210_VERSIONS = (
     *LEGACY_2200_VERSIONS,
     LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
 )
+#: Versions that keep the 2.22.0 and earlier I2VA/FL2VA wording (all 30 historical versions).
+LEGACY_2220_VERSIONS = (
+    *LEGACY_2210_VERSIONS,
+    LEGACY_FL2VA_V222_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -476,6 +489,9 @@ class _Context:
     #: 2.22.0+: I2VA/FL2VA-specific empty-environment lock, tail-frame continuation
     #: phrasing, and strict prohibition of dangling <Subject>/<Audio>/<Video> tags.
     fl2va_v222: bool = False
+    #: 2.23.0+: clean unpopulated I2VA/FL2VA empty-environment shots (no performer acting
+    #: prose, no global color/lighting/blocking overrides, pure atmospheric soundscape).
+    fl2va_empty_clean_v223: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -504,6 +520,7 @@ def _style_sentences(
     thin_shell: bool = False,
     immersion_foley: bool = False,
     shot_scoped_staging: bool = False,
+    empty_scene_plate: bool = False,
 ) -> str:
     if include_sound:
         sound_clause = f"Performance and sound: {style.sound_performance}."
@@ -525,7 +542,11 @@ def _style_sentences(
         if unsanitized_style
         else (sanitize_non_vocal_style_text(style.editing_rhythm) or style.editing_rhythm)
     )
-    film_clause = film_type_sentence(style.film_type)
+    film_clause = (
+        empty_shot_film_type_sentence(style.film_type)
+        if empty_scene_plate
+        else film_type_sentence(style.film_type)
+    )
     film_prefix = f"{film_clause} " if film_clause else ""
     if thin_shell:
         # The request pins the full frozen style. Starting with 2.19, blocking
@@ -537,6 +558,15 @@ def _style_sentences(
             # 2.9.0: a dialogue-free shot states its sound once, in
             # ``overall_soundscape``, instead of repeating here that it is non-vocal.
             sound_clause = ""
+        if empty_scene_plate:
+            # 2.23.0: locked empty I2VA/FL2VA plates own their exact palette and lighting;
+            # global project palette/lighting prose (e.g. warm torch/candlelight) must not
+            # override the locked first/last frame or summon light sources into a dark plate.
+            return (
+                f"{film_prefix}Photography language: {_clause(style.photography_language)} "
+                f"Lens and texture: {_clause(style.lens_texture)}"
+                f"{(' ' + sound_clause) if sound_clause else ''}"
+            )
         blocking_clause = "" if shot_scoped_staging else f"Blocking: {_clause(blocking)} "
         rhythm_clause = "" if shot_scoped_staging else f"Editing rhythm: {_clause(rhythm)} "
         return (
@@ -2390,6 +2420,20 @@ def _scoped_story_facts(ctx: _Context, zh_facts: list[str], en_facts: list[str])
     return kept
 
 
+def _is_clean_empty_fl2va_shot(ctx: _Context) -> bool:
+    """True for 2.23.0+ unpopulated I2VA/FL2VA empty-environment shots (not continuity handoffs)."""
+    if not ctx.fl2va_empty_clean_v223 or ctx.spec.dialogue:
+        return False
+    pictures = [item for item in ctx.manifest if item.use_as == ReferenceUse.PICTURE]
+    has_cont_first = (
+        any(item.role == "continuity_derivative" for item in pictures)
+        or _continuity_mode(ctx.spec.continuity)[0] in {ContinuityMode.LAST_FRAME, ContinuityMode.HARD_FRAME_ANCHOR}
+    )
+    if has_cont_first:
+        return False
+    return _shot_explicitly_empty(ctx) or not _shot_visible_characters(ctx)
+
+
 def _shot_text_thin(ctx: _Context) -> str:
     """The 2.0.0+ shot text: one shell, a rich timeline, every line in its own block.
 
@@ -2417,12 +2461,14 @@ def _shot_text_thin(ctx: _Context) -> str:
         # The sub-shot that performs a moment: the last cut at or before it.
         return sum(1 for cut in cuts if cut.start_s <= seconds)
 
+    empty_env_v223 = _is_clean_empty_fl2va_shot(ctx)
     style_prose = _style_sentences(
         _prompt_style(spec, ctx.style, legacy_style=ctx.legacy_style), spec.style_version_id,
         include_sound=bool(spec.dialogue), legacy_sound=ctx.legacy_sound,
         legacy_semantics=ctx.legacy_semantics, pre_sanitize=ctx.pre_sanitize, thin_shell=True,
         immersion_foley=ctx.immersion_foley_v29,
-        shot_scoped_staging=ctx.shot_scoped_staging_v219,
+        shot_scoped_staging=ctx.shot_scoped_staging_v219 or ctx.fl2va_empty_clean_v223,
+        empty_scene_plate=empty_env_v223,
     )
     blocks[0].append("[Shot 1] " + style_prose)
     if ctx.fl2va_v222:
@@ -2442,24 +2488,39 @@ def _shot_text_thin(ctx: _Context) -> str:
                 "or lighting shift; advance strictly forward into the new motion."
             )
         elif is_empty_env and not is_fl2va_dual:
-            blocks[0].append(
-                "At 0.00s, preserve the exact framing, architecture, lighting, and completely unpopulated "
-                "environment of <Picture 1>; keep the frame entirely empty of people, passersby, or background "
-                "figures, animating only the camera motion and natural environmental movement such as wind, "
-                "drifting clouds, shifting light, or dust."
-            )
+            if empty_env_v223:
+                blocks[0].append(
+                    "At 0.00s, preserve the exact framing, architecture, color temperature, and lighting of "
+                    "<Picture 1> across the entire shot; animate only the subtle camera motion and natural "
+                    "atmospheric movement such as drifting mist, wind, or shifting shadows."
+                )
+            else:
+                blocks[0].append(
+                    "At 0.00s, preserve the exact framing, architecture, lighting, and completely unpopulated "
+                    "environment of <Picture 1>; keep the frame entirely empty of people, passersby, or background "
+                    "figures, animating only the camera motion and natural environmental movement such as wind, "
+                    "drifting clouds, shifting light, or dust."
+                )
         if is_fl2va_dual:
-            blocks[0].append(
-                "Transition smoothly and continuously from the locked opening frame of <Picture 1> at 0.00s "
-                "to the closing composition and posture of <Picture 2> at the final frame with physically "
-                "coherent motion throughout."
-            )
+            if empty_env_v223:
+                blocks[0].append(
+                    "Transition smoothly and continuously from the locked opening frame of <Picture 1> at 0.00s "
+                    "to the closing composition of <Picture 2> at the final frame with physically coherent "
+                    "camera and environmental motion throughout."
+                )
+            else:
+                blocks[0].append(
+                    "Transition smoothly and continuously from the locked opening frame of <Picture 1> at 0.00s "
+                    "to the closing composition and posture of <Picture 2> at the final frame with physically "
+                    "coherent motion throughout."
+                )
     cast = _cast_order(ctx)
     if cast:
         blocks[0].append(cast)
     elif solo_performer := _solo_performer_sentence(ctx):
         blocks[0].append(solo_performer)
-    blocks[0].append(_performance_sentence(ctx))
+    if not empty_env_v223:
+        blocks[0].append(_performance_sentence(ctx))
     mode, _ = _continuity_mode(spec.continuity)
     # A soft continuation carries the prior pose, while a cut with an empty
     # set plate opens with the requested camera and placement.
@@ -2697,7 +2758,14 @@ def _foley_summary(spec: ShotSpec) -> str:
     return ", ".join(clauses[:-1]) + " and " + clauses[-1]
 
 
-def _diegetic_soundscape(spec: ShotSpec, environment: str, ambience: str, language: str) -> str:
+def _diegetic_soundscape(
+    spec: ShotSpec,
+    environment: str,
+    ambience: str,
+    language: str,
+    *,
+    empty_scene_env: bool = False,
+) -> str:
     """The 2.9.0 ``overall_soundscape`` of a dialogue-free shot: what is heard, said once.
 
     2.8.0 told H3 four times that such a shot is non-vocal and wordless and never
@@ -2708,10 +2776,16 @@ def _diegetic_soundscape(spec: ShotSpec, environment: str, ambience: str, langua
     narration the 1.3.0 round removed.  The opening sentence is the contract the
     post-render audio boundary reads (``has_diegetic_soundscape_contract``).
     """
-    head = (
-        f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: vivid physical Foley, impact acoustics, environmental "
-        "wind and movement sounds synced to every action"
-    )
+    if empty_scene_env:
+        head = (
+            f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: subtle natural environmental atmosphere, "
+            "wind, and architectural acoustics"
+        )
+    else:
+        head = (
+            f"{DIEGETIC_SOUNDSCAPE_CONTRACT}: vivid physical Foley, impact acoustics, environmental "
+            "wind and movement sounds synced to every action"
+        )
     foley = _foley_summary(spec)
     if foley:
         head += f"; the sounds of this shot are {foley}"
@@ -2728,6 +2802,7 @@ def _diegetic_soundscape(spec: ShotSpec, environment: str, ambience: str, langua
 def _soundscape(
     spec: ShotSpec, style: StyleBible, project_language: str = "", *,
     legacy_sound: bool = False, pre_anchor: bool = False, immersion_foley: bool = False,
+    empty_scene_env: bool = False,
 ) -> str:
     style = _prompt_style(spec, style)
     environment = spec.sound.get("environment", "").strip()
@@ -2736,7 +2811,9 @@ def _soundscape(
         environment = non_vocal_ambience_text(environment)
         ambience = non_vocal_ambience_text(ambience)
     if immersion_foley and not spec.dialogue:
-        return _diegetic_soundscape(spec, environment, ambience, project_language.strip())
+        return _diegetic_soundscape(
+            spec, environment, ambience, project_language.strip(), empty_scene_env=empty_scene_env,
+        )
     foley = ""
     if immersion_foley:
         summary = _foley_summary(spec)
@@ -3673,6 +3750,10 @@ class H3PromptCompiler:
                 mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
                 and compiler_version not in LEGACY_2210_VERSIONS
             ),
+            fl2va_empty_clean_v223=(
+                mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
+                and compiler_version not in LEGACY_2220_VERSIONS
+            ),
         )
         if language_fallback:
             ctx.warnings.append(
@@ -3698,6 +3779,7 @@ class H3PromptCompiler:
             sections["overall_soundscape"] = _soundscape(
                 spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor,
                 immersion_foley=immersion_foley_v29,
+                empty_scene_env=_is_clean_empty_fl2va_shot(ctx),
             )
             sections["non_diegetic_music"] = _music(
                 spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,

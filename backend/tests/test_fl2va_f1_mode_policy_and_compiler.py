@@ -227,13 +227,20 @@ def _ref(
 
 
 def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
-    compiler = H3PromptCompiler()
-    assert COMPILER_VERSION == "shine-h3-compiler/2.22.0"
-    assert LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION == "shine-h3-compiler/2.21.0"
-    assert len(LEGACY_2210_VERSIONS) == 29
-    assert len(KNOWN_COMPILER_VERSIONS) == 30
+    from shine.h3.compiler import (
+        LEGACY_2220_VERSIONS,
+        LEGACY_FL2VA_V222_COMPILER_VERSION,
+    )
 
-    # 1. Pure empty environment I2VA
+    compiler = H3PromptCompiler()
+    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION == "shine-h3-compiler/2.21.0"
+    assert LEGACY_FL2VA_V222_COMPILER_VERSION == "shine-h3-compiler/2.22.0"
+    assert len(LEGACY_2210_VERSIONS) == 29
+    assert len(LEGACY_2220_VERSIONS) == 30
+    assert len(KNOWN_COMPILER_VERSIONS) == 31
+
+    # 1. Pure empty environment I2VA (2.23.0 clean + 2.22.0 exact historical replay)
     empty_spec = ShotSpec(
         story_beat="Slow dolly across an empty ancient stone courtyard under drifting morning mist.",
         duration_target_s=5.0,
@@ -266,6 +273,18 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
             frame_role=FrameRole.FIRST,
         )
     ]
+    res_empty_v222 = compiler.compile(
+        spec=empty_spec,
+        style=_style(),
+        manifest=empty_manifest,
+        project_language="Chinese",
+        mode_hint=GenerationMode.I2VA,
+        compiler_version=LEGACY_FL2VA_V222_COMPILER_VERSION,
+    )
+    assert res_empty_v222.compiler_version == "shine-h3-compiler/2.22.0"
+    assert "completely unpopulated environment of <Picture 1>" in res_empty_v222.prompt
+    assert "empty of people" in res_empty_v222.prompt
+
     res_empty = compiler.compile(
         spec=empty_spec,
         style=_style(),
@@ -273,10 +292,21 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
         project_language="Chinese",
         mode_hint=GenerationMode.I2VA,
     )
-    assert res_empty.compiler_version == "shine-h3-compiler/2.22.0"
+    assert res_empty.compiler_version == "shine-h3-compiler/2.23.0"
     assert res_empty.mode == GenerationMode.I2VA
-    assert "completely unpopulated environment of <Picture 1>" in res_empty.prompt
-    assert "empty of people" in res_empty.prompt
+    assert (
+        "preserve the exact framing, architecture, color temperature, and lighting of <Picture 1>"
+        in res_empty.prompt
+    )
+    assert "Performers act with closed mouths" not in res_empty.prompt
+    assert "real human performers" not in res_empty.prompt
+    assert "Blocking:" not in res_empty.prompt
+    assert "Editing rhythm:" not in res_empty.prompt
+    assert "Color palette:" not in res_empty.prompt
+    assert "Lighting and tone:" not in res_empty.prompt
+    assert "impact acoustics" not in res_empty.prompt
+    assert "Full, dynamic diegetic soundscape throughout" in res_empty.prompt
+    assert "this shot has no dialogue." in res_empty.prompt
     assert not re.findall(r"<(?:Subject|Audio|Video)\s+\d+>", res_empty.prompt)
 
     # 2. Tail-frame continuity I2VA with {{C1}} token resolved without <Subject N>
@@ -343,6 +373,9 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
     )
     assert res_fl.mode == GenerationMode.FL2VA
     assert "Transition smoothly and continuously from the locked opening frame of <Picture 1>" in res_fl.prompt
+    assert "to the closing composition of <Picture 2>" in res_fl.prompt
+    assert "and posture of <Picture 2>" not in res_fl.prompt
+    assert "Performers act with closed mouths" not in res_fl.prompt
     assert "<Picture 2>" in res_fl.prompt
     assert not re.findall(r"<(?:Subject|Audio|Video)\s+\d+>", res_fl.prompt)
 

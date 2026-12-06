@@ -22,6 +22,7 @@ The invariants this module exists to protect:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
@@ -286,6 +287,7 @@ def create_series(
     settings,
     offline: bool = False,
     defer_first: bool = False,
+    frozen_generation_by_shot: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[ProductionSeries, Job | None]:
     """Create one production series and queue its first shot.
 
@@ -361,13 +363,43 @@ def create_series(
                 "message": "生产策略合同不合法。",
                 "details": str(exc)[:500],
             }) from exc
-        blockers = strategy_blockers(strategy, db, settings)
-        if blockers:
-            raise HTTPException(409, detail={
-                "code": "STRATEGY_BLOCKED",
-                "message": "所选生产策略在本机不可用，不会替换成其他方案。",
-                "blockers": blockers,
-            })
+        if frozen_generation_by_shot:
+            # Validate each shot's frozen projected effective strategy; keep
+            # series.generation_strategy as the immutable project-level template
+            # so shot 1's projected strategy never pollutes subsequent shots.
+            checked_shas: set[str] = set()
+            for shot_row in shots:
+                gen = frozen_generation_by_shot.get(shot_row.id)
+                if gen is None or gen.get("effective_strategy") is None:
+                    continue
+                try:
+                    eff = GenerationStrategy.model_validate(gen["effective_strategy"])
+                except ValueError as exc:
+                    raise HTTPException(422, detail={
+                        "code": "STRATEGY_INVALID",
+                        "message": "逐镜冻结生产策略合同不合法。",
+                        "details": str(exc)[:500],
+                    }) from exc
+                eff_sha = eff.strategy_sha256()
+                if eff_sha not in checked_shas:
+                    checked_shas.add(eff_sha)
+                    blockers = strategy_blockers(eff, db, settings)
+                    if blockers:
+                        raise HTTPException(409, detail={
+                            "code": "STRATEGY_BLOCKED",
+                            "message": "所选生产策略在本机不可用，不会替换成其他方案。",
+                            "blockers": blockers,
+                            "shot_id": shot_row.id,
+                            "generation_mode": eff.generation_mode,
+                        })
+        else:
+            blockers = strategy_blockers(strategy, db, settings)
+            if blockers:
+                raise HTTPException(409, detail={
+                    "code": "STRATEGY_BLOCKED",
+                    "message": "所选生产策略在本机不可用，不会替换成其他方案。",
+                    "blockers": blockers,
+                })
         body = body.model_copy(update={"strategy": strategy.model_dump(mode="json")})
 
     # Every real H3 render belongs to exactly one series.  The answer comes
@@ -456,9 +488,15 @@ def create_series(
             defer_first = True
         if defer_first:
             return series, None
+        first_frozen_generation = (
+            frozen_generation_by_shot.get(first_shot.id)
+            if frozen_generation_by_shot
+            else None
+        )
         job, _meta = create_render_job(
             db, project, first_shot, body, settings=settings, offline=offline, spec=first_spec,
             series_item_id=first_item.id,
+            frozen_generation=first_frozen_generation,
         )
         first_item.job_id = job.id
         first_item.status = "QUEUED"
@@ -1063,12 +1101,25 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             anchor_job_id=anchor_job_id,
             anchor_shot_id=anchor_shot_id,
         )
+        from shine.director.package import frozen_shot_generation_for_series
+
+        frozen_gen, is_legacy_or_standalone, pkg_id = frozen_shot_generation_for_series(
+            db, series.id, shot.id
+        )
+        if not is_legacy_or_standalone and frozen_gen is None and series.generation_strategy is not None:
+            raise HTTPException(409, {
+                "code": "SHOT_GENERATION_CONTRACT_MISSING",
+                "message": "导演包缺少该镜的逐镜冻结生成合同，拒绝重新自动路由。",
+                "shot_id": shot.id,
+                "package_id": pkg_id,
+            })
         body = _create_body(series, shot)
         job, _meta = create_render_job(
             db, project, shot, body, settings=settings, offline=offline, spec=spec,
             continuity_artifact_id=derivative_id,
             continuity_artifact_ids=derivative_ids or None,
             series_item_id=item.id,
+            frozen_generation=frozen_gen,
         )
         item.job_id = job.id
         item.status = "QUEUED"

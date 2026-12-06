@@ -16,6 +16,7 @@ silently swapped for another quantization.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
@@ -183,6 +184,8 @@ class GenerationStrategy(BaseModel):
 
     def for_shot_mode(self, mode: Literal["Ref2VA", "I2VA", "FL2VA"]) -> GenerationStrategy:
         """Project a project/series-level strategy onto one concrete shot mode."""
+        if mode not in {"Ref2VA", "I2VA", "FL2VA"}:
+            raise ValueError(f"STRATEGY_MODE_UNSUPPORTED: unsupported shot mode {mode}")
         if mode == "Ref2VA":
             if self.generation_mode == "Ref2VA":
                 return self
@@ -197,6 +200,19 @@ class GenerationStrategy(BaseModel):
             "accelerator_id": self.effective_fl2va_accelerator_id(),
             "second_pass": SecondPassConfig(enabled=False),
         })
+
+    def project_for_mode(
+        self,
+        mode: Literal["Ref2VA", "I2VA", "FL2VA"],
+        *,
+        has_motion_lora_intent: bool = False,
+    ) -> ShotStrategyProjection:
+        """Project this template strategy onto a pre-resolved shot mode with explicit exclusions."""
+        return project_strategy_for_shot_mode(
+            self,
+            mode,
+            has_motion_lora_intent=has_motion_lora_intent,
+        )
 
     def strategy_sha256(self) -> str:
         payload = self.model_dump()
@@ -217,6 +233,105 @@ class GenerationStrategy(BaseModel):
 
 
 DEFAULT_STRATEGY = GenerationStrategy(accelerator_id=BASELINE_ACCELERATOR_ID)
+
+
+@dataclass(frozen=True)
+class ShotStrategyProjection:
+    """Deterministic mapping from a project strategy template + resolved shot mode.
+
+    This projection never decides *which* mode a shot should use; that authority
+    belongs exclusively to ``shine.h3.mode_policy.resolve_shot_generation_mode``.
+    """
+
+    mode: Literal["Ref2VA", "I2VA", "FL2VA"]
+    effective_strategy: GenerationStrategy
+    effective_strategy_sha256: str
+    variant_id: str
+    accelerator_id: str
+    excluded_features: tuple[dict[str, object], ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "variant_id": self.variant_id,
+            "accelerator_id": self.accelerator_id,
+            "effective_strategy": self.effective_strategy.model_dump(mode="json"),
+            "effective_strategy_sha256": self.effective_strategy_sha256,
+            "excluded_features": [dict(item) for item in self.excluded_features],
+            "warnings": list(self.warnings),
+        }
+
+
+def project_strategy_for_shot_mode(
+    strategy: GenerationStrategy,
+    mode: Literal["Ref2VA", "I2VA", "FL2VA"],
+    *,
+    has_motion_lora_intent: bool = False,
+) -> ShotStrategyProjection:
+    """Single pure projection from a base ``GenerationStrategy`` and resolved mode.
+
+    Rules:
+    - Never re-decides the shot mode.
+    - ``Ref2VA`` keeps the user's Ref2VA variant, accelerator, second_pass,
+      upscale, and style_loras verbatim (preserving byte-identical hashes).
+    - ``I2VA`` / ``FL2VA`` maps to ``FL2VA_VARIANT_ID`` and the effective FL2VA
+      accelerator, preserves cross-mode ``upscale``, and keeps explicit
+      ``style_loras`` so target-variant validation blocks unsupported LoRAs by
+      name instead of dropping them silently.
+    - ``second_pass`` (standard refine / LMS) and specialized motion LoRAs are
+      Ref2VA-only in phase 1: on ``I2VA`` / ``FL2VA`` shots they are disabled
+      per shot with explicit ``excluded_features`` and warnings rather than
+      blocking the whole batch or pretending they ran.
+    """
+    if mode not in {"Ref2VA", "I2VA", "FL2VA"}:
+        raise ValueError(f"STRATEGY_MODE_UNSUPPORTED: unsupported shot mode {mode}")
+
+    effective = strategy.for_shot_mode(mode)
+    excluded: list[dict[str, object]] = []
+    warnings: list[str] = []
+
+    if mode in {"I2VA", "FL2VA"}:
+        if strategy.second_pass.enabled:
+            recipe_id = strategy.second_pass.recipe_id
+            if recipe_id == LMS_SECOND_PASS_RECIPE:
+                reason = (
+                    f"LMS 二次精修仅支持 Ref2VA 模式，本镜使用 {mode}（FL2VA 权重），"
+                    "本次未应用 LMS 二次精修。"
+                )
+            else:
+                reason = (
+                    f"二次精修仅支持 Ref2VA 模式，本镜使用 {mode}（FL2VA 权重），"
+                    "本次未应用二次精修。"
+                )
+            excluded.append({
+                "feature": "second_pass",
+                "code": "SECOND_PASS_UNSUPPORTED_FOR_MODE",
+                "recipe_id": recipe_id,
+                "reason": reason,
+            })
+            warnings.append(reason)
+        if has_motion_lora_intent:
+            reason = (
+                f"专属运动 LoRA 仅支持 Ref2VA 模式，本镜使用 {mode}（FL2VA 权重），"
+                "本次未挂载运动 LoRA。"
+            )
+            excluded.append({
+                "feature": "motion_loras",
+                "code": "MOTION_LORA_UNSUPPORTED_FOR_MODE",
+                "reason": reason,
+            })
+            warnings.append(reason)
+
+    return ShotStrategyProjection(
+        mode=mode,
+        effective_strategy=effective,
+        effective_strategy_sha256=effective.strategy_sha256(),
+        variant_id=effective.model_variant_id,
+        accelerator_id=effective.accelerator_id,
+        excluded_features=tuple(excluded),
+        warnings=tuple(warnings),
+    )
 
 
 def parse_strategy(payload: dict | None) -> GenerationStrategy | None:

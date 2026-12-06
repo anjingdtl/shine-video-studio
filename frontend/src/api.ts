@@ -952,6 +952,36 @@ export type EpisodePlan = {
   created_at: string; confirmed_at: string | null;
 };
 
+export type ExcludedFeatureItem = {
+  feature: string;
+  code: string;
+  reason: string;
+  recipe_id?: string | null;
+};
+
+export type ShotStrategyProjection = {
+  mode: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  variant_id: string;
+  accelerator_id: string;
+  effective_strategy?: ProductionStrategy | null;
+  effective_strategy_sha256: string;
+  excluded_features: ExcludedFeatureItem[];
+  warnings: string[];
+};
+
+export type ShotGenerationSnapshot = {
+  route_schema_version?: string;
+  mode: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  mode_resolution?: ShotModeResolution | null;
+  effective_strategy?: ProductionStrategy | null;
+  effective_strategy_sha256?: string | null;
+  variant_id?: string | null;
+  accelerator_id?: string | null;
+  excluded_features?: ExcludedFeatureItem[];
+  warnings?: string[];
+  reference_manifest_sha256?: string | null;
+};
+
 export type DirectorPackage = {
   id: string; project_id: string; revision: number; status: string;
   stale: boolean; stale_reason: string | null; scope_digest: string; manifest_sha256: string;
@@ -968,6 +998,13 @@ export type DirectorPackage = {
   episodes: Array<{
     episode_id: string; position: number; title: string; shot_count: number;
     planned_seconds: number; manifest_sha256: string;
+    shots?: Array<{
+      shot_id: string;
+      name: string;
+      revision: number;
+      continuity_mode?: string;
+      generation?: ShotGenerationSnapshot | null;
+    }>;
   }>;
   created_at: string; confirmed_at: string | null;
 };
@@ -2004,6 +2041,7 @@ export type ShotPromptView = {
   mode: string | null;
   generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   mode_resolution?: ShotModeResolution | null;
+  strategy_projection?: ShotStrategyProjection | null;
   prompt: string;
   sections: Record<string, string>;
   prompt_sha256: string | null;
@@ -2329,6 +2367,18 @@ export type StrategyOptions = {
     status: string;
     blockers: Array<{ code: string; detail?: string }>;
   }>;
+  fl2va?: {
+    available: boolean;
+    variant_id: string;
+    default_accelerator_id: string;
+    second_pass_supported: boolean;
+    upscale_supported: boolean;
+    accelerators: Array<{
+      accelerator_id: string;
+      steps: number;
+      available: boolean;
+    }>;
+  };
 };
 
 export const getStrategyOptions = (projectId: string) =>

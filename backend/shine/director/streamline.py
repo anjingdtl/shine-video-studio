@@ -2692,7 +2692,7 @@ def start_director_production(
                 db, project,
                 strategy=strategy,
                 episode_ids=requested,
-                generation_mode="Ref2VA",
+                generation_mode=None,
                 output=output_payload,
                 policy=None,
                 created_by=actor,

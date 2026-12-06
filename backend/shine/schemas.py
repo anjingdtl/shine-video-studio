@@ -1152,6 +1152,9 @@ class RenderRequest(APIModel):
     #: Frozen dynamic-compilation strategy when this request renders a
     #: per-shot compiled graph instead of a registered static profile.
     strategy: dict | None = None
+    #: Frozen per-shot mode resolution and excluded optional features (optional for legacy requests).
+    mode_resolution: dict | None = None
+    excluded_features: list[dict] = Field(default_factory=list, max_length=16)
     motion_loras: list[MotionLoraSpec] = Field(default_factory=list, max_length=MAX_MOTION_LORAS)
     seed: int | None = Field(default=None, ge=0)
     expected_duration_s: float = Field(ge=4, le=15)
@@ -1163,8 +1166,13 @@ class RenderRequest(APIModel):
     @model_serializer(mode="wrap")
     def _omit_unset_motion_loras(self, handler):
         data = handler(self)
-        if not self.motion_loras and isinstance(data, dict):
-            data.pop("motion_loras", None)
+        if isinstance(data, dict):
+            if not self.motion_loras:
+                data.pop("motion_loras", None)
+            if self.mode_resolution is None:
+                data.pop("mode_resolution", None)
+            if not self.excluded_features:
+                data.pop("excluded_features", None)
         return data
 
     @field_validator("output_width", "output_height")

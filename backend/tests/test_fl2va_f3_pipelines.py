@@ -76,7 +76,11 @@ def test_f3_seven_stage_empty_scene_auto_routes_to_i2va_and_freezes_fl2va_graph(
     assert body["mode"] == "I2VA"
     assert body["generation_mode_override"] == "auto"
     assert body["mode_resolution"]["reason_code"] == "AUTO_EMPTY_SCENE_I2VA"
-    assert "completely unpopulated environment of <Picture 1>" in body["prompt"]
+    assert (
+        "preserve the exact framing, architecture, color temperature, and lighting of <Picture 1>"
+        in body["prompt"]
+    )
+    assert "Performers act with closed mouths" not in body["prompt"]
 
     # 2. make_render_request with strategy freezes FL2VA variant + fl2v-turbo-8step graph
     with factory() as db:

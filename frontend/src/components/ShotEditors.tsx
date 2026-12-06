@@ -223,6 +223,11 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
           <option value="FL2VA">FL2VA 首尾帧</option>
         </select>
       </label>
+      {view?.strategy_projection && (
+        <span className="head-chip" title={`实际执行权重 ${view.strategy_projection.variant_id} · 加速 ${view.strategy_projection.accelerator_id}`}>
+          {view.strategy_projection.mode} · {view.strategy_projection.variant_id} · {view.strategy_projection.accelerator_id}
+        </span>
+      )}
       {modeResolution?.reason && (
         <span className="run-hint" style={{ margin: 0 }}>
           {modeResolution.source === 'explicit' ? '手动指定：' : '自动判定：'}{modeResolution.reason}
@@ -233,6 +238,15 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
       <AlertTriangle size={14} />
       <span>{modeResolution.warning}</span>
     </div>}
+    {view?.strategy_projection?.excluded_features?.length ? (
+      <div className="blocked-callout" role="status">
+        <AlertTriangle size={14} />
+        <span>
+          本镜未应用的可选能力：
+          {view.strategy_projection.excluded_features.map((item) => item.reason).join('；')}
+        </span>
+      </div>
+    ) : null}
     <p className="run-hint">
       禁止无参考纯文本 T2VA：主链走 Ref2VA，纯空镜/安全尾帧续镜与显式首尾帧绑定可走受控 I2VA / FL2VA。
       官方规范是建议：画面描述用英文，台词与画面文字保留原文；每句台词用一对 &lt;d&gt;&lt;/d&gt; 包住。

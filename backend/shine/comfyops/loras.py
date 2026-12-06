@@ -247,6 +247,28 @@ def _motion_lora_file(name: str, roots: Sequence[Path]) -> Path | None:
     return next(iter(matches)) if len(matches) == 1 else None
 
 
+def has_specialized_motion_lora_intent(
+    motion_intent: str | Mapping[str, str] | None,
+) -> bool:
+    """Return True when ``motion_intent`` matches a configured specialized H3 motion LoRA preset."""
+    values = (
+        [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
+        if isinstance(motion_intent, Mapping) else [motion_intent]
+    )
+    intents = [str(value).strip().lower() for value in values if value]
+    if not intents:
+        return False
+    catalog = h3_motion_lora_presets()
+    if catalog.get("policy") != "specialized_only_fallback_native":
+        return False
+    presets = catalog.get("presets") or {}
+    intent = next((value for value in intents if value in presets), "")
+    preset = presets.get(intent)
+    if not isinstance(preset, Mapping):
+        return False
+    return bool(preset.get("loras"))
+
+
 def resolve_h3_motion_loras(
     motion_intent: str | Mapping[str, str] | None,
     *,

@@ -1387,10 +1387,16 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             <strong>不可变执行快照预览（SHA {snapshotPreview.snapshot_sha256.slice(0, 12)}）</strong>
             {snapshotPreview.items.map((item) => {
               const snapAlign = item.prompt_reference_alignment as M4PromptReferenceAlignment | undefined;
+              const excluded = Array.isArray(item.excluded_features)
+                ? (item.excluded_features as Array<{ reason?: string }>)
+                : [];
               return (
                 <div key={String(item.shot_id)} className="m4-footer-note">
-                  {String(item.shot_code)} · {String(item.target_seconds)}s · {String(item.width)}×{String(item.height)} ·{' '}
+                  {String(item.shot_code)} · {String(item.generation_mode || 'Ref2VA')}（{String(item.variant_id || '—')} · {String(item.accelerator_id || '—')}）· {String(item.target_seconds)}s · {String(item.width)}×{String(item.height)} ·{' '}
                   {String(item.continuity_mode)}
+                  {excluded.length > 0
+                    ? ` · 未应用：${excluded.map((e) => e.reason || '').filter(Boolean).join('；')}`
+                    : ''}
                   {snapAlign?.status === 'mismatch'
                     ? ` · ⚠ 缺少绑定：${snapAlign.unresolved_labels.join('、') || '槽位不匹配'}`
                     : snapAlign?.status === 'partial'
@@ -1988,11 +1994,19 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                           ? 'FL2VA 首尾帧'
                           : 'Ref2VA'}
                     </span>
+                    <span className="m4-badge" title="本镜实际执行权重与加速策略">
+                      {sh.effective_variant_id ?? variantId} · {sh.effective_accelerator_id ?? acceleratorId}
+                    </span>
                   </div>
                   {sh.mode_resolution?.reason && (
                     <div className="m4-footer-note" style={{ marginTop: 4 }}>
                       {sh.mode_resolution.source === 'explicit' ? '手动指定：' : '自动判定：'}
                       {sh.mode_resolution.reason}
+                    </div>
+                  )}
+                  {secondPassMode !== 'off' && sh.second_pass_supported === false && (
+                    <div className="m4-footer-note" style={{ marginTop: 4 }}>
+                      二次精修仅支持 Ref2VA 模式，本镜（{sh.resolved_generation_mode}）未应用二次精修（不影响其他镜头）。
                     </div>
                   )}
                   {(sh.mode_resolution?.warning || sh.mode_resolution?.blocked_message) && (

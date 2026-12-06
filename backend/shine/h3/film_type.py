@@ -57,10 +57,31 @@ FILM_TYPE_PROP_INSTRUCTIONS: dict[FilmType, str] = {
 }
 
 
+FILM_TYPE_EMPTY_SHOT_INSTRUCTIONS: dict[FilmType, str] = {
+    FilmType.LIVE_ACTION: (
+        "The entire shot is photorealistic live-action footage of an unpopulated practical set: "
+        "authentic weathered architecture, physically based lighting and a real camera lens; "
+        "no illustration, no cel shading, and no cartoon or anime rendering."
+    ),
+    FilmType.ANIMATION: (
+        "The entire shot is 2D cel-shaded animation of an empty painted setting: hand-drawn line art "
+        "with clean contours, flat color fills, hard-edged shading and painted backgrounds; "
+        "no live-action footage, and no 3D CGI rendering."
+    ),
+}
+
+
 def film_type_sentence(film_type: FilmType | None) -> str:
     if film_type is None:
         return ""
     return f"Film type: {FILM_TYPE_INSTRUCTIONS[film_type]}"
+
+
+def empty_shot_film_type_sentence(film_type: FilmType | None) -> str:
+    """Server-owned film-medium clause for unpopulated I2VA/FL2VA empty-environment shots."""
+    if film_type is None:
+        return ""
+    return f"Film type: {FILM_TYPE_EMPTY_SHOT_INSTRUCTIONS[film_type]}"
 
 
 def material_film_type_sentence(film_type: FilmType | None, family: str | None = None) -> str:

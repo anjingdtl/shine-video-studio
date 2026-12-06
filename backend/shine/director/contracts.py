@@ -503,14 +503,28 @@ def scope_digest(
     shots with the same identities share a scope digest even at different
     revisions.
     """
-    return digest_of(
-        {
-            "project_id": project_id,
-            "episode_ids": [episode["episode_id"] for episode in episodes],
-            "shot_ids": [shot["shot_id"] for episode in episodes for shot in episode["shots"]],
-            "shot_revisions": [[shot["revision"] for shot in episode["shots"]] for episode in episodes],
-            "style": style,
-            "binding": binding,
-            "script": script,
-        }
-    )
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "episode_ids": [episode["episode_id"] for episode in episodes],
+        "shot_ids": [shot["shot_id"] for episode in episodes for shot in episode["shots"]],
+        "shot_revisions": [[shot["revision"] for shot in episode["shots"]] for episode in episodes],
+        "style": style,
+        "binding": binding,
+        "script": script,
+    }
+    shot_generation_routes = [
+        [
+            {
+                "shot_id": shot.get("shot_id"),
+                "mode": (shot.get("generation") or {}).get("mode"),
+                "effective_strategy_sha256": (shot.get("generation") or {}).get("effective_strategy_sha256"),
+                "reference_manifest_sha256": (shot.get("generation") or {}).get("reference_manifest_sha256"),
+            }
+            for shot in episode["shots"]
+        ]
+        for episode in episodes
+        if any(isinstance(shot.get("generation"), dict) for shot in episode["shots"])
+    ]
+    if shot_generation_routes:
+        payload["shot_generation_routes"] = shot_generation_routes
+    return digest_of(payload)

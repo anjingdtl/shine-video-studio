@@ -625,23 +625,50 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           <span className="head-chip">{packages.length} 版</span>
         </div>
         <div className="pvh-list" aria-label="导演包版本历史">
-          {packages.map((row) => <div key={row.id} className={`pvh-item${row.stale ? ' stale' : ''}`}>
-            <span className="pvh-rev">第 {row.revision} 版</span>
-            <span className={`head-chip ${row.status === 'CONFIRMED' ? 'ok' : row.stale ? 'warn' : ''}`}>
-              {PACKAGE_STATUS_TEXT[row.status] ?? row.status}{row.stale ? ' · 失效' : ''}</span>
-            <span className="pvh-config">
-              {row.style ? `风格 v${row.style.version}` : '风格未冻结'}
-              {' · '}{row.binding ? row.binding.mode : '方案未绑定'}
-              {row.binding?.output?.width && row.binding?.output?.height
-                ? ` · ${row.binding.output.width}×${row.binding.output.height}` : ''}
-              {row.binding?.strategy?.second_pass?.enabled && ` · ${secondPassLabel(row.binding.strategy.second_pass)}`}
-              {row.binding?.strategy?.style_loras?.length
-                ? ` · LoRA(${row.binding.strategy.style_loras.map((l) => `${l.lora_name}@${l.strength_model}`).join('+')})`
-                : ''}
-              {' · '}{row.episode_count} 集 {row.shot_count} 镜
-            </span>
-            <span className="pvh-time">{versionTime(row.created_at)}{row.confirmed_at ? ' · 已确认' : ' · 待确认'}</span>
-          </div>)}
+          {packages.map((row) => {
+            const frozenShots = (row.episodes ?? []).flatMap((ep) => ep.shots ?? []).filter((s) => s.generation);
+            const modeCounts = frozenShots.reduce<Record<string, number>>((acc, s) => {
+              const m = s.generation?.mode || 'Ref2VA';
+              acc[m] = (acc[m] ?? 0) + 1;
+              return acc;
+            }, {});
+            const modeSummary = Object.entries(modeCounts).map(([m, c]) => `${m} ${c}`).join(' / ');
+            return <div key={row.id} className={`pvh-item${row.stale ? ' stale' : ''}`}>
+              <span className="pvh-rev">第 {row.revision} 版</span>
+              <span className={`head-chip ${row.status === 'CONFIRMED' ? 'ok' : row.stale ? 'warn' : ''}`}>
+                {PACKAGE_STATUS_TEXT[row.status] ?? row.status}{row.stale ? ' · 失效' : ''}</span>
+              <span className="pvh-config">
+                {row.style ? `风格 v${row.style.version}` : '风格未冻结'}
+                {' · '}{row.binding ? row.binding.mode : '方案未绑定'}
+                {modeSummary ? `（${modeSummary}）` : ''}
+                {row.binding?.output?.width && row.binding?.output?.height
+                  ? ` · ${row.binding.output.width}×${row.binding.output.height}` : ''}
+                {row.binding?.strategy?.second_pass?.enabled && ` · ${secondPassLabel(row.binding.strategy.second_pass)}`}
+                {row.binding?.strategy?.style_loras?.length
+                  ? ` · LoRA(${row.binding.strategy.style_loras.map((l) => `${l.lora_name}@${l.strength_model}`).join('+')})`
+                  : ''}
+                {' · '}{row.episode_count} 集 {row.shot_count} 镜
+              </span>
+              <span className="pvh-time">{versionTime(row.created_at)}{row.confirmed_at ? ' · 已确认' : ' · 待确认'}</span>
+              {frozenShots.length > 0 && (
+                <details style={{ width: '100%', marginTop: 4 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 12 }}>查看逐镜冻结路由与策略（{frozenShots.length} 镜）</summary>
+                  <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 12 }}>
+                    {frozenShots.map((s) => {
+                      const g = s.generation!;
+                      return <li key={s.shot_id}>
+                        <b>{s.name || s.shot_id}</b>：{g.mode} · {g.variant_id ?? '—'} · {g.accelerator_id ?? '—'}
+                        {g.excluded_features?.length
+                          ? `（未应用：${g.excluded_features.map((f) => f.reason).join('；')}）`
+                          : ''}
+                        {g.mode_resolution?.warning ? ` · 提示：${g.mode_resolution.warning}` : ''}
+                      </li>;
+                    })}
+                  </ul>
+                </details>
+              )}
+            </div>;
+          })}
         </div>
       </section>}
 
@@ -680,7 +707,10 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         {/* 生产策略：模型版本 / 加速 / 二次精修 / 高清视频。参考素材和每一镜的工作流由系统自动安排。 */}
         <div className="strategy-picker">
           <p className="strategy-note">
-            选择模型和生产策略。Ref2VA 工作流会根据每镜已确认的参考素材生成执行图。
+            所选模型、加速与二次精修作为 Ref2VA 镜头策略；纯空镜、安全尾帧续镜及首尾帧过渡镜头由分镜路由自动映射到
+            {options.fl2va?.available
+              ? ` FL2VA 权重（${options.fl2va.variant_id} · ${options.fl2va.default_accelerator_id}，本机已就绪）。`
+              : ' FL2VA 权重（本机未就绪时自动保持 Ref2VA）。'}
           </p>
           <div className="strategy-row" role="radiogroup" aria-label="模型版本">
             <span className="strategy-label">模型版本</span>

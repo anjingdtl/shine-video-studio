@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -1575,6 +1575,178 @@ def reference_limit_message(error: PromptCompilationError, mode: ContinuityMode)
     return f"{source}这一镜共需 {actual} {unit}，H3 每镜最多支持 {limit} {unit}。"
 
 
+def reference_manifest_identity_sha256(
+    manifest: Sequence[ReferenceManifestItem],
+) -> str:
+    """Deterministic digest of a shot's non-continuity reference manifest items.
+
+    Excludes runtime-derived ``continuity_derivative`` items so the digest frozen
+    at director-package build time matches the digest verified when the Worker
+    later creates the shot's Job after predecessor media is derived.
+    """
+    rows = [
+        {
+            "asset_id": item.asset_id,
+            "use_as": item.use_as.value,
+            "role": item.role,
+            "frame_role": item.frame_role.value if item.frame_role else None,
+            "sha256": item.sha256,
+        }
+        for item in manifest
+        if item.role != "continuity_derivative"
+    ]
+    return hashlib.sha256(canonical_json(rows).encode("utf-8")).hexdigest()
+
+
+def extract_shot_mode_inputs(
+    db: Session | None,
+    shot: Shot,
+    spec: ShotSpec,
+    manifest: Sequence[ReferenceManifestItem],
+    *,
+    previous_shot_id_override: str | None = None,
+    has_continuity_source_override: bool | None = None,
+) -> dict[str, Any]:
+    """Extract the single authoritative set of inputs for ``resolve_shot_generation_mode``.
+
+    Shared by ``services.make_render_request`` and ``director/package.py`` so
+    package-time freezing and single-shot request creation inspect identical facts.
+    """
+    from shine.asset_identity import split_character_names
+    from shine.h3.narrator import is_narrator_speaker
+
+    visible_characters = [
+        name for entry in spec.characters for name in split_character_names(entry)
+        if not is_narrator_speaker(name)
+    ]
+    pictures_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.PICTURE]
+    subjects_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.SUBJECT]
+    has_audio_ref = any(item.use_as == ReferenceUse.AUDIO for item in manifest)
+    has_video_ref = any(item.use_as == ReferenceUse.VIDEO for item in manifest)
+    scene_pics = [
+        item
+        for item in pictures_in_manifest
+        if item.role != "continuity_derivative"
+        and (
+            item.asset_role in {"scene", "location"}
+            or item.role in {"location", "scene", "environment"}
+        )
+    ]
+    first_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.FIRST), None)
+    last_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.LAST), None)
+    cont_pic = next((item for item in pictures_in_manifest if item.role == "continuity_derivative"), None)
+
+    prev_visible_chars: list[str] | None = None
+    if spec.continuity.mode.value in {"last_frame", "hard_frame_anchor"} and db is not None:
+        prev_shot_obj = None
+        target_prev_shot_id = spec.continuity.previous_shot_id or previous_shot_id_override
+        if target_prev_shot_id:
+            prev_shot_obj = db.get(Shot, target_prev_shot_id)
+        elif spec.continuity.previous_job_id:
+            prev_job_obj = db.get(Job, spec.continuity.previous_job_id)
+            if prev_job_obj is not None:
+                prev_shot_obj = db.get(Shot, prev_job_obj.shot_id)
+        if prev_shot_obj is not None and isinstance(prev_shot_obj.spec, dict):
+            prev_visible_chars = [
+                name
+                for entry in (prev_shot_obj.spec.get("characters") or [])
+                for name in split_character_names(entry)
+                if not is_narrator_speaker(name)
+            ]
+
+    explicitly_empty = (
+        not visible_characters
+        and (
+            (spec.blocking is not None and len(spec.blocking.placements) == 0)
+            or (bool(spec.timeline) and all(b.subjects is not None and len(b.subjects) == 0 for b in spec.timeline))
+            or len(spec.characters) == 0
+        )
+    )
+    has_continuity_source = (
+        bool(has_continuity_source_override)
+        if has_continuity_source_override is not None
+        else bool(cont_pic is not None or spec.continuity.previous_job_id or spec.continuity.previous_shot_id)
+    )
+    first_frame_asset_id = (
+        first_pic.asset_id
+        if first_pic is not None
+        else (
+            scene_pics[0].asset_id
+            if len(scene_pics) == 1
+            else (pictures_in_manifest[0].asset_id if pictures_in_manifest else None)
+        )
+    )
+    return {
+        "visible_subjects": visible_characters,
+        "explicitly_empty": explicitly_empty,
+        "has_audio_reference": has_audio_ref,
+        "has_video_reference": has_video_ref,
+        "subject_count": len(subjects_in_manifest),
+        "picture_count": len(pictures_in_manifest),
+        "scene_picture_count": len(scene_pics),
+        "first_frame_bound": first_pic is not None,
+        "last_frame_bound": last_pic is not None,
+        "continuity_mode": spec.continuity.mode.value,
+        "has_continuity_source": has_continuity_source,
+        "previous_visible_subjects": prev_visible_chars,
+        "first_frame_asset_id": first_frame_asset_id,
+        "last_frame_asset_id": last_pic.asset_id if last_pic is not None else None,
+        "_pictures_in_manifest": pictures_in_manifest,
+        "_scene_pics": scene_pics,
+        "_first_pic": first_pic,
+        "_last_pic": last_pic,
+        "_cont_pic": cont_pic,
+    }
+
+
+def project_fl2va_manifest(
+    mode: GenerationMode,
+    *,
+    uses_continuity_first_frame: bool,
+    shot_id: str,
+    pictures_in_manifest: Sequence[ReferenceManifestItem],
+    scene_pics: Sequence[ReferenceManifestItem],
+    first_pic: ReferenceManifestItem | None,
+    last_pic: ReferenceManifestItem | None,
+    cont_pic: ReferenceManifestItem | None,
+) -> list[ReferenceManifestItem]:
+    """Deterministically project a shot's references onto 1 (I2VA) or 2 (FL2VA) keyframe slots."""
+    chosen_first = (
+        cont_pic
+        if (uses_continuity_first_frame and cont_pic is not None)
+        else (
+            first_pic
+            or (scene_pics[0] if scene_pics else None)
+            or (pictures_in_manifest[0] if pictures_in_manifest else None)
+        )
+    )
+    if chosen_first is None:
+        raise HTTPException(status_code=422, detail={
+            "code": "FL2VA_FRAME_SLOT_MISSING",
+            "message": f"{mode.value} 缺少可用首帧参考图。",
+            "shot_id": shot_id,
+        })
+    projected: list[ReferenceManifestItem] = [
+        chosen_first.model_copy(
+            update={"label": "<Picture 1>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.FIRST}
+        )
+    ]
+    if mode == GenerationMode.FL2VA:
+        chosen_last = last_pic
+        if chosen_last is None or chosen_last.asset_id == chosen_first.asset_id:
+            raise HTTPException(status_code=422, detail={
+                "code": "FL2VA_FRAME_SLOT_MISSING",
+                "message": "FL2VA 首尾帧模式需要一张独立的尾帧图片（FrameRole.LAST）。",
+                "shot_id": shot_id,
+            })
+        projected.append(
+            chosen_last.model_copy(
+                update={"label": "<Picture 2>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.LAST}
+            )
+        )
+    return projected
+
+
 def make_render_request(
     db: Session,
     project: Project,
@@ -1590,12 +1762,15 @@ def make_render_request(
     require_ref2va: bool | None = None,
     enforce_rulepack: bool = True,
     settings: Any = None,
+    frozen_generation: Mapping[str, Any] | None = None,
 ) -> tuple[RenderRequest, list[Asset], dict[str, Any]]:
     if not project.frozen_style_version_id:
         raise HTTPException(status_code=409, detail="Freeze the Style Bible before creating a render job")
     spec = spec or ShotSpec.model_validate(shot.spec)
     style = validate_shot_style(db, project.id, spec, require_current=True)
     strategy = None
+    base_strategy = None
+    strategy_projection = None
     strategy_payload = body.strategy
     if body.provider == RenderProvider.COMFYUI and not body.workflow_profile_id and strategy_payload is None:
         from shine.strategy import DEFAULT_STRATEGY
@@ -1603,41 +1778,8 @@ def make_render_request(
         strategy_payload = DEFAULT_STRATEGY
     resolved_loras = ()
     if strategy_payload is not None:
-        from shine.comfyops.loras import StyleLoraError, evaluate_style_lora_selection
-        from shine.strategy import GenerationStrategy, StyleLoraConfig, strategy_blockers
+        from shine.strategy import GenerationStrategy
 
-        try:
-            strategy = GenerationStrategy.model_validate(strategy_payload)
-        except ValueError as exc:
-            raise HTTPException(422, detail={
-                "code": "STRATEGY_INVALID",
-                "message": "生产策略合同不合法。",
-                "details": str(exc)[:500],
-            }) from exc
-        if strategy.style_loras:
-            try:
-                resolved_loras = evaluate_style_lora_selection(
-                    db,
-                    settings,
-                    strategy.style_loras,
-                    variant_id=strategy.model_variant_id,
-                )
-            except StyleLoraError as exc:
-                raise HTTPException(exc.http_status, detail={
-                    "code": exc.code,
-                    "message": exc.message,
-                    "details": exc.details,
-                }) from exc
-            strategy = strategy.model_copy(
-                update={"style_loras": [StyleLoraConfig(**spec.canonical_dict()) for spec in resolved_loras]}
-            )
-        blockers = strategy_blockers(strategy, db, settings)
-        if blockers:
-            raise HTTPException(409, detail={
-                "code": "STRATEGY_BLOCKED",
-                "message": "所选生产策略在本机不可用，不会替换成其他方案。",
-                "blockers": blockers,
-            })
         if body.workflow_profile_id:
             # A strategy job compiles its own per-shot graph; binding a static
             # profile at the same time would reintroduce the single-profile
@@ -1646,6 +1788,14 @@ def make_render_request(
                 "code": "STRATEGY_PROFILE_EXCLUSIVE",
                 "message": "生产策略与静态生成方案不能同时指定。",
             })
+        try:
+            base_strategy = GenerationStrategy.model_validate(strategy_payload)
+        except ValueError as exc:
+            raise HTTPException(422, detail={
+                "code": "STRATEGY_INVALID",
+                "message": "生产策略合同不合法。",
+                "details": str(exc)[:500],
+            }) from exc
 
     stored = _binding_rows(db, shot)
     requested = body.references
@@ -1796,125 +1946,292 @@ def make_render_request(
         profile = db.get(WorkflowProfile, body.workflow_profile_id)
         if not profile or (profile.project_id and profile.project_id != project.id):
             raise HTTPException(status_code=404, detail="Workflow profile not found for this project")
-    from shine.asset_identity import split_character_names
     from shine.comfyops.setup_summary import fl2va_machine_readiness
-    from shine.h3.mode_policy import ModePolicyError, resolve_shot_generation_mode
-    from shine.h3.narrator import is_narrator_speaker
+    from shine.h3.mode_policy import ModePolicyError, ModeResolution, resolve_shot_generation_mode
 
-    visible_characters = [
-        name for entry in spec.characters for name in split_character_names(entry)
-        if not is_narrator_speaker(name)
-    ]
+    mode_inputs = extract_shot_mode_inputs(db, shot, spec, manifest)
+    visible_characters: list[str] = mode_inputs["visible_subjects"]
+    pictures_in_manifest: list[ReferenceManifestItem] = mode_inputs["_pictures_in_manifest"]
+    scene_pics: list[ReferenceManifestItem] = mode_inputs["_scene_pics"]
+    first_pic: ReferenceManifestItem | None = mode_inputs["_first_pic"]
+    last_pic: ReferenceManifestItem | None = mode_inputs["_last_pic"]
+    cont_pic: ReferenceManifestItem | None = mode_inputs["_cont_pic"]
+
     strict_mode = (
         body.provider != RenderProvider.MOCK
         if require_ref2va is None
         else require_ref2va
     )
-    explicit_mode_choice = body.generation_mode or spec.generation_mode_override
-    fl2va_ready = False
-    if db is not None:
-        try:
-            fl2va_ready = bool(fl2va_machine_readiness(db, settings).get("available"))
-        except Exception:  # noqa: BLE001 - unreadable optional setup stays False
-            fl2va_ready = False
-
-    pictures_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.PICTURE]
-    subjects_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.SUBJECT]
-    has_audio_ref = any(item.use_as == ReferenceUse.AUDIO for item in manifest)
-    has_video_ref = any(item.use_as == ReferenceUse.VIDEO for item in manifest)
-    scene_pics = [
-        item
-        for item in pictures_in_manifest
-        if item.role != "continuity_derivative"
-        and (
-            item.asset_role in {"scene", "location"}
-            or item.role in {"location", "scene", "environment"}
-        )
-    ]
-    first_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.FIRST), None)
-    last_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.LAST), None)
-    cont_pic = next((item for item in pictures_in_manifest if item.role == "continuity_derivative"), None)
-    prev_visible_chars: list[str] | None = None
-    if spec.continuity.mode.value in {"last_frame", "hard_frame_anchor"}:
-        prev_shot_obj = None
-        if spec.continuity.previous_shot_id:
-            prev_shot_obj = db.get(Shot, spec.continuity.previous_shot_id)
-        elif spec.continuity.previous_job_id:
-            prev_job_obj = db.get(Job, spec.continuity.previous_job_id)
-            if prev_job_obj is not None:
-                prev_shot_obj = db.get(Shot, prev_job_obj.shot_id)
-        if prev_shot_obj is not None and isinstance(prev_shot_obj.spec, dict):
-            prev_visible_chars = [
-                name
-                for entry in (prev_shot_obj.spec.get("characters") or [])
-                for name in split_character_names(entry)
-                if not is_narrator_speaker(name)
-            ]
-    explicitly_empty = (
-        not visible_characters
-        and (
-            (spec.blocking is not None and len(spec.blocking.placements) == 0)
-            or (bool(spec.timeline) and all(b.subjects is not None and len(b.subjects) == 0 for b in spec.timeline))
-            or len(spec.characters) == 0
-        )
-    )
-    mode_resolution = None
+    mode_resolution: ModeResolution | None = None
     mode_warning_lines: list[str] = []
-    if manifest or explicit_mode_choice:
+
+    if frozen_generation is not None:
+        # Package-dispatched request: honour the frozen per-shot generation contract
+        # verbatim and never re-run automatic mode routing.
+        from shine.comfyops.loras import StyleLoraError, evaluate_style_lora_selection
+        from shine.strategy import (
+            GenerationStrategy,
+            ShotStrategyProjection,
+            StyleLoraConfig,
+            strategy_blockers,
+        )
+
+        frozen_ref_sha = frozen_generation.get("reference_manifest_sha256")
+        frozen_mode_raw = str(frozen_generation.get("mode") or "")
+        if (
+            frozen_ref_sha
+            and frozen_mode_raw in {"I2VA", "FL2VA"}
+            and reference_manifest_identity_sha256(manifest) != frozen_ref_sha
+        ):
+            raise HTTPException(409, detail={
+                "code": "FROZEN_REFERENCE_MANIFEST_DRIFT",
+                "message": "镜头当前参考绑定与导演包冻结的逐镜参考清单不一致，拒绝执行。",
+                "shot_id": shot.id,
+            })
+        raw_res = frozen_generation.get("mode_resolution")
+        if not isinstance(raw_res, Mapping):
+            raise HTTPException(409, detail={
+                "code": "SHOT_GENERATION_CONTRACT_INVALID",
+                "message": "导演包冻结的逐镜模式裁决缺失或无效。",
+                "shot_id": shot.id,
+            })
         try:
-            mode_resolution = resolve_shot_generation_mode(
-                explicit_mode=explicit_mode_choice,
-                fl2va_ready=fl2va_ready,
-                visible_subjects=visible_characters,
-                explicitly_empty=explicitly_empty,
-                has_audio_reference=has_audio_ref,
-                has_video_reference=has_video_ref,
-                subject_count=len(subjects_in_manifest),
-                picture_count=len(pictures_in_manifest),
-                scene_picture_count=len(scene_pics),
-                first_frame_bound=first_pic is not None,
-                last_frame_bound=last_pic is not None,
-                continuity_mode=spec.continuity.mode.value,
-                has_continuity_source=bool(
-                    cont_pic is not None or spec.continuity.previous_job_id or spec.continuity.previous_shot_id
-                ),
-                previous_visible_subjects=prev_visible_chars,
-                first_frame_asset_id=(
-                    first_pic.asset_id
-                    if first_pic is not None
-                    else (
-                        scene_pics[0].asset_id
-                        if len(scene_pics) == 1
-                        else (pictures_in_manifest[0].asset_id if pictures_in_manifest else None)
-                    )
-                ),
-                last_frame_asset_id=last_pic.asset_id if last_pic is not None else None,
-            )
-        except ModePolicyError as exc:
-            if strict_mode:
-                raise HTTPException(status_code=422, detail={
-                    "code": exc.code,
-                    "message": str(exc),
-                    "inferred_mode": exc.actual,
-                    "required_mode": "Ref2VA",
+            frozen_mode = GenerationMode(str(frozen_generation.get("mode") or raw_res.get("mode") or ""))
+        except ValueError as exc:
+            raise HTTPException(409, detail={
+                "code": "SHOT_GENERATION_CONTRACT_INVALID",
+                "message": "导演包冻结的逐镜模式无效。",
+                "shot_id": shot.id,
+            }) from exc
+        mode_resolution = ModeResolution(
+            mode=frozen_mode,
+            source="explicit" if raw_res.get("source") == "explicit" else "auto",
+            reason_code=str(raw_res.get("reason_code") or "FROZEN_PACKAGE_ROUTE"),
+            reason=str(raw_res.get("reason") or ""),
+            ignores_audio_references=bool(raw_res.get("ignores_audio_references", False)),
+            ignores_subject_references=bool(raw_res.get("ignores_subject_references", False)),
+            warning=str(raw_res["warning"]) if raw_res.get("warning") else None,
+            first_frame_asset_id=str(raw_res["first_frame_asset_id"]) if raw_res.get("first_frame_asset_id") else None,
+            last_frame_asset_id=str(raw_res["last_frame_asset_id"]) if raw_res.get("last_frame_asset_id") else None,
+            uses_continuity_first_frame=bool(raw_res.get("uses_continuity_first_frame", False)),
+            blocked_code=str(raw_res["blocked_code"]) if raw_res.get("blocked_code") else None,
+            blocked_message=str(raw_res["blocked_message"]) if raw_res.get("blocked_message") else None,
+        )
+        if mode_resolution.warning:
+            mode_warning_lines.append(mode_resolution.warning)
+        if mode_resolution.blocked_code and body.provider == RenderProvider.COMFYUI:
+            status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
+            raise HTTPException(status_code=status, detail={
+                "code": mode_resolution.blocked_code,
+                "message": mode_resolution.blocked_message or "导演包冻结的模式不可用。",
+                "mode": mode_resolution.mode.value,
+                "mode_resolution": mode_resolution.to_dict(),
+                "shot_id": shot.id,
+            })
+        frozen_eff_payload = frozen_generation.get("effective_strategy")
+        if frozen_eff_payload is not None:
+            try:
+                strategy = GenerationStrategy.model_validate(frozen_eff_payload)
+            except ValueError as exc:
+                raise HTTPException(409, detail={
+                    "code": "SHOT_GENERATION_CONTRACT_INVALID",
+                    "message": "导演包冻结的逐镜有效策略不合法。",
                     "shot_id": shot.id,
-                    "action": "BIND_SUBJECT_REFERENCE",
                 }) from exc
-    if mode_resolution is not None and mode_resolution.warning:
-        mode_warning_lines.append(mode_resolution.warning)
-    if (
-        mode_resolution is not None
-        and mode_resolution.blocked_code
-        and (body.provider == RenderProvider.COMFYUI or (strict_mode and mode_resolution.source == "explicit"))
-    ):
-        status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
-        raise HTTPException(status_code=status, detail={
-            "code": mode_resolution.blocked_code,
-            "message": mode_resolution.blocked_message or "FL2VA 模式不可用。",
-            "mode": mode_resolution.mode.value,
-            "mode_resolution": mode_resolution.to_dict(),
-            "shot_id": shot.id,
-        })
+            expected_sha = frozen_generation.get("effective_strategy_sha256")
+            if expected_sha and strategy.strategy_sha256() != expected_sha:
+                raise HTTPException(409, detail={
+                    "code": "SHOT_GENERATION_CONTRACT_TAMPERED",
+                    "message": "导演包冻结的逐镜有效策略哈希不一致，拒绝执行。",
+                    "shot_id": shot.id,
+                })
+            if strategy.generation_mode != mode_resolution.mode.value:
+                raise HTTPException(409, detail={
+                    "code": "SHOT_GENERATION_CONTRACT_INVALID",
+                    "message": "导演包冻结的逐镜模式与有效策略不一致。",
+                    "shot_id": shot.id,
+                })
+            excluded_list = tuple(
+                dict(item)
+                for item in (frozen_generation.get("excluded_features") or ())
+                if isinstance(item, Mapping)
+            )
+            warning_list = tuple(
+                str(item)
+                for item in (frozen_generation.get("warnings") or ())
+                if str(item).strip()
+            )
+            if warning_list:
+                mode_warning_lines.extend(warning_list)
+            if strategy.style_loras:
+                try:
+                    resolved_loras = evaluate_style_lora_selection(
+                        db,
+                        settings,
+                        strategy.style_loras,
+                        variant_id=strategy.model_variant_id,
+                    )
+                except StyleLoraError as exc:
+                    raise HTTPException(exc.http_status, detail={
+                        "code": exc.code,
+                        "message": exc.message,
+                        "details": exc.details,
+                    }) from exc
+                strategy = strategy.model_copy(
+                    update={"style_loras": [StyleLoraConfig(**spec.canonical_dict()) for spec in resolved_loras]}
+                )
+            blockers = strategy_blockers(strategy, db, settings)
+            if blockers:
+                raise HTTPException(409, detail={
+                    "code": "STRATEGY_BLOCKED",
+                    "message": "导演包冻结的逐镜生产策略在本机不可用，不会替换成其他方案。",
+                    "blockers": blockers,
+                    "generation_mode": strategy.generation_mode,
+                    "shot_id": shot.id,
+                })
+            strategy_projection = ShotStrategyProjection(
+                mode=strategy.generation_mode,
+                effective_strategy=strategy,
+                effective_strategy_sha256=strategy.strategy_sha256(),
+                variant_id=strategy.model_variant_id,
+                accelerator_id=strategy.accelerator_id,
+                excluded_features=excluded_list,
+                warnings=warning_list,
+            )
+    else:
+        explicit_mode_choice = (
+            body.generation_mode
+            or spec.generation_mode_override
+            or (
+                base_strategy.generation_mode
+                if base_strategy is not None and base_strategy.generation_mode != "Ref2VA"
+                else None
+            )
+        )
+        fl2va_ready = False
+        if db is not None:
+            try:
+                fl2va_ready = bool(
+                    fl2va_machine_readiness(
+                        db,
+                        settings,
+                        accelerator_id=(
+                            base_strategy.effective_fl2va_accelerator_id()
+                            if base_strategy is not None
+                            else None
+                        ),
+                    ).get("available")
+                )
+            except Exception:  # noqa: BLE001 - unreadable optional setup stays False
+                fl2va_ready = False
+
+        if manifest or explicit_mode_choice:
+            try:
+                mode_resolution = resolve_shot_generation_mode(
+                    explicit_mode=explicit_mode_choice,
+                    fl2va_ready=fl2va_ready,
+                    visible_subjects=mode_inputs["visible_subjects"],
+                    explicitly_empty=mode_inputs["explicitly_empty"],
+                    has_audio_reference=mode_inputs["has_audio_reference"],
+                    has_video_reference=mode_inputs["has_video_reference"],
+                    subject_count=mode_inputs["subject_count"],
+                    picture_count=mode_inputs["picture_count"],
+                    scene_picture_count=mode_inputs["scene_picture_count"],
+                    first_frame_bound=mode_inputs["first_frame_bound"],
+                    last_frame_bound=mode_inputs["last_frame_bound"],
+                    continuity_mode=mode_inputs["continuity_mode"],
+                    has_continuity_source=mode_inputs["has_continuity_source"],
+                    previous_visible_subjects=mode_inputs["previous_visible_subjects"],
+                    first_frame_asset_id=mode_inputs["first_frame_asset_id"],
+                    last_frame_asset_id=mode_inputs["last_frame_asset_id"],
+                )
+            except ModePolicyError as exc:
+                if strict_mode:
+                    raise HTTPException(status_code=422, detail={
+                        "code": exc.code,
+                        "message": str(exc),
+                        "inferred_mode": exc.actual,
+                        "required_mode": "Ref2VA",
+                        "shot_id": shot.id,
+                        "action": "BIND_SUBJECT_REFERENCE",
+                    }) from exc
+        if mode_resolution is not None and mode_resolution.warning:
+            mode_warning_lines.append(mode_resolution.warning)
+        if (
+            mode_resolution is not None
+            and mode_resolution.blocked_code
+            and (body.provider == RenderProvider.COMFYUI or (strict_mode and mode_resolution.source == "explicit"))
+        ):
+            status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
+            raise HTTPException(status_code=status, detail={
+                "code": mode_resolution.blocked_code,
+                "message": mode_resolution.blocked_message or "FL2VA 模式不可用。",
+                "mode": mode_resolution.mode.value,
+                "mode_resolution": mode_resolution.to_dict(),
+                "shot_id": shot.id,
+            })
+
+        if base_strategy is not None:
+            from shine.comfyops.loras import (
+                StyleLoraError,
+                evaluate_style_lora_selection,
+                has_specialized_motion_lora_intent,
+            )
+            from shine.strategy import (
+                ShotStrategyProjection,
+                StyleLoraConfig,
+                project_strategy_for_shot_mode,
+                strategy_blockers,
+            )
+
+            target_mode = (
+                mode_resolution.mode.value
+                if mode_resolution is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "FL2VA"}
+                else base_strategy.generation_mode
+            )
+            strategy_projection = project_strategy_for_shot_mode(
+                base_strategy,
+                target_mode,  # type: ignore[arg-type]
+                has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
+            )
+            strategy = strategy_projection.effective_strategy
+            if strategy_projection.warnings:
+                mode_warning_lines.extend(strategy_projection.warnings)
+            if strategy.style_loras:
+                try:
+                    resolved_loras = evaluate_style_lora_selection(
+                        db,
+                        settings,
+                        strategy.style_loras,
+                        variant_id=strategy.model_variant_id,
+                    )
+                except StyleLoraError as exc:
+                    raise HTTPException(exc.http_status, detail={
+                        "code": exc.code,
+                        "message": exc.message,
+                        "details": exc.details,
+                    }) from exc
+                strategy = strategy.model_copy(
+                    update={"style_loras": [StyleLoraConfig(**spec.canonical_dict()) for spec in resolved_loras]}
+                )
+                strategy_projection = ShotStrategyProjection(
+                    mode=strategy_projection.mode,
+                    effective_strategy=strategy,
+                    effective_strategy_sha256=strategy.strategy_sha256(),
+                    variant_id=strategy.model_variant_id,
+                    accelerator_id=strategy.accelerator_id,
+                    excluded_features=strategy_projection.excluded_features,
+                    warnings=strategy_projection.warnings,
+                )
+            blockers = strategy_blockers(strategy, db, settings)
+            if blockers:
+                raise HTTPException(409, detail={
+                    "code": "STRATEGY_BLOCKED",
+                    "message": "所选生产策略在本机不可用，不会替换成其他方案。",
+                    "blockers": blockers,
+                    "generation_mode": strategy.generation_mode,
+                    "shot_id": shot.id,
+                })
 
     resolved_is_fl2va = (
         mode_resolution is not None
@@ -1922,43 +2239,16 @@ def make_render_request(
         and bool(manifest)
     )
     if resolved_is_fl2va:
-        # Project manifest deterministically to the 1 (I2VA) or 2 (FL2VA) keyframe slots.
-        chosen_first = (
-            cont_pic
-            if (mode_resolution.uses_continuity_first_frame and cont_pic is not None)
-            else (
-                first_pic
-                or (scene_pics[0] if scene_pics else None)
-                or (pictures_in_manifest[0] if pictures_in_manifest else None)
-            )
+        manifest = project_fl2va_manifest(
+            mode_resolution.mode,
+            uses_continuity_first_frame=mode_resolution.uses_continuity_first_frame,
+            shot_id=shot.id,
+            pictures_in_manifest=pictures_in_manifest,
+            scene_pics=scene_pics,
+            first_pic=first_pic,
+            last_pic=last_pic,
+            cont_pic=cont_pic,
         )
-        if chosen_first is None:
-            raise HTTPException(status_code=422, detail={
-                "code": "FL2VA_FRAME_SLOT_MISSING",
-                "message": f"{mode_resolution.mode.value} 缺少可用首帧参考图。",
-                "shot_id": shot.id,
-            })
-        projected: list[ReferenceManifestItem] = [
-            chosen_first.model_copy(
-                update={"label": "<Picture 1>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.FIRST}
-            )
-        ]
-        if mode_resolution.mode == GenerationMode.FL2VA:
-            chosen_last = last_pic
-            if chosen_last is None or chosen_last.asset_id == chosen_first.asset_id:
-                raise HTTPException(status_code=422, detail={
-                    "code": "FL2VA_FRAME_SLOT_MISSING",
-                    "message": "FL2VA 首尾帧模式需要一张独立的尾帧图片（FrameRole.LAST）。",
-                    "shot_id": shot.id,
-                })
-            projected.append(
-                chosen_last.model_copy(
-                    update={"label": "<Picture 2>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.LAST}
-                )
-            )
-        manifest = projected
-        if strategy is not None:
-            strategy = strategy.for_shot_mode(mode_resolution.mode.value)
 
     if (not resolved_is_fl2va
             and ((profile is not None and profile.mode.lower() == "ref2va") or strategy is not None)
@@ -2236,6 +2526,12 @@ def make_render_request(
             else "MiniMax-H3-Base"
         ),
         strategy=strategy.model_dump() if strategy is not None else None,
+        mode_resolution=mode_resolution.to_dict() if mode_resolution is not None else None,
+        excluded_features=(
+            [dict(item) for item in strategy_projection.excluded_features]
+            if strategy_projection is not None
+            else []
+        ),
         motion_loras=list(compiled_strategy_graph.motion_loras) if compiled_strategy_graph is not None else [],
         project_language=project.language,
         idempotency_key=idempotency_key or uuid4().hex,
@@ -2332,6 +2628,14 @@ def make_render_request(
     compiler_meta = {
         "mode": compiled.mode.value,
         "mode_resolution": mode_resolution.to_dict() if mode_resolution is not None else None,
+        "excluded_features": (
+            [dict(item) for item in strategy_projection.excluded_features]
+            if strategy_projection is not None
+            else []
+        ),
+        "strategy_projection": (
+            strategy_projection.to_dict() if strategy_projection is not None else None
+        ),
         "warnings": [
             *compiled.warnings,
             *mode_warning_lines,
@@ -2644,6 +2948,7 @@ def create_render_job(
     continuity_artifact_id: str | None = None,
     continuity_artifact_ids: Mapping[str, str] | None = None,
     series_item_id: str | None = None,
+    frozen_generation: Mapping[str, Any] | None = None,
 ) -> tuple[Job, dict[str, Any]]:
     """Create one render job for a shot, with every production gate applied.
 
@@ -2766,6 +3071,7 @@ def create_render_job(
         continuity_artifact_ids=continuity_artifact_ids,
         offline=offline,
         idempotency_key=idempotency_key, settings=settings,
+        frozen_generation=frozen_generation,
     )
     if body.provider == RenderProvider.COMFYUI:
         from shine.quality.input_assessment import assessment_for_request

@@ -58,6 +58,8 @@ def h3_strategy_blockers(
     *,
     variant_id: str,
     accelerator_id: str,
+    generation_mode: str = "Ref2VA",
+    fl2va_accelerator_id: str | None = None,
     second_pass: dict[str, Any] | None = None,
     upscale: dict[str, Any] | None = None,
     style_loras: list[dict[str, Any]] | None = None,
@@ -74,8 +76,10 @@ def h3_strategy_blockers(
     )
 
     strategy_obj = GenerationStrategy(
+        generation_mode=generation_mode,  # type: ignore[arg-type]
         model_variant_id=variant_id,
         accelerator_id=accelerator_id,
+        fl2va_accelerator_id=fl2va_accelerator_id,
         second_pass=SecondPassConfig.model_validate(second_pass or {}),
         upscale=UpscaleConfig.model_validate(upscale) if isinstance(upscale, dict) else UpscaleConfig(),
         style_loras=[StyleLoraConfig.model_validate(item) for item in (style_loras or [])],

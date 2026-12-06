@@ -49,6 +49,7 @@ from shine.models import (
 from shine.schemas import GenerationMode, ShotSpec
 
 PACKAGE_SCHEMA_VERSION = "1.0"
+SHOT_GENERATION_ROUTE_SCHEMA_VERSION = "1"
 DEFAULT_POLICY: dict[str, Any] = {
     "auto_repair": True,
     "max_repairs_per_shot": 2,
@@ -113,7 +114,12 @@ def _binding_ref(db: Session, project_id: str) -> dict[str, Any] | None:
     return {"plan_id": plan.id, "status": plan.status, "sha256": plan.sha256}
 
 
-def _shot_manifest(db: Session, shot: Shot) -> dict[str, Any]:
+def _shot_manifest(
+    db: Session,
+    shot: Shot,
+    *,
+    generation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     spec = ShotSpec.model_validate(shot.spec)
     bindings = []
     for link in sorted(shot.bindings, key=lambda row: row.ordinal):
@@ -131,7 +137,7 @@ def _shot_manifest(db: Session, shot: Shot) -> dict[str, Any]:
                 "is_master": bool(asset and asset.approved and asset.locked),
             }
         )
-    return {
+    payload: dict[str, Any] = {
         "shot_id": shot.id,
         "revision": shot.revision,
         "name": shot.name,
@@ -145,6 +151,203 @@ def _shot_manifest(db: Session, shot: Shot) -> dict[str, Any]:
         "dialogue_line_count": len(spec.dialogue),
         "bindings": bindings,
     }
+    if generation is not None:
+        payload["generation"] = generation
+    return payload
+
+
+def _build_shot_generation_snapshot(
+    db: Session,
+    shot: Shot,
+    *,
+    ep_shot_ids: list[str],
+    base_strategy: Any | None,
+    binding_generation_mode: str | None,
+    fl2va_ready: bool,
+    asset_root: Any | None = None,
+) -> dict[str, Any]:
+    """Freeze one shot's authoritative generation mode and projected effective strategy.
+
+    Calls the project's single mode router (``resolve_shot_generation_mode``)
+    and single strategy projector (``project_strategy_for_shot_mode``) using
+    the exact reference manifest and continuity dependency facts of this shot.
+    Never fabricates predecessor media bytes during package build.
+    """
+    from shine.comfyops.loras import has_specialized_motion_lora_intent
+    from shine.director.contracts import shot_continuity_dependency_ids
+    from shine.h3.mode_policy import ModePolicyError, ModeResolution, resolve_shot_generation_mode
+    from shine.schemas import ShotBindingInput
+    from shine.services import (
+        SceneAnglePlateError,
+        build_reference_manifest,
+        extract_shot_mode_inputs,
+        order_bindings_for_cast,
+        reference_manifest_identity_sha256,
+    )
+    from shine.strategy import project_strategy_for_shot_mode
+
+    spec = ShotSpec.model_validate(shot.spec)
+    assets: dict[str, Asset] = {}
+    bindings: list[ShotBindingInput] = []
+    for link in sorted(shot.bindings, key=lambda row: row.ordinal):
+        asset = db.get(Asset, link.asset_id)
+        if asset is None:
+            continue
+        assets[asset.id] = asset
+        bindings.append(ShotBindingInput(
+            asset_id=asset.id,
+            use_as=link.use_as,
+            role=link.role,
+            frame_role=link.frame_role,
+            ordinal=link.ordinal,
+        ))
+    ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
+    reference_manifest = []
+    try:
+        reference_manifest = build_reference_manifest(
+            ordered, assets, shot_spec=spec, asset_root=asset_root,
+        )
+    except SceneAnglePlateError:
+        reference_manifest = []
+
+    dep_ids: list[str] = []
+    prev_shot_id_override: str | None = None
+    has_continuity_override: bool | None = None
+    if spec.continuity.mode.value != "cut":
+        dep_ids = [
+            dep for dep in shot_continuity_dependency_ids(shot, ep_shot_ids, db=db) if dep
+        ]
+        if spec.continuity.mode.value in {"last_frame", "hard_frame_anchor"}:
+            prev_shot_id_override = spec.continuity.previous_shot_id or (dep_ids[-1] if dep_ids else None)
+            has_continuity_override = bool(
+                dep_ids or spec.continuity.previous_job_id or spec.continuity.previous_shot_id
+            )
+
+    mode_inputs = extract_shot_mode_inputs(
+        db,
+        shot,
+        spec,
+        reference_manifest,
+        previous_shot_id_override=prev_shot_id_override,
+        has_continuity_source_override=has_continuity_override,
+    )
+    explicit_mode = (
+        spec.generation_mode_override
+        or binding_generation_mode
+        or (
+            base_strategy.generation_mode
+            if base_strategy is not None and base_strategy.generation_mode != "Ref2VA"
+            else None
+        )
+    )
+    try:
+        mode_resolution = resolve_shot_generation_mode(
+            explicit_mode=explicit_mode,
+            fl2va_ready=fl2va_ready,
+            visible_subjects=mode_inputs["visible_subjects"],
+            explicitly_empty=mode_inputs["explicitly_empty"],
+            has_audio_reference=mode_inputs["has_audio_reference"],
+            has_video_reference=mode_inputs["has_video_reference"],
+            subject_count=mode_inputs["subject_count"],
+            picture_count=mode_inputs["picture_count"],
+            scene_picture_count=mode_inputs["scene_picture_count"],
+            first_frame_bound=mode_inputs["first_frame_bound"],
+            last_frame_bound=mode_inputs["last_frame_bound"],
+            continuity_mode=mode_inputs["continuity_mode"],
+            has_continuity_source=mode_inputs["has_continuity_source"],
+            previous_visible_subjects=mode_inputs["previous_visible_subjects"],
+            first_frame_asset_id=mode_inputs["first_frame_asset_id"],
+            last_frame_asset_id=mode_inputs["last_frame_asset_id"],
+        )
+    except ModePolicyError as exc:
+        mode_resolution = ModeResolution(
+            mode=GenerationMode.REF2VA,
+            source="explicit" if explicit_mode else "auto",
+            reason_code="PROJECT_REQUIRES_REF2VA",
+            reason=str(exc),
+            blocked_code=exc.code,
+            blocked_message=str(exc),
+        )
+
+    projection = None
+    if base_strategy is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "FL2VA"}:
+        projection = project_strategy_for_shot_mode(
+            base_strategy,
+            mode_resolution.mode.value,  # type: ignore[arg-type]
+            has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
+        )
+
+    return {
+        "route_schema_version": SHOT_GENERATION_ROUTE_SCHEMA_VERSION,
+        "mode": mode_resolution.mode.value,
+        "mode_resolution": mode_resolution.to_dict(),
+        "effective_strategy": (
+            projection.effective_strategy.model_dump(mode="json") if projection is not None else None
+        ),
+        "effective_strategy_sha256": (
+            projection.effective_strategy_sha256 if projection is not None else None
+        ),
+        "variant_id": projection.variant_id if projection is not None else None,
+        "accelerator_id": projection.accelerator_id if projection is not None else None,
+        "excluded_features": (
+            [dict(item) for item in projection.excluded_features] if projection is not None else []
+        ),
+        "warnings": list(projection.warnings) if projection is not None else [],
+        "reference_manifest_sha256": reference_manifest_identity_sha256(reference_manifest),
+        "continuity_source_shot_ids": dep_ids,
+    }
+
+
+def package_has_frozen_shot_generations(package: DirectorPackageVersion) -> bool:
+    """Return True when this package was built with the per-shot generation contract."""
+    manifest = package.manifest or {}
+    return str(manifest.get("shot_generation_schema_version") or "") == SHOT_GENERATION_ROUTE_SCHEMA_VERSION
+
+
+def frozen_shot_generation_for_package(
+    db: Session,
+    package: DirectorPackageVersion,
+    shot_id: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Single accessor returning ``(generation_snapshot, is_legacy_package)`` for one shot."""
+    is_legacy = not package_has_frozen_shot_generations(package)
+    for ep in package_episodes(db, package.id):
+        ep_manifest = episode_manifest(ep)
+        for entry in ep_manifest.get("shots", []):
+            if entry.get("shot_id") == shot_id:
+                gen = entry.get("generation")
+                if isinstance(gen, dict):
+                    return gen, False
+                return None, is_legacy
+    return None, is_legacy
+
+
+def frozen_shot_generation_for_series(
+    db: Session,
+    series_id: str,
+    shot_id: str,
+) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """Single accessor resolving a series's frozen shot generation via Batch -> Run -> Package.
+
+    Returns ``(generation_snapshot, is_legacy_or_standalone, package_id)``.
+    Standalone ProductionSeries (not dispatched from a ProductionRunBatch) return
+    ``(None, True, None)`` so standalone series keep their request-time routing.
+    """
+    from shine.production.models import ProductionRun, ProductionRunBatch
+
+    batch = db.scalar(
+        select(ProductionRunBatch).where(ProductionRunBatch.series_id == series_id)
+    )
+    if batch is None:
+        return None, True, None
+    run = db.get(ProductionRun, batch.run_id)
+    if run is None:
+        return None, True, None
+    package = db.get(DirectorPackageVersion, run.package_id)
+    if package is None:
+        return None, False, run.package_id
+    gen, is_legacy = frozen_shot_generation_for_package(db, package, shot_id)
+    return gen, is_legacy, package.id
 
 
 def latest_confirmed_plan(db: Session, project_id: str) -> DirectorEpisodePlan | None:
@@ -275,10 +478,9 @@ def build_package(
     strategy_contract = None
     if strategy is not None:
         # The dynamic per-shot round: the package freezes the user's strategy
-        # (variant / accelerator / second pass / upscale) instead of one
-        # static profile; every shot compiles its own graph from it.
-        from shine.comfyops.loras import StyleLoraError, evaluate_style_lora_selection
-        from shine.strategy import GenerationStrategy, StyleLoraConfig, strategy_blockers
+        # template (variant / accelerator / second pass / upscale) plus each
+        # shot's projected effective strategy; every shot compiles its own graph.
+        from shine.strategy import GenerationStrategy
 
         if workflow_profile_id:
             raise HTTPException(422, {
@@ -293,30 +495,6 @@ def build_package(
                 "message": "生产策略合同不合法。",
                 "details": str(exc)[:500],
             }) from exc
-        if strategy_contract.style_loras:
-            try:
-                resolved_loras = evaluate_style_lora_selection(
-                    db,
-                    settings,
-                    strategy_contract.style_loras,
-                    variant_id=strategy_contract.model_variant_id,
-                )
-            except StyleLoraError as exc:
-                raise HTTPException(exc.http_status, {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "details": exc.details,
-                }) from exc
-            strategy_contract = strategy_contract.model_copy(
-                update={"style_loras": [StyleLoraConfig(**spec.canonical_dict()) for spec in resolved_loras]}
-            )
-        blockers = strategy_blockers(strategy_contract, db, settings)
-        if blockers:
-            raise HTTPException(409, {
-                "code": "STRATEGY_BLOCKED",
-                "message": "所选生产策略在本机不可用，不会替换成其他方案。",
-                "blockers": blockers,
-            })
     else:
         if not workflow_profile_id:
             raise HTTPException(404, "WORKFLOW_PROFILE_NOT_FOUND")
@@ -353,28 +531,6 @@ def build_package(
             })
 
     style = _style_snapshot(db, project)
-    if strategy_contract is not None:
-        binding = {
-            "workflow_profile_id": None,
-            "strategy": strategy_contract.model_dump(mode="json"),
-            "strategy_sha256": strategy_contract.strategy_sha256(),
-            "mode": strategy_contract.generation_mode,
-            "generation_mode": generation_mode,
-            "output": output or {},
-        }
-    else:
-        binding = {
-        "workflow_profile_id": profile.id,
-        "mode": profile.mode,
-        "graph_sha256": profile.graph_sha256,
-        "checkpoint_id": profile.checkpoint_id,
-        "model_identity": profile.model_identity or {},
-        "parameter_map": profile.parameter_map or {},
-        "media_transfers": profile.media_transfers or {},
-        "generation_mode": generation_mode,
-        "output": output or {},
-        "validated_against": profile.validated_against or {},
-    }
     resolved_policy = {**DEFAULT_POLICY, **validate_policy(policy).model_dump(mode="json")}
 
     revision = (db.scalars(
@@ -384,9 +540,57 @@ def build_package(
         .limit(1)
     ).first() or 0) + 1
 
+    # Read local FL2VA availability once for the entire package build so every
+    # shot in this package revision is routed under one consistent snapshot.
+    fl2va_ready = False
+    if strategy_contract is not None:
+        from shine.comfyops.setup_summary import fl2va_machine_readiness
+
+        try:
+            fl2va_ready = bool(
+                fl2va_machine_readiness(
+                    db,
+                    settings,
+                    accelerator_id=strategy_contract.effective_fl2va_accelerator_id(),
+                ).get("available")
+            )
+        except Exception:  # noqa: BLE001 - unreadable optional setup stays False
+            fl2va_ready = False
+
+    from shine.media.output_layout import configured_output_root
+    from shine.media.output_layout import output_root as _resolve_output_root
+
+    pkg_asset_root = (
+        _resolve_output_root(db, settings)
+        if settings is not None
+        else configured_output_root(db, None)
+    )
+    effective_binding_mode = (
+        generation_mode
+        if strategy_contract is None
+        else (generation_mode if generation_mode and generation_mode != "Ref2VA" else None)
+    )
+
     episodes: list[dict[str, Any]] = []
     for planned in selected_episodes:
-        manifest_shots = [_shot_manifest(db, by_id[shot_id]) for shot_id in planned.shot_ids]
+        ep_shot_ids = list(planned.shot_ids)
+        manifest_shots = []
+        for shot_id in ep_shot_ids:
+            shot_row = by_id[shot_id]
+            gen_snapshot = (
+                _build_shot_generation_snapshot(
+                    db,
+                    shot_row,
+                    ep_shot_ids=ep_shot_ids,
+                    base_strategy=strategy_contract,
+                    binding_generation_mode=effective_binding_mode,
+                    fl2va_ready=fl2va_ready,
+                    asset_root=pkg_asset_root,
+                )
+                if strategy_contract is not None
+                else None
+            )
+            manifest_shots.append(_shot_manifest(db, shot_row, generation=gen_snapshot))
         episode_entry: dict[str, Any] = {
             "episode_id": planned.episode_id,
             "position": planned.order,
@@ -407,8 +611,95 @@ def build_package(
             episode_entry["episode_script_sha256"] = planned.episode_script_sha256
         episodes.append(episode_entry)
 
+    # Validate each projected effective strategy AFTER per-shot mode resolution.
+    # Explicit per-shot mode_resolution.blocked_code (e.g. user forced I2VA/FL2VA
+    # while local FL2VA is missing) is kept in the DRAFT package so package_readiness
+    # reports the exact per-shot blocker; template/target-variant strategy blockers
+    # (unaccepted candidate variant, unavailable upscale, incompatible style LoRA,
+    # unavailable Ref2VA LMS) refuse here by name without silent substitution.
+    if strategy_contract is not None:
+        from shine.comfyops.loras import StyleLoraError, evaluate_style_lora_selection
+        from shine.strategy import GenerationStrategy, StyleLoraConfig, strategy_blockers
+
+        normalized_base_loras: list[StyleLoraConfig] | None = None
+        checked_shas: set[str] = set()
+        for episode in episodes:
+            for shot_entry in episode["shots"]:
+                gen = shot_entry.get("generation") or {}
+                mode_res = gen.get("mode_resolution") or {}
+                if mode_res.get("blocked_code"):
+                    continue
+                raw_eff = gen.get("effective_strategy")
+                if raw_eff is None:
+                    continue
+                eff_strategy = GenerationStrategy.model_validate(raw_eff)
+                if eff_strategy.style_loras:
+                    try:
+                        resolved_loras = evaluate_style_lora_selection(
+                            db,
+                            settings,
+                            eff_strategy.style_loras,
+                            variant_id=eff_strategy.model_variant_id,
+                        )
+                    except StyleLoraError as exc:
+                        raise HTTPException(exc.http_status, {
+                            "code": exc.code,
+                            "message": exc.message,
+                            "details": exc.details,
+                            "shot_id": shot_entry.get("shot_id"),
+                            "generation_mode": eff_strategy.generation_mode,
+                        }) from exc
+                    normalized = [StyleLoraConfig(**s.canonical_dict()) for s in resolved_loras]
+                    eff_strategy = eff_strategy.model_copy(update={"style_loras": normalized})
+                    gen["effective_strategy"] = eff_strategy.model_dump(mode="json")
+                    gen["effective_strategy_sha256"] = eff_strategy.strategy_sha256()
+                    if eff_strategy.generation_mode == "Ref2VA":
+                        normalized_base_loras = normalized
+                eff_sha = eff_strategy.strategy_sha256()
+                if eff_sha not in checked_shas:
+                    checked_shas.add(eff_sha)
+                    blockers = strategy_blockers(eff_strategy, db, settings)
+                    if blockers:
+                        raise HTTPException(409, {
+                            "code": "STRATEGY_BLOCKED",
+                            "message": "所选生产策略在本机不可用，不会替换成其他方案。",
+                            "blockers": blockers,
+                            "shot_id": shot_entry.get("shot_id"),
+                            "generation_mode": eff_strategy.generation_mode,
+                        })
+        if normalized_base_loras is not None:
+            strategy_contract = strategy_contract.model_copy(update={"style_loras": normalized_base_loras})
+
+    if strategy_contract is not None:
+        binding = {
+            "workflow_profile_id": None,
+            "strategy": strategy_contract.model_dump(mode="json"),
+            "strategy_sha256": strategy_contract.strategy_sha256(),
+            "mode": strategy_contract.generation_mode,
+            "generation_mode": effective_binding_mode,
+            "output": output or {},
+        }
+    else:
+        binding = {
+            "workflow_profile_id": profile.id,
+            "mode": profile.mode,
+            "graph_sha256": profile.graph_sha256,
+            "checkpoint_id": profile.checkpoint_id,
+            "model_identity": profile.model_identity or {},
+            "parameter_map": profile.parameter_map or {},
+            "media_transfers": profile.media_transfers or {},
+            "generation_mode": generation_mode,
+            "output": output or {},
+            "validated_against": profile.validated_against or {},
+        }
+
     root = {
         "schema_version": PACKAGE_SCHEMA_VERSION,
+        **(
+            {"shot_generation_schema_version": SHOT_GENERATION_ROUTE_SCHEMA_VERSION}
+            if strategy_contract is not None
+            else {}
+        ),
         "project_id": project.id,
         "revision": revision,
         "episode_plan": {
@@ -533,24 +824,30 @@ def _compiled_shot_blockers(
     """
     from shine.comfy.capabilities import continuity_capability, profile_metadata
     from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
+    from shine.h3.mode_policy import MODE_POLICY_MESSAGE, ModePolicyError, require_project_mode
     from shine.media.output_layout import configured_output_root
     from shine.schemas import ShotBindingInput, StyleBible
     from shine.services import (
         SceneAnglePlateError,
         build_reference_manifest,
+        extract_shot_mode_inputs,
         order_bindings_for_cast,
+        project_fl2va_manifest,
         reference_limit_message,
+        reference_manifest_identity_sha256,
         validate_shot_reference_capacity,
     )
+    from shine.strategy import GenerationStrategy, strategy_blockers
 
     effective_asset_root = asset_root if asset_root is not None else configured_output_root(db, None)
+    expects_frozen_generations = (
+        str(manifest.get("shot_generation_schema_version") or "") == SHOT_GENERATION_ROUTE_SCHEMA_VERSION
+    )
 
     binding = manifest.get("binding") or {}
     profile = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
     strategy_contract = None
     if binding.get("strategy") is not None:
-        from shine.strategy import GenerationStrategy
-
         try:
             strategy_contract = GenerationStrategy.model_validate(binding["strategy"])
         except ValueError:
@@ -574,11 +871,6 @@ def _compiled_shot_blockers(
             return [_blocker("PACKAGE_GENERATION_MODE_INVALID",
                              "导演包记录的生片模式无效", mode=binding["generation_mode"])]
 
-    # One effective mode for blocker metadata: a static profile carries its own
-    # mode, a dynamic strategy package has no profile row and carries the
-    # strategy's mode.  Reading profile.mode unconditionally crashed a strategy
-    # package into a 500 the moment any shot failed compilation, hiding the real
-    # named blocker.
     effective_mode = profile.mode if profile is not None else (
         strategy_contract.generation_mode if strategy_contract is not None else None)
 
@@ -597,29 +889,125 @@ def _compiled_shot_blockers(
                 spec = ShotSpec.model_validate(shot.spec)
             except Exception:
                 continue
+
+            # Read the frozen per-shot generation contract without ever re-running
+            # automatic mode routing.
+            frozen_gen = entry.get("generation") if isinstance(entry.get("generation"), dict) else None
+            if expects_frozen_generations and strategy_contract is not None and frozen_gen is None:
+                problems.append(_blocker(
+                    "SHOT_GENERATION_CONTRACT_MISSING",
+                    f"镜头「{shot.name}」缺少冻结的逐镜生成策略合同，请重新生成导演包",
+                    shot_id=shot.id,
+                ))
+                continue
+
+            shot_mode_hint = mode_hint
+            if frozen_gen is None and shot_mode_hint is None and strategy_contract is not None:
+                shot_mode_hint = GenerationMode(strategy_contract.generation_mode)
+            shot_effective_strategy = strategy_contract
+            shot_mode_resolution = (
+                frozen_gen.get("mode_resolution")
+                if isinstance(frozen_gen, dict) and isinstance(frozen_gen.get("mode_resolution"), dict)
+                else None
+            )
+            if frozen_gen is not None:
+                raw_frozen_mode = frozen_gen.get("mode")
+                if raw_frozen_mode:
+                    try:
+                        shot_mode_hint = GenerationMode(str(raw_frozen_mode))
+                    except ValueError:
+                        problems.append(_blocker(
+                            "SHOT_GENERATION_CONTRACT_INVALID",
+                            f"镜头「{shot.name}」冻结的生片模式无效",
+                            shot_id=shot.id,
+                            mode=raw_frozen_mode,
+                        ))
+                        continue
+                if shot_mode_resolution and shot_mode_resolution.get("blocked_code"):
+                    problems.append(_blocker(
+                        str(shot_mode_resolution["blocked_code"]),
+                        str(
+                            shot_mode_resolution.get("blocked_message")
+                            or f"镜头「{shot.name}」冻结的生片模式不可用"
+                        ),
+                        shot_id=shot.id,
+                        mode=shot_mode_hint.value if shot_mode_hint else None,
+                        mode_resolution=shot_mode_resolution,
+                    ))
+                    continue
+                if strategy_contract is not None:
+                    raw_eff = frozen_gen.get("effective_strategy")
+                    if raw_eff is None:
+                        problems.append(_blocker(
+                            "SHOT_GENERATION_CONTRACT_MISSING",
+                            f"镜头「{shot.name}」缺少冻结的有效生产策略，请重新生成导演包",
+                            shot_id=shot.id,
+                        ))
+                        continue
+                    try:
+                        shot_effective_strategy = GenerationStrategy.model_validate(raw_eff)
+                    except ValueError:
+                        problems.append(_blocker(
+                            "SHOT_GENERATION_CONTRACT_INVALID",
+                            f"镜头「{shot.name}」冻结的有效生产策略无法解析，请重新生成导演包",
+                            shot_id=shot.id,
+                        ))
+                        continue
+                    expected_eff_sha = frozen_gen.get("effective_strategy_sha256")
+                    if expected_eff_sha and shot_effective_strategy.strategy_sha256() != expected_eff_sha:
+                        problems.append(_blocker(
+                            "SHOT_GENERATION_CONTRACT_TAMPERED",
+                            f"镜头「{shot.name}」冻结的有效生产策略哈希不一致，拒绝执行",
+                            shot_id=shot.id,
+                        ))
+                        continue
+                    if shot_mode_hint is not None and shot_effective_strategy.generation_mode != shot_mode_hint.value:
+                        problems.append(_blocker(
+                            "SHOT_GENERATION_CONTRACT_INVALID",
+                            f"镜头「{shot.name}」冻结模式与有效策略模式不一致",
+                            shot_id=shot.id,
+                        ))
+                        continue
+                    shot_strategy_gates = strategy_blockers(shot_effective_strategy, db)
+                    if shot_strategy_gates:
+                        first_gate = shot_strategy_gates[0]
+                        problems.append(_blocker(
+                            first_gate["code"],
+                            first_gate.get("message")
+                            or f"镜头「{shot.name}」冻结的生产策略在本机不可用，不会替换为其他权重",
+                            shot_id=shot.id,
+                            generation_mode=shot_effective_strategy.generation_mode,
+                            blockers=shot_strategy_gates,
+                        ))
+                        continue
+
             if spec.continuity.mode.value != "cut":
                 from shine.director.contracts import shot_continuity_dependency_ids
 
                 dep_ids = shot_continuity_dependency_ids(shot, ep_shot_ids, db=db)
                 if dep_ids or spec.continuity.mode.value != "same_scene_cut":
-                    try:
-                        validate_shot_reference_capacity(
-                            db, shot, spec=spec, asset_root=effective_asset_root,
-                            preceding_shot_id=(ep_shot_ids[index - 1] if index else None),
-                        )
-                    except PromptCompilationError as exc:
-                        problems.append(_blocker(
-                            exc.code,
-                            f"镜头「{shot.name}」{reference_limit_message(exc, spec.continuity.mode)}"
-                            "请减少这一镜的参考素材，或调整它的接拍方式，再确认拍摄方案。",
-                            shot_id=shot.id, details=exc.details,
-                        ))
-                        continue
-                    except SceneAnglePlateError as exc:
-                        problems.append(_blocker(
-                            exc.code, f"镜头「{shot.name}」{exc.message}", shot_id=shot.id, **exc.details,
-                        ))
-                        continue
+                    is_fl2va_continuity = (
+                        shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
+                    )
+                    if not is_fl2va_continuity:
+                        try:
+                            validate_shot_reference_capacity(
+                                db, shot, spec=spec, asset_root=effective_asset_root,
+                                preceding_shot_id=(ep_shot_ids[index - 1] if index else None),
+                            )
+                        except PromptCompilationError as exc:
+                            problems.append(_blocker(
+                                exc.code,
+                                f"镜头「{shot.name}」{reference_limit_message(exc, spec.continuity.mode)}"
+                                "请减少这一镜的参考素材，或调整它的接拍方式，再确认拍摄方案。",
+                                shot_id=shot.id, details=exc.details,
+                            ))
+                            continue
+                        except SceneAnglePlateError as exc:
+                            problems.append(_blocker(
+                                exc.code, f"镜头「{shot.name}」{exc.message}", shot_id=shot.id, **exc.details,
+                            ))
+                            continue
                     known_ids = [dep_id for dep_id in dep_ids if dep_id]
                     problems.append(_blocker(
                         "CONTINUITY_DEPENDENCY_WAITING",
@@ -661,10 +1049,47 @@ def _compiled_shot_blockers(
                     **exc.details,
                 ))
                 continue
+
+            if frozen_gen is not None and frozen_gen.get("reference_manifest_sha256"):
+                if reference_manifest_identity_sha256(reference_manifest) != frozen_gen["reference_manifest_sha256"]:
+                    problems.append(_blocker(
+                        "FROZEN_REFERENCE_MANIFEST_DRIFT",
+                        f"镜头「{shot.name}」的参考清单与冻结生成合同不一致，请重新生成导演包",
+                        shot_id=shot.id,
+                    ))
+                    continue
+
+            is_fl2va_shot = shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
+            compile_manifest = reference_manifest
+            if is_fl2va_shot and reference_manifest:
+                mode_inputs = extract_shot_mode_inputs(db, shot, spec, reference_manifest)
+                try:
+                    compile_manifest = project_fl2va_manifest(
+                        shot_mode_hint,
+                        uses_continuity_first_frame=bool(
+                            shot_mode_resolution and shot_mode_resolution.get("uses_continuity_first_frame")
+                        ),
+                        shot_id=shot.id,
+                        pictures_in_manifest=mode_inputs["_pictures_in_manifest"],
+                        scene_pics=mode_inputs["_scene_pics"],
+                        first_pic=mode_inputs["_first_pic"],
+                        last_pic=mode_inputs["_last_pic"],
+                        cont_pic=mode_inputs["_cont_pic"],
+                    )
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {"code": "FL2VA_FRAME_SLOT_MISSING"}
+                    problems.append(_blocker(
+                        str(detail.get("code") or "FL2VA_FRAME_SLOT_MISSING"),
+                        str(detail.get("message") or f"镜头「{shot.name}」缺少 FL2VA 关键帧槽位"),
+                        shot_id=shot.id,
+                        mode=shot_mode_hint.value,
+                    ))
+                    continue
+
             try:
                 compiled = compiler.compile(
-                    spec=spec, style=bible, manifest=reference_manifest,
-                    project_language=project.language, mode_hint=mode_hint,
+                    spec=spec, style=bible, manifest=compile_manifest,
+                    project_language=project.language, mode_hint=shot_mode_hint,
                 )
             except PromptCompilationError as exc:
                 message = (
@@ -675,30 +1100,25 @@ def _compiled_shot_blockers(
                     exc.code,
                     f"镜头「{shot.name}」{message}",
                     shot_id=shot.id,
-                    mode=effective_mode,
+                    mode=shot_mode_hint.value if shot_mode_hint else effective_mode,
                     details=exc.details,
                 ))
                 continue
-            # The project renders Ref2VA only.  A shot that would fall back to
-            # text-only has no reference to anchor identity, so it is named here
-            # before a run is started rather than refused later at job creation.
-            from shine.h3.mode_policy import MODE_POLICY_MESSAGE, REQUIRED_GENERATION_MODE
-
-            if compiled.mode != REQUIRED_GENERATION_MODE:
+            # Enforce the single mode policy: no text-only T2VA / unintegrated L2VA;
+            # Ref2VA primary + controlled I2VA / FL2VA with real reference media.
+            try:
+                require_project_mode(compiled.mode)
+            except ModePolicyError:
                 problems.append(_blocker(
                     "PROJECT_REQUIRES_REF2VA",
-                    f"镜头「{shot.name}」没有可用的参考素材，本项目只允许 Ref2VA。{MODE_POLICY_MESSAGE}",
+                    f"镜头「{shot.name}」没有可用的参考素材。{MODE_POLICY_MESSAGE}",
                     shot_id=shot.id,
                     inferred_mode=compiled.mode.value,
-                    required_mode=REQUIRED_GENERATION_MODE.value,
+                    required_mode="Ref2VA",
                 ))
                 continue
-            # The same resolver the render path uses decides whether the
-            # person's frozen text is the one being submitted.  A prompt that no
-            # longer describes this shot is not a blocker: the compiler's text
-            # is used instead and the person is told which fact moved.
             resolution = resolve_manual_prompt(
-                db, shot, compiled=compiled, manifest=reference_manifest, spec=spec)
+                db, shot, compiled=compiled, manifest=compile_manifest, spec=spec)
             compiled_mode = compiled.mode
             if resolution.status:
                 policy_warnings.append({
@@ -706,26 +1126,31 @@ def _compiled_shot_blockers(
                     "shot_id": shot.id,
                     "message": f"镜头「{shot.name}」的人工提示词暂时不生效，已改用编译器版本",
                 })
-            if strategy_contract is not None:
-                # Per-shot dynamic compilation check: the same compiler the
-                # Worker will run must accept this shot's reference layout
-                # under the frozen strategy, or the package is not startable.
+            if shot_effective_strategy is not None:
+                # Per-shot dynamic compilation check: compile using the shot's
+                # actual frozen mode & effective strategy through unified compile_h3_graph.
                 from shine.foundation.h3 import (
                     GraphCompileError,
                     H3ExecutionError,
-                    compile_h3_ref2va_graph,
+                    compile_h3_graph,
                     decide_low_vram_attention,
                     low_vram_threshold_from_env,
                     render_reference_counts,
                 )
                 from shine.strategy import shot_reference_capability_blockers
 
-                counts = render_reference_counts(reference_manifest)
-                ref_blockers = shot_reference_capability_blockers(
-                    db,
-                    None,
-                    audio_count=counts["audio_count"],
-                    video_count=counts["video_count"],
+                shot_mode_str = compiled_mode.value
+                shot_is_fl2va = shot_mode_str in {"I2VA", "FL2VA"}
+                counts = render_reference_counts(compile_manifest)
+                ref_blockers = (
+                    []
+                    if shot_is_fl2va
+                    else shot_reference_capability_blockers(
+                        db,
+                        None,
+                        audio_count=counts["audio_count"],
+                        video_count=counts["video_count"],
+                    )
                 )
                 for ref_blocker in ref_blockers:
                     problems.append(_blocker(
@@ -742,17 +1167,19 @@ def _compiled_shot_blockers(
                     width=binding_output.get("width"),
                     height=binding_output.get("height"),
                     duration_s=binding_output.get("clip_seconds") or spec.duration_target_s,
+                    guide_frame_count=counts["image_count"] if shot_is_fl2va else 0,
                     threshold=low_vram_threshold_from_env(),
                     **counts,
                 )
                 try:
-                    compile_h3_ref2va_graph(
-                        variant_id=strategy_contract.model_variant_id,
-                        accelerator_id=strategy_contract.accelerator_id,
-                        second_pass=strategy_contract.second_pass_spec(),
+                    compile_h3_graph(
+                        generation_mode=shot_mode_str,
+                        variant_id=shot_effective_strategy.model_variant_id,
+                        accelerator_id=shot_effective_strategy.accelerator_id,
+                        second_pass=None if shot_is_fl2va else shot_effective_strategy.second_pass_spec(),
                         low_vram_attention=low_vram_decision.enabled,
                         low_vram_decision=low_vram_decision,
-                        style_loras=strategy_contract.style_lora_specs(),
+                        style_loras=shot_effective_strategy.style_lora_specs(),
                         **counts,
                     )
                 except (GraphCompileError, H3ExecutionError) as exc:
@@ -760,6 +1187,7 @@ def _compiled_shot_blockers(
                         exc.code,
                         f"镜头「{shot.name}」按所选生产策略无法编译执行图：{exc.message}",
                         shot_id=shot.id,
+                        generation_mode=shot_mode_str,
                         details=exc.details,
                     ))
                     continue
@@ -832,6 +1260,17 @@ def _execution_fingerprint(
                 }
                 for link in shot.get("bindings", [])
             ],
+            **(
+                {
+                    "generation": {
+                        "mode": (shot.get("generation") or {}).get("mode"),
+                        "effective_strategy_sha256": (shot.get("generation") or {}).get("effective_strategy_sha256"),
+                        "reference_manifest_sha256": (shot.get("generation") or {}).get("reference_manifest_sha256"),
+                    }
+                }
+                if isinstance(shot.get("generation"), dict)
+                else {}
+            ),
         }
         for episode in episodes
         for shot in (episode.manifest or {}).get("shots", [])
@@ -955,9 +1394,11 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
     profile_row = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
     drift: list[str] = []
     if frozen_strategy is not None:
-        # A strategy package has no static profile to drift: the frozen
-        # strategy contract itself is re-validated, and every shot's dynamic
-        # compilation is checked in _compiled_shot_blockers below.
+        # A strategy package has no static profile to drift: validate the
+        # contract hash here. Packages with frozen per-shot generation contracts
+        # check each shot's projected effective_strategy in _compiled_shot_blockers
+        # so an all-FL2VA package is not blocked by a Ref2VA-only template option;
+        # legacy packages without per-shot generation contracts keep template checks.
         from shine.strategy import GenerationStrategy, strategy_blockers
 
         try:
@@ -967,10 +1408,11 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
         else:
             if strategy_contract.strategy_sha256() != binding.get("strategy_sha256"):
                 blockers.append(_blocker("STRATEGY_CHANGED", "冻结的生产策略已被改动，请重新生成导演包"))
-            strategy_gates = strategy_blockers(strategy_contract, db)
-            if strategy_gates:
-                first = strategy_gates[0]
-                blockers.append(_blocker(first["code"], "所选生产策略在本机不可用", blockers=strategy_gates))
+            if not package_has_frozen_shot_generations(package):
+                strategy_gates = strategy_blockers(strategy_contract, db)
+                if strategy_gates:
+                    first = strategy_gates[0]
+                    blockers.append(_blocker(first["code"], "所选生产策略在本机不可用", blockers=strategy_gates))
     elif profile_row is None:
         blockers.append(_blocker("WORKFLOW_PROFILE_MISSING", "生成方案已不存在"))
     else:
@@ -1175,6 +1617,15 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
         row for row in blockers
         if row["code"] != "PACKAGE_NOT_CONFIRMED" and not row.get("dependency_only")
     ]
+    is_legacy_generation_contract = (
+        frozen_strategy is not None and not package_has_frozen_shot_generations(package)
+    )
+    advisories: list[dict[str, Any]] = []
+    if is_legacy_generation_contract:
+        advisories.append({
+            "code": "LEGACY_PACKAGE_GENERATION_CONTRACT",
+            "message": "该导演包为历史版本（未冻结逐镜生成路由），继续按兼容路径执行且不改写历史清单。",
+        })
     return {
         "package_id": package.id,
         "revision": package.revision,
@@ -1187,6 +1638,8 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
         "startable": not hard and not package.stale and package.status == "CONFIRMED",
         "blockers": hard,
         "pending_dependencies": [row for row in blockers if row.get("dependency_only")],
+        "legacy_generation_contract": is_legacy_generation_contract,
+        "advisories": advisories,
         "episode_count": len(episodes),
         "shot_count": package.shot_count,
         "checked_at": utcnow().isoformat() + "Z",
@@ -1259,6 +1712,16 @@ def package_public(
                 "shot_count": row.shot_count,
                 "planned_seconds": row.planned_seconds,
                 "manifest_sha256": row.manifest_sha256,
+                "shots": [
+                    {
+                        "shot_id": s.get("shot_id"),
+                        "name": s.get("name"),
+                        "revision": s.get("revision"),
+                        "continuity_mode": s.get("continuity_mode"),
+                        **({"generation": s["generation"]} if isinstance(s.get("generation"), dict) else {}),
+                    }
+                    for s in ((row.manifest or {}).get("shots") or [])
+                ],
             }
             for row in (episodes or [])
         ],

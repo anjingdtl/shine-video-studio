@@ -2805,6 +2805,20 @@ def _run_comfy_job(
                         verify_frozen_motion_loras(ro_db, settings, motion_loras, object_info=live_object_info)
             shot_mode = request.generation_mode.value
             is_fl2va_job = shot_mode in {"I2VA", "FL2VA"}
+            # Worker only executes the frozen per-shot request; it never re-routes
+            # modes or substitutes another weight family.
+            if strategy.generation_mode != shot_mode:
+                raise GraphCompileError(
+                    "STRATEGY_MODE_MISMATCH",
+                    "冻结请求的生片模式与冻结有效策略的模式不一致，拒绝执行。",
+                    {"request_mode": shot_mode, "strategy_mode": strategy.generation_mode},
+                )
+            if is_fl2va_job and strategy.second_pass.enabled:
+                raise GraphCompileError(
+                    "SECOND_PASS_UNSUPPORTED_FOR_MODE",
+                    f"{shot_mode} 模式不支持开启二次精修，拒绝执行。",
+                    {"generation_mode": shot_mode, "recipe_id": strategy.second_pass.recipe_id},
+                )
             ref_counts = render_reference_counts(manifest)
             guide_slot = (
                 None

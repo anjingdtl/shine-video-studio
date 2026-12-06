@@ -631,9 +631,34 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
             # in, not the development mock's inferred one.
             require_ref2va=True,
         )
+        from shine.comfyops.loras import has_specialized_motion_lora_intent
+        from shine.director.package import latest_package
+        from shine.strategy import (
+            DEFAULT_STRATEGY,
+            GenerationStrategy,
+            project_strategy_for_shot_mode,
+        )
+
+        template_strategy = DEFAULT_STRATEGY
+        latest_pkg = latest_package(db, project.id)
+        if latest_pkg is not None:
+            raw_strat = ((latest_pkg.manifest or {}).get("binding") or {}).get("strategy")
+            if isinstance(raw_strat, dict):
+                try:
+                    template_strategy = GenerationStrategy.model_validate(raw_strat)
+                except ValueError:
+                    template_strategy = DEFAULT_STRATEGY
+        projection_payload = None
+        if request.generation_mode.value in {"Ref2VA", "I2VA", "FL2VA"}:
+            projection_payload = project_strategy_for_shot_mode(
+                template_strategy,
+                request.generation_mode.value,  # type: ignore[arg-type]
+                has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
+            ).to_dict()
         payload.update({
             "mode": request.generation_mode.value,
             "mode_resolution": meta.get("mode_resolution"),
+            "strategy_projection": projection_payload,
             "prompt": request.compiled_prompt or "",
             "sections": request.compiled_prompt_sections,
             "prompt_sha256": request.prompt_sha256,
@@ -710,17 +735,19 @@ def save_shot_prompt(
         })
     if mode not in _GENERATION_MODES:
         raise HTTPException(422, {"code": "SHOT_PROMPT_MODE_INVALID", "mode": mode})
-    from shine.h3.mode_policy import MODE_POLICY_MESSAGE, REQUIRED_GENERATION_MODE
+    from shine.h3.mode_policy import MODE_POLICY_MESSAGE, ModePolicyError, require_project_mode
 
-    if mode != REQUIRED_GENERATION_MODE.value:
-        # The project renders Ref2VA only; freezing a text-only prompt would
-        # only produce a revision that can never be submitted.
+    try:
+        require_project_mode(mode)
+    except ModePolicyError as exc:
+        # Pure text-only T2VA and unintegrated L2VA remain refused; Ref2VA,
+        # controlled I2VA, and FL2VA are all valid modes to freeze.
         raise HTTPException(422, {
-            "code": "PROJECT_REQUIRES_REF2VA",
+            "code": exc.code,
             "message": MODE_POLICY_MESSAGE,
             "mode": mode,
-            "required_mode": REQUIRED_GENERATION_MODE.value,
-        })
+            "required_mode": "Ref2VA",
+        }) from exc
 
     # The reference list and the mode are read off the request this shot would
     # actually make, so the frozen text is recorded against the same facts the

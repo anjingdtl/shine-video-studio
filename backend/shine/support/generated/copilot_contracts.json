@@ -9382,7 +9382,7 @@
   ],
   "digests": {
     "api_contract": "f5aa53a0c67496a80c5d8a792a5a1c47390ac459f5d4d81116c3d5c863abd19a",
-    "api_schema": "e4aca1516650581f178ba7100be9ceb0ccdaac5c8c43f0d57f3c682d12d05f0e",
+    "api_schema": "611e3a497241e1a49497677f5b0434bd7f8795efaa5c9f219caa8c90177ad15b",
     "contracts": "202458ffa87fd8b82ed8c270a6638c0879cc6ef4c490d730d89bec65deb47aaa"
   },
   "discovered": [

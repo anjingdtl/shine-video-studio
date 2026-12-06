@@ -472,7 +472,7 @@ def test_stage_b_strict_field_ownership_and_h3_210_compile():
 
     rows, verdict = director.landing_rows(merged, scene, ctx)
     assert verdict.accepted, verdict.refusals
-    assert COMPILER_VERSION == "shine-h3-compiler/2.22.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
 
     style = StyleBible(
         photography_language="Restrained composition.",
