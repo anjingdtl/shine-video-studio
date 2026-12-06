@@ -190,7 +190,12 @@ LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION = "shine-h3-compiler/2.20.0"
 # ("whenever visible", never forcing every-frame presence), off-screen speakers stay
 # sound-only, empty frames stay character-free, FormationGap.note adds non-redundant
 # qualitative terrain context, and close/MCU framing stays protected from distant armies.
-COMPILER_VERSION = "shine-h3-compiler/2.21.0"
+LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION = "shine-h3-compiler/2.21.0"
+# 2.22.0: controlled I2VA / FL2VA prompt convergence — zero dangling <Subject>/<Audio>/
+# <Video> labels in I2VA/FL2VA prose, empty-environment I2VA first-frame crowd-free lock,
+# and pixel-locked tail-frame continuity phrasing. Ref2VA stays byte-identical to 2.21.0,
+# and all 29 historical versions (1.2.1..2.21.0) replay byte-for-byte unchanged.
+COMPILER_VERSION = "shine-h3-compiler/2.22.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -220,6 +225,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION,
     LEGACY_SHOT_SCOPED_STAGING_V219_COMPILER_VERSION,
     LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
+    LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
     COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
@@ -344,6 +350,11 @@ LEGACY_2200_VERSIONS = (
     *LEGACY_2190_VERSIONS,
     LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
 )
+#: Versions that keep the pre-2.22.0 I2VA/FL2VA wording (all 29 historical versions).
+LEGACY_2210_VERSIONS = (
+    *LEGACY_2200_VERSIONS,
+    LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -462,6 +473,9 @@ class _Context:
     #: speakers stay sound-only, empty frames stay character-free, non-redundant
     #: FormationGap.note enters world sentences, and soft camera suggestions stay lean.
     director_convergence_v221: bool = False
+    #: 2.22.0+: I2VA/FL2VA-specific empty-environment lock, tail-frame continuation
+    #: phrasing, and strict prohibition of dangling <Subject>/<Audio>/<Video> tags.
+    fl2va_v222: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -782,7 +796,23 @@ def _subjects(ctx: _Context) -> list[ReferenceManifestItem]:
     ]
 
 
+def _fl2va_visual_subject_name(character: str, ctx: _Context) -> str:
+    """Natural visual reference for a character in I2VA/FL2VA (never emits <Subject N>)."""
+    raw = str(character or "").strip()
+    if raw and all(0x20 <= ord(ch) <= 0x7E for ch in raw) and "<" not in raw and ">" not in raw:
+        return raw
+    for pl in _blocking_placements(ctx.spec.blocking):
+        pl_char = str(_placement_attr(pl, "character", "") or "").strip()
+        if pl_char and (pl_char == raw or character_reference_matches(raw, pl_char)):
+            zone = _zone_phrase(_placement_attr(pl, "zone", None))
+            if zone:
+                return f"the figure positioned at {zone} in <Picture 1>"
+    return "the figure shown in <Picture 1>"
+
+
 def _label_for_character(character: str, ctx: _Context) -> str | None:
+    if ctx.fl2va_v222:
+        return None
     images = [item for item in ctx.manifest if item.use_as in {ReferenceUse.SUBJECT, ReferenceUse.PICTURE}]
     if ctx.legacy_style:
         return next((item.label for item in images if item.asset_id == character or item.role == character
@@ -2106,6 +2136,8 @@ def _resolve_character_tokens(text: str, ctx: _Context) -> str:
         token = match.group(0)
         character = tokens.get(token)
         if character:
+            if ctx.fl2va_v222:
+                return _fl2va_visual_subject_name(character, ctx)
             label = _label_for_character(character, ctx)
             if label:
                 return label
@@ -2393,6 +2425,35 @@ def _shot_text_thin(ctx: _Context) -> str:
         shot_scoped_staging=ctx.shot_scoped_staging_v219,
     )
     blocks[0].append("[Shot 1] " + style_prose)
+    if ctx.fl2va_v222:
+        pictures = [item for item in ctx.manifest if item.use_as == ReferenceUse.PICTURE]
+        is_fl2va_dual = len(pictures) == 2 and {
+            item.frame_role for item in pictures
+        } >= {FrameRole.FIRST, FrameRole.LAST}
+        has_cont_first = (
+            any(item.role == "continuity_derivative" for item in pictures)
+            or _continuity_mode(spec.continuity)[0] in {ContinuityMode.LAST_FRAME, ContinuityMode.HARD_FRAME_ANCHOR}
+        )
+        is_empty_env = _shot_explicitly_empty(ctx) or not _shot_visible_characters(ctx)
+        if has_cont_first:
+            blocks[0].append(
+                "At 0.00s, continue directly from the exact composition, lighting, exposure, color grading, "
+                "performer posture, gaze, and held props locked in <Picture 1> with no jump cut, pose reset, "
+                "or lighting shift; advance strictly forward into the new motion."
+            )
+        elif is_empty_env and not is_fl2va_dual:
+            blocks[0].append(
+                "At 0.00s, preserve the exact framing, architecture, lighting, and completely unpopulated "
+                "environment of <Picture 1>; keep the frame entirely empty of people, passersby, or background "
+                "figures, animating only the camera motion and natural environmental movement such as wind, "
+                "drifting clouds, shifting light, or dust."
+            )
+        if is_fl2va_dual:
+            blocks[0].append(
+                "Transition smoothly and continuously from the locked opening frame of <Picture 1> at 0.00s "
+                "to the closing composition and posture of <Picture 2> at the final frame with physically "
+                "coherent motion throughout."
+            )
     cast = _cast_order(ctx)
     if cast:
         blocks[0].append(cast)
@@ -2403,7 +2464,7 @@ def _shot_text_thin(ctx: _Context) -> str:
     # A soft continuation carries the prior pose, while a cut with an empty
     # set plate opens with the requested camera and placement.
     top_continuity = ctx.handoff_v23 and mode == ContinuityMode.LAST_FRAME
-    if top_continuity:
+    if top_continuity and not ctx.fl2va_v222:
         blocks[0].extend(_continuity_sentences(ctx))
     include_story_beat = not (ctx.continuity_clean_v26 and bool(spec.timeline))
     camera_prose = _resolve_character_tokens(
@@ -2524,7 +2585,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             blocks[0].append(narrator_sentence())
         for line in sorted(spec.dialogue, key=lambda item: item.start_s):
             blocks[block_of(line.start_s)].append(_dialogue_sentence(ctx, line))
-    if not top_continuity:
+    if not top_continuity and not ctx.fl2va_v222:
         blocks[0].extend(_continuity_sentences(ctx))
     if spec.exit_state.strip():
         blocks[-1].append(f"The shot settles on {_clause(_resolve_character_tokens(spec.exit_state, ctx))}")
@@ -3608,6 +3669,10 @@ class H3PromptCompiler:
             director_convergence_v221=(
                 mode == GenerationMode.REF2VA and compiler_version not in LEGACY_2200_VERSIONS
             ),
+            fl2va_v222=(
+                mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
+                and compiler_version not in LEGACY_2210_VERSIONS
+            ),
         )
         if language_fallback:
             ctx.warnings.append(
@@ -3682,6 +3747,14 @@ class H3PromptCompiler:
                 "The compiled prompt references labels that are not defined by this request",
                 {"labels": sorted(unresolved)},
             )
+        if ctx.fl2va_v222:
+            dangling = sorted(set(re.findall(r"<(?:Subject|Audio|Video)\s+\d+>", prompt)))
+            if dangling:
+                raise PromptCompilationError(
+                    "H3_FL2VA_FORBIDDEN_TAG",
+                    "I2VA/FL2VA prompts must not contain <Subject>, <Audio>, or <Video> labels",
+                    {"labels": dangling},
+                )
         for name in section_order:
             if not sections.get(name):
                 raise PromptCompilationError("H3_SECTION_MISSING", f"Official section {name} is empty")

@@ -29,6 +29,8 @@ from sqlalchemy.orm import sessionmaker
 
 from shine.config import Settings
 from shine.foundation.h3 import (
+    FL2VA_DEFAULT_ACCELERATOR_ID,
+    FL2VA_VARIANT_ID,
     ComfyH3Executor,
     ComfySubmissionUncertain,
     GraphCompileError,
@@ -40,7 +42,7 @@ from shine.foundation.h3 import (
     StyleLoraSpec,
     apply_style_lora_triggers,
     comfy_history_error_code,
-    compile_h3_ref2va_graph,
+    compile_h3_graph,
     decide_low_vram_attention,
     enforce_h3_render_audio_contract,
     evaluate_h3_technical_qc,
@@ -1009,31 +1011,50 @@ def _execute_single_job(
                     for item in raw_style_loras
                 )
 
+        shot_generation_mode = str(snap_item.get("generation_mode") or "Ref2VA").strip()
+        is_fl2va_shot = shot_generation_mode in {"I2VA", "FL2VA"}
+        eff_variant_id = str(snap_item.get("variant_id") or (FL2VA_VARIANT_ID if is_fl2va_shot else variant_id))
+        eff_accelerator_id = str(
+            snap_item.get("accelerator_id") or (FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id)
+        )
+        raw_frame_roles = snap_item.get("frame_roles")
+        shot_frame_roles = dict(raw_frame_roles) if isinstance(raw_frame_roles, dict) else {}
+        uses_continuity_first = bool(snap_item.get("uses_continuity_first_frame"))
+
         guide_slot = (
-            (len(img_items) + 1)
-            if (job_continuity_mode == "last_frame" and prev_video_rel is not None)
-            else None
+            None
+            if is_fl2va_shot
+            else (
+                (len(img_items) + 1)
+                if (job_continuity_mode == "last_frame" and prev_video_rel is not None)
+                else None
+            )
         )
         total_vid_count = len(vid_items) + len(continuity_video_items)
         if video_stub is not None:
-            stub_img_count = len(img_items) + len(continuity_image_items) + (1 if guide_slot is not None else 0)
+            stub_img_count = (
+                (2 if shot_generation_mode == "FL2VA" else 1)
+                if is_fl2va_shot
+                else (len(img_items) + len(continuity_image_items) + (1 if guide_slot is not None else 0))
+            )
             stub_decision = decide_low_vram_attention(
                 width=width,
                 height=height,
                 duration_s=target_seconds,
                 image_count=stub_img_count,
-                audio_count=len(aud_items),
-                video_count=total_vid_count,
-                guide_frame_count=1 if guide_slot is not None else 0,
+                audio_count=0 if is_fl2va_shot else len(aud_items),
+                video_count=0 if is_fl2va_shot else total_vid_count,
+                guide_frame_count=stub_img_count if is_fl2va_shot else (1 if guide_slot is not None else 0),
                 threshold=low_vram_threshold,
             )
-            compiled = compile_h3_ref2va_graph(
-                variant_id=variant_id,
-                accelerator_id=accelerator_id,
-                second_pass=sp_spec,
+            compiled = compile_h3_graph(
+                generation_mode=shot_generation_mode,
+                variant_id=eff_variant_id,
+                accelerator_id=eff_accelerator_id,
+                second_pass=None if is_fl2va_shot else sp_spec,
                 image_count=stub_img_count,
-                audio_count=len(aud_items),
-                video_count=total_vid_count,
+                audio_count=0 if is_fl2va_shot else len(aud_items),
+                video_count=0 if is_fl2va_shot else total_vid_count,
                 first_frame_guide_slot=guide_slot,
                 object_info=object_info,
                 low_vram_attention=stub_decision.enabled,
@@ -1182,17 +1203,48 @@ def _execute_single_job(
         else:
             if comfy_client is None:
                 raise H3ExecutionError("M4_COMFY_CLIENT_UNAVAILABLE", "ComfyUI 客户端不可用。")
+            eff_refs = h3_refs
+            eff_last_frame_ref: H3ReferenceInput | None = None
+            if is_fl2va_shot:
+                img_h3_refs = [r for r in h3_refs if r.family == "image"]
+                cont_h3_ref = next((r for r in img_h3_refs if r.role_label == "last_frame_continuity"), None)
+                ref_by_ver: dict[str, H3ReferenceInput] = {}
+                for item, ref_obj in zip(img_items, img_h3_refs[: len(img_items)], strict=False):
+                    ver_id = str(item.get("asset_version_id") or "")
+                    if ver_id:
+                        ref_by_ver[ver_id] = ref_obj
+                first_ver_id = next((k for k, v in shot_frame_roles.items() if v == "first_frame"), None)
+                last_ver_id = next((k for k, v in shot_frame_roles.items() if v == "last_frame"), None)
+                chosen_first_ref = (
+                    cont_h3_ref
+                    if (uses_continuity_first and cont_h3_ref is not None)
+                    else (
+                        ref_by_ver.get(first_ver_id) if first_ver_id else None
+                    )
+                    or (img_h3_refs[0] if img_h3_refs else None)
+                )
+                if chosen_first_ref is None:
+                    raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", f"{shot_generation_mode} 缺少可用首帧图片。")
+                eff_refs = [chosen_first_ref]
+                if shot_generation_mode == "FL2VA":
+                    eff_last_frame_ref = ref_by_ver.get(last_ver_id) if last_ver_id else (
+                        img_h3_refs[1] if len(img_h3_refs) >= 2 else None
+                    )
+                    if eff_last_frame_ref is None:
+                        raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "FL2VA 缺少尾帧图片。")
             h3_req = H3ExecutionRequest(
+                generation_mode=shot_generation_mode,  # type: ignore[arg-type]
+                last_frame_reference=eff_last_frame_ref,
                 prompt_text=prompt_text,
                 prompt_sha256=str(snap_item["prompt_sha256"]),
                 duration_s=target_seconds,
                 width=width,
                 height=height,
                 seed=seed,
-                references=h3_refs,
-                variant_id=variant_id,
-                accelerator_id=accelerator_id,
-                second_pass=sp_spec,
+                references=eff_refs,
+                variant_id=eff_variant_id,
+                accelerator_id=eff_accelerator_id,
+                second_pass=None if is_fl2va_shot else sp_spec,
                 idempotency_key=idempotency_key,
                 recipe_sha256=snap_item.get("recipe_sha256"),
                 extra_data={"shine_line": "manual4", "job_id": job_id, "run_id": run_info["id"]},

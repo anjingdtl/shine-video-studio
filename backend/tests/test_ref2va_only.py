@@ -21,12 +21,12 @@ def _shot_without_references(client):
     return project_id, shot
 
 
-def test_policy_accepts_only_ref2va():
-    require_project_mode(REQUIRED_GENERATION_MODE)
-    for other in (GenerationMode.T2VA, GenerationMode.I2VA,
-                  GenerationMode.FL2VA, GenerationMode.L2VA):
+def test_policy_accepts_ref2va_and_controlled_fl2va_but_refuses_t2va_and_l2va():
+    for allowed in (REQUIRED_GENERATION_MODE, GenerationMode.I2VA, GenerationMode.FL2VA):
+        require_project_mode(allowed)
+    for forbidden in (GenerationMode.T2VA, GenerationMode.L2VA):
         with pytest.raises(ModePolicyError) as excinfo:
-            require_project_mode(other)
+            require_project_mode(forbidden)
         assert excinfo.value.code == "PROJECT_REQUIRES_REF2VA"
 
 

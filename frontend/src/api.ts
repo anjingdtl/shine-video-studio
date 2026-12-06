@@ -1979,6 +1979,21 @@ export type ShotPromptFrozen = {
   spec_report: SpecWarning[]; frozen_at: string | null;
 };
 
+export type ShotModeResolution = {
+  mode: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  source: 'explicit' | 'auto' | string;
+  reason_code: string;
+  reason: string;
+  ignores_audio_references?: boolean;
+  ignores_subject_references?: boolean;
+  warning?: string | null;
+  first_frame_asset_id?: string | null;
+  last_frame_asset_id?: string | null;
+  uses_continuity_first_frame?: boolean;
+  blocked_code?: string | null;
+  blocked_message?: string | null;
+};
+
 export type ShotPromptView = {
   shot_id: string;
   shot_revision: number;
@@ -1987,6 +2002,8 @@ export type ShotPromptView = {
   dialogue: Array<{ speaker_id: string; text: string; start_s: number; end_s: number }>;
   has_bindings: boolean;
   mode: string | null;
+  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  mode_resolution?: ShotModeResolution | null;
   prompt: string;
   sections: Record<string, string>;
   prompt_sha256: string | null;
@@ -1995,7 +2012,7 @@ export type ShotPromptView = {
   compiler_version: string | null;
   source?: 'compiler' | 'manual' | string;
   manual_status?: string | null;
-  blocked?: { code?: string; message?: string };
+  blocked?: { code?: string; message?: string; mode_resolution?: ShotModeResolution | null };
   frozen: ShotPromptFrozen | null;
   inspection?: ShotInspection | null;
 };
@@ -2003,6 +2020,16 @@ export type ShotPromptView = {
 export const fetchShotPrompt = (projectId: string, shotId: string, compiler = false) =>
   api<ShotPromptView>(
     `/projects/${projectId}/director/storyboard/shots/${shotId}/prompt${compiler ? '?compiler=1' : ''}`);
+
+export const updateShotGenerationMode = (
+  projectId: string,
+  shotId: string,
+  generation_mode_override: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
+) =>
+  api<ShotPromptView>(
+    `/projects/${projectId}/director/storyboard/shots/${shotId}/generation-mode`,
+    json('PUT', { generation_mode_override }),
+  );
 
 export const saveShotPrompt = (projectId: string, shotId: string, body: {
   prompt: string; mode: string; freeze: boolean; expected_revision?: number;

@@ -8,15 +8,17 @@ continuity extraction, and deterministic technical QC wrapper.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import shutil
 import subprocess
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from shine.comfy.client import (
     ComfyError,
@@ -29,6 +31,9 @@ from shine.comfy.client import (
 from shine.comfy.graph_compiler import (
     ACCELERATORS,
     AUDIO_REFERENCE_LIMIT,
+    FL2VA_ACCELERATORS,
+    FL2VA_DEFAULT_ACCELERATOR_ID,
+    FL2VA_VARIANT_ID,
     IMAGE_REFERENCE_LIMIT,
     INT8_VARIANT_ID,
     LMS_SECOND_PASS_RECIPE,
@@ -42,6 +47,7 @@ from shine.comfy.graph_compiler import (
     MotionLoraSpec,
     SecondPassSpec,
     StyleLoraSpec,
+    compile_fl2va_workflow,
     compile_ref2va_workflow,
     is_low_vram_guard_variant,
     low_vram_attention_form_of_graph,
@@ -84,6 +90,14 @@ from shine.foundation.h3_audio import (
     has_authorized_h3_speech,
     sanitize_h3_dialogue_text,
 )
+from shine.h3.mode_policy import (
+    ALLOWED_GENERATION_MODES,
+    ModePolicyError,
+    ModeResolution,
+    require_project_mode,
+    resolve_shot_generation_mode,
+)
+from shine.h3.mode_policy import allows as allows_generation_mode
 from shine.quality.technical import TechnicalExpectations, TechnicalQC
 from shine.strategy import SecondPassConfig, StyleLoraConfig  # the contract both lines reach via this facade
 
@@ -94,6 +108,81 @@ MAX_TOTAL_SLOTS = TOTAL_REFERENCE_LIMIT
 
 DEFAULT_AUDIO_DURATION_MIN_S = 1.0
 DEFAULT_AUDIO_DURATION_MAX_S = 30.0
+
+_logger = logging.getLogger(__name__)
+_ACTIVE_UNET_FAMILY_LOCK = threading.Lock()
+_ACTIVE_UNET_FAMILY_BY_ENDPOINT: dict[str, str] = {}
+
+
+def unet_family_for_mode(generation_mode: str | None) -> Literal["ref2va", "fl2va"]:
+    """Map an H3 generation mode to its resident UNet family (~19.5 GB each)."""
+    return "fl2va" if str(generation_mode or "Ref2VA").strip() in {"I2VA", "FL2VA"} else "ref2va"
+
+
+def _client_endpoint_key(client: Any) -> str:
+    raw = getattr(client, "base_url", None)
+    if raw:
+        return str(raw).strip().rstrip("/").lower()
+    return f"obj:{id(client)}"
+
+
+def active_renderer_unet_family(client: Any) -> str | None:
+    key = _client_endpoint_key(client)
+    with _ACTIVE_UNET_FAMILY_LOCK:
+        return _ACTIVE_UNET_FAMILY_BY_ENDPOINT.get(key)
+
+
+def record_renderer_unet_family(client: Any, generation_mode: str | None) -> str:
+    family = unet_family_for_mode(generation_mode)
+    key = _client_endpoint_key(client)
+    with _ACTIVE_UNET_FAMILY_LOCK:
+        _ACTIVE_UNET_FAMILY_BY_ENDPOINT[key] = family
+    return family
+
+
+def reset_renderer_unet_family(client_or_url: Any = None) -> None:
+    """Clear tracked UNet family (e.g. when a managed ComfyUI renderer is released)."""
+    with _ACTIVE_UNET_FAMILY_LOCK:
+        if client_or_url is None:
+            _ACTIVE_UNET_FAMILY_BY_ENDPOINT.clear()
+        elif isinstance(client_or_url, str):
+            _ACTIVE_UNET_FAMILY_BY_ENDPOINT.pop(client_or_url.strip().rstrip("/").lower(), None)
+        else:
+            _ACTIVE_UNET_FAMILY_BY_ENDPOINT.pop(_client_endpoint_key(client_or_url), None)
+
+
+def prepare_renderer_unet_family(client: Any, generation_mode: str | None) -> bool:
+    """Proactively unload the previous UNet before switching between Ref2VA and FL2VA.
+
+    Ref2VA and FL2VA each weigh ~19.5 GB in INT8 ConvRot. On a 16 GB GPU,
+    alternating them without unloading risks VRAM fragmentation OOM.  This
+    in-memory guard (zero DB tables) calls ``client.free_models()`` once
+    whenever the target UNet family differs from the last submitted family on
+    the same ComfyUI endpoint.
+    """
+    target = unet_family_for_mode(generation_mode)
+    key = _client_endpoint_key(client)
+    with _ACTIVE_UNET_FAMILY_LOCK:
+        previous = _ACTIVE_UNET_FAMILY_BY_ENDPOINT.get(key)
+    if previous is None or previous == target:
+        return False
+    free_fn = getattr(client, "free_models", None)
+    if not callable(free_fn):
+        return False
+    _logger.info(
+        "Cross-mode H3 UNet switch (%s -> %s) on %s: releasing previous UNet VRAM before submit.",
+        previous,
+        target,
+        key,
+    )
+    try:
+        free_fn()
+    except Exception as exc:  # noqa: BLE001 - best-effort pre-switch release; never silently downgrade mode
+        _logger.warning("Cross-mode free_models failed on %s (%s -> %s): %s", key, previous, target, exc)
+        return False
+    with _ACTIVE_UNET_FAMILY_LOCK:
+        _ACTIVE_UNET_FAMILY_BY_ENDPOINT.pop(key, None)
+    return True
 
 
 class H3ExecutionError(RuntimeError):
@@ -142,6 +231,8 @@ class H3ExecutionRequest:
     retry_on_oom_with_low_vram: bool = True
     first_frame_guide_slot: int | None = None
     style_loras: tuple[StyleLoraSpec, ...] = ()
+    generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
+    last_frame_reference: H3ReferenceInput | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +266,28 @@ def verified_variants_catalog() -> list[dict[str, Any]]:
         for row in model_variant_options()
         if row["verified"]
     ]
+
+
+def fl2va_machine_readiness_for_platform(
+    platform_db,
+    settings=None,
+    *,
+    accelerator_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only facade over the single FL2VA readiness verdict for isolated pipelines."""
+    from shine.comfyops.setup_summary import fl2va_machine_readiness
+
+    if platform_db is None:
+        return {
+            "available": False,
+            "status": "UNVERIFIED",
+            "downloaded_bytes": 0,
+            "accelerators": {},
+            "missing_nodes": [],
+            "missing_weights": [],
+            "blockers": [],
+        }
+    return fl2va_machine_readiness(platform_db, settings, accelerator_id=accelerator_id)
 
 
 class ReferenceCounts(TypedDict):
@@ -258,6 +371,80 @@ def compile_h3_ref2va_graph(
                 {"image_count": image_count},
             ) from exc
         raise
+
+
+def compile_h3_fl2va_graph(
+    *,
+    generation_mode: str = "I2VA",
+    variant_id: str = FL2VA_VARIANT_ID,
+    accelerator_id: str = FL2VA_DEFAULT_ACCELERATOR_ID,
+    second_pass: SecondPassSpec | None = None,
+    object_info: dict[str, Any] | None = None,
+    low_vram_attention: bool | None = None,
+    low_vram_decision: LowVramAttentionDecision | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
+) -> CompiledWorkflow:
+    """Compile the single I2VA / FL2VA definition for the frozen shot need."""
+    return compile_fl2va_workflow(
+        generation_mode=generation_mode,
+        variant_id=variant_id,
+        accelerator_id=accelerator_id,
+        second_pass=second_pass,
+        object_info=object_info,
+        low_vram_attention=low_vram_attention,
+        low_vram_decision=low_vram_decision,
+        style_loras=style_loras,
+        motion_loras=motion_loras,
+    )
+
+
+def compile_h3_graph(
+    *,
+    generation_mode: str = "Ref2VA",
+    image_count: int = 1,
+    audio_count: int = 0,
+    video_count: int = 0,
+    first_frame_guide_slot: int | None = None,
+    variant_id: str | None = None,
+    accelerator_id: str | None = None,
+    second_pass: SecondPassSpec | None = None,
+    object_info: dict[str, Any] | None = None,
+    low_vram_attention: bool | None = None,
+    low_vram_decision: LowVramAttentionDecision | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
+    _legacy_realism_lora: bool = False,
+) -> CompiledWorkflow:
+    """Single mode-aware graph compilation facade for both Ref2VA and I2VA/FL2VA."""
+    mode = str(generation_mode or "Ref2VA").strip()
+    if mode in {"I2VA", "FL2VA"}:
+        return compile_h3_fl2va_graph(
+            generation_mode=mode,
+            variant_id=variant_id or FL2VA_VARIANT_ID,
+            accelerator_id=accelerator_id or FL2VA_DEFAULT_ACCELERATOR_ID,
+            second_pass=second_pass,
+            object_info=object_info,
+            low_vram_attention=low_vram_attention,
+            low_vram_decision=low_vram_decision,
+            style_loras=style_loras,
+            motion_loras=motion_loras,
+        )
+    return compile_h3_ref2va_graph(
+        image_count=image_count,
+        audio_count=audio_count,
+        video_count=video_count,
+        first_frame_guide_slot=first_frame_guide_slot,
+        variant_id=variant_id or INT8_VARIANT_ID,
+        accelerator_id=accelerator_id or "pdd8",
+        second_pass=second_pass,
+        object_info=object_info,
+        low_vram_attention=low_vram_attention,
+        low_vram_decision=low_vram_decision,
+        style_loras=style_loras,
+        motion_loras=motion_loras,
+        _legacy_realism_lora=_legacy_realism_lora,
+    )
 
 
 def extract_video_output(history_record: dict[str, Any]) -> tuple[str, str, str]:
@@ -508,9 +695,27 @@ class ComfyH3Executor:
                 {"expected": request.prompt_sha256, "actual": actual_prompt_sha},
             )
 
+        mode = str(request.generation_mode or "Ref2VA").strip()
+        is_fl2va = mode in {"I2VA", "FL2VA"}
         images = [r for r in request.references if r.family == "image"]
-        audios = [r for r in request.references if r.family == "audio"]
-        videos = [r for r in request.references if r.family == "video"]
+        audios = [] if is_fl2va else [r for r in request.references if r.family == "audio"]
+        videos = [] if is_fl2va else [r for r in request.references if r.family == "video"]
+        if is_fl2va:
+            if request.last_frame_reference is not None:
+                if not images:
+                    raise H3ExecutionError(
+                        "FL2VA_FRAME_SLOT_MISSING",
+                        f"{mode} 缺少首帧参考图。",
+                    )
+                images = [images[0], request.last_frame_reference]
+            expected_images = 2 if mode == "FL2VA" else 1
+            if len(images) < expected_images:
+                raise H3ExecutionError(
+                    "FL2VA_FRAME_SLOT_MISSING",
+                    f"{mode} 需要 {expected_images} 张关键帧图（首帧{'与尾帧' if mode == 'FL2VA' else ''}），"
+                    f"当前仅提供 {len(images)} 张。",
+                )
+            images = images[:expected_images]
 
         for aud in audios:
             if aud.duration_s is not None and aud.duration_s > DEFAULT_AUDIO_DURATION_MAX_S:
@@ -556,16 +761,19 @@ class ComfyH3Executor:
             image_count=len(images),
             audio_count=len(audios),
             video_count=len(videos),
-            guide_frame_count=1 if request.first_frame_guide_slot is not None else 0,
+            guide_frame_count=(
+                len(images) if is_fl2va else (1 if request.first_frame_guide_slot is not None else 0)
+            ),
             threshold=request.low_vram_attention_token_threshold,
             force_low_vram_attention=request.force_low_vram_attention,
             video_ref_duration_s=avg_video_ref_duration,
         )
-        compiled = compile_h3_ref2va_graph(
+        compiled = compile_h3_graph(
+            generation_mode=mode,
             image_count=len(images),
             audio_count=len(audios),
             video_count=len(videos),
-            first_frame_guide_slot=request.first_frame_guide_slot,
+            first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
             variant_id=request.variant_id,
             accelerator_id=request.accelerator_id,
             second_pass=request.second_pass,
@@ -669,6 +877,7 @@ class ComfyH3Executor:
             if on_before_submit is not None:
                 on_before_submit(prepared.prompt_graph_sha256, prepared.prompt)
 
+            prepare_renderer_unet_family(client, mode)
             final_graph_sha = prepared.prompt_graph_sha256
             try:
                 submission = submit_prepared_prompt(
@@ -679,6 +888,7 @@ class ComfyH3Executor:
                     extra_data=request.extra_data,
                 )
                 prompt_id = submission.prompt_id
+                record_renderer_unet_family(client, mode)
             except ComfySubmissionUncertain:
                 # The owned renderer is still alive. Recover its ACK before releasing it.
                 if not current_idempotency_key:
@@ -727,11 +937,12 @@ class ComfyH3Executor:
                             force_low_vram_attention=True,
                             video_ref_duration_s=avg_video_ref_duration,
                         )
-                        current_compiled = compile_h3_ref2va_graph(
+                        current_compiled = compile_h3_graph(
+                            generation_mode=mode,
                             image_count=len(images),
                             audio_count=len(audios),
                             video_count=len(videos),
-                            first_frame_guide_slot=request.first_frame_guide_slot,
+                            first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
                             variant_id=request.variant_id,
                             accelerator_id=request.accelerator_id,
                             second_pass=request.second_pass,
@@ -1011,6 +1222,7 @@ def recover_relayvsr_x2_output(
 
 __all__ = [
     "ACCELERATORS",
+    "ALLOWED_GENERATION_MODES",
     "ComfyError",
     "ComfyPromptRejected",
     "ComfySubmissionUncertain",
@@ -1019,6 +1231,9 @@ __all__ = [
     "CompiledWorkflow",
     "ComfyH3Executor",
     "DEFAULT_LOW_VRAM_ATTENTION_TOKEN_THRESHOLD",
+    "FL2VA_ACCELERATORS",
+    "FL2VA_DEFAULT_ACCELERATOR_ID",
+    "FL2VA_VARIANT_ID",
     "GraphCompileError",
     "H3ExecutionError",
     "H3ExecutionReceipt",
@@ -1032,6 +1247,8 @@ __all__ = [
     "MAX_STYLE_LORAS",
     "MAX_TOTAL_SLOTS",
     "MAX_VIDEO_SLOTS",
+    "ModePolicyError",
+    "ModeResolution",
     "SecondPassConfig",
     "SecondPassSpec",
     "StyleLoraConfig",
@@ -1039,9 +1256,12 @@ __all__ = [
     "StyleLoraSpec",
     "STANDARD_SECOND_PASS_RECIPE",
     "align_h3_frame_count",
+    "allows_generation_mode",
     "apply_parameters",
     "apply_style_lora_triggers",
     "canonical_h3_language",
+    "compile_h3_fl2va_graph",
+    "compile_h3_graph",
     "compile_h3_ref2va_graph",
     "comfy_history_error_code",
     "continuity_first_frame_guide_slot",
@@ -1057,6 +1277,7 @@ __all__ = [
     "extract_continuity_video_segment",
     "extract_last_frame_png",
     "extract_video_output",
+    "fl2va_machine_readiness_for_platform",
     "format_comfy_history_error",
     "graph_hash",
     "has_authorized_h3_speech",
@@ -1064,13 +1285,19 @@ __all__ = [
     "is_low_vram_guard_variant",
     "low_vram_attention_form_of_graph",
     "low_vram_threshold_from_env",
+    "prepare_renderer_unet_family",
     "reconcile_submission",
+    "record_renderer_unet_family",
     "recover_relayvsr_x2_output",
+    "require_project_mode",
+    "reset_renderer_unet_family",
     "resolve_frozen_graph_execution_form",
     "resolve_frozen_graph_form",
+    "resolve_shot_generation_mode",
     "run_relayvsr_x2_upscale",
     "same_scene_cut_window",
     "sanitize_h3_dialogue_text",
+    "unet_family_for_mode",
     "validate_style_lora_trigger_word",
     "verified_variants_catalog",
 ]

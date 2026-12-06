@@ -2740,7 +2740,7 @@ def _run_comfy_job(
             GraphCompileError,
             H3ExecutionError,
             StyleLoraError,
-            compile_h3_ref2va_graph,
+            compile_h3_graph,
             continuity_first_frame_guide_slot,
             decide_low_vram_attention,
             evaluate_style_lora_selection,
@@ -2803,13 +2803,21 @@ def _run_comfy_job(
                         )
                     if motion_loras:
                         verify_frozen_motion_loras(ro_db, settings, motion_loras, object_info=live_object_info)
+            shot_mode = request.generation_mode.value
+            is_fl2va_job = shot_mode in {"I2VA", "FL2VA"}
             ref_counts = render_reference_counts(manifest)
-            guide_slot = continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
+            guide_slot = (
+                None
+                if is_fl2va_job
+                else continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
+            )
             low_vram_decision = decide_low_vram_attention(
                 width=request.output_width,
                 height=request.output_height,
                 duration_s=request.expected_duration_s,
-                guide_frame_count=1 if guide_slot is not None else 0,
+                guide_frame_count=(
+                    ref_counts["image_count"] if is_fl2va_job else (1 if guide_slot is not None else 0)
+                ),
                 threshold=settings.h3_low_vram_attention_token_threshold,
                 force_low_vram_attention=True if is_oom_fallback_attempt else None,
                 **ref_counts,
@@ -2820,9 +2828,10 @@ def _run_comfy_job(
             # migration / pre-guide upgrade) keeps rendering exactly as it was frozen.
             resolved_form = resolve_frozen_graph_execution_form(
                 request.workflow_profile_hash,
+                generation_mode=shot_mode,
                 variant_id=strategy.model_variant_id,
                 accelerator_id=strategy.accelerator_id,
-                second_pass=strategy.second_pass_spec(),
+                second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                 first_frame_guide_slot=guide_slot,
                 style_loras=resolved_loras,
                 motion_loras=motion_loras,
@@ -2831,9 +2840,10 @@ def _run_comfy_job(
             if resolved_form is None and frozen_specs and resolved_loras != frozen_specs:
                 resolved_form = resolve_frozen_graph_execution_form(
                     request.workflow_profile_hash,
+                    generation_mode=shot_mode,
                     variant_id=strategy.model_variant_id,
                     accelerator_id=strategy.accelerator_id,
-                    second_pass=strategy.second_pass_spec(),
+                    second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                     first_frame_guide_slot=guide_slot,
                     style_loras=frozen_specs,
                     motion_loras=motion_loras,
@@ -2846,10 +2856,11 @@ def _run_comfy_job(
                     and frozen_form != low_vram_decision.enabled):
                 low_vram_decision = replace(
                     low_vram_decision, enabled=frozen_form, reason="frozen_request")
-            profile = compile_h3_ref2va_graph(
+            profile = compile_h3_graph(
+                generation_mode=shot_mode,
                 variant_id=strategy.model_variant_id,
                 accelerator_id=strategy.accelerator_id,
-                second_pass=strategy.second_pass_spec(),
+                second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                 first_frame_guide_slot=effective_guide_slot,
                 object_info=live_object_info,
                 low_vram_attention=low_vram_decision.enabled,
@@ -2867,10 +2878,11 @@ def _run_comfy_job(
                 and [(s.lora_id, s.sha256, s.strength_model, s.trigger_word) for s in resolved_loras]
                 == [(s.lora_id, s.sha256, s.strength_model, s.trigger_word) for s in frozen_specs]
             ):
-                frozen_profile = compile_h3_ref2va_graph(
+                frozen_profile = compile_h3_graph(
+                    generation_mode=shot_mode,
                     variant_id=strategy.model_variant_id,
                     accelerator_id=strategy.accelerator_id,
-                    second_pass=strategy.second_pass_spec(),
+                    second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                     first_frame_guide_slot=effective_guide_slot,
                     object_info=live_object_info,
                     low_vram_attention=low_vram_decision.enabled,
@@ -2885,9 +2897,10 @@ def _run_comfy_job(
                     hash_matches = is_low_vram_guard_variant(
                         frozen_profile.graph_sha256,
                         expected_graph_sha256=request.workflow_profile_hash,
+                        generation_mode=shot_mode,
                         variant_id=strategy.model_variant_id,
                         accelerator_id=strategy.accelerator_id,
-                        second_pass=strategy.second_pass_spec(),
+                        second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                         first_frame_guide_slot=effective_guide_slot,
                         style_loras=frozen_specs,
                         motion_loras=motion_loras,
@@ -2897,9 +2910,10 @@ def _run_comfy_job(
                 hash_matches = is_low_vram_guard_variant(
                     profile.graph_sha256,
                     expected_graph_sha256=request.workflow_profile_hash,
+                    generation_mode=shot_mode,
                     variant_id=strategy.model_variant_id,
                     accelerator_id=strategy.accelerator_id,
-                    second_pass=strategy.second_pass_spec(),
+                    second_pass=None if is_fl2va_job else strategy.second_pass_spec(),
                     first_frame_guide_slot=effective_guide_slot,
                     style_loras=resolved_loras,
                     motion_loras=motion_loras,
@@ -3159,7 +3173,11 @@ def _run_comfy_job(
         # renderer to accept the prompt. Holding the SQLite writer transaction
         # across that call starves the managed heartbeat that keeps this claim
         # alive, so it is deliberately issued after the guard commits.
+        from shine.foundation.h3 import prepare_renderer_unet_family, record_renderer_unet_family
+
+        prepare_renderer_unet_family(client, request.generation_mode.value)
         submission: ComfySubmission = service.submit_prepared(prepared, request)
+        record_renderer_unet_family(client, request.generation_mode.value)
     except ComfySubmissionUncertain as exc:
         with session_factory.begin() as db:
             guarded = _guard_claimed_job(

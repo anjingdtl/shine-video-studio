@@ -318,6 +318,49 @@ def unfreeze_shot_prompt(project_id: str, shot_id: str, actor: Operator, db: DBS
     return result
 
 
+class ShotGenerationModeBody(APIModel):
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] = "auto"
+
+
+@router.put("/projects/{project_id}/director/storyboard/shots/{shot_id}/generation-mode")
+def update_shot_generation_mode(
+    project_id: str,
+    shot_id: str,
+    body: ShotGenerationModeBody,
+    actor: Operator,
+    db: DBSession,
+) -> dict:
+    """Update a shot's generation-mode override (auto / Ref2VA / I2VA / FL2VA) without new DB tables."""
+    from shine.director.prompt_revisions import shot_prompt_view
+    from shine.models import Shot
+    from shine.schemas import ShotSpec
+
+    project = require_project(db, project_id)
+    shot = db.get(Shot, shot_id)
+    if shot is None or shot.project_id != project_id:
+        raise HTTPException(404, "SHOT_NOT_FOUND")
+    spec = ShotSpec.model_validate(shot.spec)
+    next_override = None if body.generation_mode_override == "auto" else body.generation_mode_override
+    if spec.generation_mode_override != next_override:
+        updated = spec.model_copy(update={"generation_mode_override": next_override})
+        shot.spec = updated.model_dump(mode="json")
+        shot.revision += 1
+        add_audit(
+            db,
+            actor,
+            "SHOT_GENERATION_MODE_UPDATED",
+            "shot",
+            shot.id,
+            {"generation_mode_override": body.generation_mode_override, "revision": shot.revision},
+            project_id=project.id,
+        )
+        db.commit()
+        db.refresh(shot)
+    payload = shot_prompt_view(db, project, shot)
+    db.rollback()
+    return payload
+
+
 class RequestedAssetBody(APIModel):
     """A material the person says this shot must contain."""
 

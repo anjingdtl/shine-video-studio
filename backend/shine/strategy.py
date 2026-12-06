@@ -23,6 +23,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 from shine.comfy.graph_compiler import (
     ACCELERATORS,
     BASELINE_ACCELERATOR_ID,
+    FL2VA_ACCELERATORS,
+    FL2VA_DEFAULT_ACCELERATOR_ID,
+    FL2VA_VARIANT_ID,
     INT8_VARIANT_ID,
     LATENT_UPSCALER,
     LMS_DEFAULT_STRENGTH,
@@ -142,13 +145,21 @@ class GenerationStrategy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     schema_version: Literal["1"] = "1"
-    generation_mode: Literal["Ref2VA"] = "Ref2VA"
+    generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
     model_variant_id: str = Field(default="h3-ref2va-int8-convrot", max_length=64)
     # Schema 1 also reads partial strategies persisted by older series.
     accelerator_id: str = Field(default="pdd8", max_length=32)
+    fl2va_accelerator_id: str | None = Field(default=None, max_length=32)
     second_pass: SecondPassConfig = Field(default_factory=SecondPassConfig)
     upscale: UpscaleConfig = Field(default_factory=UpscaleConfig)
     style_loras: list[StyleLoraConfig] = Field(default_factory=list, max_length=MAX_STYLE_LORAS)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        payload = handler(self)
+        if self.fl2va_accelerator_id is None:
+            payload.pop("fl2va_accelerator_id", None)
+        return payload
 
     @model_validator(mode="after")
     def _check_unique_loras(self) -> GenerationStrategy:
@@ -159,7 +170,33 @@ class GenerationStrategy(BaseModel):
                 raise ValueError(f"STYLE_LORA_DUPLICATE: duplicate lora {item.lora_id}")
             seen_ids.add(item.lora_id)
             seen_hashes.add(item.sha256)
+        if self.fl2va_accelerator_id is not None and self.fl2va_accelerator_id not in FL2VA_ACCELERATORS:
+            raise ValueError(
+                f"FL2VA_ACCELERATOR_UNSUPPORTED: unsupported fl2va accelerator {self.fl2va_accelerator_id}"
+            )
         return self
+
+    def effective_fl2va_accelerator_id(self) -> str:
+        if self.generation_mode in {"I2VA", "FL2VA"} and self.accelerator_id in FL2VA_ACCELERATORS:
+            return self.accelerator_id
+        return self.fl2va_accelerator_id or FL2VA_DEFAULT_ACCELERATOR_ID
+
+    def for_shot_mode(self, mode: Literal["Ref2VA", "I2VA", "FL2VA"]) -> GenerationStrategy:
+        """Project a project/series-level strategy onto one concrete shot mode."""
+        if mode == "Ref2VA":
+            if self.generation_mode == "Ref2VA":
+                return self
+            return self.model_copy(update={
+                "generation_mode": "Ref2VA",
+                "model_variant_id": INT8_VARIANT_ID,
+                "accelerator_id": BASELINE_ACCELERATOR_ID,
+            })
+        return self.model_copy(update={
+            "generation_mode": mode,
+            "model_variant_id": FL2VA_VARIANT_ID,
+            "accelerator_id": self.effective_fl2va_accelerator_id(),
+            "second_pass": SecondPassConfig(enabled=False),
+        })
 
     def strategy_sha256(self) -> str:
         payload = self.model_dump()
@@ -223,6 +260,7 @@ _OPTIONAL_CAPABILITY_LABELS: dict[str, str] = {
     "video_reference": "视频参考加载 (VHS_LoadVideo)",
     "audio_reference": "音频参考加载 (VHS_LoadAudioUpload)",
     "relayvsr": "RelayVSR 2X 超分",
+    "h3_fl2va": "H3 FL2VA（首帧 / 首尾帧）",
 }
 
 _OPTIONAL_CAPABILITY_CODES: dict[str, str] = {
@@ -392,6 +430,30 @@ def optional_capabilities_overview(db=None, settings=None) -> dict[str, dict]:
             "blockers": [],
             "impact": "仅在开启 RelayVSR 2X 超分时校验，不阻塞基础 1 图 H3 拍摄。",
         }
+    if db is not None:
+        from shine.comfyops.setup_summary import fl2va_machine_readiness
+
+        fl2va = fl2va_machine_readiness(db, settings)
+        fl2va_ok = fl2va.get("available") is True
+        overview["h3_fl2va"] = {
+            "key": "h3_fl2va",
+            "label": _OPTIONAL_CAPABILITY_LABELS["h3_fl2va"],
+            "optional": True,
+            "available": fl2va_ok,
+            "status": "READY" if fl2va_ok else "OPTIONAL_UNCONFIGURED",
+            "blockers": list(fl2va.get("blockers") or []),
+            "impact": "仅在使用 I2VA / FL2VA 首尾帧模式时校验，不阻塞默认 Ref2VA 拍摄。",
+        }
+    else:
+        overview["h3_fl2va"] = {
+            "key": "h3_fl2va",
+            "label": _OPTIONAL_CAPABILITY_LABELS["h3_fl2va"],
+            "optional": True,
+            "available": False,
+            "status": "UNVERIFIED",
+            "blockers": [],
+            "impact": "仅在使用 I2VA / FL2VA 首尾帧模式时校验，不阻塞默认 Ref2VA 拍摄。",
+        }
     return overview
 
 
@@ -446,6 +508,74 @@ def upscale_options(db, settings=None) -> list[dict]:
     }]
 
 
+def fl2va_options(db=None, settings=None) -> dict:
+    """Single FL2VA variant & accelerator matrix derived from live/local setup facts."""
+    readiness = None
+    if db is not None:
+        from shine.comfyops.setup_summary import fl2va_machine_readiness
+
+        readiness = fl2va_machine_readiness(db, settings)
+    acc_state_map = (readiness or {}).get("accelerators") or {}
+    accelerators: list[dict] = []
+    for acc_id, spec in FL2VA_ACCELERATORS.items():
+        state = acc_state_map.get(acc_id) if isinstance(acc_state_map, dict) else None
+        if readiness is None:
+            available = True
+            blockers: list[dict] = []
+        else:
+            available = bool((state or {}).get("available"))
+            missing_weights = list((state or {}).get("missing_weights") or [])
+            missing_nodes = sorted(set(
+                list(readiness.get("missing_nodes") or []) + list((state or {}).get("missing_nodes") or [])
+            ))
+            blockers = []
+            if missing_nodes:
+                blockers.append({
+                    "code": "FL2VA_NODES_UNAVAILABLE",
+                    "missing_nodes": missing_nodes,
+                    "detail": f"缺少节点：{'、'.join(missing_nodes)}",
+                })
+            if missing_weights:
+                blockers.append({
+                    "code": "FL2VA_WEIGHTS_MISSING",
+                    "missing_weights": missing_weights,
+                    "detail": f"缺少权重：{'、'.join(missing_weights)}",
+                })
+        accelerators.append({
+            "accelerator_id": acc_id,
+            "label": spec["label"],
+            "steps": int(spec["steps"]),
+            "lora_name": spec.get("lora_name"),
+            "default_recommended": bool(spec.get("default_recommended")),
+            "verified": available,
+            "available": available,
+            "unverified_reason": (
+                None if available else (blockers[0]["code"] if blockers else "FL2VA_BACKEND_UNAVAILABLE")
+            ),
+            "blockers": blockers,
+        })
+    fl2va_ready = bool(readiness.get("available")) if readiness is not None else False
+    return {
+        "available": fl2va_ready,
+        "status": (readiness.get("status") if readiness is not None else "UNVERIFIED"),
+        "variant_id": FL2VA_VARIANT_ID,
+        "default_accelerator_id": FL2VA_DEFAULT_ACCELERATOR_ID,
+        "generation_modes": ["I2VA", "FL2VA"],
+        "model_variants": [{
+            "variant_id": FL2VA_VARIANT_ID,
+            "label": "FL2VA INT8 ConvRot（单首帧 / 首尾帧）",
+            "generation_modes": ["I2VA", "FL2VA"],
+            "verified": True,
+            "available": fl2va_ready,
+            "default_recommended": True,
+        }],
+        "accelerators": accelerators,
+        "second_pass_supported": False,
+        "upscale_supported": True,
+        "blockers": list((readiness or {}).get("blockers") or []),
+    }
+
+
 def strategy_options(db, settings=None) -> dict:
     """The full option matrix the director UI renders."""
     sp_blockers = _optional_capability_blockers(db, settings, "second_pass")
@@ -455,18 +585,22 @@ def strategy_options(db, settings=None) -> dict:
     return {
         "model_variants": model_variant_options(),
         "accelerators": accelerator_options(db, settings),
+        "fl2va": fl2va_options(db, settings),
         "second_pass": {
             "supported": not sp_blockers,
             "recipes": [STANDARD_SECOND_PASS_RECIPE, LMS_SECOND_PASS_RECIPE],
+            "generation_modes": ["Ref2VA"],
             "blockers": sp_blockers,
             "recipe_options": {
                 STANDARD_SECOND_PASS_RECIPE: {
                     "supported": not sp_blockers, "blockers": sp_blockers,
                     "variant_ids": [INT8_VARIANT_ID],
+                    "generation_modes": ["Ref2VA"],
                 },
                 LMS_SECOND_PASS_RECIPE: {
                     "supported": not lms_blockers, "blockers": lms_blockers,
                     "variant_ids": [INT8_VARIANT_ID],
+                    "generation_modes": ["Ref2VA"],
                     "experimental": True,
                     "lms_strength": {"min_exclusive": 0.0, "max": 1.0, "default": LMS_DEFAULT_STRENGTH},
                 },
@@ -512,35 +646,90 @@ def strategy_blockers(strategy: GenerationStrategy, db, settings=None) -> list[d
     falls back to another variant, accelerator or backend.
     """
     blockers: list[dict] = []
-    for option in model_variant_options():
-        if option["variant_id"] == strategy.model_variant_id:
-            if not option["verified"]:
+    if strategy.generation_mode in {"I2VA", "FL2VA"}:
+        if strategy.model_variant_id != FL2VA_VARIANT_ID:
+            blockers.append({
+                "code": "MODEL_VARIANT_MODE_MISMATCH",
+                "generation_mode": strategy.generation_mode,
+                "variant_id": strategy.model_variant_id,
+                "expected_variant_id": FL2VA_VARIANT_ID,
+                "message": f"{strategy.generation_mode} 模式必须使用 {FL2VA_VARIANT_ID} 变体，不能与 Ref2VA 变体混用。",
+            })
+        if strategy.accelerator_id not in FL2VA_ACCELERATORS:
+            blockers.append({
+                "code": "FL2VA_ACCELERATOR_UNSUPPORTED",
+                "generation_mode": strategy.generation_mode,
+                "accelerator_id": strategy.accelerator_id,
+                "supported": list(FL2VA_ACCELERATORS),
+                "message": (
+                    f"{strategy.generation_mode} 模式不支持加速配方 {strategy.accelerator_id}，"
+                    f"可选：{', '.join(FL2VA_ACCELERATORS)}。"
+                ),
+            })
+        else:
+            from shine.comfyops.setup_summary import fl2va_machine_readiness
+
+            readiness = fl2va_machine_readiness(db, settings, accelerator_id=strategy.accelerator_id)
+            if readiness.get("available") is not True:
                 blockers.append({
-                    "code": "MODEL_VARIANT_NOT_ACCEPTED",
-                    "variant_id": strategy.model_variant_id,
-                    "acceptance_status": option["acceptance_status"],
+                    "code": "STRATEGY_BLOCKED",
+                    "reason_code": "FL2VA_BACKEND_UNAVAILABLE",
+                    "generation_mode": strategy.generation_mode,
+                    "accelerator_id": strategy.accelerator_id,
+                    "missing_nodes": list(readiness.get("missing_nodes") or []),
+                    "missing_weights": list(readiness.get("missing_weights") or []),
+                    "causes": list(readiness.get("blockers") or []),
+                    "message": (
+                        f"已选定 {strategy.generation_mode} 模式，但本机缺少 FL2VA 依赖："
+                        + ("、".join(
+                            list(readiness.get("missing_nodes") or [])
+                            + list(readiness.get("missing_weights") or [])
+                        ) or "未就绪")
+                        + "。请在基础配置核对 H3 FL2VA 可选能力包。"
+                    ),
                 })
-            break
+        if strategy.second_pass.enabled:
+            blockers.append({
+                "code": "SECOND_PASS_UNSUPPORTED_FOR_MODE",
+                "generation_mode": strategy.generation_mode,
+                "recipe_id": strategy.second_pass.recipe_id,
+                "message": (
+                    "第一期二次精修（标准尾段精修 / LMS）仅支持 Ref2VA 模式，"
+                    "I2VA / FL2VA 暂不支持开启二次精修。"
+                ),
+            })
     else:
-        blockers.append({
-            "code": "MODEL_VARIANT_UNKNOWN",
-            "variant_id": strategy.model_variant_id,
-        })
-    spec = ACCELERATORS.get(strategy.accelerator_id)
-    if spec is None:
-        blockers.append({
-            "code": "ACCELERATOR_UNKNOWN",
-            "accelerator_id": strategy.accelerator_id,
-        })
-    elif spec["requires_pdd"] is None:
-        blockers.append({
-            "code": "ACCELERATOR_UNVERIFIED",
-            "accelerator_id": strategy.accelerator_id,
-        })
-    elif spec["requires_pdd"]:
-        blockers.extend(_optional_capability_blockers(db, settings, "pdd"))
-    if strategy.second_pass.enabled:
-        blockers.extend(second_pass_blockers(strategy.second_pass.recipe_id, strategy.model_variant_id, db, settings))
+        for option in model_variant_options():
+            if option["variant_id"] == strategy.model_variant_id:
+                if not option["verified"]:
+                    blockers.append({
+                        "code": "MODEL_VARIANT_NOT_ACCEPTED",
+                        "variant_id": strategy.model_variant_id,
+                        "acceptance_status": option["acceptance_status"],
+                    })
+                break
+        else:
+            blockers.append({
+                "code": "MODEL_VARIANT_UNKNOWN",
+                "variant_id": strategy.model_variant_id,
+            })
+        spec = ACCELERATORS.get(strategy.accelerator_id)
+        if spec is None:
+            blockers.append({
+                "code": "ACCELERATOR_UNKNOWN",
+                "accelerator_id": strategy.accelerator_id,
+            })
+        elif spec["requires_pdd"] is None:
+            blockers.append({
+                "code": "ACCELERATOR_UNVERIFIED",
+                "accelerator_id": strategy.accelerator_id,
+            })
+        elif spec["requires_pdd"]:
+            blockers.extend(_optional_capability_blockers(db, settings, "pdd"))
+        if strategy.second_pass.enabled:
+            blockers.extend(
+                second_pass_blockers(strategy.second_pass.recipe_id, strategy.model_variant_id, db, settings)
+            )
     if strategy.upscale.enabled:
         from shine.comfyops.setup_summary import relayvsr_machine_readiness
 
@@ -575,8 +764,10 @@ def strategy_summary(strategy: GenerationStrategy) -> dict:
     """A compact, human-facing description of the strategy."""
     return {
         "schema_version": strategy.schema_version,
+        **({"generation_mode": strategy.generation_mode} if strategy.generation_mode != "Ref2VA" else {}),
         "model_variant_id": strategy.model_variant_id,
         "accelerator_id": strategy.accelerator_id,
+        **({"fl2va_accelerator_id": strategy.fl2va_accelerator_id} if strategy.fl2va_accelerator_id else {}),
         "second_pass_enabled": strategy.second_pass.enabled,
         **({"second_pass_recipe_id": strategy.second_pass.recipe_id,
             "lms_strength": strategy.second_pass.lms_strength}

@@ -12,7 +12,7 @@ import {
 import {
   ApiError, addShotRequestedAsset, fetchMaterialPrompt, fetchShotPrompt,
   saveMaterialPrompt, saveShotPrompt, saveShotSubtitle, unfreezeMaterialPrompt,
-  unfreezeShotPrompt, type MaterialPromptView, type RequestedAssetInput,
+  unfreezeShotPrompt, updateShotGenerationMode, type MaterialPromptView, type RequestedAssetInput,
   type ShotPromptView, type ShotSubtitleLine, type SpecWarning,
 } from '../api';
 import type { ImageStyleInput } from '../shared/StyleLoraAssemblyPanel';
@@ -146,15 +146,38 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
     }
   }
 
+  async function changeGenerationMode(nextMode: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA') {
+    setBusy('mode');
+    setProblem('');
+    setResult('');
+    try {
+      const updated = await updateShotGenerationMode(projectId, shot.shot_id, nextMode);
+      setView(updated);
+      setPrompt(updated.prompt ?? '');
+      setResult(`已切换本镜模式覆盖为「${nextMode === 'auto' ? '自动推荐' : nextMode}」。`);
+      onChanged?.('镜头生成模式已更新。');
+    } catch (error) {
+      setProblem(describeError(error));
+    } finally {
+      setBusy('');
+    }
+  }
+
   const frozen = view?.frozen ?? null;
   const warnings = savedWarnings.length ? savedWarnings : (frozen?.spec_report ?? []);
+  const modeResolution = view?.mode_resolution ?? view?.blocked?.mode_resolution ?? null;
+  const effectiveMode = modeResolution?.mode ?? view?.mode ?? null;
+  const modeBadgeLabel =
+    effectiveMode === 'I2VA' ? 'I2VA 首帧'
+    : effectiveMode === 'FL2VA' ? 'FL2VA 首尾帧'
+    : effectiveMode ? `${effectiveMode}` : null;
 
   return <EditorModal
     title={`镜头提示词 · ${shot.name}`}
     kicker="第 3 阶段 · 人工修订"
     onClose={onClose}
     badges={<>
-      {view?.mode && <span className="head-chip">{view.mode}</span>}
+      {modeBadgeLabel && <span className="head-chip">{modeBadgeLabel}</span>}
       {frozen
         ? <span className="head-chip ok"><Lock size={10} /> 人工冻结 v{frozen.revision}</span>
         : <span className="head-chip">编译器预览</span>}
@@ -185,10 +208,34 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
         这次生成会用编译器版本；重新确认并冻结后就恢复你的文字。
       </span>
     </div>}
+    <div className="editor-mode-bar" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 8 }}>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span>生成模式：</span>
+        <select
+          aria-label="镜头生成模式覆盖"
+          disabled={busy !== ''}
+          value={(view?.generation_mode_override as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA') || 'auto'}
+          onChange={(event) => void changeGenerationMode(event.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA')}
+        >
+          <option value="auto">自动推荐（默认）</option>
+          <option value="Ref2VA">Ref2VA 多参考</option>
+          <option value="I2VA">I2VA 单首帧</option>
+          <option value="FL2VA">FL2VA 首尾帧</option>
+        </select>
+      </label>
+      {modeResolution?.reason && (
+        <span className="run-hint" style={{ margin: 0 }}>
+          {modeResolution.source === 'explicit' ? '手动指定：' : '自动判定：'}{modeResolution.reason}
+        </span>
+      )}
+    </div>
+    {modeResolution?.warning && <div className="blocked-callout" role="status">
+      <AlertTriangle size={14} />
+      <span>{modeResolution.warning}</span>
+    </div>}
     <p className="run-hint">
-      本项目只走 Ref2VA：每一镜都必须先有参考素材（人物/场景/道具至少一项），
-      纯文本模式不会被使用。官方规范是建议：画面描述用英文，台词与画面文字保留原文；
-      每句台词用一对 &lt;d&gt;&lt;/d&gt; 包住。偏离规范只会在这里列出，不会阻止保存、冻结或生成。
+      禁止无参考纯文本 T2VA：主链走 Ref2VA，纯空镜/安全尾帧续镜与显式首尾帧绑定可走受控 I2VA / FL2VA。
+      官方规范是建议：画面描述用英文，台词与画面文字保留原文；每句台词用一对 &lt;d&gt;&lt;/d&gt; 包住。
     </p>
     <label className="editor-field">
       <span>提示词（冻结后原样提交给 MiniMax-H3）</span>

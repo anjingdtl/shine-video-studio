@@ -620,6 +620,8 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
         "characters": list(spec.characters),
         "dialogue": [line.model_dump(mode="json") for line in spec.dialogue],
         "has_bindings": bool(_binding_inputs(db, shot)),
+        "generation_mode_override": spec.generation_mode_override or "auto",
+        "mode_resolution": None,
     }
     try:
         request, _assets, meta = make_render_request(
@@ -631,6 +633,7 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
         )
         payload.update({
             "mode": request.generation_mode.value,
+            "mode_resolution": meta.get("mode_resolution"),
             "prompt": request.compiled_prompt or "",
             "sections": request.compiled_prompt_sections,
             "prompt_sha256": request.prompt_sha256,
@@ -652,6 +655,7 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
         detail = exc.detail
         payload.update({
             "mode": None,
+            "mode_resolution": detail.get("mode_resolution") if isinstance(detail, dict) else None,
             "prompt": "",
             "sections": {},
             "prompt_sha256": None,

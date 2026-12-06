@@ -14,12 +14,16 @@ from sqlalchemy.orm import Session
 from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
+    FL2VA_DEFAULT_ACCELERATOR_ID,
+    FL2VA_VARIANT_ID,
     M4GraphCompileError,
     StyleLoraError,
     StyleLoraSpec,
     apply_style_lora_triggers,
-    compile_m4_ref2va_workflow,
+    compile_m4_h3_workflow,
     evaluate_style_lora_selection,
+    fl2va_machine_readiness_for_platform,
+    resolve_shot_generation_mode,
     verified_variants_catalog,
 )
 from shine.manual4.h3.output_frame import frame_options, frame_size
@@ -159,6 +163,97 @@ def _serialize_run(
     }
 
 
+def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str]]:
+    span = shot.source_span if isinstance(shot.source_span, dict) else {}
+    raw_override = str(span.get("generation_mode_override") or "").strip()
+    override = raw_override if raw_override in {"Ref2VA", "I2VA", "FL2VA"} else None
+    raw_roles = span.get("frame_roles") if isinstance(span.get("frame_roles"), dict) else {}
+    frame_roles = {
+        str(k): str(v)
+        for k, v in raw_roles.items()
+        if str(v) in {"first_frame", "last_frame"}
+    }
+    return override, frame_roles
+
+
+def _m4_visible_characters(shot: M4Shot, manifest: list[dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for item in manifest:
+        if item.get("use_as") == "image" and str(item.get("family") or "").lower() == "character":
+            label = str(item.get("entity_name") or item.get("role_label") or "").strip()
+            if label and label not in names:
+                names.append(label)
+    for req in (shot.requested_assets or []):
+        if isinstance(req, dict) and str(req.get("family") or "").lower() == "character":
+            label = str(req.get("entity_name") or req.get("name") or "").strip()
+            if label and label not in names:
+                names.append(label)
+    return names
+
+
+def _resolve_m4_shot_mode(
+    shot: M4Shot,
+    manifest: list[dict[str, Any]],
+    *,
+    prev_shot: M4Shot | None,
+    prev_manifest: list[dict[str, Any]] | None,
+    has_continuity_source: bool,
+    fl2va_ready: bool,
+):
+    override, frame_roles = _m4_shot_mode_settings(shot)
+    img_items = [m for m in manifest if m.get("use_as") == "image"]
+    aud_items = [m for m in manifest if m.get("use_as") == "audio"]
+    vid_items = [m for m in manifest if m.get("use_as") == "video"]
+    char_imgs = [m for m in img_items if str(m.get("family") or "").lower() == "character"]
+    scene_imgs = [m for m in img_items if str(m.get("family") or "").lower() in {"scene", "location"}]
+    first_id = next(
+        (
+            str(m.get("asset_version_id"))
+            for m in img_items
+            if frame_roles.get(str(m.get("asset_version_id"))) == "first_frame"
+        ),
+        None,
+    )
+    last_id = next(
+        (
+            str(m.get("asset_version_id"))
+            for m in img_items
+            if frame_roles.get(str(m.get("asset_version_id"))) == "last_frame"
+        ),
+        None,
+    )
+    visible = _m4_visible_characters(shot, manifest)
+    prev_visible = (
+        _m4_visible_characters(prev_shot, prev_manifest or [])
+        if prev_shot is not None
+        else None
+    )
+    fallback_first_id = (
+        str(scene_imgs[0].get("asset_version_id"))
+        if len(scene_imgs) == 1
+        else (str(img_items[0].get("asset_version_id")) if img_items else None)
+    )
+    resolution = resolve_shot_generation_mode(
+        explicit_mode=override,
+        fl2va_ready=fl2va_ready,
+        visible_subjects=visible,
+        explicitly_empty=(len(visible) == 0),
+        has_audio_reference=bool(aud_items),
+        has_video_reference=bool(vid_items),
+        subject_count=len(char_imgs),
+        picture_count=len(img_items) - len(char_imgs),
+        scene_picture_count=len(scene_imgs),
+        first_frame_bound=first_id is not None,
+        last_frame_bound=last_id is not None,
+        continuity_mode=shot.continuity_mode,
+        has_continuity_source=has_continuity_source,
+        previous_visible_subjects=prev_visible,
+        first_frame_asset_id=first_id or fallback_first_id,
+        last_frame_asset_id=last_id,
+    )
+    return resolution, override or "auto", frame_roles
+
+
 def get_production_state(
     m4_db: Session,
     project: M4Project,
@@ -223,9 +318,24 @@ def get_production_state(
             ).all():
                 latest_job_attempts.setdefault(att.job_id, []).append(att)
 
+        fl2va_readiness = fl2va_machine_readiness_for_platform(platform_db, settings)
+        fl2va_ready = bool(fl2va_readiness.get("available"))
         shots_by_ep: dict[str, list[dict[str, Any]]] = {}
+        manifest_by_shot_id: dict[str, list[dict[str, Any]]] = {}
+        prev_shot_by_ep: dict[str, M4Shot] = {}
         for sh in shots:
             manifest = build_shot_reference_manifest(m4_db, sh)
+            manifest_by_shot_id[sh.id] = manifest
+            prev_sh = prev_shot_by_ep.get(sh.episode_id)
+            prev_shot_by_ep[sh.episode_id] = sh
+            mode_res, mode_override, frame_roles = _resolve_m4_shot_mode(
+                sh,
+                manifest,
+                prev_shot=prev_sh,
+                prev_manifest=manifest_by_shot_id.get(prev_sh.id) if prev_sh else None,
+                has_continuity_source=(sh.continuity_mode == "last_frame" and prev_sh is not None),
+                fl2va_ready=fl2va_ready,
+            )
             guide_slot = shot_continuity_guide_slot(m4_db, sh, manifest)
             revs = prompts_by_shot.get(sh.id, [])
             frozen = next((r for r in revs if r.status == "FROZEN"), None)
@@ -275,6 +385,10 @@ def get_production_state(
                     "dialogue": sh.dialogue,
                     "aspect_ratio": sh.aspect_ratio,
                     "continuity_mode": sh.continuity_mode,
+                    "generation_mode_override": mode_override,
+                    "resolved_generation_mode": mode_res.mode.value,
+                    "mode_resolution": mode_res.to_dict(),
+                    "frame_roles": frame_roles,
                     "anchor_shot_id": sh.anchor_shot_id,
                     "carry_prev_tail": bool(sh.carry_prev_tail),
                     "blocking_anchor": str(sh.blocking_anchor or ""),
@@ -373,6 +487,7 @@ def get_production_state(
         "options": {
             "variants": verified_variants_catalog(),
             "accelerators": accelerators_out,
+            "fl2va": opts.get("fl2va"),
             "second_pass": opts.get("second_pass"),
             "upscale": opts.get("upscale") or [],
             "reference_loaders": opts.get("reference_loaders"),
@@ -840,25 +955,68 @@ def _build_snapshot_payload(
         has_continuity_source = sh.continuity_mode == "last_frame" and (
             in_batch_prev or resolved_prev_job_id is not None
         )
-        extra_last_frame = 1 if has_continuity_source else 0
-        guide_slot = (img_count + 1) if has_continuity_source else None
+        fl2va_ready_now = (
+            bool(fl2va_machine_readiness_for_platform(platform_db, settings).get("available"))
+            if platform_db is not None
+            else False
+        )
+        prev_sh_obj = m4_db.get(M4Shot, true_prev_shot_id) if true_prev_shot_id else None
+        prev_sh_manifest = build_shot_reference_manifest(m4_db, prev_sh_obj) if prev_sh_obj is not None else None
+        mode_res, _mode_override, frame_roles = _resolve_m4_shot_mode(
+            sh,
+            manifest,
+            prev_shot=prev_sh_obj,
+            prev_manifest=prev_sh_manifest,
+            has_continuity_source=has_continuity_source,
+            fl2va_ready=fl2va_ready_now,
+        )
+        if mode_res.blocked_code and provider == "comfyui":
+            status = 409 if mode_res.blocked_code == "STRATEGY_BLOCKED" else 422
+            raise HTTPException(
+                status,
+                {
+                    "code": mode_res.blocked_code,
+                    "shot_id": sh.id,
+                    "shot_code": sh.shot_code,
+                    "message": mode_res.blocked_message or f"镜头 {sh.shot_code} FL2VA 模式不可用。",
+                    "mode_resolution": mode_res.to_dict(),
+                },
+            )
+        shot_mode = mode_res.mode.value
+        is_fl2va_shot = shot_mode in {"I2VA", "FL2VA"}
+        if is_fl2va_shot and sp_spec is not None:
+            raise HTTPException(
+                409,
+                {
+                    "code": "SECOND_PASS_UNSUPPORTED_FOR_MODE",
+                    "shot_id": sh.id,
+                    "shot_code": sh.shot_code,
+                    "generation_mode": shot_mode,
+                    "message": f"镜头 {sh.shot_code} 使用 {shot_mode} 模式，第一期二次精修仅支持 Ref2VA 模式。",
+                },
+            )
+        eff_variant_id = FL2VA_VARIANT_ID if is_fl2va_shot else variant_id
+        eff_accelerator_id = FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id
+        extra_last_frame = 1 if (has_continuity_source and not is_fl2va_shot) else 0
+        guide_slot = (img_count + 1) if (has_continuity_source and not is_fl2va_shot) else None
         try:
-            compiled = compile_m4_ref2va_workflow(
-                variant_id=variant_id,
-                accelerator_id=accelerator_id,
-                second_pass=sp_spec,
+            compiled = compile_m4_h3_workflow(
+                generation_mode=shot_mode,
+                variant_id=eff_variant_id,
+                accelerator_id=eff_accelerator_id,
+                second_pass=None if is_fl2va_shot else sp_spec,
                 aspect_ratio=sh.aspect_ratio,
                 resolution_scale=resolution_scale,
-                image_count=img_count + extra_last_frame,
-                audio_count=aud_count,
-                video_count=vid_count,
+                image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
+                audio_count=0 if is_fl2va_shot else aud_count,
+                video_count=0 if is_fl2va_shot else vid_count,
                 first_frame_guide_slot=guide_slot,
                 style_loras=resolved_loras,
             )
         except M4GraphCompileError as exc:
             raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
 
-        if platform_db is not None and provider == "comfyui":
+        if platform_db is not None and provider == "comfyui" and not is_fl2va_shot:
             from shine.foundation.environment import h3_shot_reference_blockers
 
             ref_blockers = h3_shot_reference_blockers(
@@ -885,7 +1043,7 @@ def _build_snapshot_payload(
         snap_alignment = evaluate_prompt_reference_alignment(
             latest_prompt.prompt_text,
             manifest,
-            mode="Ref2VA",
+            mode=shot_mode,
             continuity_guide_slot=guide_slot,
         )
         items.append(
@@ -900,6 +1058,12 @@ def _build_snapshot_payload(
                 "width": width,
                 "height": height,
                 "continuity_mode": sh.continuity_mode,
+                "generation_mode": shot_mode,
+                "variant_id": eff_variant_id,
+                "accelerator_id": eff_accelerator_id,
+                "frame_roles": frame_roles,
+                "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
+                "mode_resolution": mode_res.to_dict(),
                 "anchor_shot_id": sh.anchor_shot_id,
                 "carry_prev_tail": bool(sh.carry_prev_tail),
                 "blocking_anchor": str(sh.blocking_anchor or ""),

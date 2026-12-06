@@ -713,7 +713,15 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     }
   };
 
-  const handleOptionChange = async (shotId: string, opts: { aspect_ratio?: string; continuity_mode?: string }) => {
+  const handleOptionChange = async (
+    shotId: string,
+    opts: {
+      aspect_ratio?: string;
+      continuity_mode?: string;
+      generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+      frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
+    },
+  ) => {
     setBusyKey(`opt:${shotId}`);
     try {
       const res = await updateM4ShotOptions(projectId, shotId, opts);
@@ -1948,7 +1956,50 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         <option value="last_frame">尾帧延续</option>
                       </select>
                     </label>
+                    <label>
+                      模式：
+                      <select
+                        className="m4-input"
+                        aria-label={`${sh.shot_code} 生成模式`}
+                        style={{ width: 145 }}
+                        disabled={busyKey !== null}
+                        value={sh.generation_mode_override || 'auto'}
+                        onChange={(e) =>
+                          void handleOptionChange(sh.id, {
+                            generation_mode_override: e.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
+                          })
+                        }
+                      >
+                        <option value="auto">
+                          自动（{sh.resolved_generation_mode === 'I2VA' ? 'I2VA 首帧' : sh.resolved_generation_mode === 'FL2VA' ? 'FL2VA 首尾帧' : 'Ref2VA'}）
+                        </option>
+                        <option value="Ref2VA">Ref2VA 多参考</option>
+                        <option value="I2VA">I2VA 单首帧</option>
+                        <option value="FL2VA">FL2VA 首尾帧</option>
+                      </select>
+                    </label>
+                    <span
+                      className={`m4-badge ${sh.mode_resolution?.blocked_code ? 'warn' : 'ok'}`}
+                      title={sh.mode_resolution?.reason || ''}
+                    >
+                      {sh.resolved_generation_mode === 'I2VA'
+                        ? 'I2VA 首帧'
+                        : sh.resolved_generation_mode === 'FL2VA'
+                          ? 'FL2VA 首尾帧'
+                          : 'Ref2VA'}
+                    </span>
                   </div>
+                  {sh.mode_resolution?.reason && (
+                    <div className="m4-footer-note" style={{ marginTop: 4 }}>
+                      {sh.mode_resolution.source === 'explicit' ? '手动指定：' : '自动判定：'}
+                      {sh.mode_resolution.reason}
+                    </div>
+                  )}
+                  {(sh.mode_resolution?.warning || sh.mode_resolution?.blocked_message) && (
+                    <div className="m4-badge warn" style={{ marginTop: 4, display: 'inline-block' }}>
+                      {sh.mode_resolution.blocked_message || sh.mode_resolution.warning}
+                    </div>
+                  )}
 
                   <div className="m4-shot-ref-panel" aria-label={`${sh.shot_code} 参考素材管理`}>
                     <div className="m4-bound-preview" aria-label={`${sh.shot_code} 参考素材核对`}>
@@ -1980,6 +2031,31 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                 {m.h3_label} = {m.role_label}
                                 {isUnusedRef ? '（提示词未引用）' : ''}
                               </span>
+                              {m.use_as === 'image' && (
+                                <select
+                                  className="m4-input m4-ref-replace-select"
+                                  aria-label={`${sh.shot_code} ${m.role_label} 关键帧角色`}
+                                  style={{ width: 92 }}
+                                  disabled={busyKey !== null}
+                                  value={(sh.frame_roles || {})[m.asset_version_id] || ''}
+                                  onChange={(e) => {
+                                    const nextRoles: Record<string, 'first_frame' | 'last_frame' | null> = {
+                                      ...(sh.frame_roles || {}),
+                                    };
+                                    const val = e.target.value;
+                                    if (val === 'first_frame' || val === 'last_frame') {
+                                      nextRoles[m.asset_version_id] = val;
+                                    } else {
+                                      delete nextRoles[m.asset_version_id];
+                                    }
+                                    void handleOptionChange(sh.id, { frame_roles: nextRoles });
+                                  }}
+                                >
+                                  <option value="">普通参考</option>
+                                  <option value="first_frame">首帧</option>
+                                  <option value="last_frame">尾帧</option>
+                                </select>
+                              )}
                               {replaceCandidates.length > 0 && (
                                 <select
                                   className="m4-input m4-ref-replace-select"

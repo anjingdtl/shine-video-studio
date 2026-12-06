@@ -729,6 +729,8 @@ class ShotSpec(APIModel):
     #: distances between them, and where every named performer stands — the ones
     #: off-screen included.  Absent on a shot that states none.
     world: ShotWorld | None = None
+    #: Optional per-shot generation mode override (None / "auto" -> mode_policy router).
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_lists(self, handler):
@@ -755,6 +757,8 @@ class ShotSpec(APIModel):
                 data.pop("prop_anchors", None)
             if data.get("world") is None:
                 data.pop("world", None)
+            if data.get("generation_mode_override") in (None, "", "auto"):
+                data.pop("generation_mode_override", None)
         return data
 
     @model_validator(mode="after")

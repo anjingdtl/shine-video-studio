@@ -34,6 +34,7 @@ CAPABILITY_IMAGE = "image"
 CAPABILITY_REVIEW = "review"
 CAPABILITY_RELAYVSR = "relayvsr"
 CAPABILITY_H3_LMS = "h3_lms"
+CAPABILITY_H3_FL2VA = "h3_fl2va"
 LMS_CATALOG = "h3-lms-sharpness-windows-x64"
 CAPABILITY_IMAGE_LORAS = "image_loras"
 CAPABILITY_CHARACTER_SHEET = "character_sheet"
@@ -44,7 +45,8 @@ CAPABILITY_MOSS_BASE = "moss_base"
 #: Every capability a plan may carry.  A capability outside this set is
 #: refused by name instead of silently falling back to a default.
 CAPABILITIES = (CAPABILITY_BASE_TOOLS, CAPABILITY_H3, CAPABILITY_IMAGE, CAPABILITY_REVIEW,
-                CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS, CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
+                CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
+                CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET,
                 CAPABILITY_MOSS_KREA2, CAPABILITY_MOSS_FAST_LORA, CAPABILITY_MOSS_BASE)
 
 #: Catalog file name -> (capability, expected catalog id).

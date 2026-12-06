@@ -238,7 +238,7 @@ def test_continuity_contract_backcompat_and_capability_mapping():
 def test_compiler_217_frozen_and_218_same_scene_cut_compilation():
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION == "shine-h3-compiler/2.17.0"
     assert LEGACY_SAME_SCENE_CUT_V218_COMPILER_VERSION == "shine-h3-compiler/2.18.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.21.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.22.0"
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION in LEGACY_2170_VERSIONS
     assert LEGACY_SUBJECT_CONVERGENCE_V217_COMPILER_VERSION in KNOWN_COMPILER_VERSIONS
     assert COMPILER_VERSION in KNOWN_COMPILER_VERSIONS

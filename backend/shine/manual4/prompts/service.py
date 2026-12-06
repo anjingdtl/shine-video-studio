@@ -915,6 +915,8 @@ def update_shot_render_options(
     anchor_shot_id: str | None = None,
     carry_prev_tail: bool | None = None,
     blocking_anchor: str | None = None,
+    generation_mode_override: str | None = None,
+    frame_roles: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
     prev_ar = shot.aspect_ratio
@@ -922,6 +924,9 @@ def update_shot_render_options(
     prev_anchor = shot.anchor_shot_id
     prev_carry = bool(shot.carry_prev_tail)
     prev_blocking = str(shot.blocking_anchor or "")
+    span = dict(shot.source_span or {}) if isinstance(shot.source_span, dict) else {}
+    prev_mode_override = str(span.get("generation_mode_override") or "auto")
+    prev_frame_roles = dict(span.get("frame_roles") or {}) if isinstance(span.get("frame_roles"), dict) else {}
     if aspect_ratio is not None:
         ar = aspect_ratio.strip()
         if ar not in {"16:9", "9:16"}:
@@ -952,6 +957,41 @@ def update_shot_render_options(
         shot.carry_prev_tail = bool(carry_prev_tail)
     if blocking_anchor is not None:
         shot.blocking_anchor = blocking_anchor.strip()[:240]
+    span_changed = False
+    if generation_mode_override is not None:
+        norm_mode = generation_mode_override.strip()
+        if norm_mode not in {"auto", "Ref2VA", "I2VA", "FL2VA"}:
+            raise HTTPException(
+                422,
+                {"code": "M4_GENERATION_MODE_INVALID", "message": f"不支持的生成模式：{norm_mode}"},
+            )
+        if norm_mode == "auto":
+            span.pop("generation_mode_override", None)
+        else:
+            span["generation_mode_override"] = norm_mode
+        if norm_mode != prev_mode_override:
+            span_changed = True
+    if frame_roles is not None:
+        cleaned_roles: dict[str, str] = {}
+        for asset_ver_id, role in frame_roles.items():
+            if not role:
+                continue
+            r_norm = str(role).strip()
+            if r_norm not in {"first_frame", "last_frame"}:
+                raise HTTPException(
+                    422,
+                    {"code": "M4_FRAME_ROLE_INVALID", "message": f"不支持的关键帧槽位：{r_norm}"},
+                )
+            cleaned_roles[str(asset_ver_id)] = r_norm
+        if cleaned_roles:
+            span["frame_roles"] = cleaned_roles
+        else:
+            span.pop("frame_roles", None)
+        if cleaned_roles != prev_frame_roles:
+            span_changed = True
+    if span_changed:
+        shot.source_span = span
+        shot.updated_at = m4_utcnow()
 
     changed = (
         (shot.aspect_ratio != prev_ar)

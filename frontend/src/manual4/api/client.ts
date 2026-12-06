@@ -770,6 +770,19 @@ export type M4PromptReferenceAlignment = {
   }>;
 };
 
+export type M4ShotModeResolution = {
+  mode: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  source: 'explicit' | 'auto' | string;
+  reason_code: string;
+  reason: string;
+  ignores_audio_references?: boolean;
+  ignores_subject_references?: boolean;
+  warning?: string | null;
+  uses_continuity_first_frame?: boolean;
+  blocked_code?: string | null;
+  blocked_message?: string | null;
+};
+
 export type M4ProductionShot = {
   id: string;
   episode_id: string;
@@ -781,6 +794,10 @@ export type M4ProductionShot = {
   dialogue: Array<{ speaker: string; text: string }>;
   aspect_ratio: string;
   continuity_mode: string;
+  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  resolved_generation_mode?: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  mode_resolution?: M4ShotModeResolution | null;
+  frame_roles?: Record<string, 'first_frame' | 'last_frame'>;
   stage1_source_prompt?: string | null;
   stage1_prompt_origin?: 'source_prompt' | 'storyboard_summary' | null;
   reference_manifest: M4PromptRevision['reference_manifest'];
@@ -850,7 +867,12 @@ export function fetchM4ProductionState(projectId: string): Promise<M4ProductionS
 export function updateM4ShotOptions(
   projectId: string,
   shotId: string,
-  opts: { aspect_ratio?: string; continuity_mode?: string },
+  opts: {
+    aspect_ratio?: string;
+    continuity_mode?: string;
+    generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+    frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
+  },
 ): Promise<{ shot_id: string; state: M4ProductionState }> {
   return m4Request(`/manual4/projects/${projectId}/shots/${shotId}/render-options`, {
     method: 'PUT',

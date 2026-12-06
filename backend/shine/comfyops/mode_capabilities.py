@@ -4,13 +4,16 @@ from __future__ import annotations
 from typing import Any
 
 from shine.comfy.graph_compiler import (
+    FL2VA_ACCELERATORS,
+    FL2VA_REQUIRED_NODES,
+    FL2VA_UNET,
     INT8_VARIANT_ID,
     LATENT_UPSCALER,
     LMS_REQUIRED_NODES,
     PDD_FILE,
     VARIANT_ACCELERATORS,
 )
-from shine.comfyops.capability import CAPABILITY_H3_LMS
+from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS
 from shine.foundation.h3 import CompiledWorkflow, compile_h3_ref2va_graph
 
 # Approved catalog mappings for the custom node classes in the minimum graph.
@@ -122,6 +125,41 @@ def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
 
     relay = relayvsr.relayvsr_readiness(object_info=object_info)
     lms_missing_nodes = sorted(LMS_REQUIRED_NODES.difference(object_info))
+    fl2va_missing_nodes = sorted(FL2VA_REQUIRED_NODES.difference(object_info))
+    fl2va_missing_weights: list[str] = []
+    if (
+        "UNETLoader" in object_info
+        and _combo_weight_missing(object_info, "UNETLoader", "unet_name", FL2VA_UNET)
+    ):
+        fl2va_missing_weights.append(FL2VA_UNET)
+    fl2va_accelerators: dict[str, dict[str, Any]] = {}
+    for acc_id, spec in FL2VA_ACCELERATORS.items():
+        lora_name = spec.get("lora_name")
+        if not lora_name:
+            fl2va_accelerators[acc_id] = {
+                "available": not fl2va_missing_nodes and not fl2va_missing_weights,
+                "missing_weights": [],
+            }
+        else:
+            missing_lora = (
+                [lora_name]
+                if (
+                    "LoraLoaderModelOnly" not in object_info
+                    or _combo_weight_missing(object_info, "LoraLoaderModelOnly", "lora_name", lora_name)
+                )
+                else []
+            )
+            missing_lora_nodes = [] if "LoraLoaderModelOnly" in object_info else ["LoraLoaderModelOnly"]
+            fl2va_accelerators[acc_id] = {
+                "available": (
+                    not fl2va_missing_nodes
+                    and not fl2va_missing_weights
+                    and not missing_lora
+                    and not missing_lora_nodes
+                ),
+                "missing_nodes": missing_lora_nodes,
+                "missing_weights": missing_lora,
+            }
     return {
         "pdd": {
             "available": not pdd_missing_nodes and not pdd_missing_weights,
@@ -136,6 +174,12 @@ def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
         CAPABILITY_H3_LMS: {
             "available": not lms_missing_nodes,
             "missing_nodes": lms_missing_nodes,
+        },
+        CAPABILITY_H3_FL2VA: {
+            "available": not fl2va_missing_nodes and not fl2va_missing_weights,
+            "missing_nodes": fl2va_missing_nodes,
+            "missing_weights": fl2va_missing_weights,
+            "accelerators": fl2va_accelerators,
         },
         "video_reference": {
             "available": "VHS_LoadVideo" in object_info,

@@ -1775,16 +1775,17 @@ FEATURES: tuple[FeatureDeclaration, ...] = (
         tags=("出图", "Qwen", "t2i", "i2i", "inpaint", "多参考", "RGBA", "LoRA", "剧本对齐", "定妆照", "三视图"),
     ),
     FeatureDeclaration(
-        "minimax-h3", "h3", "MiniMax-H3 视频生成（Ref2VA）", "PARTIAL",
-        "代码只允许 Reference-to-Video-and-Audio（Ref2VA）一条真实视频链路；"
-        "T2VA 与首尾帧模式由唯一模式策略拒绝。云端测试环境没有真实 GPU/H3，"
+        "minimax-h3", "h3", "MiniMax-H3 视频生成（Ref2VA + 受控 I2VA/FL2VA）", "PARTIAL",
+        "禁止无参考纯文本 T2VA 与未接入的 L2VA；主链走 Reference-to-Video-and-Audio（Ref2VA），"
+        "同时支持受控单首帧 I2VA（纯环境空镜与安全尾帧续镜）及首尾帧 FL2VA 过渡，"
+        "由唯一模式策略 mode_policy.py 统一裁决。云端测试环境没有真实 GPU/H3，"
         "因此真实出片属于需要真机验收的能力。",
         sources=("backend/shine/h3/mode_policy.py", "backend/shine/h3/compiler.py", "backend/shine/comfy/graph_compiler.py"),
         apis=("POST /api/v1/projects/{project_id}/director/production/start",),
-        evidence=("backend/tests/test_ref2va_only.py", "backend/tests/test_h3_compiler.py"),
+        evidence=("backend/tests/test_ref2va_only.py", "backend/tests/test_h3_compiler.py", "backend/tests/test_fl2va_f1_mode_policy_and_compiler.py"),
         verification="HARDWARE_REQUIRED",
-        tags=("H3", "Ref2VA", "视频", "MiniMax", "真机"),
-        not_supported="FL2VA、T2VA、H3-Regenerate-2K、H3-Context-IR 不是当前 Shine 本机链路；不能静默切换。",
+        tags=("H3", "Ref2VA", "I2VA", "FL2VA", "视频", "MiniMax", "真机"),
+        not_supported="纯文本 T2VA、L2VA、H3-Regenerate-2K、H3-Context-IR 不是当前 Shine 本机链路；不能静默切换。",
     ),
     FeatureDeclaration(
         "variants-quantization", "variants", "模型变体与量化版本", "IMPLEMENTED",
@@ -1797,9 +1798,9 @@ FEATURES: tuple[FeatureDeclaration, ...] = (
     ),
     FeatureDeclaration(
         "workflow-assembly", "workflow", "动态工作流装配与合同", "IMPLEMENTED",
-        "仅启用 Ref2VA 参考驱动模式：动态编译器按策略与每条镜头参考清单在提交前编译，"
-        "单镜头支持 1～9 张参考图（内置基线模板含 2 图与 6 图规格）、最多 3 段音频、最多 3 段视频、总参考上限 12 个；"
-        "缺参数映射/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
+        "主链启用 Ref2VA 多参考模式并支持受控 I2VA/FL2VA 首尾帧模式：动态编译器按策略与每条镜头参考清单在提交前编译，"
+        "Ref2VA 单镜头支持 1～9 张参考图、最多 3 段音频、最多 3 段视频、总参考上限 12 个；I2VA/FL2VA 走原生 MiniMaxH3ImageToVideo；"
+        "缺参数映射/权重/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
         sources=("backend/shine/comfy/workflow.py", "backend/shine/comfy/graph_compiler.py", "backend/shine/api_comfy.py"),
         apis=("GET /api/v1/workflow-profiles", "POST /api/v1/workflow-profiles",
               "POST /api/v1/workflow-capabilities/{identity}/validate"),

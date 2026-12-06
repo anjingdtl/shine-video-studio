@@ -77,7 +77,7 @@ Before editing code, read in order:
 
 #### Product invariants
 - Local MiniMax-H3 through ComfyUI is the only official video-generation execution path. Mock adapters are for development/testing, never presented as real video.
-- **Ref2VA only.** Every real render is reference-driven; T2VA and the first/last-frame modes are not allowed. `shine/h3/mode_policy.py` is the single decision point, `make_render_request` is the single enforcement point, and package readiness asks the same question. A shot without a usable reference is refused by name (`PROJECT_REQUIRES_REF2VA`), never silently rendered from text alone.
+- **No text-only T2VA; Ref2VA primary + controlled I2VA/FL2VA (2026-12-06 user-authorized revision).** Every real render must be anchored by real reference media; pure text-only `T2VA` and unintegrated `L2VA` remain forbidden. `Ref2VA` is the primary production path, while controlled `I2VA` (single first frame) and `FL2VA` (first + last frame) are permitted for pure empty-environment plates, safe tail-frame continuations (no `<Audio>` voice reference and no new entering cast beyond the first frame), and explicit user `FrameRole.FIRST`/`LAST` overrides. `shine/h3/mode_policy.py` is the single decision point (`resolve_shot_generation_mode` / `require_project_mode`), enforced by `make_render_request` (7-stage) and `manual4/production/service.py` (4-stage), and package readiness asks the same question. A shot without any usable reference is refused by name (`PROJECT_REQUIRES_REF2VA`), and a selected FL2VA/I2VA shot on a machine missing FL2VA weights/nodes is refused by name (`STRATEGY_BLOCKED`), never silently downgraded.
 - Windows local-first Web UI: FastAPI + React/TypeScript + SQLite, with a separately restartable worker.
 - Independent Agent Runtime; configurable LLM/VLM API providers and capability detection.
 - User-uploaded and user-approved character, location, prop and voice assets only. Agents must not silently create, replace, approve or mutate master assets. Technical derivatives are permitted with provenance, but cannot be promoted automatically.
@@ -126,7 +126,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 **产品与证据**
 
 - 真实视频只走本地 MiniMax-H3 / ComfyUI；mock 只用于开发测试，永不冒充真实视频。
-- **Ref2VA only**（2026-11-27 用户裁定为唯一规则）：`shine/h3/mode_policy.py` 是唯一裁决，`make_render_request` 是唯一执行点；没有可用参考的镜头具名拒绝（`PROJECT_REQUIRES_REF2VA`），绝不文字直出。历史小节里「素材是可选类需求、无参考时按 T2VA 编译」的说法以本条为准。
+- **禁用无参考 `T2VA`，主链 `Ref2VA` + 受控 `I2VA/FL2VA`**（2026-12-06 用户授权修订）：`shine/h3/mode_policy.py` 是唯一裁决口（`resolve_shot_generation_mode` / `require_project_mode`），七阶 `make_render_request` 与四阶 `manual4/production/service.py` 共用同一套裁决与策略门禁；没有可用参考的镜头具名拒绝（`PROJECT_REQUIRES_REF2VA`），绝不文字直出；用户显式选定 `I2VA`/`FL2VA` 但本机缺件时报 `STRATEGY_BLOCKED`，绝不静默降级或替换方案。历史小节里「无参考时按 T2VA 编译」或「仅允许 Ref2VA」的说法均以本条为准。
 - 只有用户动作能晋升主素材、冻结音色、应用风格或镜头建议、冻结 Style Bible、放弃未知结果。AI 可以生成 `CandidateAsset`，不得静默创建、替换、批准或改写主素材；候选的接受只能由用户评审。
 - 证据如实：技术交付不等于艺术验收，`pending_review` 不得改成 `accepted`；离线或替身渲染器的产物一律 `offline_only`，永不写成真机验证；用户反馈只能记 `reported_by_users`；拿不准就写「未验证」「未校准」「未运行」。
 - 已产出的成片、历史版本、已落库请求的 provenance 永不重写；修订等于产生新版本，旧版保留。
@@ -154,6 +154,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 一次授权只买一次新尝试（`start_pipeline_new_attempt` 在同一事务里消费授权）；429 按 `Retry-After` / 指数退避重试，它是「拒绝且没有答案」，5xx 与超时仍是未知结论、不重放。「这一镜归谁」只由 `comfyops/ownership.py` 回答。
 - 基础配置与出图准入以唯一绑定态为准：`setup_summary.image_production_verdict` 只认基础配置绑定态（`binding_state == "READY"`），Qwen 全模式、2K 尺寸与 MOSS 全变体不再设分族小样、2K 小样或 Worker 提交前节点二次重审，真缺件或显存不足交由 ComfyUI 原样报错；默认一键整备（`run_samples=False`）完成文件核验、绑定与节点核对即达 `READY`，不再强制生成验证小样；固定盘符后台扫描（`source="drive"`）到达 `DONE` 后，系统盘权限受限目录与深度截断不再阻断缺件判定与下载，缺件失败任务恢复时重开核验与下载（2026-12-04 修订）。
 - 二次精修配方（标准 `h3-tail-refine-v1` / LMS `h3-lms-sharpness-v1`）的唯一模式来源是 `SecondPassConfig` 的 `enabled + recipe_id`，可用性只由 `strategy_options()` / `strategy_blockers()` 裁决；LMS 默认关闭、实验性，未选用时不产生下载、节点探测或生产阻塞；LMS 默认强度只有一处定义（`comfy/graph_compiler.py::LMS_DEFAULT_STRENGTH`），界面只读选项矩阵、不另写默认值；它的固定 caption 取自上游并钉哈希，不经模型改写；LMS 权重的许可已按上游原文核实并登记在 `config/deployment/` 目录清单（研究用途），权重不随安装包分发（2026-12-06 修订）。
+- H3 FL2VA（单首帧 `I2VA` + 首尾帧 `FL2VA`）作为基础配置的可选增强能力包（`CAPABILITY_H3_FL2VA = "h3_fl2va"`），不作为默认 `Ref2VA` 达到 `READY` 的前提，也不得强塞耗时验证小样；本机 ComfyUI 已有 `minimax_h3_fl2va_pruned_int8_convrot.safetensors` 与默认加速 LoRA（`fl2v-turbo-8step`）且原生节点 `MiniMaxH3ImageToVideo` 存在时 0 下载自动识别为 `READY`。第一期 `second_pass`（标准尾段精修 / LMS）仅限 `Ref2VA` 使用，`I2VA`/`FL2VA` 兼容 `RelayVSR` 2X 超分；跨 `Ref2VA ↔ FL2VA` 切换前由共享执行底座 `foundation/h3.py` 主动释放上一个 UNet 显存以防 16GB OOM（2026-12-06 修订）。
 
 **质量门与校准**
 
@@ -196,7 +197,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 
 | 事项 | 唯一位置 |
 |---|---|
-| 渲染模式裁决 / 执行点 | `h3/mode_policy.py` / `make_render_request` |
+| 渲染模式裁决 / 执行点 | `h3/mode_policy.py`（`resolve_shot_generation_mode` / `require_project_mode`） / `make_render_request`（七阶）与 `manual4/production/service.py`（四阶） |
+| FL2VA 可选能力包就绪裁决 / 选项矩阵与门禁 | `comfyops/setup_summary.py::fl2va_machine_readiness()` / `strategy.py::strategy_options()`、`strategy_blockers()` |
 | 提示词输出 / crew 提示词 / 分段答案 | `H3PromptCompiler` / `agents/crew_prompts.py` / `editorial_timing_plan` |
 | 图编译入口 / 图形态等价判断 | `comfy/graph_compiler.py` / `low_vram_attention_form_of_graph()` |
 | 二次精修配方合同与可用性（标准 / LMS）/ 冻结执行身份 / LMS 默认强度 | `strategy.py::SecondPassConfig`（经 `GenerationStrategy`、`strategy_options()`、`strategy_blockers()`）/ `SecondPassSpec.canonical_dict()`（权重与节点身份取自 `config/deployment/` 目录清单）/ `comfy/graph_compiler.py::LMS_DEFAULT_STRENGTH` |

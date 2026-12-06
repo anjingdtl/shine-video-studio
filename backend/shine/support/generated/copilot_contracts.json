@@ -9382,8 +9382,8 @@
   ],
   "digests": {
     "api_contract": "f5aa53a0c67496a80c5d8a792a5a1c47390ac459f5d4d81116c3d5c863abd19a",
-    "api_schema": "dc8c983a77d6af478a3d022f4ca02d9d8689bd62592c2b27d6e29b71e22724cf",
-    "contracts": "8c57575d509e5e82dd9a078de3869a6ab3c8b7c5fa7a38796e9822bbdd85126f"
+    "api_schema": "e4aca1516650581f178ba7100be9ceb0ccdaac5c8c43f0d57f3c682d12d05f0e",
+    "contracts": "202458ffa87fd8b82ed8c270a6638c0879cc6ef4c490d730d89bec65deb47aaa"
   },
   "discovered": [
     {
@@ -12197,6 +12197,12 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "PUT /api/v1/projects/{}/director/storyboard/shots/{}/generation-mode",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "PUT /api/v1/projects/{}/director/storyboard/shots/{}/subtitles",
       "status": "DISCOVERED"
     },
@@ -12361,7 +12367,7 @@
     }
   ],
   "knowledge": {
-    "content_sha256": "f5265b67c8cabb33abdae99dcaf5ef2d5c971f0db7d56acfecf2d5b0bfabe42e",
+    "content_sha256": "58e139f576e2ca210f10cd04ecc3326149b7b03e859351d055ac7c3442a1778c",
     "entries": [
       {
         "api_contract": {
@@ -12838,22 +12844,23 @@
           "POST /api/v1/projects/{project_id}/director/production/start"
         ],
         "app_version": "2.2.0",
-        "content_hash": "53659e8bfe3fda4822a164cc1d99564a206dff9d504c84544ef478cb08eda5ec",
-        "description": "代码只允许 Reference-to-Video-and-Audio（Ref2VA）一条真实视频链路；T2VA 与首尾帧模式由唯一模式策略拒绝。云端测试环境没有真实 GPU/H3，因此真实出片属于需要真机验收的能力。",
+        "content_hash": "705e53ad1516650495e44efeab48e3cb7d3d1bc0886c3181fa80767246a3f418",
+        "description": "禁止无参考纯文本 T2VA 与未接入的 L2VA；主链走 Reference-to-Video-and-Audio（Ref2VA），同时支持受控单首帧 I2VA（纯环境空镜与安全尾帧续镜）及首尾帧 FL2VA 过渡，由唯一模式策略 mode_policy.py 统一裁决。云端测试环境没有真实 GPU/H3，因此真实出片属于需要真机验收的能力。",
         "docs": [],
         "evidence": [
           "backend/tests/test_ref2va_only.py",
-          "backend/tests/test_h3_compiler.py"
+          "backend/tests/test_h3_compiler.py",
+          "backend/tests/test_fl2va_f1_mode_policy_and_compiler.py"
         ],
         "evidence_level": "VERSIONED_PROJECT_DOCS",
         "feature_id": "minimax-h3",
         "id": "minimax-h3",
         "implementation_status": "PARTIAL",
         "knowledge_id": "kb-minimax-h3",
-        "knowledge_revision": "2.2.0-53659e8b",
+        "knowledge_revision": "2.2.0-705e53ad",
         "knowledge_version": "shine-project-kb-2.2.0",
         "module": "h3",
-        "not_supported": "FL2VA、T2VA、H3-Regenerate-2K、H3-Context-IR 不是当前 Shine 本机链路；不能静默切换。",
+        "not_supported": "纯文本 T2VA、L2VA、H3-Regenerate-2K、H3-Context-IR 不是当前 Shine 本机链路；不能静默切换。",
         "source_path": "backend/shine/h3/mode_policy.py",
         "source_paths": [
           "backend/shine/h3/mode_policy.py",
@@ -12868,15 +12875,17 @@
         ],
         "status": "PARTIAL",
         "status_label": "部分实现",
-        "summary": "代码只允许 Reference-to-Video-and-Audio（Ref2VA）一条真实视频链路；T2VA 与首尾帧模式由唯一模式策略拒绝。云端测试环境没有真实 GPU/H3，因此真实出片属于需要真机验收的能力。",
+        "summary": "禁止无参考纯文本 T2VA 与未接入的 L2VA；主链走 Reference-to-Video-and-Audio（Ref2VA），同时支持受控单首帧 I2VA（纯环境空镜与安全尾帧续镜）及首尾帧 FL2VA 过渡，由唯一模式策略 mode_policy.py 统一裁决。云端测试环境没有真实 GPU/H3，因此真实出片属于需要真机验收的能力。",
         "tags": [
           "H3",
           "Ref2VA",
+          "I2VA",
+          "FL2VA",
           "视频",
           "MiniMax",
           "真机"
         ],
-        "title": "MiniMax-H3 视频生成（Ref2VA）",
+        "title": "MiniMax-H3 视频生成（Ref2VA + 受控 I2VA/FL2VA）",
         "verification": "HARDWARE_REQUIRED",
         "verification_label": "需要真机验证",
         "verification_status": "HARDWARE_REQUIRED"
@@ -12948,8 +12957,8 @@
           "POST /api/v1/workflow-capabilities/{identity}/validate"
         ],
         "app_version": "2.2.0",
-        "content_hash": "db5edfa3f6b9254b9623fa8443528b2e3a36c47a3fa7035349811986d7d819bd",
-        "description": "仅启用 Ref2VA 参考驱动模式：动态编译器按策略与每条镜头参考清单在提交前编译，单镜头支持 1～9 张参考图（内置基线模板含 2 图与 6 图规格）、最多 3 段音频、最多 3 段视频、总参考上限 12 个；缺参数映射/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
+        "content_hash": "c8a55bd4e49fc085a4a7e314b165ee9a08337a4eaee89dc87262b92555de7489",
+        "description": "主链启用 Ref2VA 多参考模式并支持受控 I2VA/FL2VA 首尾帧模式：动态编译器按策略与每条镜头参考清单在提交前编译，Ref2VA 单镜头支持 1～9 张参考图、最多 3 段音频、最多 3 段视频、总参考上限 12 个；I2VA/FL2VA 走原生 MiniMaxH3ImageToVideo；缺参数映射/权重/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
         "docs": [],
         "evidence": [
           "backend/tests/test_graph_compiler.py",
@@ -12960,7 +12969,7 @@
         "id": "workflow-assembly",
         "implementation_status": "IMPLEMENTED",
         "knowledge_id": "kb-workflow-assembly",
-        "knowledge_revision": "2.2.0-db5edfa3",
+        "knowledge_revision": "2.2.0-c8a55bd4",
         "knowledge_version": "shine-project-kb-2.2.0",
         "module": "workflow",
         "not_supported": null,
@@ -12978,7 +12987,7 @@
         ],
         "status": "IMPLEMENTED",
         "status_label": "已实现",
-        "summary": "仅启用 Ref2VA 参考驱动模式：动态编译器按策略与每条镜头参考清单在提交前编译，单镜头支持 1～9 张参考图（内置基线模板含 2 图与 6 图规格）、最多 3 段音频、最多 3 段视频、总参考上限 12 个；缺参数映射/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
+        "summary": "主链启用 Ref2VA 多参考模式并支持受控 I2VA/FL2VA 首尾帧模式：动态编译器按策略与每条镜头参考清单在提交前编译，Ref2VA 单镜头支持 1～9 张参考图、最多 3 段音频、最多 3 段视频、总参考上限 12 个；I2VA/FL2VA 走原生 MiniMaxH3ImageToVideo；缺参数映射/权重/媒体转运会具名阻断，内置模板受 Git 管理，用户级调整只能创建副本。",
         "tags": [
           "工作流",
           "合同",

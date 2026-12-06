@@ -8,6 +8,9 @@ from typing import Any
 
 from shine.foundation.h3 import (
     ACCELERATORS,
+    FL2VA_ACCELERATORS,
+    FL2VA_DEFAULT_ACCELERATOR_ID,
+    FL2VA_VARIANT_ID,
     MAX_AUDIO_SLOTS,
     MAX_IMAGE_SLOTS,
     MAX_STYLE_LORAS,
@@ -16,17 +19,22 @@ from shine.foundation.h3 import (
     CompiledWorkflow,
     GraphCompileError,
     H3ExecutionError,
+    ModePolicyError,
+    ModeResolution,
     SecondPassSpec,
     StyleLoraConfig,
     StyleLoraError,
     StyleLoraSpec,
     apply_style_lora_triggers,
+    compile_h3_graph,
     compile_h3_ref2va_graph,
     evaluate_style_lora_selection,
     extract_continuity_still_frame,
     extract_continuity_video_segment,
     extract_last_frame_png,
     extract_video_output,
+    fl2va_machine_readiness_for_platform,
+    resolve_shot_generation_mode,
     same_scene_cut_anchor_timestamp,
     same_scene_cut_window,
     verified_variants_catalog,
@@ -50,6 +58,46 @@ IMAGE_REFERENCE_LIMIT = MAX_IMAGE_SLOTS
 AUDIO_REFERENCE_LIMIT = MAX_AUDIO_SLOTS
 VIDEO_REFERENCE_LIMIT = MAX_VIDEO_SLOTS
 TOTAL_REFERENCE_LIMIT = MAX_TOTAL_SLOTS
+
+
+def compile_m4_h3_workflow(
+    *,
+    generation_mode: str = "Ref2VA",
+    variant_id: str | None = None,
+    accelerator_id: str | None = None,
+    second_pass: M4SecondPassSpec | None = None,
+    aspect_ratio: str = "16:9",
+    resolution_scale: float = 1.0,
+    image_count: int = 1,
+    audio_count: int = 0,
+    video_count: int = 0,
+    first_frame_guide_slot: int | None = None,
+    object_info: dict[str, Any] | None = None,
+    low_vram_attention: bool | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
+) -> CompiledWorkflow:
+    """Single mode-aware graph compiler adapter for Manual4 (Ref2VA / I2VA / FL2VA)."""
+    _ = (aspect_ratio, resolution_scale)
+    try:
+        return compile_h3_graph(
+            generation_mode=generation_mode,
+            variant_id=variant_id,
+            accelerator_id=accelerator_id,
+            second_pass=second_pass,
+            image_count=image_count,
+            audio_count=audio_count,
+            video_count=video_count,
+            first_frame_guide_slot=first_frame_guide_slot,
+            object_info=object_info,
+            low_vram_attention=low_vram_attention,
+            style_loras=style_loras,
+        )
+    except (GraphCompileError, H3ExecutionError) as exc:
+        code_map = {
+            "ACCELERATOR_UNKNOWN": "M4_ACCELERATOR_UNKNOWN",
+            "ACCELERATOR_UNVERIFIED": "M4_ACCELERATOR_UNVERIFIED",
+        }
+        raise M4GraphCompileError(code_map.get(exc.code, exc.code), str(exc), getattr(exc, "details", None)) from exc
 
 
 def compile_m4_ref2va_workflow(
@@ -92,23 +140,31 @@ def compile_m4_ref2va_workflow(
 __all__ = [
     "ACCELERATORS",
     "AUDIO_REFERENCE_LIMIT",
+    "FL2VA_ACCELERATORS",
+    "FL2VA_DEFAULT_ACCELERATOR_ID",
+    "FL2VA_VARIANT_ID",
     "IMAGE_REFERENCE_LIMIT",
     "M4CompiledWorkflow",
     "M4GraphCompileError",
     "M4SecondPassSpec",
     "MAX_STYLE_LORAS",
+    "ModePolicyError",
+    "ModeResolution",
     "StyleLoraConfig",
     "StyleLoraError",
     "StyleLoraSpec",
     "TOTAL_REFERENCE_LIMIT",
     "VIDEO_REFERENCE_LIMIT",
     "apply_style_lora_triggers",
+    "compile_m4_h3_workflow",
     "compile_m4_ref2va_workflow",
     "evaluate_style_lora_selection",
     "extract_continuity_still_frame",
     "extract_continuity_video_segment",
     "extract_last_frame_png",
     "extract_video_output",
+    "fl2va_machine_readiness_for_platform",
+    "resolve_shot_generation_mode",
     "same_scene_cut_anchor_timestamp",
     "same_scene_cut_window",
     "verified_variants_catalog",

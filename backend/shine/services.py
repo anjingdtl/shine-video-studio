@@ -43,6 +43,7 @@ from shine.models import (
 from shine.schemas import (
     ContinuityMode,
     CreateJob,
+    FrameRole,
     GenerationMode,
     ReferenceManifestItem,
     ReferenceUse,
@@ -1796,13 +1797,171 @@ def make_render_request(
         if not profile or (profile.project_id and profile.project_id != project.id):
             raise HTTPException(status_code=404, detail="Workflow profile not found for this project")
     from shine.asset_identity import split_character_names
+    from shine.comfyops.setup_summary import fl2va_machine_readiness
+    from shine.h3.mode_policy import ModePolicyError, resolve_shot_generation_mode
     from shine.h3.narrator import is_narrator_speaker
 
     visible_characters = [
         name for entry in spec.characters for name in split_character_names(entry)
         if not is_narrator_speaker(name)
     ]
-    if (((profile is not None and profile.mode.lower() == "ref2va") or strategy is not None)
+    strict_mode = (
+        body.provider != RenderProvider.MOCK
+        if require_ref2va is None
+        else require_ref2va
+    )
+    explicit_mode_choice = body.generation_mode or spec.generation_mode_override
+    fl2va_ready = False
+    if db is not None:
+        try:
+            fl2va_ready = bool(fl2va_machine_readiness(db, settings).get("available"))
+        except Exception:  # noqa: BLE001 - unreadable optional setup stays False
+            fl2va_ready = False
+
+    pictures_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.PICTURE]
+    subjects_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.SUBJECT]
+    has_audio_ref = any(item.use_as == ReferenceUse.AUDIO for item in manifest)
+    has_video_ref = any(item.use_as == ReferenceUse.VIDEO for item in manifest)
+    scene_pics = [
+        item
+        for item in pictures_in_manifest
+        if item.role != "continuity_derivative"
+        and (
+            item.asset_role in {"scene", "location"}
+            or item.role in {"location", "scene", "environment"}
+        )
+    ]
+    first_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.FIRST), None)
+    last_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.LAST), None)
+    cont_pic = next((item for item in pictures_in_manifest if item.role == "continuity_derivative"), None)
+    prev_visible_chars: list[str] | None = None
+    if spec.continuity.mode.value in {"last_frame", "hard_frame_anchor"}:
+        prev_shot_obj = None
+        if spec.continuity.previous_shot_id:
+            prev_shot_obj = db.get(Shot, spec.continuity.previous_shot_id)
+        elif spec.continuity.previous_job_id:
+            prev_job_obj = db.get(Job, spec.continuity.previous_job_id)
+            if prev_job_obj is not None:
+                prev_shot_obj = db.get(Shot, prev_job_obj.shot_id)
+        if prev_shot_obj is not None and isinstance(prev_shot_obj.spec, dict):
+            prev_visible_chars = [
+                name
+                for entry in (prev_shot_obj.spec.get("characters") or [])
+                for name in split_character_names(entry)
+                if not is_narrator_speaker(name)
+            ]
+    explicitly_empty = (
+        not visible_characters
+        and (
+            (spec.blocking is not None and len(spec.blocking.placements) == 0)
+            or (bool(spec.timeline) and all(b.subjects is not None and len(b.subjects) == 0 for b in spec.timeline))
+            or len(spec.characters) == 0
+        )
+    )
+    mode_resolution = None
+    mode_warning_lines: list[str] = []
+    if manifest or explicit_mode_choice:
+        try:
+            mode_resolution = resolve_shot_generation_mode(
+                explicit_mode=explicit_mode_choice,
+                fl2va_ready=fl2va_ready,
+                visible_subjects=visible_characters,
+                explicitly_empty=explicitly_empty,
+                has_audio_reference=has_audio_ref,
+                has_video_reference=has_video_ref,
+                subject_count=len(subjects_in_manifest),
+                picture_count=len(pictures_in_manifest),
+                scene_picture_count=len(scene_pics),
+                first_frame_bound=first_pic is not None,
+                last_frame_bound=last_pic is not None,
+                continuity_mode=spec.continuity.mode.value,
+                has_continuity_source=bool(
+                    cont_pic is not None or spec.continuity.previous_job_id or spec.continuity.previous_shot_id
+                ),
+                previous_visible_subjects=prev_visible_chars,
+                first_frame_asset_id=(
+                    first_pic.asset_id
+                    if first_pic is not None
+                    else (
+                        scene_pics[0].asset_id
+                        if len(scene_pics) == 1
+                        else (pictures_in_manifest[0].asset_id if pictures_in_manifest else None)
+                    )
+                ),
+                last_frame_asset_id=last_pic.asset_id if last_pic is not None else None,
+            )
+        except ModePolicyError as exc:
+            if strict_mode:
+                raise HTTPException(status_code=422, detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "inferred_mode": exc.actual,
+                    "required_mode": "Ref2VA",
+                    "shot_id": shot.id,
+                    "action": "BIND_SUBJECT_REFERENCE",
+                }) from exc
+    if mode_resolution is not None and mode_resolution.warning:
+        mode_warning_lines.append(mode_resolution.warning)
+    if (
+        mode_resolution is not None
+        and mode_resolution.blocked_code
+        and (body.provider == RenderProvider.COMFYUI or (strict_mode and mode_resolution.source == "explicit"))
+    ):
+        status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
+        raise HTTPException(status_code=status, detail={
+            "code": mode_resolution.blocked_code,
+            "message": mode_resolution.blocked_message or "FL2VA 模式不可用。",
+            "mode": mode_resolution.mode.value,
+            "mode_resolution": mode_resolution.to_dict(),
+            "shot_id": shot.id,
+        })
+
+    resolved_is_fl2va = (
+        mode_resolution is not None
+        and mode_resolution.mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
+        and bool(manifest)
+    )
+    if resolved_is_fl2va:
+        # Project manifest deterministically to the 1 (I2VA) or 2 (FL2VA) keyframe slots.
+        chosen_first = (
+            cont_pic
+            if (mode_resolution.uses_continuity_first_frame and cont_pic is not None)
+            else (
+                first_pic
+                or (scene_pics[0] if scene_pics else None)
+                or (pictures_in_manifest[0] if pictures_in_manifest else None)
+            )
+        )
+        if chosen_first is None:
+            raise HTTPException(status_code=422, detail={
+                "code": "FL2VA_FRAME_SLOT_MISSING",
+                "message": f"{mode_resolution.mode.value} 缺少可用首帧参考图。",
+                "shot_id": shot.id,
+            })
+        projected: list[ReferenceManifestItem] = [
+            chosen_first.model_copy(
+                update={"label": "<Picture 1>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.FIRST}
+            )
+        ]
+        if mode_resolution.mode == GenerationMode.FL2VA:
+            chosen_last = last_pic
+            if chosen_last is None or chosen_last.asset_id == chosen_first.asset_id:
+                raise HTTPException(status_code=422, detail={
+                    "code": "FL2VA_FRAME_SLOT_MISSING",
+                    "message": "FL2VA 首尾帧模式需要一张独立的尾帧图片（FrameRole.LAST）。",
+                    "shot_id": shot.id,
+                })
+            projected.append(
+                chosen_last.model_copy(
+                    update={"label": "<Picture 2>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.LAST}
+                )
+            )
+        manifest = projected
+        if strategy is not None:
+            strategy = strategy.for_shot_mode(mode_resolution.mode.value)
+
+    if (not resolved_is_fl2va
+            and ((profile is not None and profile.mode.lower() == "ref2va") or strategy is not None)
             and visible_characters
             and not any(item.use_as == ReferenceUse.SUBJECT for item in manifest)):
         raise HTTPException(status_code=422, detail={
@@ -1812,7 +1971,20 @@ def make_render_request(
             "characters": list(spec.characters),
             "action": "BIND_SUBJECT_REFERENCE",
         })
-    mode_hint = body.generation_mode
+    mode_hint = (
+        mode_resolution.mode
+        if (
+            mode_resolution is not None
+            and (
+                resolved_is_fl2va
+                or mode_resolution.source == "explicit"
+                or strict_mode
+                or strategy is not None
+                or (profile is not None and profile.mode.lower() == "ref2va")
+            )
+        )
+        else body.generation_mode
+    )
     if (mode_hint is None
             and (strategy is not None or (profile is not None and profile.mode.lower() == "ref2va"))
             and len(manifest) == 1 and manifest[0].use_as == ReferenceUse.PICTURE
@@ -1985,7 +2157,7 @@ def make_render_request(
             DEFAULT_LOW_VRAM_ATTENTION_TOKEN_THRESHOLD,
             GraphCompileError,
             H3ExecutionError,
-            compile_h3_ref2va_graph,
+            compile_h3_graph,
             continuity_first_frame_guide_slot,
             decide_low_vram_attention,
             low_vram_threshold_from_env,
@@ -1993,13 +2165,19 @@ def make_render_request(
         )
         from shine.strategy import shot_reference_capability_blockers
 
+        shot_mode = compiled.mode.value
+        is_fl2va_graph = shot_mode in {"I2VA", "FL2VA"}
         counts = render_reference_counts(manifest)
-        guide_slot = continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)
-        ref_blockers = shot_reference_capability_blockers(
-            db,
-            settings,
-            audio_count=counts["audio_count"],
-            video_count=counts["video_count"],
+        guide_slot = None if is_fl2va_graph else continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)
+        ref_blockers = (
+            []
+            if is_fl2va_graph
+            else shot_reference_capability_blockers(
+                db,
+                settings,
+                audio_count=counts["audio_count"],
+                video_count=counts["video_count"],
+            )
         )
         if ref_blockers:
             raise HTTPException(409, detail={
@@ -2016,18 +2194,21 @@ def make_render_request(
             width=body.output.width if body.output else None,
             height=body.output.height if body.output else None,
             duration_s=spec.duration_target_s,
-            guide_frame_count=1 if guide_slot is not None else 0,
+            guide_frame_count=(
+                counts["image_count"] if is_fl2va_graph else (1 if guide_slot is not None else 0)
+            ),
             threshold=low_vram_threshold,
             **counts,
         )
         try:
             motion_loras = resolve_h3_motion_loras(
                 spec.camera, db=db, settings=settings, variant_id=strategy.model_variant_id,
-            ) if not resolution.manual and not offline else ()
-            compiled_strategy_graph = compile_h3_ref2va_graph(
+            ) if not resolution.manual and not offline and not is_fl2va_graph else ()
+            compiled_strategy_graph = compile_h3_graph(
+                generation_mode=shot_mode,
                 variant_id=strategy.model_variant_id,
                 accelerator_id=strategy.accelerator_id,
-                second_pass=strategy.second_pass_spec(),
+                second_pass=None if is_fl2va_graph else strategy.second_pass_spec(),
                 first_frame_guide_slot=guide_slot,
                 low_vram_attention=low_vram_decision.enabled,
                 low_vram_decision=low_vram_decision,
@@ -2041,7 +2222,7 @@ def make_render_request(
                 "message": exc.message,
                 "details": exc.details,
             }) from exc
-        if spec.continuity.mode.value == "hard_frame_anchor":
+        if spec.continuity.mode.value == "hard_frame_anchor" and not is_fl2va_graph:
             raise HTTPException(422, detail={
                 "code": "PENDING_HARD_CONTINUITY_TEST",
                 "requested_continuity": "HARD_FRAME_ANCHOR_CONTINUITY",
@@ -2150,7 +2331,14 @@ def make_render_request(
     stale_warning = [manual_status] if manual_status else []
     compiler_meta = {
         "mode": compiled.mode.value,
-        "warnings": [*compiled.warnings, *transfer_warning_lines, *stale_warning, *rule_warning_lines],
+        "mode_resolution": mode_resolution.to_dict() if mode_resolution is not None else None,
+        "warnings": [
+            *compiled.warnings,
+            *mode_warning_lines,
+            *transfer_warning_lines,
+            *stale_warning,
+            *rule_warning_lines,
+        ],
         "labels": compiled.labels,
         "rule_version": compiled.rule_version,
         "rule_validation": rule_validation_meta,

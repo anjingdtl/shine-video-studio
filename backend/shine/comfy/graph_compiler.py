@@ -59,13 +59,63 @@ WIDTH_DEFAULT = 1344
 HEIGHT_DEFAULT = 768
 FPS = 24.0
 REF2VA_WORKFLOW_DEFINITION = "shine.ref2va.v1"
+FL2VA_WORKFLOW_DEFINITION = "shine.fl2va.v1"
 INT8_VARIANT_ID = "h3-ref2va-int8-convrot"
 W6A8_VARIANT_ID = "ref2va-lowend-candidate"
+FL2VA_VARIANT_ID = "h3-fl2va-int8-convrot"
 
 # H3 renders on a 17k+5 frame grid at 24 fps: length must be 5 (mod 17).
 LENGTH_EXPRESSION = "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
 
 UNET_BASELINE = "Minimax-H3\\minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+FL2VA_UNET = "Minimax-H3\\minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+FL2VA_TURBO_8STEP_LORA = "MiniMax-H3\\minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+FL2VA_TURBO_4STEP_LORA = "MiniMax-H3\\minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
+FL2VA_DEFAULT_ACCELERATOR_ID = "fl2v-turbo-8step"
+FL2VA_REQUIRED_NODES = frozenset({
+    "MiniMaxH3ImageToVideo",
+    "UNETLoader",
+    "CLIPLoader",
+    "VAELoader",
+    "LoadImage",
+    "MiniMaxH3SigmaShift",
+    "MiniMaxChunkFeedForward",
+    "BasicScheduler",
+    "BasicGuider",
+    "RandomNoise",
+    "KSamplerSelect",
+    "SamplerCustomAdvanced",
+    "VAEDecode",
+    "VAEDecodeAudio",
+    "CreateVideo",
+    "SaveVideo",
+})
+FL2VA_ACCELERATORS: dict[str, dict[str, Any]] = {
+    "fl2v-turbo-8step": {
+        "steps": 8,
+        "lora_name": FL2VA_TURBO_8STEP_LORA,
+        "lora_strength": 1.0,
+        "cfg": 1.0,
+        "label": "FL2V Turbo 8 步（默认）",
+        "default_recommended": True,
+    },
+    "fl2v-turbo-4step": {
+        "steps": 4,
+        "lora_name": FL2VA_TURBO_4STEP_LORA,
+        "lora_strength": 1.0,
+        "cfg": 1.0,
+        "label": "FL2V Turbo 4 步（768p 可选加速）",
+        "default_recommended": False,
+    },
+    "native-50": {
+        "steps": 50,
+        "lora_name": None,
+        "lora_strength": 0.0,
+        "cfg": 3.0,
+        "label": "原生 50 步采样（无加速 LoRA）",
+        "default_recommended": False,
+    },
+}
 CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VIDEO_VAE = "MiniMax-H3(1)\\minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE = "MiniMax-H3(1)\\minimax_h3_audio_vae_fp32.safetensors"
@@ -241,7 +291,7 @@ def validate_style_lora_specs(
             f"风格 LoRA 最多允许串联 {MAX_STYLE_LORAS} 个，当前选择了 {len(specs)} 个。",
             {"count": len(specs), "limit": MAX_STYLE_LORAS},
         )
-    if variant_id != INT8_VARIANT_ID:
+    if variant_id not in {INT8_VARIANT_ID, FL2VA_VARIANT_ID}:
         raise GraphCompileError(
             "VARIANT_LORA_UNSUPPORTED",
             f"模型变体 {variant_id} 暂不支持挂载风格 LoRA（V1 仅在 INT8 主线启用）。",
@@ -493,9 +543,11 @@ class CompiledWorkflow:
 
     def execution_identity(self) -> dict[str, Any]:
         """The frozen execution snapshot fields persisted with the attempt."""
+        is_fl2va = self.mode in {"I2VA", "FL2VA"}
         payload: dict[str, Any] = {
-            "definition": REF2VA_WORKFLOW_DEFINITION,
+            "definition": FL2VA_WORKFLOW_DEFINITION if is_fl2va else REF2VA_WORKFLOW_DEFINITION,
             "compiler": self.compiler_version or _recipe_version(self.variant_id),
+            **({"generation_mode": self.mode} if is_fl2va else {}),
             "variant_id": self.variant_id,
             "accelerator_id": self.accelerator_id,
             "second_pass": (self.second_pass.recipe_hash() if self.second_pass else None),
@@ -1220,13 +1272,295 @@ def compile_ref2va_workflow(
     )
 
 
+def compile_fl2va_workflow(
+    *,
+    generation_mode: str = "I2VA",
+    variant_id: str = FL2VA_VARIANT_ID,
+    accelerator_id: str = FL2VA_DEFAULT_ACCELERATOR_ID,
+    second_pass: SecondPassSpec | None = None,
+    object_info: dict[str, Any] | None = None,
+    low_vram_attention: bool | None = None,
+    low_vram_decision: LowVramAttentionDecision | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
+) -> CompiledWorkflow:
+    """Compile one shot's I2VA (first frame) or FL2VA (first + last frame) graph.
+
+    Shares Qwen3-VL 32B ``CLIPLoader``, H3 Video/Audio ``VAELoader``,
+    ``MiniMaxChunkFeedForward`` / ``MiniMaxLowVRAMAttention``, audio decode,
+    and ``CreateVideo``/``SaveVideo`` output with Ref2VA.  Replaces the main
+    UNet with ``FL2VA_UNET``, mounts ``fl2v-turbo`` LoRA when selected, and
+    encodes keyframes through native ``MiniMaxH3ImageToVideo``.
+    """
+    mode = str(generation_mode or "I2VA").strip()
+    if mode not in {"I2VA", "FL2VA"}:
+        raise GraphCompileError(
+            "FL2VA_MODE_INVALID",
+            f"compile_fl2va_workflow 仅支持 I2VA / FL2VA，收到 {mode}。",
+            {"generation_mode": mode},
+        )
+    variant = variant_id or FL2VA_VARIANT_ID
+    if variant != FL2VA_VARIANT_ID:
+        raise GraphCompileError(
+            "MODEL_VARIANT_MODE_MISMATCH",
+            f"{mode} 模式必须使用 {FL2VA_VARIANT_ID} 变体，不能使用 {variant}。",
+            {"variant_id": variant, "expected": FL2VA_VARIANT_ID},
+        )
+    acc = FL2VA_ACCELERATORS.get(accelerator_id)
+    if acc is None:
+        raise GraphCompileError(
+            "FL2VA_ACCELERATOR_UNSUPPORTED",
+            f"未登记的 FL2VA 加速配方：{accelerator_id}。",
+            {"accelerator_id": accelerator_id, "known": sorted(FL2VA_ACCELERATORS)},
+        )
+    if second_pass is not None:
+        raise GraphCompileError(
+            "SECOND_PASS_UNSUPPORTED_FOR_MODE",
+            "第一期二次精修（标准尾段精修 / LMS）仅支持 Ref2VA 模式，I2VA / FL2VA 不支持二次精修。",
+            {"generation_mode": mode, "recipe_id": second_pass.recipe_id},
+        )
+    normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
+    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=INT8_VARIANT_ID)
+
+    if low_vram_attention is not None:
+        effective_low_vram = bool(low_vram_attention)
+    elif low_vram_decision is not None:
+        effective_low_vram = bool(low_vram_decision.enabled)
+    else:
+        effective_low_vram = True
+
+    steps = int(acc["steps"])
+    lora_name = acc.get("lora_name")
+    lora_strength = float(acc.get("lora_strength") or 1.0)
+    cfg_val = float(acc.get("cfg") or 1.0)
+    has_last_frame = mode == "FL2VA"
+    image_count = 2 if has_last_frame else 1
+
+    graph: dict[str, Any] = {
+        "10": {"class_type": "UNETLoader", "inputs": {"unet_name": FL2VA_UNET, "weight_dtype": "default"}},
+    }
+    model_input_ref: list[Any] = ["10", 0]
+    if lora_name:
+        graph["10a"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": list(model_input_ref),
+                "lora_name": lora_name,
+                "strength_model": round(lora_strength, 4),
+            },
+        }
+        model_input_ref = ["10a", 0]
+    for idx, spec in enumerate(normalized_loras):
+        node_id = STYLE_LORA_NODE_IDS[idx]
+        graph[node_id] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": list(model_input_ref),
+                "lora_name": spec.lora_name,
+                "strength_model": round(float(spec.strength_model), 4),
+            },
+        }
+        model_input_ref = [node_id, 0]
+    for idx, m_spec in enumerate(normalized_motion_loras):
+        node_id = MOTION_LORA_NODE_IDS[idx]
+        graph[node_id] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": list(model_input_ref),
+                "lora_name": m_spec.lora_name,
+                "strength_model": round(float(m_spec.strength_model), 4),
+            },
+        }
+        model_input_ref = [node_id, 0]
+
+    graph["12"] = {
+        "class_type": "MiniMaxH3SigmaShift",
+        "inputs": {"model": list(model_input_ref), "shift_video": 12.0, "shift_audio": 3.0},
+    }
+    graph["13"] = {
+        "class_type": "MiniMaxChunkFeedForward",
+        "inputs": {"model": ["12", 0], "chunks": 2, "seq_threshold": 4096},
+    }
+    if effective_low_vram:
+        graph["15"] = {
+            "class_type": "MiniMaxLowVRAMAttention",
+            "inputs": {"model": ["13", 0], "head_chunks": 4},
+        }
+        model_out_ref: list[Any] = ["15", 0]
+    else:
+        model_out_ref = ["13", 0]
+
+    graph.update({
+        "17": {
+            "class_type": "BasicScheduler",
+            "inputs": {"model": list(model_out_ref), "scheduler": "simple", "steps": steps, "denoise": 1.0},
+        },
+        "20": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
+        "21": {"class_type": "VAELoader", "inputs": {"vae_name": VIDEO_VAE}},
+        "22": {"class_type": "VAELoader", "inputs": {"vae_name": AUDIO_VAE}},
+        "30": {
+            "class_type": "ComfyMathExpression",
+            "inputs": {"expression": LENGTH_EXPRESSION, "values.a": 7.0},
+        },
+        "40": {"class_type": "LoadImage", "inputs": {"image": "shine-first-frame.png"}},
+    })
+    parameter_map: dict[str, str] = {
+        "positive_prompt": "31.inputs.prompt",
+        "duration": "30.inputs.values.a",
+        "seed": "51.inputs.noise_seed",
+        "width": "31.inputs.width",
+        "height": "31.inputs.height",
+        "reference_image_1": "40.inputs.image",
+    }
+    encode_inputs: dict[str, Any] = {
+        "clip": ["20", 0],
+        "vae": ["21", 0],
+        "prompt": "",
+        "width": WIDTH_DEFAULT,
+        "height": HEIGHT_DEFAULT,
+        "length": ["30", 1],
+        "first_frame": ["40", 0],
+    }
+    if has_last_frame:
+        graph["41"] = {"class_type": "LoadImage", "inputs": {"image": "shine-last-frame.png"}}
+        encode_inputs["last_frame"] = ["41", 0]
+        parameter_map["reference_image_2"] = "41.inputs.image"
+
+    graph["31"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": encode_inputs}
+
+    if cfg_val > 1.0:
+        graph["49"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["20", 0], "text": ""}}
+        graph["50"] = {
+            "class_type": "CFGGuider",
+            "inputs": {
+                "model": list(model_out_ref),
+                "positive": ["31", 0],
+                "negative": ["49", 0],
+                "cfg": cfg_val,
+            },
+        }
+    else:
+        graph["50"] = {
+            "class_type": "BasicGuider",
+            "inputs": {"model": list(model_out_ref), "conditioning": ["31", 0]},
+        }
+
+    graph.update({
+        "51": {"class_type": "RandomNoise", "inputs": {"noise_seed": 77}},
+        "52": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "53": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["51", 0],
+                "guider": ["50", 0],
+                "sampler": ["52", 0],
+                "sigmas": ["17", 0],
+                "latent_image": ["31", 1],
+            },
+        },
+        "54": {"class_type": "VAEDecode", "inputs": {"samples": ["53", 0], "vae": ["21", 0]}},
+        "55": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["53", 0], "vae": ["22", 0]}},
+        "56": {
+            "class_type": "CreateVideo",
+            "inputs": {
+                "images": ["54", 0],
+                "fps": FPS,
+                "audio": ["55", 0],
+                "bit_depth": "auto",
+                "color_space": "sRGB",
+                "codec": "h264",
+            },
+        },
+        "57": {
+            "class_type": "SaveVideo",
+            "inputs": {
+                "video": ["56", 0],
+                "filename_prefix": "shine/fl2va-dynamic",
+                "format": "mp4",
+                "codec": {"codec": "h264"},
+            },
+        },
+    })
+
+    media_transfers: dict[str, Any] = {"image": dict(IMAGE_TRANSFER)}
+    compiler_version = "shine.graph_compiler.fl2va.v1"
+    recipe_payload: dict[str, Any] = {
+        "compiler": compiler_version,
+        "generation_mode": mode,
+        "variant_id": variant,
+        "checkpoint_id": FL2VA_UNET,
+        "accelerator_id": accelerator_id,
+        "steps": steps,
+        "lora_name": lora_name,
+        "has_last_frame": has_last_frame,
+        "image_count": image_count,
+        "style_loras": [spec.canonical_dict() for spec in normalized_loras],
+    }
+    if normalized_motion_loras:
+        recipe_payload["motion_loras"] = [spec.canonical_dict() for spec in normalized_motion_loras]
+    recipe_sha256 = graph_hash(recipe_payload)
+
+    validate_graph(graph)
+    required_nodes = sorted({node["class_type"] for node in graph.values()})
+    validated_against = None
+    if object_info is not None:
+        validated_against = validate_against_object_info(graph, parameter_map, object_info)
+
+    continuity_modes = ["hard_frame_anchor", "last_frame"]
+    if has_last_frame:
+        continuity_modes.append("first_last_frame_interpolation")
+    model_identity = {
+        "model_family": "MiniMax-H3",
+        "generation_mode": mode,
+        "variant_id": variant,
+        "variant_verified": True,
+        "accelerator_id": accelerator_id,
+        "second_pass": False,
+        "graph_version": "dynamic-compiler-fl2va-v1",
+        "source": "per_shot_compiled_recipe",
+        "continuity_modes": continuity_modes,
+        "reference_slots": sorted(k for k in parameter_map if k.startswith("reference_")),
+        "media_transfer_families": sorted(media_transfers),
+        "dynamic_autogrow": False,
+        "recipe_sha256": recipe_sha256,
+        "style_loras": [spec.canonical_dict() for spec in normalized_loras],
+        **({"motion_loras": [spec.canonical_dict() for spec in normalized_motion_loras]}
+           if normalized_motion_loras else {}),
+        "low_vram_attention": effective_low_vram,
+    }
+    if low_vram_decision is not None:
+        model_identity["low_vram_attention_reason"] = low_vram_decision.reason
+        if low_vram_decision.estimate is not None:
+            model_identity["estimated_attention_seq_len"] = low_vram_decision.estimate.total_tokens
+    return CompiledWorkflow(
+        graph=graph,
+        parameter_map=parameter_map,
+        media_transfers=media_transfers,
+        required_nodes=required_nodes,
+        mode=mode,
+        checkpoint_id=FL2VA_UNET,
+        variant_id=variant,
+        accelerator_id=accelerator_id,
+        second_pass=None,
+        graph_sha256=graph_hash(graph),
+        recipe_sha256=recipe_sha256,
+        model_identity=model_identity,
+        reference_counts={"image": image_count, "audio": 0, "video": 0},
+        validated_against=validated_against,
+        style_loras=normalized_loras,
+        compiler_version=compiler_version,
+        motion_loras=normalized_motion_loras,
+    )
+
+
 def resolve_frozen_graph_execution_form(
     frozen_graph_sha256: str | None,
     *,
+    generation_mode: str = "Ref2VA",
     variant_id: str = INT8_VARIANT_ID,
     accelerator_id: str = "pdd8",
     second_pass: SecondPassSpec | None = None,
-    image_count: int,
+    image_count: int = 1,
     audio_count: int = 0,
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
@@ -1237,6 +1571,22 @@ def resolve_frozen_graph_execution_form(
     if not frozen_graph_sha256:
         return None
     normalized_loras = tuple(style_loras or ())
+    if generation_mode in {"I2VA", "FL2VA"}:
+        for form in (True, False):
+            if (
+                compile_fl2va_workflow(
+                    generation_mode=generation_mode,
+                    variant_id=variant_id,
+                    accelerator_id=accelerator_id,
+                    second_pass=second_pass,
+                    low_vram_attention=form,
+                    style_loras=normalized_loras,
+                    motion_loras=motion_loras,
+                ).graph_sha256
+                == frozen_graph_sha256
+            ):
+                return (form, False, None)
+        return None
     identity = {
         "variant_id": variant_id,
         "accelerator_id": accelerator_id,
@@ -1278,25 +1628,21 @@ def resolve_frozen_graph_execution_form(
 def resolve_frozen_graph_form(
     frozen_graph_sha256: str | None,
     *,
+    generation_mode: str = "Ref2VA",
     variant_id: str = INT8_VARIANT_ID,
     accelerator_id: str = "pdd8",
     second_pass: SecondPassSpec | None = None,
-    image_count: int,
+    image_count: int = 1,
     audio_count: int = 0,
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> tuple[bool, bool] | None:
-    """Resolve ``(low_vram_attention, legacy_realism_lora)`` for a frozen graph hash.
-
-    Checks the current v3/v2 forms for ``style_loras`` first; when ``style_loras``
-    is empty on the INT8 baseline, falls back to the pre-v3 legacy form
-    (single ``LEGACY_REALISM_LORA @ 0.65``) so in-flight historical requests
-    keep rendering cleanly across the upgrade.
-    """
+    """Resolve ``(low_vram_attention, legacy_realism_lora)`` for a frozen graph hash."""
     resolved = resolve_frozen_graph_execution_form(
         frozen_graph_sha256,
+        generation_mode=generation_mode,
         variant_id=variant_id,
         accelerator_id=accelerator_id,
         second_pass=second_pass,
@@ -1313,27 +1659,21 @@ def resolve_frozen_graph_form(
 def low_vram_attention_form_of_graph(
     frozen_graph_sha256: str | None,
     *,
+    generation_mode: str = "Ref2VA",
     variant_id: str = INT8_VARIANT_ID,
     accelerator_id: str = "pdd8",
     second_pass: SecondPassSpec | None = None,
-    image_count: int,
+    image_count: int = 1,
     audio_count: int = 0,
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> bool | None:
-    """Name which ``MiniMaxLowVRAMAttention`` form a frozen graph hash is.
-
-    Since the high-watermark gate one shot has exactly two legal execution
-    graphs, both compiled from the same recipe: the guarded one (node ``"15"``
-    mounted - every request frozen above the threshold, and every request
-    frozen before the gate existed) and the unguarded one.  ``True``/``False``
-    name the two; ``None`` means the hash is neither, i.e. a forged or drifted
-    graph.
-    """
+    """Name which ``MiniMaxLowVRAMAttention`` form a frozen graph hash is."""
     resolved = resolve_frozen_graph_form(
         frozen_graph_sha256,
+        generation_mode=generation_mode,
         variant_id=variant_id,
         accelerator_id=accelerator_id,
         second_pass=second_pass,
@@ -1351,10 +1691,11 @@ def is_low_vram_guard_variant(
     actual_graph_sha256: str,
     *,
     expected_graph_sha256: str | None = None,
+    generation_mode: str = "Ref2VA",
     variant_id: str = INT8_VARIANT_ID,
     accelerator_id: str = "pdd8",
     second_pass: SecondPassSpec | None = None,
-    image_count: int,
+    image_count: int = 1,
     audio_count: int = 0,
     video_count: int = 0,
     first_frame_guide_slot: int | None = None,
@@ -1365,6 +1706,43 @@ def is_low_vram_guard_variant(
     if not actual_graph_sha256:
         return False
     normalized_loras = tuple(style_loras or ())
+    if generation_mode in {"I2VA", "FL2VA"}:
+        if expected_graph_sha256 is not None:
+            resolved = resolve_frozen_graph_execution_form(
+                expected_graph_sha256,
+                generation_mode=generation_mode,
+                variant_id=variant_id,
+                accelerator_id=accelerator_id,
+                second_pass=second_pass,
+                style_loras=normalized_loras,
+                motion_loras=motion_loras,
+            )
+            if resolved is None:
+                return False
+        guarded = compile_fl2va_workflow(
+            generation_mode=generation_mode,
+            variant_id=variant_id,
+            accelerator_id=accelerator_id,
+            second_pass=second_pass,
+            low_vram_attention=True,
+            style_loras=normalized_loras,
+            motion_loras=motion_loras,
+        )
+        if actual_graph_sha256 != guarded.graph_sha256:
+            return False
+        if expected_graph_sha256 is not None:
+            unguarded = compile_fl2va_workflow(
+                generation_mode=generation_mode,
+                variant_id=variant_id,
+                accelerator_id=accelerator_id,
+                second_pass=second_pass,
+                low_vram_attention=False,
+                style_loras=normalized_loras,
+                motion_loras=motion_loras,
+            )
+            if unguarded.recipe_sha256 != guarded.recipe_sha256:
+                return False
+        return True
     legacy_mode = False
     effective_guide_slot = first_frame_guide_slot
     if expected_graph_sha256 is not None:

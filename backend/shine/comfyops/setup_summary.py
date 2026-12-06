@@ -27,7 +27,7 @@ from typing import Any
 from sqlalchemy import select
 
 from shine.comfyops import deployment
-from shine.comfyops.capability import CAPABILITY_H3_LMS, LMS_CATALOG
+from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS, LMS_CATALOG
 from shine.comfyops.instances import instance_identity, instance_root
 from shine.comfyops.models import ComfyInstance
 from shine.materialprep.engines import moss_krea2
@@ -66,13 +66,15 @@ CAPABILITY_LABELS = {
     "asr": "语音核对",
     "relayvsr": "RelayVSR 2X 精修",
     CAPABILITY_H3_LMS: "H3 LMS 细节精修（实验性）",
+    CAPABILITY_H3_FL2VA: "H3 FL2VA（首帧 / 首尾帧）",
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色五视图定妆照",
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
-    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, "image_loras", "character_sheet",
+    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
+    "image_loras", "character_sheet",
 })
 IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
 
@@ -620,6 +622,211 @@ def relayvsr_machine_readiness(db, settings=None, *,
             "blockers": blockers}
 
 
+def _find_model_file_in_family(models_root: Path, family: str, expected_name: str, declared: dict) -> Path | None:
+    """Locate one safetensors file inside a ComfyUI model family directory (case-insensitive leaf)."""
+    from shine.comfyops.existing_installation import model_family_directories
+
+    rel_norm = expected_name.replace("\\", "/")
+    leaf_lower = rel_norm.split("/")[-1].lower()
+    dirs = model_family_directories(models_root, family, declared)
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        direct = directory / rel_norm
+        if direct.is_file():
+            return direct
+        flat = directory / leaf_lower
+        if flat.is_file():
+            return flat
+        try:
+            for candidate in directory.rglob("*.safetensors"):
+                if candidate.name.lower() == leaf_lower and candidate.is_file():
+                    return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _comfy_root_has_fl2va_node(root: Path) -> bool | None:
+    """Lightweight check whether the local ComfyUI checkout ships MiniMaxH3ImageToVideo."""
+    node_file = root / "comfy_extras" / "nodes_minimax_h3.py"
+    if not node_file.is_file():
+        return None
+    try:
+        return "MiniMaxH3ImageToVideo" in node_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def fl2va_machine_readiness(
+    db,
+    settings=None,
+    *,
+    installation=_RELAYVSR_INSTALLATION_UNSET,
+    accelerator_id: str | None = None,
+) -> dict[str, Any]:
+    """Single readiness verdict for optional H3 FL2VA (I2VA / FL2VA) capability.
+
+    Zero-download local detection: when the bound ComfyUI installation already
+    has ``minimax_h3_fl2va_pruned_int8_convrot.safetensors``, the required
+    accelerator LoRA (default ``fl2v-turbo-8step``; none for ``native-50``),
+    and ``MiniMaxH3ImageToVideo`` node support, reports ``READY`` directly
+    without forcing sample renders or blocking baseline Ref2VA readiness.
+    """
+    from shine.comfy.graph_compiler import (
+        FL2VA_ACCELERATORS,
+        FL2VA_DEFAULT_ACCELERATOR_ID,
+        FL2VA_UNET,
+    )
+    from shine.comfyops.existing_installation import declared_model_family_roots
+
+    if installation is _RELAYVSR_INSTALLATION_UNSET:
+        installation = resolve_installation(db, settings)["selected"] if db is not None else None
+
+    target_acc = accelerator_id or FL2VA_DEFAULT_ACCELERATOR_ID
+    acc_rows: dict[str, dict[str, Any]] = {}
+    missing_nodes: list[str] = []
+    missing_weights: list[str] = []
+    blockers: list[dict[str, Any]] = []
+
+    root_value = (installation or {}).get("root") if isinstance(installation, dict) else None
+    is_mock = bool((installation or {}).get("is_mock")) if isinstance(installation, dict) else False
+    instance_id = (installation or {}).get("instance_id") if isinstance(installation, dict) else None
+    models_root_str = _effective_models_root(settings, CAPABILITY_H3_FL2VA, installation) if installation else None
+    models_root = (
+        Path(models_root_str)
+        if models_root_str
+        else (Path(str(root_value)) / "models" if root_value else None)
+    )
+
+    sealed_all = (
+        sealed_optional_capabilities(db, settings)
+        if db is not None and instance_id and instance_id == _runtime_instance_id(db, settings)
+        else None
+    )
+    live_fl2va = (sealed_all or {}).get(CAPABILITY_H3_FL2VA) if isinstance(sealed_all, dict) else None
+
+    if not root_value or is_mock or models_root is None or not models_root.is_dir():
+        unet_leaf = FL2VA_UNET.replace("\\", "/").split("/")[-1]
+        for acc_id, spec in FL2VA_ACCELERATORS.items():
+            lora = spec.get("lora_name")
+            acc_missing = [unet_leaf] + ([lora.replace("\\", "/").split("/")[-1]] if lora else [])
+            acc_rows[acc_id] = {"available": False, "missing_weights": acc_missing, "path": None}
+        if isinstance(live_fl2va, dict):
+            missing_nodes = list(live_fl2va.get("missing_nodes") or [])
+        missing_weights = list((acc_rows.get(target_acc) or {}).get("missing_weights") or [unet_leaf])
+        blockers.append({
+            "code": "FL2VA_BACKEND_UNAVAILABLE",
+            "capability": CAPABILITY_H3_FL2VA,
+            "missing_nodes": missing_nodes,
+            "missing_weights": missing_weights,
+            "detail": (
+                "本机未绑定可用的 ComfyUI 或缺少 FL2VA 权重："
+                + ("、".join(missing_nodes + missing_weights) or unet_leaf)
+                + "（可在基础配置的可选扩展中查看 H3 FL2VA）"
+            ),
+        })
+        return {
+            "available": False,
+            "status": "OPTIONAL_UNCONFIGURED",
+            "downloaded_bytes": 0,
+            "unet_present": False,
+            "unet_path": None,
+            "node_available": False if missing_nodes else None,
+            "accelerators": acc_rows,
+            "missing_nodes": missing_nodes,
+            "missing_weights": missing_weights,
+            "blockers": blockers,
+        }
+
+    root = Path(str(root_value))
+    declared = declared_model_family_roots(root)
+    unet_path = _find_model_file_in_family(models_root, "diffusion_models", FL2VA_UNET, declared)
+    unet_present = unet_path is not None
+    unet_leaf = FL2VA_UNET.replace("\\", "/").split("/")[-1]
+
+    node_available: bool | None = None
+    if isinstance(live_fl2va, dict):
+        missing_nodes = list(live_fl2va.get("missing_nodes") or [])
+        node_available = not missing_nodes
+    else:
+        static_node = _comfy_root_has_fl2va_node(root)
+        if static_node is False:
+            missing_nodes = ["MiniMaxH3ImageToVideo"]
+            node_available = False
+        elif static_node is True:
+            node_available = True
+
+    live_acc_map = live_fl2va.get("accelerators") if isinstance(live_fl2va, dict) else None
+    for acc_id, spec in FL2VA_ACCELERATORS.items():
+        lora_name = spec.get("lora_name")
+        acc_missing: list[str] = []
+        lora_path: Path | None = None
+        if not unet_present:
+            acc_missing.append(unet_leaf)
+        if lora_name:
+            lora_path = _find_model_file_in_family(models_root, "loras", lora_name, declared)
+            if lora_path is None:
+                acc_missing.append(lora_name.replace("\\", "/").split("/")[-1])
+        live_acc = live_acc_map.get(acc_id) if isinstance(live_acc_map, dict) else None
+        live_acc_missing_nodes = list(live_acc.get("missing_nodes") or []) if isinstance(live_acc, dict) else []
+        acc_ok = (not acc_missing) and (not missing_nodes) and (not live_acc_missing_nodes)
+        acc_rows[acc_id] = {
+            "available": acc_ok,
+            "missing_weights": acc_missing,
+            "missing_nodes": live_acc_missing_nodes,
+            "path": str(lora_path) if lora_path else None,
+        }
+
+    target_row = acc_rows.get(target_acc)
+    if target_row is None:
+        missing_weights = [unet_leaf] if not unet_present else []
+        blockers.append({
+            "code": "FL2VA_ACCELERATOR_UNSUPPORTED",
+            "capability": CAPABILITY_H3_FL2VA,
+            "accelerator_id": target_acc,
+            "detail": f"不支持的 FL2VA 加速配方：{target_acc}",
+        })
+    else:
+        missing_weights = list(target_row.get("missing_weights") or [])
+        extra_missing_nodes = list(target_row.get("missing_nodes") or [])
+        all_missing_nodes = sorted(set(missing_nodes + extra_missing_nodes))
+        missing_nodes = all_missing_nodes
+        if all_missing_nodes:
+            blockers.append({
+                "code": "FL2VA_NODES_UNAVAILABLE",
+                "capability": CAPABILITY_H3_FL2VA,
+                "missing_nodes": all_missing_nodes,
+                "missing_weights": [],
+                "detail": f"当前 ComfyUI 缺少 FL2VA 必需节点：{'、'.join(all_missing_nodes)}。",
+            })
+        if missing_weights:
+            blockers.append({
+                "code": "FL2VA_WEIGHTS_MISSING",
+                "capability": CAPABILITY_H3_FL2VA,
+                "missing_nodes": [],
+                "missing_weights": missing_weights,
+                "detail": (
+                    f"本机缺少 H3 FL2VA 权重文件：{'、'.join(missing_weights)}。"
+                    "请将该权重放入 ComfyUI 对应 models 目录，或在基础配置核对 H3 FL2VA 可选包。"
+                ),
+            })
+
+    available = not blockers
+    return {
+        "available": available,
+        "status": "READY" if available else "OPTIONAL_UNCONFIGURED",
+        "downloaded_bytes": 0,
+        "unet_present": unet_present,
+        "unet_path": str(unet_path) if unet_path else None,
+        "node_available": node_available,
+        "accelerators": acc_rows,
+        "missing_nodes": missing_nodes,
+        "missing_weights": missing_weights,
+        "blockers": blockers,
+    }
+
+
 def capability_report(db, settings, capability: str, *, installation: dict | None,
                       project_id: str | None, variant_id: str | None = None,
                       runtime_verified: bool = False, preparing: bool = False,
@@ -636,6 +843,45 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     request really carries instead of the card's own variant.  The production
     gate reads the card through this door, so it never builds a second ladder.
     """
+    if capability == CAPABILITY_H3_FL2VA:
+        readiness = fl2va_machine_readiness(db, settings, installation=installation)
+        available = bool(readiness.get("available"))
+        missing_weights = list(readiness.get("missing_weights") or [])
+        missing_nodes = list(readiness.get("missing_nodes") or [])
+        facts = {
+            "FILES_FOUND": bool(readiness.get("unet_present") and not missing_weights),
+            "FILES_VERIFIED": bool(readiness.get("unet_present") and not missing_weights),
+            "INSTANCE_BOUND": bool(installation and (installation.get("root") or installation.get("instance_id"))),
+            "WORKFLOW_VALIDATED": not missing_nodes,
+            "RENDER_VERIFIED": False,
+            "FL2VA_AVAILABLE": available,
+        }
+        if available:
+            state = "READY"
+            summary = "本机已检测到 FL2VA 主权重与默认 8 步加速 LoRA（0 下载），支持纯空镜 I2VA 与首尾帧 FL2VA。"
+            next_step = None
+        elif missing_nodes:
+            state = "BOUND"
+            summary = f"本机 ComfyUI 缺少 FL2VA 节点：{'、'.join(missing_nodes)}（不影响默认 Ref2VA 拍摄）。"
+            next_step = None
+        else:
+            state = "MISSING"
+            summary = "可选增强未就绪：缺少 FL2VA 权重，不影响默认 Ref2VA 拍摄。"
+            next_step = None
+        return {
+            "key": capability,
+            "label": CAPABILITY_LABELS[capability],
+            "catalog": "shine-h3-fl2va-optional",
+            "catalog_file": "h3-fl2va-optional",
+            "state": state,
+            "optional": True,
+            "facts": facts,
+            "summary": summary,
+            "next_step": next_step,
+            "missing_files": [{"filename": name, "capability": capability} for name in missing_weights],
+            "advisories": list(readiness.get("blockers") or []),
+            "accelerators": readiness.get("accelerators") or {},
+        }
     binding = None
     if capability == "h3":
         from shine.comfyops.variant_binding import load_binding
