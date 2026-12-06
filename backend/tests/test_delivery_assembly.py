@@ -10,6 +10,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -35,7 +36,8 @@ def test_open_video_folder_only_opens_registered_local_video_directory(api, monk
     from shine.foundation import folder_reveal
 
     opened: list[tuple[list[str], object]] = []
-    monkeypatch.setattr(folder_reveal.os, "name", "nt")
+    # Keep pathlib and pytest on the host OS while emulating Explorer locally.
+    monkeypatch.setattr(folder_reveal, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(
         folder_reveal.subprocess,
         "STARTUPINFO",

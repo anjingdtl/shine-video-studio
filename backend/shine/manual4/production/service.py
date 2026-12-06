@@ -1037,8 +1037,16 @@ def _build_snapshot_payload(
             if not resolved_loras:
                 resolved_loras = shot_resolved_loras
 
+        # Freeze the identity of the strategy that actually compiled the graph,
+        # including the target-variant LoRAs resolved above.
+        if shot_resolved_loras:
+            eff_strategy = GenerationStrategy.model_validate({
+                **eff_strategy.model_dump(mode="json"),
+                "style_loras": [spec.canonical_dict() for spec in shot_resolved_loras],
+            })
+        effective_strategy_sha256 = eff_strategy.strategy_sha256()
         projected_strategies_for_gate.setdefault(
-            projection.effective_strategy_sha256,
+            effective_strategy_sha256,
             (shot_mode, eff_strategy.model_dump(mode="json"), shot_resolved_loras),
         )
         extra_last_frame = 1 if (has_continuity_source and not is_fl2va_shot) else 0
@@ -1105,7 +1113,7 @@ def _build_snapshot_payload(
                 "generation_mode": shot_mode,
                 "variant_id": eff_variant_id,
                 "accelerator_id": eff_accelerator_id,
-                "effective_strategy_sha256": projection.effective_strategy_sha256,
+                "effective_strategy_sha256": effective_strategy_sha256,
                 "second_pass_applied": bool(eff_sp_spec is not None),
                 "excluded_features": [dict(x) for x in projection.excluded_features],
                 "strategy_warnings": list(projection.warnings),

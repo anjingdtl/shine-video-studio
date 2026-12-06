@@ -392,14 +392,11 @@ def create_series(
                             "shot_id": shot_row.id,
                             "generation_mode": eff.generation_mode,
                         })
-        else:
-            blockers = strategy_blockers(strategy, db, settings)
-            if blockers:
-                raise HTTPException(409, detail={
-                    "code": "STRATEGY_BLOCKED",
-                    "message": "所选生产策略在本机不可用，不会替换成其他方案。",
-                    "blockers": blockers,
-                })
+        # Standalone series have no resolved per-shot contract yet. Their
+        # template is not an executable strategy: make_render_request projects
+        # and checks it for the first job (or the deferred continuity job).
+        # Checking the Ref2VA template here incorrectly requires unused LMS/PDD
+        # dependencies for shots that actually execute with FL2VA weights.
         body = body.model_copy(update={"strategy": strategy.model_dump(mode="json")})
 
     # Every real H3 render belongs to exactly one series.  The answer comes

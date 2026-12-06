@@ -2080,7 +2080,9 @@ def make_render_request(
                 strategy = strategy.model_copy(
                     update={"style_loras": [StyleLoraConfig(**spec.canonical_dict()) for spec in resolved_loras]}
                 )
-            blockers = strategy_blockers(strategy, db, settings)
+            # Editing/preview uses the mock request's typed compiler contract;
+            # machine execution dependencies belong to real H3 admission.
+            blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
             if blockers:
                 raise HTTPException(409, detail={
                     "code": "STRATEGY_BLOCKED",
@@ -2223,7 +2225,7 @@ def make_render_request(
                     excluded_features=strategy_projection.excluded_features,
                     warnings=strategy_projection.warnings,
                 )
-            blockers = strategy_blockers(strategy, db, settings)
+            blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
             if blockers:
                 raise HTTPException(409, detail={
                     "code": "STRATEGY_BLOCKED",

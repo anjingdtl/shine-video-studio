@@ -8,6 +8,7 @@ import struct
 import zlib
 from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -821,7 +822,8 @@ def test_p4_job_elapsed_seconds_and_open_folder(tmp_path, monkeypatch):
         from shine.foundation import folder_reveal
 
         opened: list[tuple[list[str], object]] = []
-        monkeypatch.setattr(folder_reveal.os, "name", "nt")
+        # Emulate this executor only; changing global os.name breaks Linux pathlib.
+        monkeypatch.setattr(folder_reveal, "os", SimpleNamespace(name="nt"))
         monkeypatch.setattr(
             folder_reveal.subprocess,
             "STARTUPINFO",

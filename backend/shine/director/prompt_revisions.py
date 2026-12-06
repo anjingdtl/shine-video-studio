@@ -606,9 +606,26 @@ def derive_shot_inspection(
     }
 
 
+def _prompt_preview_body(db, project, shot: Shot):
+    """Use the selected template for both preview and manual-prompt freezing."""
+    from shine.director.package import latest_package
+    from shine.schemas import CreateJob
+    from shine.strategy import DEFAULT_STRATEGY, GenerationStrategy
+
+    template = DEFAULT_STRATEGY
+    package = latest_package(db, project.id)
+    if package is not None:
+        raw = ((package.manifest or {}).get("binding") or {}).get("strategy")
+        if isinstance(raw, dict):
+            try:
+                template = GenerationStrategy.model_validate(raw)
+            except ValueError:
+                pass
+    return CreateJob(shot_id=shot.id, strategy=template.model_dump(mode="json"))
+
+
 def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False) -> dict[str, Any]:
     """The prompt a person would edit: the compiler's preview plus the frozen row."""
-    from shine.schemas import CreateJob
     from shine.services import make_render_request
 
     spec = _spec_of(shot)
@@ -625,40 +642,16 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
     }
     try:
         request, _assets, meta = make_render_request(
-            db, project, shot, CreateJob(shot_id=shot.id),
+            db, project, shot, _prompt_preview_body(db, project, shot),
             ignore_manual_prompt=compiler_preview,
             # The preview must answer for the mode this project really renders
             # in, not the development mock's inferred one.
             require_ref2va=True,
         )
-        from shine.comfyops.loras import has_specialized_motion_lora_intent
-        from shine.director.package import latest_package
-        from shine.strategy import (
-            DEFAULT_STRATEGY,
-            GenerationStrategy,
-            project_strategy_for_shot_mode,
-        )
-
-        template_strategy = DEFAULT_STRATEGY
-        latest_pkg = latest_package(db, project.id)
-        if latest_pkg is not None:
-            raw_strat = ((latest_pkg.manifest or {}).get("binding") or {}).get("strategy")
-            if isinstance(raw_strat, dict):
-                try:
-                    template_strategy = GenerationStrategy.model_validate(raw_strat)
-                except ValueError:
-                    template_strategy = DEFAULT_STRATEGY
-        projection_payload = None
-        if request.generation_mode.value in {"Ref2VA", "I2VA", "FL2VA"}:
-            projection_payload = project_strategy_for_shot_mode(
-                template_strategy,
-                request.generation_mode.value,  # type: ignore[arg-type]
-                has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
-            ).to_dict()
         payload.update({
             "mode": request.generation_mode.value,
             "mode_resolution": meta.get("mode_resolution"),
-            "strategy_projection": projection_payload,
+            "strategy_projection": meta.get("strategy_projection"),
             "prompt": request.compiled_prompt or "",
             "sections": request.compiled_prompt_sections,
             "prompt_sha256": request.prompt_sha256,
@@ -715,7 +708,6 @@ def save_shot_prompt(
     expected_revision: int | None, actor: str = "user",
 ) -> dict[str, Any]:
     """Store one prompt revision; freezing makes it the submitted text."""
-    from shine.schemas import CreateJob
     from shine.services import make_render_request
 
     if expected_revision is not None and expected_revision != shot.revision:
@@ -751,10 +743,10 @@ def save_shot_prompt(
 
     # The reference list and the mode are read off the request this shot would
     # actually make, so the frozen text is recorded against the same facts the
-    # render will compare it with.  The project renders Ref2VA only, so a shot
-    # with no reference is refused here rather than frozen as T2VA.
+    # render will compare it with. Use the same template as the preview so the
+    # selected FL2VA accelerator cannot change the mode/reference projection.
     request, _assets, _meta = make_render_request(
-        db, project, shot, CreateJob(shot_id=shot.id),
+        db, project, shot, _prompt_preview_body(db, project, shot),
         ignore_manual_prompt=True, require_ref2va=True)
     manifest = request.reference_manifest
     spec = _spec_of(shot)
