@@ -161,6 +161,18 @@ export function RunBlockerNotice({ blocker }: { blocker: ProductionRunBlocker })
   return <div className="required-action">
     <b><AlertTriangle size={13} /> {blocker.location}</b>
     <p>{blocker.message}</p>
+    {blocker.violations && blocker.violations.length > 0 && (
+      <ul className="rule-violation-list">
+        {blocker.violations.map((v, index) => (
+          <li key={`${v.rule_id}-${v.affected_field}-${index}`}>
+            <code>{v.rule_id}</code>
+            {v.affected_field ? `（${v.affected_field}）` : ''}
+            {v.evidence ? `：${v.evidence}` : ''}
+            {v.remediation ? ` — ${v.remediation}` : ''}
+          </li>
+        ))}
+      </ul>
+    )}
     <p>{blocker.next_step}</p>
     <small>错误编号 {blocker.code}</small>
   </div>;

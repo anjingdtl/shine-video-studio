@@ -345,6 +345,67 @@ def builtin_manifest() -> dict:
     }
 
 
+_RULE_REMEDIATION_ZH: dict[str, str] = {
+    "H3_ENGLISH": "请把镜头画面描述改为英文（台词与引号内的可见文字可保留原文），修改后重新确认拍摄方案并重试。",
+    "H3_SECTIONS": "请补齐并按官方顺序整理提示词分段，修改后重新确认拍摄方案并重试。",
+    "H3_LABELS": "请检查提示词引用的参考标签是否与镜头已绑定素材一致，修改后重新确认拍摄方案并重试。",
+    "H3_TIMING": "请调整镜内切点与台词时间戳，使时间严格递增且落在镜头时长内，再重新确认拍摄方案。",
+    "H3_DIALOGUE": "请核对台词内容与起止时间，确保完整落在镜头时长内，再重新确认拍摄方案。",
+    "H3_KEYFRAMES": "请核对首尾帧锚点设置与当前模式、时长一致，再重新确认拍摄方案。",
+    "H3_LIMITS": "请减少参考素材数量或调整镜头时长至 4–15 秒范围内，再重新确认拍摄方案。",
+}
+
+
+def summarize_rule_report(detail: Any) -> dict[str, Any] | None:
+    """Project a RuleValidationReport payload into one concise refusal summary.
+
+    Single interpreter shared by batch dispatch and series item creation so
+    rulebook rejections never drop rule IDs, fields, evidence or remediation.
+    """
+    if not isinstance(detail, dict):
+        return None
+    raw_violations = detail.get("violations")
+    if not isinstance(raw_violations, list) or not raw_violations:
+        return None
+    violations: list[dict[str, str]] = []
+    for item in raw_violations:
+        if not isinstance(item, dict):
+            continue
+        rule_id = str(item.get("rule_id") or "").strip()
+        if not rule_id:
+            continue
+        violations.append({
+            "rule_id": rule_id,
+            "affected_field": str(item.get("affected_field") or "").strip(),
+            "evidence": str(item.get("evidence") or "").strip(),
+            "remediation": str(item.get("remediation") or "").strip(),
+        })
+    if not violations:
+        return None
+    primary = violations[0]
+    parts = []
+    for row in violations[:3]:
+        field_note = f"（字段 {row['affected_field']}）" if row["affected_field"] else ""
+        ev_note = f"：{row['evidence']}" if row["evidence"] else ""
+        parts.append(f"{row['rule_id']}{field_note}{ev_note}")
+    extra = f"（另有 {len(violations) - 3} 项违规）" if len(violations) > 3 else ""
+    message = f"官方 H3 规则校验未通过：{'；'.join(parts)}{extra}"
+    next_step = _RULE_REMEDIATION_ZH.get(primary["rule_id"]) or (
+        f"请按规则要求修改后重新确认拍摄方案：{primary['remediation']}"
+        if primary["remediation"]
+        else "请按违规字段修改镜头内容后，重新确认拍摄方案并重试。"
+    )
+    out: dict[str, Any] = {
+        "code": primary["rule_id"],
+        "message": message,
+        "next_step": next_step,
+        "violations": violations,
+    }
+    if detail.get("rulepack_id"):
+        out["rulepack_id"] = str(detail["rulepack_id"])
+    return out
+
+
 class RuleViolation(APIModel):
     rule_id: str
     origin: Literal["OFFICIAL_H3", "SHINE_POLICY", "LOCAL_WORKFLOW"]
@@ -648,8 +709,14 @@ class H3RulebookRegistry:
         # fluency and creative quality still need probabilistic review and are not auto-passed here.
         text = request.compiled_prompt or ""
         descriptive = QUOTED_OR_DIALOGUE.sub("", text)
-        if re.search(r"[\u3400-\u9fff]", descriptive):
-            reject("H3_ENGLISH", "compiled_prompt", "CJK found outside dialogue or quoted visible text")
+        cjk_hits = re.findall(r"[\u3400-\u9fff]+", descriptive)
+        if cjk_hits:
+            sample = "、".join(dict.fromkeys(hit[:20] for hit in cjk_hits[:3]))
+            reject(
+                "H3_ENGLISH",
+                "compiled_prompt",
+                f"CJK found outside dialogue or quoted visible text: {sample}",
+            )
         uses_raw_line = (
             replayed_variant == LEGACY_PRE_SANITIZE_COMPILER_VERSION
             or request.compiler_version in (*LEGACY_SEMANTIC_VERSIONS, LEGACY_PRE_SANITIZE_COMPILER_VERSION)

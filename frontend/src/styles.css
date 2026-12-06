@@ -1919,6 +1919,7 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .required-action{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start;margin:var(--sp-3) 0;padding:var(--sp-3);border:1px solid var(--warn-line);border-inline-start:3px solid var(--warn-ink);background:var(--warn-bg-3);border-radius:var(--radius-sm)}
 .required-action p{margin:0;font-size:var(--fs-body);color:var(--ink-2)}
 .required-action b{font-weight:600;color:var(--warn-ink)}
+.required-action .rule-violation-list{margin:0;padding-left:18px;font-size:var(--fs-caption);color:var(--ink-2);display:flex;flex-direction:column;gap:4px}
 .must-button{border:1px solid var(--ui-accent);background:var(--ui-accent);color:var(--ui-on-accent);border-radius:6px;padding:7px 13px;font-size:var(--fs-caption);display:inline-flex;align-items:center;gap:6px}
 .module-guide{display:flex;flex-direction:column;gap:2px;margin:0;font-size:var(--fs-caption);color:var(--muted)}
 .module-guide b{font-weight:600;color:var(--ink-2)}

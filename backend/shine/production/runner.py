@@ -88,9 +88,10 @@ ADVANCEABLE_RUN_STATUSES = ("QUEUED", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQU
 class RunBlocked(Exception):
     """A definite refusal to dispatch a batch; recorded, never blindly retried."""
 
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", *, payload: dict[str, Any] | None = None):
         self.code = code
         self.detail = detail
+        self.payload = dict(payload or {})
         super().__init__(code or detail)
 
 
@@ -655,8 +656,29 @@ def _create_series_for_batch(
         series, _job = create_series(db, project, in_order, body=body, settings=settings, offline=False,
                                      defer_first=defer_first)
     except HTTPException as exc:
-        detail = exc.detail if isinstance(exc.detail, str) else (exc.detail or {}).get("code", "")
-        raise RunBlocked("BATCH_DISPATCH_REFUSED", str(detail)[:200]) from None
+        from shine.h3.rulebook import summarize_rule_report
+
+        rule_summary = summarize_rule_report(exc.detail)
+        if rule_summary is not None:
+            payload = dict(rule_summary)
+            if not defer_first and in_order:
+                payload["shot_id"] = in_order[0].id
+            raise RunBlocked("BATCH_DISPATCH_REFUSED", rule_summary["message"][:400], payload=payload) from None
+        if isinstance(exc.detail, dict):
+            refusal_code = str(exc.detail.get("code") or "").strip()
+            refusal_msg = str(exc.detail.get("message") or "").strip()
+            payload = {
+                key: value
+                for key, value in (
+                    ("code", refusal_code or None),
+                    ("message", refusal_msg or None),
+                    ("details", exc.detail.get("details")),
+                    ("shot_id", exc.detail.get("shot_id")),
+                )
+                if value is not None
+            }
+            raise RunBlocked("BATCH_DISPATCH_REFUSED", (refusal_msg or refusal_code)[:400], payload=payload) from None
+        raise RunBlocked("BATCH_DISPATCH_REFUSED", str(exc.detail or "")[:400]) from None
     return series
 
 
@@ -745,8 +767,13 @@ def _dispatch_next_batch(db: Session, run: ProductionRun, *, settings) -> Produc
             batch.failure_code = exc.code
             episode.status = "BLOCKED"
             episode.blocker_code = exc.code
-            _event(db, run, "BATCH_BLOCKED", f"{batch.batch_key} 无法开拍：{exc.code}",
-                   {"batch_key": batch.batch_key, "detail": exc.detail})
+            event_message = f"{batch.batch_key} 无法开拍：{exc.code}"
+            if exc.detail:
+                event_message = f"{event_message}（{exc.detail}）"
+            event_payload: dict[str, Any] = {"batch_key": batch.batch_key, "detail": exc.detail}
+            if exc.payload:
+                event_payload.update(exc.payload)
+            _event(db, run, "BATCH_BLOCKED", event_message, event_payload)
             db.flush()
             return batch
         batch.series_id = series.id
@@ -1910,12 +1937,26 @@ def _series_blocker(db: Session, series: ProductionSeries, *, can_resume: bool) 
         AuditEvent.event_type == "SERIES_ITEM_JOB_BLOCKED",
     ).order_by(AuditEvent.id.desc()).limit(1)) if item is not None else None
     code = (item.failure_code if item is not None else None) or series.failure_code or "SERIES_SHOT_NEEDS_REVIEW"
-    message = (event.payload or {}).get("message") if event is not None else None
+    event_payload = (event.payload or {}) if event is not None else {}
+    message = event_payload.get("message")
     if not isinstance(message, str) or not message or message == code:
         message = "拍摄任务遇到错误，已停在未完成的镜头。"
-    return {**where, "code": code.split(":", 1)[0],
-            "message": message,
-            "next_step": "把下方错误编号和镜头名发给维护人员。已通过的镜头仍然保留。"}
+    details = event_payload.get("details") if isinstance(event_payload.get("details"), dict) else {}
+    raw_next_step = details.get("next_step")
+    next_step = (
+        raw_next_step
+        if isinstance(raw_next_step, str) and raw_next_step
+        else "把下方错误编号和镜头名发给维护人员。已通过的镜头仍然保留。"
+    )
+    result: dict[str, Any] = {
+        **where,
+        "code": code.split(":", 1)[0],
+        "message": message,
+        "next_step": next_step,
+    }
+    if isinstance(details.get("violations"), list) and details["violations"]:
+        result["violations"] = details["violations"]
+    return result
 
 
 def run_blockers(db: Session, run: ProductionRun, *, episodes=None, batches=None) -> list[dict[str, Any]]:
@@ -1947,6 +1988,31 @@ def run_blockers(db: Session, run: ProductionRun, *, episodes=None, batches=None
             package_blocker = (event.payload or {}).get("blocker", {}) if event is not None else {}
             if package_blocker.get("code") == reason["code"] and package_blocker.get("message"):
                 reason.update(message=package_blocker["message"], next_step="处理该原因后，重新确认拍摄方案。")
+            elif batch is not None:
+                blocked_events = db.scalars(select(ProductionRunEvent).where(
+                    ProductionRunEvent.run_id == run.id, ProductionRunEvent.kind == "BATCH_BLOCKED",
+                ).order_by(ProductionRunEvent.id.desc())).all()
+                matched = next(
+                    (ev for ev in blocked_events if (ev.payload or {}).get("batch_key") == batch.batch_key),
+                    blocked_events[0] if blocked_events else None,
+                )
+                ev_payload = (matched.payload or {}) if matched is not None else {}
+                ev_message = ev_payload.get("message") or ev_payload.get("detail")
+                if isinstance(ev_message, str) and ev_message.strip():
+                    reason["code"] = str(ev_payload.get("code") or reason["code"])
+                    reason["message"] = ev_message.strip()
+                    if isinstance(ev_payload.get("next_step"), str) and ev_payload["next_step"].strip():
+                        reason["next_step"] = ev_payload["next_step"].strip()
+                    else:
+                        reason["next_step"] = "处理上述原因后，重新确认拍摄方案并继续。"
+                    if isinstance(ev_payload.get("violations"), list) and ev_payload["violations"]:
+                        reason["violations"] = ev_payload["violations"]
+                    ev_shot_id = ev_payload.get("shot_id")
+                    if isinstance(ev_shot_id, str) and ev_shot_id:
+                        ev_shot = db.get(Shot, ev_shot_id)
+                        if ev_shot is not None:
+                            reason["shot_id"] = ev_shot.id
+                            reason["shot_name"] = ev_shot.name
         shot_id = reason.get("shot_id")
         position = episode.shot_ids.index(shot_id) + 1 if shot_id in episode.shot_ids else None
         title = f"第 {episode.position} 集" + (f"第 {position} 镜「{reason['shot_name']}」" if position else "")

@@ -403,64 +403,67 @@ def create_series(
 
     # A chosen clip length is applied to the shots before anything is queued,
     # so the series never mixes a click on "6 秒" with a 4.3-second render.
-    _apply_clip_seconds(db, project, shots, body.output.clip_seconds if body.output else None)
+    # Run inside a savepoint so a refusal from create_render_job never leaves
+    # an orphaned QUEUED series owning the shot in the caller's transaction.
+    with db.begin_nested():
+        _apply_clip_seconds(db, project, shots, body.output.clip_seconds if body.output else None)
 
-    series = ProductionSeries(
-        project_id=project.id,
-        status="QUEUED",
-        provider=body.provider.value,
-        workflow_profile_id=body.workflow_profile_id,
-        generation_strategy=body.strategy,
-        generation_mode=body.generation_mode.value if body.generation_mode else None,
-        self_review_scope=body.self_review_scope,
-        basic_review_resolution=(
-            body.basic_review_resolution.model_dump(mode="json") if body.basic_review_resolution else None
-        ),
-        output_spec=body.output.model_dump(mode="json") if body.output else None,
-        mock_scenario=body.mock_scenario.value,
-        max_semantic_retries=body.max_semantic_retries,
-        auto_repair=body.auto_repair,
-        shot_count=len(shots),
-        completed_count=0,
-        finalization_state="NONE",
-    )
-    db.add(series)
-    db.flush()
-    if receipt_key is not None:
-        # The receipt is the request's own identity: a retry after a lost
-        # response finds this series instead of starting a second one.
-        db.add(AppSetting(key=receipt_key, value={"series_id": series.id}))
-
-    first_item: ProductionSeriesItem | None = None
-    for position, shot in enumerate(shots):
-        item = ProductionSeriesItem(
-            series_id=series.id,
-            shot_id=shot.id,
-            position=position,
-            status="PENDING",
-            continuity_mode=_continuity_mode(shot),
+        series = ProductionSeries(
+            project_id=project.id,
+            status="QUEUED",
+            provider=body.provider.value,
+            workflow_profile_id=body.workflow_profile_id,
+            generation_strategy=body.strategy,
+            generation_mode=body.generation_mode.value if body.generation_mode else None,
+            self_review_scope=body.self_review_scope,
+            basic_review_resolution=(
+                body.basic_review_resolution.model_dump(mode="json") if body.basic_review_resolution else None
+            ),
+            output_spec=body.output.model_dump(mode="json") if body.output else None,
+            mock_scenario=body.mock_scenario.value,
+            max_semantic_retries=body.max_semantic_retries,
+            auto_repair=body.auto_repair,
+            shot_count=len(shots),
+            completed_count=0,
+            finalization_state="NONE",
         )
-        db.add(item)
+        db.add(series)
         db.flush()
-        if first_item is None:
-            first_item = item
+        if receipt_key is not None:
+            # The receipt is the request's own identity: a retry after a lost
+            # response finds this series instead of starting a second one.
+            db.add(AppSetting(key=receipt_key, value={"series_id": series.id}))
 
-    first_shot = shots[0]
-    first_spec = ShotSpec.model_validate(first_shot.spec)
-    if first_spec.continuity.mode.value != "cut":
-        # The continuation source is not bound yet; the Worker binds it to the
-        # job that really produced it and derives the reference it needs.
-        defer_first = True
-    if defer_first:
-        return series, None
-    job, _meta = create_render_job(
-        db, project, first_shot, body, settings=settings, offline=offline, spec=first_spec,
-        series_item_id=first_item.id,
-    )
-    first_item.job_id = job.id
-    first_item.status = "QUEUED"
-    series.current_job_id = job.id
-    series.current_item_id = first_item.id
+        first_item: ProductionSeriesItem | None = None
+        for position, shot in enumerate(shots):
+            item = ProductionSeriesItem(
+                series_id=series.id,
+                shot_id=shot.id,
+                position=position,
+                status="PENDING",
+                continuity_mode=_continuity_mode(shot),
+            )
+            db.add(item)
+            db.flush()
+            if first_item is None:
+                first_item = item
+
+        first_shot = shots[0]
+        first_spec = ShotSpec.model_validate(first_shot.spec)
+        if first_spec.continuity.mode.value != "cut":
+            # The continuation source is not bound yet; the Worker binds it to the
+            # job that really produced it and derives the reference it needs.
+            defer_first = True
+        if defer_first:
+            return series, None
+        job, _meta = create_render_job(
+            db, project, first_shot, body, settings=settings, offline=offline, spec=first_spec,
+            series_item_id=first_item.id,
+        )
+        first_item.job_id = job.id
+        first_item.status = "QUEUED"
+        series.current_job_id = job.id
+        series.current_item_id = first_item.id
     return series, job
 
 
@@ -730,21 +733,34 @@ def _record_item_creation_failure(
     db, series_id: str, item_id: str, worker_id: str, error: HTTPException,
 ) -> ProductionSeries | None:
     """Keep the failed shot and the compiler's reason even if no job was created."""
+    from shine.h3.rulebook import summarize_rule_report
     from shine.services import add_audit
 
     series = _owned_series(db, series_id, worker_id)
     item = db.get(ProductionSeriesItem, item_id)
     if series is None or series.status != "RUNNING" or item is None or item.series_id != series_id or item.job_id:
         return None
-    detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
-    code = detail.get("code") or detail.get("message")
+    rule_summary = summarize_rule_report(error.detail)
+    if rule_summary is not None:
+        code = rule_summary["code"]
+        message: Any = rule_summary["message"]
+        details: Any = {
+            "rulepack_id": rule_summary.get("rulepack_id"),
+            "violations": rule_summary["violations"],
+            "next_step": rule_summary["next_step"],
+        }
+    else:
+        detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
+        code = detail.get("code") or detail.get("message")
+        message = detail.get("message")
+        details = detail.get("details")
     if not isinstance(code, str) or not code.isupper() or len(code) > 64 or not code.replace("_", "").isalnum():
         code = "SERIES_ITEM_JOB_BLOCKED"
     item.status = "BLOCKED"
     item.failure_code = code
     _set_series_state(db, series_id, worker_id, status="NEEDS_REVIEW", failure_code=code)
     add_audit(db, worker_id, "SERIES_ITEM_JOB_BLOCKED", "production_series_item", item.id,
-              {"code": code, "message": detail.get("message"), "details": detail.get("details")},
+              {"code": code, "message": message, "details": details},
               project_id=series.project_id)
     return series
 

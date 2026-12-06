@@ -838,10 +838,14 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
           点顶部「启用真实制作」后，常驻 Worker 才会推进它。
         </div>}
 
-        {activeRun.control_reason && <div className="blocked-callout">
+        {activeRun.control_reason && !(activeRun.blockers?.length) && <div className="blocked-callout">
           <AlertTriangle size={13} /> 当前原因：{activeRun.control_reason}
           {activeRun.status === 'PAUSED' && '（不会自动恢复，需要你点继续）'}
         </div>}
+
+        {(activeRun.blockers ?? []).map((blocker) => (
+          <RunBlockerNotice key={`${blocker.episode_id}-${blocker.code}`} blocker={blocker} />
+        ))}
 
         {activeRun.status === 'NEEDS_REVIEW' && <p className="run-hint">
           续跑会逐项验证提交记录、冻结方案和素材身份；无法证明安全的批次继续保留在待处理状态。

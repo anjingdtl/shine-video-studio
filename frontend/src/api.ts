@@ -960,9 +960,14 @@ export type RunEpisode = {
   }>;
 };
 
+export type RuleViolationItem = {
+  rule_id: string; affected_field: string; evidence: string; remediation?: string;
+};
+
 export type ProductionRunBlocker = {
   episode_id: string; location: string; code: string; message: string; next_step: string;
   shot_id?: string; shot_name?: string; shot_position: number | null; cut_and_resume?: boolean;
+  violations?: RuleViolationItem[];
 };
 
 export type ProductionRun = {

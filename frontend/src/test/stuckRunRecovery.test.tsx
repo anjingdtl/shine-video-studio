@@ -212,4 +212,38 @@ describe('⑥ 运行卡的人工决定面', () => {
     expect(await screen.findByText('运行等待人工核对')).toBeInTheDocument();
     expect(screen.queryByText('拍摄停在等待你决定的镜头')).toBeNull();
   });
+
+  it('规则包拒绝派发时以 required-action 展示规则 ID、违规字段、证据与整改建议', async () => {
+    stubStuckRun([], {
+      control_reason: 'BATCH_DISPATCH_REFUSED',
+      blockers: [{
+        episode_id: 'ep-01',
+        location: '第 1 集第 1 镜「Shot 1」',
+        shot_id: 'shot-1',
+        shot_position: 1,
+        code: 'H3_ENGLISH',
+        message: '官方 H3 规则校验未通过：H3_ENGLISH（字段 compiled_prompt）：CJK found outside dialogue or quoted visible text: 雨巷暖灯下',
+        next_step: '请把镜头画面描述改为英文（台词与引号内的可见文字可保留原文），修改后重新确认拍摄方案并重试。',
+        violations: [{
+          rule_id: 'H3_ENGLISH',
+          affected_field: 'compiled_prompt',
+          evidence: 'CJK found outside dialogue or quoted visible text: 雨巷暖灯下',
+          remediation: 'Describe visuals in English; preserve spoken words and visible text in their original language.',
+        }],
+      }],
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await gotoDirectorPage(user, /第 6 阶段：视频生产/);
+
+    expect(await screen.findByText('第 1 集第 1 镜「Shot 1」')).toBeInTheDocument();
+    expect(screen.getAllByText(/雨巷暖灯下/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/请把镜头画面描述改为英文/)).toBeInTheDocument();
+    expect(screen.getByText(/错误编号 H3_ENGLISH/)).toBeInTheDocument();
+    const list = document.querySelector('.required-action .rule-violation-list');
+    expect(list).not.toBeNull();
+    expect(list?.textContent).toContain('H3_ENGLISH');
+    expect(list?.textContent).toContain('compiled_prompt');
+    expect(list?.textContent).toContain('Describe visuals in English');
+  });
 });
