@@ -57,6 +57,7 @@ class M4ShotOptionsBody(BaseModel):
     carry_prev_tail: bool | None = None
     blocking_anchor: str | None = None
     generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    motion_lora_preset: str | None = Field(default=None, max_length=80)
     frame_roles: dict[str, Literal["first_frame", "last_frame"] | None] | None = None
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
@@ -178,6 +179,7 @@ def m4_update_shot_options(
         carry_prev_tail=body.carry_prev_tail,
         blocking_anchor=body.blocking_anchor,
         generation_mode_override=body.generation_mode_override,
+        motion_lora_preset=body.motion_lora_preset,
         frame_roles=body.frame_roles,
         tail_continuity_mode=body.tail_continuity_mode,
     )

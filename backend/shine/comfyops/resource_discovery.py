@@ -65,6 +65,7 @@ def _catalogues() -> list[dict]:
         lambda: deployment.load_deployment_catalog(RELAYVSR_CATALOG_ID),
         lambda: deployment.load_deployment_catalog(LMS_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG),
+        lambda: deployment.load_deployment_catalog(deployment.H3_MOTION_LORA_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.CHARACTER_SHEET_CATALOG),
         lambda: deployment.load_deployment_catalog(MOSS_KREA2_CATALOG_ID),
     ):
@@ -500,6 +501,9 @@ def report(db) -> dict:
             required_h3_ids = None
         elif catalog_id == f"shine-{LMS_CATALOG}":
             default_cap = CAPABILITY_H3_LMS
+            required_h3_ids = None
+        elif catalog_id == f"shine-{deployment.H3_MOTION_LORA_CATALOG}":
+            default_cap = "h3_motion_loras"
             required_h3_ids = None
         elif catalog_id == f"shine-{deployment.IMAGE_LORA_CATALOG}":
             default_cap = "image_loras"

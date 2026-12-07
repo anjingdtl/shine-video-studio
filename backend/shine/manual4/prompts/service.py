@@ -916,6 +916,7 @@ def update_shot_render_options(
     carry_prev_tail: bool | None = None,
     blocking_anchor: str | None = None,
     generation_mode_override: str | None = None,
+    motion_lora_preset: str | None = None,
     frame_roles: dict[str, str | None] | None = None,
     tail_continuity_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -960,6 +961,21 @@ def update_shot_render_options(
     if blocking_anchor is not None:
         shot.blocking_anchor = blocking_anchor.strip()[:240]
     span_changed = False
+    if motion_lora_preset is not None:
+        from shine.manual4.comfy.h3_adapter import validate_motion_lora_preset
+
+        try:
+            validate_motion_lora_preset(motion_lora_preset)
+        except ValueError as exc:
+            raise HTTPException(
+                422, {"code": "MOTION_LORA_PRESET_UNKNOWN", "message": "未知的 Motion LoRA 预设。"},
+            ) from exc
+        if motion_lora_preset != str(span.get("motion_lora_preset") or "auto"):
+            span_changed = True
+        if motion_lora_preset == "auto":
+            span.pop("motion_lora_preset", None)
+        else:
+            span["motion_lora_preset"] = motion_lora_preset
     if generation_mode_override is not None:
         norm_mode = generation_mode_override.strip()
         if norm_mode not in {"auto", "Ref2VA", "I2VA", "FL2VA"}:
@@ -1100,6 +1116,7 @@ def update_shot_render_options(
                 "aspect_ratio": shot.aspect_ratio,
                 "continuity_mode": shot.continuity_mode,
                 "tail_continuity_mode": str(span.get("tail_continuity_mode") or "auto"),
+                "motion_lora_preset": str(span.get("motion_lora_preset") or "auto"),
                 "anchor_shot_id": shot.anchor_shot_id,
                 "carry_prev_tail": bool(shot.carry_prev_tail),
                 "blocking_anchor": str(shot.blocking_anchor or ""),
@@ -1115,6 +1132,7 @@ def update_shot_render_options(
         "aspect_ratio": shot.aspect_ratio,
         "continuity_mode": shot.continuity_mode,
         "tail_continuity_mode": str(span.get("tail_continuity_mode") or "auto"),
+        "motion_lora_preset": str(span.get("motion_lora_preset") or "auto"),
         "anchor_shot_id": shot.anchor_shot_id,
         "carry_prev_tail": bool(shot.carry_prev_tail),
         "blocking_anchor": str(shot.blocking_anchor or ""),

@@ -320,6 +320,7 @@ def unfreeze_shot_prompt(project_id: str, shot_id: str, actor: Operator, db: DBS
 
 class ShotGenerationModeBody(APIModel):
     generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    motion_lora_preset: str | None = Field(default=None, max_length=80)
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
 
@@ -342,6 +343,15 @@ def update_shot_generation_mode(
         raise HTTPException(404, "SHOT_NOT_FOUND")
     spec = ShotSpec.model_validate(shot.spec)
     updates: dict[str, Any] = {}
+    if body.motion_lora_preset is not None:
+        from shine.comfyops.loras import validate_motion_lora_preset
+
+        try:
+            next_preset = validate_motion_lora_preset(body.motion_lora_preset)
+            if next_preset != spec.motion_lora_preset:
+                updates["motion_lora_preset"] = next_preset
+        except ValueError as exc:
+            raise HTTPException(422, "MOTION_LORA_PRESET_UNKNOWN") from exc
     if body.generation_mode_override is not None:
         next_override = None if body.generation_mode_override == "auto" else body.generation_mode_override
         if spec.generation_mode_override != next_override:
@@ -362,6 +372,7 @@ def update_shot_generation_mode(
             shot.id,
             {
                 "generation_mode_override": updated.generation_mode_override or "auto",
+                "motion_lora_preset": updated.motion_lora_preset,
                 "tail_continuity_mode": updated.tail_continuity_mode or "auto",
                 "revision": shot.revision,
             },

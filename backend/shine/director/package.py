@@ -165,6 +165,7 @@ def _build_shot_generation_snapshot(
     binding_generation_mode: str | None,
     fl2va_ready: bool,
     asset_root: Any | None = None,
+    settings: Any | None = None,
 ) -> dict[str, Any]:
     """Freeze one shot's authoritative generation mode and projected effective strategy.
 
@@ -173,7 +174,7 @@ def _build_shot_generation_snapshot(
     the exact reference manifest and continuity dependency facts of this shot.
     Never fabricates predecessor media bytes during package build.
     """
-    from shine.comfyops.loras import has_specialized_motion_lora_intent
+    from shine.comfyops.loras import has_specialized_motion_lora_intent, project_h3_motion_loras
     from shine.director.contracts import shot_continuity_dependency_ids
     from shine.h3.mode_policy import ModePolicyError, ModeResolution, resolve_shot_generation_mode
     from shine.schemas import ShotBindingInput
@@ -278,7 +279,9 @@ def _build_shot_generation_snapshot(
         projection = project_strategy_for_shot_mode(
             base_strategy,
             mode_resolution.mode.value,  # type: ignore[arg-type]
-            has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
+            has_motion_lora_intent=has_specialized_motion_lora_intent(
+                spec.camera, explicit_preset=spec.motion_lora_preset,
+            ),
         )
 
     return {
@@ -297,6 +300,12 @@ def _build_shot_generation_snapshot(
             [dict(item) for item in projection.excluded_features] if projection is not None else []
         ),
         "warnings": list(projection.warnings) if projection is not None else [],
+        "motion_lora_resolution": project_h3_motion_loras(
+            spec.camera, explicit_preset=spec.motion_lora_preset,
+            generation_mode=mode_resolution.mode.value,
+            variant_id=projection.variant_id if projection is not None else "h3-ref2va-int8-convrot",
+            db=db, settings=settings,
+        ),
         "reference_manifest_sha256": reference_manifest_identity_sha256(reference_manifest),
         "continuity_source_shot_ids": dep_ids,
         "next_first_frame_job_id": (
@@ -593,6 +602,7 @@ def build_package(
                     binding_generation_mode=effective_binding_mode,
                     fl2va_ready=fl2va_ready,
                     asset_root=pkg_asset_root,
+                    settings=settings,
                 )
                 if strategy_contract is not None
                 else None
@@ -1187,6 +1197,8 @@ def _compiled_shot_blockers(
                     **counts,
                 )
                 try:
+                    from shine.comfy.graph_compiler import MotionLoraSpec
+
                     compile_h3_graph(
                         generation_mode=shot_mode_str,
                         variant_id=shot_effective_strategy.model_variant_id,
@@ -1195,6 +1207,10 @@ def _compiled_shot_blockers(
                         low_vram_attention=low_vram_decision.enabled,
                         low_vram_decision=low_vram_decision,
                         style_loras=shot_effective_strategy.style_lora_specs(),
+                        motion_loras=tuple(
+                            MotionLoraSpec(**item)
+                            for item in ((frozen_gen or {}).get("motion_lora_resolution") or {}).get("motion_loras", [])
+                        ),
                         **counts,
                     )
                 except (GraphCompileError, H3ExecutionError) as exc:

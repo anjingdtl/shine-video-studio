@@ -737,6 +737,7 @@ class ShotSpec(APIModel):
     world: ShotWorld | None = None
     #: Optional per-shot generation mode override (None / "auto" -> mode_policy router).
     generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    motion_lora_preset: str = Field(default="auto", max_length=80)
     #: Optional FL2VA tail-frame continuity bridge to the succeeding shot's frame 0.
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
@@ -767,12 +768,17 @@ class ShotSpec(APIModel):
                 data.pop("world", None)
             if data.get("generation_mode_override") in (None, "", "auto"):
                 data.pop("generation_mode_override", None)
+            if data.get("motion_lora_preset") == "auto":
+                data.pop("motion_lora_preset", None)
             if data.get("tail_continuity_mode") in (None, "", "auto"):
                 data.pop("tail_continuity_mode", None)
         return data
 
     @model_validator(mode="after")
     def dialogue_fits_duration(self) -> ShotSpec:
+        from shine.comfyops.loras import validate_motion_lora_preset
+
+        validate_motion_lora_preset(self.motion_lora_preset)
         if any(line.end_s > self.duration_target_s for line in self.dialogue):
             raise ValueError("dialogue must fit inside the target shot duration")
         # In-shot cuts strictly increase and stay inside the segment (plan P0-C).

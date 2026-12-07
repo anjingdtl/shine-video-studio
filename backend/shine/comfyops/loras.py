@@ -249,8 +249,11 @@ def _motion_lora_file(name: str, roots: Sequence[Path]) -> Path | None:
 
 def has_specialized_motion_lora_intent(
     motion_intent: str | Mapping[str, str] | None,
+    *, explicit_preset: str = "auto",
 ) -> bool:
     """Return True when ``motion_intent`` matches a configured specialized H3 motion LoRA preset."""
+    if explicit_preset != "auto":
+        return explicit_preset in h3_motion_lora_presets().get("presets", {})
     values = (
         [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
         if isinstance(motion_intent, Mapping) else [motion_intent]
@@ -276,6 +279,9 @@ def resolve_h3_motion_loras(
     db: Session | None = None,
     search_roots: Sequence[Path | str] | None = None,
     variant_id: str = INT8_VARIANT_ID,
+    explicit_preset: str = "auto",
+    generation_mode: str = "Ref2VA",
+    object_info: dict[str, Any] | None = None,
 ) -> tuple[MotionLoraSpec, ...]:
     """Resolve specialized H3 camera/combat motion LoRAs for an explicit shot intent.
 
@@ -286,13 +292,15 @@ def resolve_h3_motion_loras(
     - Missing/uninstalled safetensors silently fall back to native H3 (empty tuple),
       never raising or blocking production.
     """
-    if variant_id != INT8_VARIANT_ID:
+    if explicit_preset == "none" or variant_id != INT8_VARIANT_ID or generation_mode != "Ref2VA":
         return ()
     values = (
         [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
         if isinstance(motion_intent, Mapping) else [motion_intent]
     )
     intents = [str(value).strip().lower() for value in values if value]
+    if explicit_preset != "auto":
+        intents = [explicit_preset]
     if not intents:
         return ()
     catalog = h3_motion_lora_presets()
@@ -327,9 +335,13 @@ def resolve_h3_motion_loras(
                 return ()
             continue
         path, rel_name = found
+        if object_info is not None and rel_name not in (extract_comfy_lora_names(object_info) or ()):
+            if entry.get("required", True):
+                return ()
+            continue
         try:
-            digest_sha, _size = _validate_safetensors_and_hash(path)
-        except StyleLoraError:
+            digest_sha = _validated_motion_lora_sha256(path)
+        except (StyleLoraError, OSError):
             if entry.get("required", True):
                 return ()
             continue
@@ -347,6 +359,104 @@ def resolve_h3_motion_loras(
             )
         )
     return tuple(resolved_specs)
+
+
+def _validated_motion_lora_sha256(path: Path) -> str:
+    """Reuse validated bytes across read projections; changed stat invalidates the existing digest cache."""
+    stat = path.stat()
+    key = (f"motion-validated:{path.resolve()}", stat.st_mtime_ns, stat.st_size)
+    digest = _LORA_HASH_CACHE.get(key)
+    if digest is None:
+        digest, _size = _validate_safetensors_and_hash(path)
+        if len(_LORA_HASH_CACHE) >= 256:
+            _LORA_HASH_CACHE.clear()
+        _LORA_HASH_CACHE[key] = digest
+    return digest
+
+
+def validate_motion_lora_preset(value: str) -> str:
+    if value not in {"auto", "none", *h3_motion_lora_presets().get("presets", {})}:
+        raise ValueError("MOTION_LORA_PRESET_UNKNOWN")
+    return value
+
+
+def project_h3_motion_loras(
+    motion_intent: str | Mapping[str, str] | None, *, explicit_preset: str = "auto",
+    generation_mode: str = "Ref2VA", variant_id: str = INT8_VARIANT_ID,
+    db: Session | None = None, settings: Any = None, object_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only resolution and native fallback explanation for every surface."""
+    specs = resolve_h3_motion_loras(
+        motion_intent, explicit_preset=explicit_preset, generation_mode=generation_mode,
+        variant_id=variant_id, db=db, settings=settings, object_info=object_info,
+    )
+    intended = has_specialized_motion_lora_intent(motion_intent, explicit_preset=explicit_preset)
+    reason = None
+    if intended and not specs:
+        if generation_mode != "Ref2VA":
+            reason = f"本镜使用 {generation_mode}，Motion LoRA 仅用于 Ref2VA + INT8，已回退原生 H3。"
+        elif variant_id != INT8_VARIANT_ID:
+            reason = "本镜使用非 INT8 变体，Motion LoRA 未挂载，已回退原生 H3。"
+        else:
+            reason = "所需 Motion LoRA 缺失、不可读或暂未被 ComfyUI 发现，已回退原生 H3。"
+    return {
+        "preset": explicit_preset,
+        "resolved_preset": specs[0].intent if specs else None,
+        "motion_loras": [spec.canonical_dict() for spec in specs],
+        "fallback_reason": reason,
+    }
+
+
+def list_h3_motion_lora_presets(
+    db: Session, settings: Any, *, object_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Project the five presets from the routing catalog and installed bytes; never write a ledger."""
+    from shine.comfyops.deployment import H3_MOTION_LORA_CATALOG, load_deployment_catalog
+
+    managed_stems = {
+        Path(item["relative_path"]).stem
+        for row in load_deployment_catalog(H3_MOTION_LORA_CATALOG)["components"] for item in row["files"]
+    }
+    rows = []
+    for preset_id, preset in h3_motion_lora_presets()["presets"].items():
+        projection = project_h3_motion_loras(
+            None, explicit_preset=preset_id, db=db, settings=settings, object_info=object_info,
+        )
+        resolved_ids = {item["lora_id"] for item in projection["motion_loras"]}
+        rows.append({
+            "id": preset_id, "display_name": preset["display_name"],
+            "status": "READY" if projection["motion_loras"] else "NATIVE_FALLBACK",
+            "visibility_checked": object_info is not None,
+            "loras": [
+                {**entry, "download_managed": entry["stem"] in managed_stems,
+                 "ready": entry["lora_id"] in resolved_ids}
+                for entry in preset["loras"]
+            ],
+            **projection,
+        })
+    return rows
+
+
+def apply_motion_lora_triggers(prompt: str, specs: Sequence[MotionLoraSpec | Mapping[str, Any]]) -> str:
+    """Attach frozen captions to the visual section without rewriting source text or audio."""
+    triggers = dict.fromkeys(
+        str(spec.get("trigger_word") or "") if isinstance(spec, Mapping) else spec.trigger_word
+        for spec in specs
+    )
+    caption = ", ".join(trigger for trigger in triggers if trigger)
+    if not caption:
+        return prompt
+    visual, separator, audio = prompt.rpartition("\n\noverall_soundscape:\n")
+    if not separator:
+        if prompt.rstrip().endswith(caption):
+            return prompt
+        marker = re.search(r"(?m)^overall_soundscape:", prompt)
+        if marker:
+            return f"{prompt[:marker.start()].rstrip()}\n{caption}\n\n{prompt[marker.start():]}"
+        return f"{prompt.rstrip()}\n{caption}"
+    if visual.endswith("\n" + caption):
+        return prompt
+    return f"{visual}\n{caption}{separator}{audio}"
 
 
 def verify_frozen_motion_loras(
@@ -388,6 +498,11 @@ def _image_package_lora_roots(base: Path) -> list[Path]:
     from shine.comfyops.deployment import ALL_IMAGE_LORA_COMPONENTS
 
     return [base / "isolated-packages" / cid for cid in ALL_IMAGE_LORA_COMPONENTS]
+
+
+def _motion_package_lora_roots(base: Path) -> list[Path]:
+    return [base / "isolated-packages" / entry["lora_id"]
+            for preset in h3_motion_lora_presets()["presets"].values() for entry in preset["loras"]]
 
 
 def _comfyops_dir(settings: Any) -> Path | None:
@@ -438,7 +553,10 @@ def ensure_style_lora_extra_paths_config(settings: Any) -> Path | None:
 
     from shine.comfyops.installer import durable_json
 
-    roots = [loras_root, *_image_package_lora_roots(cfg_path.parents[1])]
+    roots = list(dict.fromkeys([
+        loras_root, *_image_package_lora_roots(cfg_path.parents[1]),
+        *_motion_package_lora_roots(cfg_path.parents[1]),
+    ]))
     payload = {"shine_style_loras": {"loras": "\n".join(map(str, roots))}}
     try:
         if json.loads(cfg_path.read_text(encoding="utf-8")) == payload:
@@ -675,6 +793,8 @@ def _known_lora_roots(
                 _add(path)
         elif base_model == H3_LORA_BASE:
             _add(base / "isolated-packages" / "minimax-h3-lora")
+            for path in _motion_package_lora_roots(base):
+                _add(path)
 
     if db is not None:
         try:

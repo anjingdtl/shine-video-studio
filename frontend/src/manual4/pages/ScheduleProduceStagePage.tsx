@@ -40,6 +40,7 @@ import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
 import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
+import { MotionLoraBadge, MotionLoraPresetPanel } from '../../shared/MotionLoraPresetPanel';
 
 type Props = {
   overview: M4Overview;
@@ -720,6 +721,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       continuity_mode?: string;
       tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
       generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+      motion_lora_preset?: string;
       frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
     },
   ) => {
@@ -1337,6 +1339,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           disabled={busyKey !== null}
           onMessage={(msg) => onMessage?.(msg, 'success')}
         />
+        <MotionLoraPresetPanel />
 
         <div className="m4-toolbar">
           <button
@@ -1404,6 +1407,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                 <div key={String(item.shot_id)} className="m4-footer-note">
                   {String(item.shot_code)} · {String(item.generation_mode || 'Ref2VA')}（{String(item.variant_id || '—')} · {String(item.accelerator_id || '—')}）· {String(item.target_seconds)}s · {String(item.width)}×{String(item.height)} ·{' '}
                   {String(item.continuity_mode)}
+                  <MotionLoraBadge resolution={item.motion_lora_resolution as import('../../api').MotionLoraResolution | undefined} />
                   {excluded.length > 0
                     ? ` · 未应用：${excluded.map((e) => e.reason || '').filter(Boolean).join('；')}`
                     : ''}
@@ -2024,6 +2028,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         <option value="FL2VA">FL2VA 首尾帧</option>
                       </select>
                     </label>
+                    <MotionLoraPresetPanel label={`${sh.shot_code} Motion LoRA`}
+                      disabled={busyKey !== null || hasActiveRun}
+                      value={hasActiveRun ? frozenExecution?.motion_lora_preset ?? 'auto' : sh.motion_lora_preset ?? 'auto'}
+                      onChange={(preset) => void handleOptionChange(sh.id, { motion_lora_preset: preset })}
+                      resolution={hasActiveRun ? frozenExecution?.motion_lora_resolution : sh.motion_lora_resolution} />
                     <span
                       className={`m4-badge ${sh.mode_resolution?.blocked_code ? 'warn' : 'ok'}`}
                       title={sh.mode_resolution?.reason || ''}

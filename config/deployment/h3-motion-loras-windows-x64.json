@@ -1,0 +1,120 @@
+{
+  "catalog_id": "shine-h3-motion-loras-windows-x64",
+  "catalog_version": "2026.12.07.1",
+  "schema_version": 1,
+  "generated": "2026-12-07",
+  "platform": {
+    "os": "windows-x64"
+  },
+  "components": [
+    {
+      "component_id": "h3-motion-orbit-360",
+      "kind": "model",
+      "revision": "5ddbc2dbbe95edbbdaf5017c3e934b1d01791697",
+      "license_id": "minimax-h3-community-license-agreement",
+      "license_url": "https://huggingface.co/pablodawson/MiniMax-H3-360-Orbit-LoRA/blob/5ddbc2dbbe95edbbdaf5017c3e934b1d01791697/README.md",
+      "usage": "research",
+      "origin_repo": "pablodawson/MiniMax-H3-360-Orbit-LoRA",
+      "origin_revision": "5ddbc2dbbe95edbbdaf5017c3e934b1d01791697",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "minimax_h3_flf2v_lora_v1.safetensors",
+          "sha256": "14f13e3effaf3e729fdc0c97680344aa63f473be0c55963f963d718b3db2a4d4",
+          "size": 155111424,
+          "url": "https://huggingface.co/pablodawson/MiniMax-H3-360-Orbit-LoRA/resolve/5ddbc2dbbe95edbbdaf5017c3e934b1d01791697/minimax_h3_flf2v_lora_v1.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    },
+    {
+      "component_id": "h3-motion-combat-v2",
+      "kind": "model",
+      "revision": "5ebb6e5bbb870a46961898eea9cebe346cd9df10",
+      "license_id": "minimax-h3-community-license",
+      "license_url": "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2/blob/5ebb6e5bbb870a46961898eea9cebe346cd9df10/README.md",
+      "usage": "research",
+      "origin_repo": "JOKER141/MiniMax-H3-Combat-Base-V2",
+      "origin_revision": "5ebb6e5bbb870a46961898eea9cebe346cd9df10",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "H3_Combat_V2.safetensors",
+          "sha256": "5b3edb09e9d6029439badf9bc9db4ba4a355ae679b0810888de82c4793c0bac8",
+          "size": 155110280,
+          "url": "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2/resolve/5ebb6e5bbb870a46961898eea9cebe346cd9df10/H3_Combat_V2.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    },
+    {
+      "component_id": "h3-motion-weapon-combat-v1",
+      "kind": "model",
+      "revision": "5979d9fac7937fd2f5204e1613fa508253d856e5",
+      "license_id": "minimax-h3-community-license",
+      "license_url": "https://huggingface.co/JOKER141/MiniMax-H3-Weapon-Combat-LoRA/blob/5979d9fac7937fd2f5204e1613fa508253d856e5/README.md",
+      "usage": "research",
+      "origin_repo": "JOKER141/MiniMax-H3-Weapon-Combat-LoRA",
+      "origin_revision": "5979d9fac7937fd2f5204e1613fa508253d856e5",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "Bunny_weapon_combatV1.safetensors",
+          "sha256": "d49de2902f3ea5e6889d9489c031ed64694de93d6a77c111d164f83c0dc359df",
+          "size": 155110272,
+          "url": "https://huggingface.co/JOKER141/MiniMax-H3-Weapon-Combat-LoRA/resolve/5979d9fac7937fd2f5204e1613fa508253d856e5/Bunny_weapon_combatV1.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    },
+    {
+      "component_id": "h3-motion-repair-v2",
+      "kind": "model",
+      "revision": "1676b352bb9f62407f76aee2ad55db2f36d04471",
+      "license_id": "minimax-h3-community-license",
+      "license_url": "https://huggingface.co/JOKER141/MiniMax-H3-General-Motion-Continuity-Repair/blob/1676b352bb9f62407f76aee2ad55db2f36d04471/README.md",
+      "usage": "research",
+      "origin_repo": "JOKER141/MiniMax-H3-General-Motion-Continuity-Repair",
+      "origin_revision": "1676b352bb9f62407f76aee2ad55db2f36d04471",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "Motion_Repair_V2.safetensors",
+          "sha256": "edfa0e2858caeba7be9108883f61da8525d3c58af998c94ac7a449d9603d7574",
+          "size": 155110272,
+          "url": "https://huggingface.co/JOKER141/MiniMax-H3-General-Motion-Continuity-Repair/resolve/1676b352bb9f62407f76aee2ad55db2f36d04471/Motion_Repair_V2.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_bytes": 620442248
+}

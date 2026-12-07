@@ -16,6 +16,7 @@ import {
   type ShotPromptView, type ShotSubtitleLine, type SpecWarning,
 } from '../api';
 import type { ImageStyleInput } from '../shared/StyleLoraAssemblyPanel';
+import { MotionLoraPresetPanel } from '../shared/MotionLoraPresetPanel';
 import { MaterialPromptLocks } from '../shared/MaterialPromptLocks';
 import { ShotSpatialPromptInspector } from './ShotSpatialPromptInspector';
 
@@ -163,6 +164,20 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
     }
   }
 
+  async function changeMotionPreset(preset: string) {
+    setBusy('motion');
+    setProblem('');
+    try {
+      const updated = await updateShotGenerationMode(projectId, shot.shot_id, undefined, undefined, preset);
+      setView(updated);
+      onChanged?.('本镜 Motion LoRA 选择已保存。');
+    } catch (error) {
+      setProblem(describeError(error));
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function changeTailContinuityMode(nextTail: 'auto' | 'next_first_frame' | 'off') {
     setBusy('mode');
     setProblem('');
@@ -246,6 +261,8 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
           <option value="FL2VA">FL2VA 首尾帧</option>
         </select>
       </label>
+      <MotionLoraPresetPanel value={view?.motion_lora_preset ?? 'auto'} disabled={busy !== ''}
+        onChange={(preset) => void changeMotionPreset(preset)} resolution={view?.motion_lora_resolution} />
       {view?.next_first_frame_source?.has_next_shot && (
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <span>尾帧：</span>

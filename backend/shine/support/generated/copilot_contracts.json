@@ -1086,6 +1086,7 @@
           "schema": {
             "default": "minimax_h3",
             "enum": [
+              "h3",
               "minimax_h3",
               "qwen_image_21",
               "krea2"
@@ -1095,6 +1096,7 @@
           "summary": {
             "default": "minimax_h3",
             "enum": [
+              "h3",
               "minimax_h3",
               "qwen_image_21",
               "krea2"
@@ -3991,7 +3993,7 @@
       "body": {
         "fields": {
           "capabilities": {
-            "maxItems": 11,
+            "maxItems": 12,
             "minItems": 1,
             "type": "array"
           },
@@ -4036,11 +4038,12 @@
                   "relayvsr",
                   "h3_lms",
                   "image_loras",
-                  "character_sheet"
+                  "character_sheet",
+                  "h3_motion_loras"
                 ],
                 "type": "string"
               },
-              "maxItems": 11,
+              "maxItems": 12,
               "minItems": 1,
               "type": "array"
             },
@@ -4102,7 +4105,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "55d4fd8c5ef4e3331f0fe14e9c49b64bb25f3f7067478eecbd1bd2d3410c7bcc"
+        "schema_digest": "9daed7b844409eb3bc340215f2c492f2aa6cae7130e47527b77fb8d06389ed25"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4813,7 +4816,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "af5d2b3e61a079d669c52dc1edfc3d38c712850abcdf359e184085210d755e29",
+      "api_contract_digest": "9902a659de5500deac3f5e7a2e224d1c5b870430fc2c4e396ec8e66c41838626",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4822,9 +4825,9 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "3ad8691eda5352480aaefb6b283743cd02d8f5081f47dc95a3cfb5c5e8b51e9b",
-      "contract_revision": 7,
-      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
+      "contract_digest": "40bcfa8be804ef4290d711e75833a9c59c28c69519cce9fb85b678799e711a5b",
+      "contract_revision": 8,
+      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
         "把 H3 需要的模型文件补齐"
@@ -4857,10 +4860,11 @@
             "relayvsr",
             "h3_lms",
             "image_loras",
-            "character_sheet"
+            "character_sheet",
+            "h3_motion_loras"
           ],
           "has_default": false,
-          "max_length": 11,
+          "max_length": 12,
           "min_length": 1,
           "name": "capabilities",
           "nullable": false,
@@ -4972,7 +4976,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "af5d2b3e61a079d669c52dc1edfc3d38c712850abcdf359e184085210d755e29",
+      "api_contract_digest": "9902a659de5500deac3f5e7a2e224d1c5b870430fc2c4e396ec8e66c41838626",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -8536,7 +8540,7 @@
     },
     {
       "action_id": "lora_import_local",
-      "api_contract_digest": "9d67c828470d3983f8ecbdede25d4fdcf3f6fc665bd893e20faab2d16fae8689",
+      "api_contract_digest": "74d6b4509fd53aabbfb184ae5671c9f086e41b49406d02c65a4cbb8c7b3df83f",
       "api_operations": [
         "POST /api/v1/loras/import",
         "GET /api/v1/loras"
@@ -8691,7 +8695,7 @@
     },
     {
       "action_id": "lora_update",
-      "api_contract_digest": "68dbd32c2f0523a87836d89768bea623f9dc19d7d39f3ae7d9668059e7c059c7",
+      "api_contract_digest": "b305aa64342d62f60d483258c4a890eaf8b22a8623ba0200745ecc5cebfb5c36",
       "api_operations": [
         "PATCH /api/v1/loras/{}",
         "GET /api/v1/loras"
@@ -8825,7 +8829,7 @@
     },
     {
       "action_id": "lora_delete",
-      "api_contract_digest": "859670e3bf0bb0ebd0ac32c65aea0c32f3fe28f14f487bafd93af61fa269af77",
+      "api_contract_digest": "19a90f96268cdb7ffe6883bb78a47c2535eba464649b32d2ef07075a945bafdb",
       "api_operations": [
         "DELETE /api/v1/loras/{}",
         "GET /api/v1/loras"
@@ -9381,9 +9385,9 @@
     }
   ],
   "digests": {
-    "api_contract": "f5aa53a0c67496a80c5d8a792a5a1c47390ac459f5d4d81116c3d5c863abd19a",
-    "api_schema": "c542d3a1ec18a8a95a97aa14e9fa94a330494f6b6dbb20e88c13a3f45ad348bc",
-    "contracts": "202458ffa87fd8b82ed8c270a6638c0879cc6ef4c490d730d89bec65deb47aaa"
+    "api_contract": "ec405cd3ac63f6ee20e70380db1c3b12b5e1823e2802f36e4324d8b3157d26e3",
+    "api_schema": "f67802d89dd56b64fe0bf5046dcae9a8dc5f5550e67a07649f56424a310b82de",
+    "contracts": "9d23cb781a444e48ad3ef3368cee2f43c6b9e67a13dc228e7adf5c90610c1785"
   },
   "discovered": [
     {

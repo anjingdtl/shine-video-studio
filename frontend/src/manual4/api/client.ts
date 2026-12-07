@@ -1,3 +1,4 @@
+import type { MotionLoraResolution, MotionLoraSpec } from '../../api';
 /** Isolated API client for Manual4 (`/api/v1/manual4/*` only).
  *  Never calls seven-stage endpoints. */
 
@@ -675,6 +676,9 @@ export type M4PromptRevision = {
 
 export type M4Job = {
   execution?: {
+    motion_lora_preset?: string;
+    motion_lora_resolution?: MotionLoraResolution | null;
+    motion_loras?: MotionLoraSpec[];
     generation_mode?: string | null;
     variant_id?: string | null;
     accelerator_id?: string | null;
@@ -803,6 +807,8 @@ export type M4NextFirstFrameSource = {
 };
 
 export type M4ProductionShot = {
+  motion_lora_preset?: string;
+  motion_lora_resolution?: MotionLoraResolution | null;
   id: string;
   episode_id: string;
   shot_no: number;
@@ -897,6 +903,7 @@ export function updateM4ShotOptions(
     continuity_mode?: string;
     tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
     generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+    motion_lora_preset?: string;
     frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
   },
 ): Promise<{ shot_id: string; state: M4ProductionState }> {

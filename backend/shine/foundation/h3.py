@@ -78,9 +78,15 @@ from shine.comfy.vram_guard import (
 from shine.comfy.workflow import apply_parameters, graph_hash
 from shine.comfyops.loras import (
     StyleLoraError,
+    apply_motion_lora_triggers,
     apply_style_lora_triggers,
     evaluate_style_lora_selection,
     extract_comfy_lora_names,
+    has_specialized_motion_lora_intent,
+    project_h3_motion_loras,
+    resolve_h3_motion_loras,
+    validate_motion_lora_preset,
+    verify_frozen_motion_loras,
 )
 from shine.foundation.h3_audio import (
     canonical_h3_language,
@@ -238,6 +244,7 @@ class H3ExecutionRequest:
     retry_on_oom_with_low_vram: bool = True
     first_frame_guide_slot: int | None = None
     style_loras: tuple[StyleLoraSpec, ...] = ()
+    motion_loras: tuple[MotionLoraSpec, ...] = ()
     generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
     last_frame_reference: H3ReferenceInput | None = None
 
@@ -813,6 +820,7 @@ class ComfyH3Executor:
             low_vram_attention=decision.enabled,
             low_vram_decision=decision,
             style_loras=request.style_loras,
+            motion_loras=request.motion_loras,
         )
         if request.recipe_sha256 and compiled.recipe_sha256 != request.recipe_sha256:
             raise H3ExecutionError(
@@ -982,6 +990,7 @@ class ComfyH3Executor:
                             low_vram_attention=True,
                             low_vram_decision=current_decision,
                             style_loras=request.style_loras,
+                            motion_loras=request.motion_loras,
                         )
                         fb_validation = current_compiled.validated_against or {}
                         if fb_validation["missing_nodes"] or fb_validation["missing_inputs"]:
@@ -1253,6 +1262,13 @@ def recover_relayvsr_x2_output(
 
 
 __all__ = [
+    "verify_frozen_motion_loras",
+    "validate_motion_lora_preset",
+    "resolve_h3_motion_loras",
+    "has_specialized_motion_lora_intent",
+    "project_h3_motion_loras",
+    "apply_motion_lora_triggers",
+    "MotionLoraSpec",
     "ACCELERATORS",
     "ALLOWED_GENERATION_MODES",
     "ComfyError",

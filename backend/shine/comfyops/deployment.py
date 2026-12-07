@@ -737,6 +737,11 @@ REVIEW_COMPONENTS = {"VLM": "qwen3-vl-8b-fp8", "ASR": "qwen3-asr-0.6b"}
 RELAYVSR_COMPONENTS = ("relayvsr-x2-diffusion", "relayvsr-x2-flash-vae")
 RELAYVSR_CATALOG = "relayvsr-x2-windows-x64"
 RELAYVSR_CORE = "relayvsr-comfyui-core"
+H3_MOTION_LORA_CATALOG = "h3-motion-loras-windows-x64"
+H3_MOTION_LORA_COMPONENTS = tuple(
+    row["component_id"] for row in load_deployment_catalog(H3_MOTION_LORA_CATALOG)["components"]
+)
+FILES_ONLY_CAPABILITIES = frozenset({"image_loras", "character_sheet", "h3_motion_loras"})
 IMAGE_LORA_CATALOG = "qwen-image-loras-windows-x64"
 IMAGE_LORA_COMPONENTS = (
     "qwen-image-2.1-lora-fix",
@@ -763,7 +768,7 @@ ALL_IMAGE_LORA_COMPONENTS = (*IMAGE_LORA_COMPONENTS, *CHARACTER_SHEET_COMPONENTS
 OPTIONAL_INSTALL_COMPONENTS = frozenset({
     *REVIEW_COMPONENTS.values(), *RELAYVSR_COMPONENTS, RELAYVSR_CORE, *ALL_IMAGE_LORA_COMPONENTS,
     *MOSS_KREA2_COMPONENTS,
-    *MOSS_OPTIONAL_COMPONENTS,
+    *MOSS_OPTIONAL_COMPONENTS, *H3_MOTION_LORA_COMPONENTS,
     "relayvsr-comfy-kitchen", "relayvsr-comfy-aimdo",
 })
 
@@ -787,7 +792,7 @@ def optional_only_plan(payload: dict | None) -> bool:
 
 def image_lora_only_plan(payload: dict | None) -> bool:
     packages = {row.get("id") for row in ((payload or {}).get("packages") or [])}
-    return bool(packages) and packages.issubset(ALL_IMAGE_LORA_COMPONENTS)
+    return bool(packages) and packages.issubset((*ALL_IMAGE_LORA_COMPONENTS, *H3_MOTION_LORA_COMPONENTS))
 
 
 IMAGE_CAPABILITY_CATALOG = "qwen-image-2.1-windows-x64"

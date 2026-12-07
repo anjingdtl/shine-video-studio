@@ -29,7 +29,8 @@ export type CapabilityKey =
   | 'relayvsr'
   | 'h3_lms'
   | 'image_loras'
-  | 'character_sheet';
+  | 'character_sheet'
+  | 'h3_motion_loras';
 
 export type CapabilityFacts = {
   FILES_FOUND?: boolean;
@@ -140,7 +141,7 @@ export type MachineProgress = {
 };
 
 export const CAPABILITY_ORDER: CapabilityKey[] = [
-  'h3', 'image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'vlm', 'asr', 'relayvsr', 'h3_lms', 'image_loras', 'character_sheet',
+  'h3', 'image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'vlm', 'asr', 'relayvsr', 'h3_lms', 'image_loras', 'character_sheet', 'h3_motion_loras',
 ];
 
 function gib(bytes?: number | null): string {

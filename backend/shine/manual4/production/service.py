@@ -16,13 +16,17 @@ from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
     GenerationStrategy,
     M4GraphCompileError,
+    MotionLoraSpec,
     StyleLoraError,
     StyleLoraSpec,
     UpscaleConfig,
+    apply_motion_lora_triggers,
     apply_style_lora_triggers,
     compile_m4_h3_workflow,
     evaluate_style_lora_selection,
     fl2va_machine_readiness_for_platform,
+    has_specialized_motion_lora_intent,
+    project_h3_motion_loras,
     project_strategy_for_shot_mode,
     resolve_shot_generation_mode,
     verified_variants_catalog,
@@ -116,7 +120,8 @@ def _serialize_job(
         "elapsed_seconds": _job_elapsed_seconds(job, attempts),
         "execution": {
             key: execution.get(key)
-            for key in ("generation_mode", "variant_id", "accelerator_id", "effective_strategy_sha256")
+            for key in ("generation_mode", "variant_id", "accelerator_id", "effective_strategy_sha256",
+                        "motion_loras", "motion_lora_resolution", "motion_lora_preset")
         } if execution else None,
         "media_url": (
             f"/api/v1/manual4/projects/{job.project_id}/jobs/{job.id}/media"
@@ -183,6 +188,14 @@ def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str], st
     raw_tail_cm = str(span.get("tail_continuity_mode") or "auto").strip().lower()
     tail_cm = raw_tail_cm if raw_tail_cm in {"auto", "next_first_frame", "off"} else "auto"
     return override, frame_roles, tail_cm
+
+
+def _m4_motion_settings(shot: M4Shot, payload: dict | None = None) -> tuple[Any, str]:
+    span = shot.source_span if isinstance(shot.source_span, dict) else {}
+    metadata = {**(payload or {}), **span}
+    camera = metadata.get("camera")
+    intent = {**metadata, **camera} if isinstance(camera, dict) else camera or metadata
+    return intent, str(span.get("motion_lora_preset") or "auto")
 
 
 def _m4_visible_characters(shot: M4Shot, manifest: list[dict[str, Any]]) -> list[str]:
@@ -410,6 +423,7 @@ def get_production_state(
             seed_text, seed_origin = resolve_stage1_seed_prompt(stage1_payload_map.get(sh.shot_code), sh)
             is_fl2va_preview = mode_res.mode.value in {"I2VA", "FL2VA"}
             projection = project_strategy_for_shot_mode(GenerationStrategy(), mode_res.mode.value)
+            motion_intent, motion_preset = _m4_motion_settings(sh, stage1_payload_map.get(sh.shot_code))
             shots_by_ep.setdefault(sh.episode_id, []).append(
                 {
                     "id": sh.id,
@@ -425,6 +439,11 @@ def get_production_state(
                     "tail_continuity_mode": tail_cm,
                     "next_first_frame_source": next_first_info,
                     "generation_mode_override": mode_override,
+                    "motion_lora_preset": motion_preset,
+                    "motion_lora_resolution": project_h3_motion_loras(
+                        motion_intent, explicit_preset=motion_preset, generation_mode=mode_res.mode.value,
+                        db=platform_db, settings=settings,
+                    ),
                     "resolved_generation_mode": mode_res.mode.value,
                     "mode_resolution": mode_res.to_dict(),
                     "effective_variant_id": projection.variant_id if is_fl2va_preview else None,
@@ -1134,11 +1153,20 @@ def _build_snapshot_payload(
         # Shared projection semantics with 7-stage: second_pass / LMS is Ref2VA-only
         # and is excluded per-shot on I2VA/FL2VA with explicit reasons rather than
         # blocking the whole batch.
-        projection = project_strategy_for_shot_mode(base_strategy, shot_mode)  # type: ignore[arg-type]
+        motion_intent, motion_preset = _m4_motion_settings(sh, stage1_shot_payload_map(confirmed).get(sh.shot_code))
+        projection = project_strategy_for_shot_mode(
+            base_strategy, shot_mode,  # type: ignore[arg-type]
+            has_motion_lora_intent=has_specialized_motion_lora_intent(motion_intent, explicit_preset=motion_preset),
+        )
         eff_strategy = projection.effective_strategy
         eff_variant_id = projection.variant_id
         eff_accelerator_id = projection.accelerator_id
         eff_sp_spec = eff_strategy.second_pass_spec()
+        motion_resolution = project_h3_motion_loras(
+            motion_intent, explicit_preset=motion_preset, generation_mode=shot_mode,
+            variant_id=eff_variant_id, db=platform_db, settings=settings,
+        )
+        motion_loras = tuple(MotionLoraSpec(**item) for item in motion_resolution["motion_loras"])
 
         shot_resolved_loras: tuple[StyleLoraSpec, ...] = ()
         if raw_loras:
@@ -1219,6 +1247,7 @@ def _build_snapshot_payload(
                 video_count=0 if is_fl2va_shot else vid_count,
                 first_frame_guide_slot=guide_slot,
                 style_loras=shot_resolved_loras,
+                motion_loras=motion_loras,
             )
         except M4GraphCompileError as exc:
             raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
@@ -1246,6 +1275,7 @@ def _build_snapshot_payload(
 
         width, height = frame_size(sh.aspect_ratio, resolution_scale)
         effective_prompt_text = apply_style_lora_triggers(latest_prompt.prompt_text, shot_resolved_loras)
+        effective_prompt_text = apply_motion_lora_triggers(effective_prompt_text, motion_loras)
         effective_prompt_sha = hashlib.sha256(effective_prompt_text.encode("utf-8")).hexdigest()
         snap_alignment = evaluate_prompt_reference_alignment(
             latest_prompt.prompt_text,
@@ -1266,6 +1296,9 @@ def _build_snapshot_payload(
                 "height": height,
                 "continuity_mode": sh.continuity_mode,
                 "generation_mode": shot_mode,
+                "motion_lora_preset": motion_preset,
+                "motion_lora_resolution": motion_resolution,
+                "motion_loras": [spec.canonical_dict() for spec in motion_loras],
                 "variant_id": eff_variant_id,
                 "accelerator_id": eff_accelerator_id,
                 "effective_strategy_sha256": effective_strategy_sha256,

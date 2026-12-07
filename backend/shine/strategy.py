@@ -323,6 +323,11 @@ def project_strategy_for_shot_mode(
             })
             warnings.append(reason)
 
+    if mode == "Ref2VA" and effective.model_variant_id != INT8_VARIANT_ID and has_motion_lora_intent:
+        reason = "专属运动 LoRA 仅支持 Ref2VA + INT8，本镜使用非 INT8 变体，本次回退原生 H3。"
+        excluded.append({"feature": "motion_loras", "code": "MOTION_LORA_UNSUPPORTED_FOR_VARIANT", "reason": reason})
+        warnings.append(reason)
+
     return ShotStrategyProjection(
         mode=mode,
         effective_strategy=effective,

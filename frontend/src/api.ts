@@ -971,7 +971,15 @@ export type ShotStrategyProjection = {
   warnings: string[];
 };
 
+export type MotionLoraSpec = {
+  lora_id: string; lora_name: string; sha256: string; strength_model: number; trigger_word: string; intent: string;
+};
+export type MotionLoraResolution = {
+  preset: string; resolved_preset: string | null; motion_loras: MotionLoraSpec[]; fallback_reason: string | null;
+};
+
 export type ShotGenerationSnapshot = {
+  motion_lora_resolution?: MotionLoraResolution | null;
   route_schema_version?: string;
   mode: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   mode_resolution?: ShotModeResolution | null;
@@ -2045,6 +2053,8 @@ export type ShotNextFirstFrameSource = {
 };
 
 export type ShotPromptView = {
+  motion_lora_preset?: string;
+  motion_lora_resolution?: MotionLoraResolution | null;
   shot_id: string;
   shot_revision: number;
   duration_target_s: number;
@@ -2079,10 +2089,12 @@ export const updateShotGenerationMode = (
   shotId: string,
   generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
   tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off',
+  motion_lora_preset?: string,
 ) => {
   const payload: Record<string, string> = {};
   if (generation_mode_override !== undefined) payload.generation_mode_override = generation_mode_override;
   if (tail_continuity_mode !== undefined) payload.tail_continuity_mode = tail_continuity_mode;
+  if (motion_lora_preset !== undefined) payload.motion_lora_preset = motion_lora_preset;
   return api<ShotPromptView>(
     `/projects/${projectId}/director/storyboard/shots/${shotId}/generation-mode`,
     json('PUT', payload),

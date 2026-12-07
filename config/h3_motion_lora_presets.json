@@ -26,7 +26,8 @@
           "stem": "Crash_Zoom_MinimaxH3_v1",
           "strength_model": 1.0,
           "trigger_source": "none",
-          "required": true
+          "required": true,
+          "download_managed": false
         }
       ]
     },
@@ -39,7 +40,8 @@
           "strength_model": 2.0,
           "trigger_source": "none",
           "scale_note": "1.0 ≈ 20°",
-          "required": true
+          "required": true,
+          "download_managed": false
         }
       ]
     },

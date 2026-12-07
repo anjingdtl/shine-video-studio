@@ -2318,7 +2318,9 @@ def make_render_request(
             strategy_projection = project_strategy_for_shot_mode(
                 base_strategy,
                 target_mode,  # type: ignore[arg-type]
-                has_motion_lora_intent=has_specialized_motion_lora_intent(spec.camera),
+                has_motion_lora_intent=has_specialized_motion_lora_intent(
+                    spec.camera, explicit_preset=spec.motion_lora_preset,
+                ),
             )
             strategy = strategy_projection.effective_strategy
             if strategy_projection.warnings:
@@ -2566,13 +2568,26 @@ def make_render_request(
         transfer_warnings = collect_unbound_transfer_families(profile.media_transfers, manifest, assets)
         transfer_warning_lines = [unbound_transfer_family_warning(family) for family in transfer_warnings]
 
+    from shine.comfyops.loras import project_h3_motion_loras
+
+    motion_resolution = (
+        dict(frozen_generation.get("motion_lora_resolution") or {
+            "preset": "none", "resolved_preset": None, "motion_loras": [], "fallback_reason": None,
+        })
+        if frozen_generation
+        else project_h3_motion_loras(
+            spec.camera, explicit_preset=spec.motion_lora_preset, generation_mode=compiled.mode.value,
+            variant_id=strategy.model_variant_id if strategy is not None else "h3-ref2va-int8-convrot",
+            db=db, settings=settings,
+        )
+    )
     if strategy is not None and body.provider == RenderProvider.COMFYUI:
         # Per-shot dynamic compilation preflight: build this shot's graph now
         # so the request carries its real execution identity (graph hash and
         # checkpoint) and every named refusal (limits, unverified recipes,
         # video references without a proven loader) fires at request time -
         # the Worker re-compiles the same deterministic graph before submit.
-        from shine.comfyops.loras import resolve_h3_motion_loras
+        from shine.comfy.graph_compiler import MotionLoraSpec
         from shine.foundation.h3 import (
             DEFAULT_LOW_VRAM_ATTENTION_TOKEN_THRESHOLD,
             GraphCompileError,
@@ -2621,9 +2636,9 @@ def make_render_request(
             **counts,
         )
         try:
-            motion_loras = resolve_h3_motion_loras(
-                spec.camera, db=db, settings=settings, variant_id=strategy.model_variant_id,
-            ) if not resolution.manual and not offline and not is_fl2va_graph else ()
+            motion_loras = tuple(
+                MotionLoraSpec(**item) for item in motion_resolution["motion_loras"]
+            ) if not offline and not is_fl2va_graph else ()
             compiled_strategy_graph = compile_h3_graph(
                 generation_mode=shot_mode,
                 variant_id=strategy.model_variant_id,
@@ -2767,6 +2782,7 @@ def make_render_request(
         "strategy_projection": (
             strategy_projection.to_dict() if strategy_projection is not None else None
         ),
+        "motion_lora_resolution": motion_resolution,
         "warnings": [
             *compiled.warnings,
             *mode_warning_lines,

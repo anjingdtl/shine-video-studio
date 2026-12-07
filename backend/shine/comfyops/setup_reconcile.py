@@ -58,6 +58,8 @@ def _capability_catalog(capability: str) -> dict:
         return deployment.load_deployment_catalog(deployment.RELAYVSR_CATALOG)
     if capability == CAPABILITY_H3_LMS:
         return deployment.load_deployment_catalog(LMS_CATALOG)
+    if capability == "h3_motion_loras":
+        return deployment.load_deployment_catalog(deployment.H3_MOTION_LORA_CATALOG)
     if capability == "image_loras":
         return deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG)
     if capability == "character_sheet":
@@ -259,7 +261,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
 
                     candidates.append({**item, "component_id": component["component_id"],
                                        "path": str(source), "stat": _stat_identity(source.stat())})
-        if capability in {"image_loras", "character_sheet"}:
+        if capability in deployment.FILES_ONLY_CAPABILITIES:
             from shine.comfyops.existing_installation import _stat_identity
             from shine.comfyops.loras import managed_user_loras_dir
 
@@ -325,10 +327,15 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         candidate_dirs = [cache_root, *(Path(row["path"]).parent for row in candidates)]
         registered = register_verified_packages(db, verified, catalog, root=report["root"],
                                                 extra_roots=candidate_dirs)
-        if capability in {"image_loras", "character_sheet"}:
+        if capability in deployment.FILES_ONLY_CAPABILITIES:
             from shine.comfyops.loras import IMAGE_LORA_BASE, sync_discovered_loras
 
-            sync_discovered_loras(db, settings, base_model=IMAGE_LORA_BASE)
+            sync_discovered_loras(
+                db, settings, base_model=IMAGE_LORA_BASE if capability != "h3_motion_loras" else "minimax_h3",
+            )
+            from shine.comfyops.loras import ensure_style_lora_extra_paths_config
+
+            ensure_style_lora_extra_paths_config(settings)
         verified_keys = {_verified_key(row) for row in verified}
         required = _required_keys(catalog, capability)
         complete = bool(required) and required <= verified_keys

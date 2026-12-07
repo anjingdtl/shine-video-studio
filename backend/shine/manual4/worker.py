@@ -37,9 +37,11 @@ from shine.foundation.h3 import (
     H3ExecutionError,
     H3ExecutionRequest,
     H3ReferenceInput,
+    MotionLoraSpec,
     SecondPassConfig,
     StyleLoraError,
     StyleLoraSpec,
+    apply_motion_lora_triggers,
     apply_style_lora_triggers,
     comfy_history_error_code,
     compile_h3_graph,
@@ -59,6 +61,7 @@ from shine.foundation.h3 import (
     reconcile_submission,
     recover_relayvsr_x2_output,
     run_relayvsr_x2_upscale,
+    verify_frozen_motion_loras,
 )
 from shine.foundation.materials import resolve_library_version_file
 from shine.manual4.comfy.managed_instance import managed_m4_comfyui, reconcile_m4_renderer
@@ -609,7 +612,10 @@ def _execute_single_job(
         ok, err_code = validate_frozen_prompt_for_shot(db, shot, prompt_row) if shot else (False, "M4_SHOT_NOT_FOUND")
         raw_style_loras = list((run_info.get("config") or {}).get("style_loras") or [])
         expected_effective_sha = (
-            sha256_bytes(apply_style_lora_triggers(prompt_row.prompt_text, raw_style_loras).encode())
+            sha256_bytes(apply_motion_lora_triggers(
+                apply_style_lora_triggers(prompt_row.prompt_text, raw_style_loras),
+                snap_item.get("motion_loras") or [],
+            ).encode())
             if prompt_row is not None
             else ""
         )
@@ -1055,6 +1061,14 @@ def _execute_single_job(
         uses_continuity_last = bool(snap_item.get("uses_continuity_last_frame"))
 
         resolved_loras: tuple[StyleLoraSpec, ...] = ()
+        motion_loras = tuple(MotionLoraSpec(**item) for item in (snap_item.get("motion_loras") or []))
+        if motion_loras and video_stub is None:
+            if object_info is None and comfy_client is not None:
+                object_info = comfy_client.object_info()
+            if platform_factory is None or settings is None:
+                raise H3ExecutionError("LORA_NOT_VISIBLE_IN_COMFYUI", "无法核对冻结的 Motion LoRA 文件身份。")
+            with platform_factory() as pdb:
+                verify_frozen_motion_loras(pdb, settings, motion_loras, object_info=object_info or {})
         if raw_style_loras:
             if video_stub is None and comfy_client is not None and object_info is None:
                 object_info = comfy_client.object_info()
@@ -1118,6 +1132,7 @@ def _execute_single_job(
                 low_vram_attention=stub_decision.enabled,
                 low_vram_decision=stub_decision,
                 style_loras=resolved_loras,
+                motion_loras=motion_loras,
             )
     except (H3ExecutionError, GraphCompileError, StyleLoraError) as exc:
         return _fail_job_precheck(
@@ -1322,6 +1337,7 @@ def _execute_single_job(
                 retry_on_oom_with_low_vram=oom_retry_enabled,
                 first_frame_guide_slot=guide_slot,
                 style_loras=resolved_loras,
+                motion_loras=motion_loras,
             )
             render_timeout_s = float(
                 max(60, int(getattr(settings, "comfy_render_timeout_seconds", 3600) or 3600))

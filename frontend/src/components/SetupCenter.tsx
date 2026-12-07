@@ -115,7 +115,7 @@ const CAP_LABELS: Record<CapabilityKey, string> = {
   moss_fast_lora: 'MOSS 4步加速 LoRA', moss_base: 'MOSS Base 底座模式',
   vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
   h3_lms: 'H3 LMS 细节精修',
-  image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照',
+  image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照', h3_motion_loras: 'H3 专用 Motion LoRA',
 };
 
 /**
@@ -159,7 +159,7 @@ type DetectionSnapshot = {
 
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
   h3: false, image: false, moss_krea2: false, moss_fast_lora: false, moss_base: false,
-  vlm: false, asr: false, relayvsr: false, h3_lms: false, image_loras: false, character_sheet: false,
+  vlm: false, asr: false, relayvsr: false, h3_lms: false, image_loras: false, character_sheet: false, h3_motion_loras: false,
 };
 
 function readSnapshot(): DetectionSnapshot | null {
@@ -380,6 +380,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const characterSheetPack = summary?.capabilities?.character_sheet;
   const characterSheetWant = caps.character_sheet && !characterSheetPack?.facts?.RESOURCE_REGISTERED;
   const characterSheetBytes = characterSheetPack?.missing_bytes ?? null;
+  const motionPack = summary?.capabilities?.h3_motion_loras;
+  const motionWant = caps.h3_motion_loras && !motionPack?.facts?.RESOURCE_REGISTERED;
+  const motionBytes = motionPack?.missing_bytes ?? null;
 
   const h3Bytes = selectedVariant?.total_bytes ?? 0;
   // 下载量读后端同一结论里的实际缺项。summary 未返回时显示未知。
@@ -413,8 +416,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (lmsWant) rows.push({ key: 'h3_lms', label: CAP_LABELS.h3_lms, bytes: lmsBytes });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
+    if (motionWant) rows.push({ key: 'h3_motion_loras', label: CAP_LABELS.h3_motion_loras, bytes: motionBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, motionWant, motionBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -427,14 +431,14 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const selectedCaps = CAPABILITY_ORDER.filter((key) => caps[key]);
   const anyCapSelected = selectedCaps.length > 0;
   const onlyLoraPacks = selectedCaps.length > 0
-    && selectedCaps.every((key) => key === 'image_loras' || key === 'character_sheet');
+    && selectedCaps.every((key) => key === 'image_loras' || key === 'character_sheet' || key === 'h3_motion_loras');
 
   const actionLabel = useMemo(() => {
     if (!anyCapSelected) {
       return pendingRepair ? '自动补装缺失基础工具' : '勾选上方能力后开始准备';
     }
     if (!capabilityRows.length) {
-      if (caps.relayvsr || caps.h3_lms || caps.image_loras || caps.character_sheet || caps.moss_fast_lora || caps.moss_base) {
+      if (caps.relayvsr || caps.h3_lms || caps.image_loras || caps.character_sheet || caps.h3_motion_loras || caps.moss_fast_lora || caps.moss_base) {
         return '确认整备所选能力';
       }
       return pendingRepair ? '自动补装缺失基础工具' : '确认并完成配置（不下载）';
@@ -448,10 +452,10 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (row.key === 'vlm') return `确认下载画面审片权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'asr') return `确认下载语音核对权重（约 ${gib(row.bytes)}）`;
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 精修权重（约 ${gib(row.bytes)}）`;
-    if (row.key === 'image_loras' || row.key === 'character_sheet' || row.key === 'h3_lms') return '确认整备所选能力';
+    if (row.key === 'image_loras' || row.key === 'character_sheet' || row.key === 'h3_motion_loras' || row.key === 'h3_lms') return '确认整备所选能力';
     if (selectedVariant && !selectedVariant.auto_download_allowed) return '确认准备 H3 候选模型';
     return `确认准备 H3 权重（约 ${gib(row.bytes)}）`;
-  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.h3_lms, caps.image_loras, caps.character_sheet, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
+  }, [anyCapSelected, capabilityRows, caps.relayvsr, caps.h3_lms, caps.image_loras, caps.character_sheet, caps.h3_motion_loras, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
 
   // The H3 scheme is a condition of the H3 capability alone: preparing only
   // image or review weights must not wait for an H3 variant that was never
@@ -494,7 +498,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
           port: installation?.port ?? env?.port?.selected ?? env?.port?.port ?? undefined,
           variant_id: capabilities.includes('h3') ? selectedVariant?.variant_id : undefined,
           verify_runtime: true,
-          deep_scan: !capabilities.every((key) => key === 'image_loras' || key === 'character_sheet')
+          deep_scan: !capabilities.every((key) => key === 'image_loras' || key === 'character_sheet' || key === 'h3_motion_loras')
             && (capabilities.length !== 1 || capabilities[0] !== 'relayvsr' || !relayvsrPresent),
         }));
       setResult(capabilities.length === 1 && capabilities[0] === 'relayvsr'
@@ -745,6 +749,13 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             onChange={(event) => toggleCap('character_sheet', event.target.checked)} />
           <Sparkles size={14} /><span><b>角色五视图定妆照（约 304 MiB）</b>
             <em>{characterSheetPack?.summary ?? '正在读取本机文件状态'}</em></span>
+        </label>
+        <label className="setup-cap">
+          <input type="checkbox" checked={caps.h3_motion_loras} disabled={!!running}
+            onChange={(event) => toggleCap('h3_motion_loras', event.target.checked)} />
+          <Sparkles size={14} /><span><b>H3 专用 Motion LoRA（5 组预设 / 6 个权重，可选）</b>
+            <em>{motionPack?.summary ?? '正在读取本机文件状态'}</em>
+            <em>可下载缺件：{gib(motionBytes)}；急推与荷兰角支持本地导入。缺件时使用原生 H3。</em></span>
         </label>
       </div>
 

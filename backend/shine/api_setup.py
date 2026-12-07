@@ -1805,9 +1805,9 @@ class PrepareRequest(BaseModel):
     project_id: str | None = None
     capabilities: list[Literal[
         "h3", "image", "moss_krea2", "moss_fast_lora", "moss_base",
-        "vlm", "asr", "relayvsr", "h3_lms", "image_loras", "character_sheet",
+        "vlm", "asr", "relayvsr", "h3_lms", "image_loras", "character_sheet", "h3_motion_loras",
     ]] = Field(
-        min_length=1, max_length=11,
+        min_length=1, max_length=12,
     )
     installation_path: str | None = Field(default=None, max_length=1024)
     port: int | None = Field(default=None, ge=1024, le=65535)
@@ -2035,7 +2035,9 @@ def setup_prepare_execute(body: PrepareRequest, actor: Operator, settings: Setti
     if body.project_id:
         require_project(db, body.project_id)
     resolved = resolve_installation(db, settings, path=body.installation_path)
-    files_only = set(body.capabilities).issubset({"image_loras", "character_sheet"})
+    from shine.comfyops.deployment import FILES_ONLY_CAPABILITIES
+
+    files_only = set(body.capabilities).issubset(FILES_ONLY_CAPABILITIES)
     if resolved["choice_required"] and not files_only:
         raise HTTPException(409, "INSTALLATION_SELECTION_REQUIRED")
     selected = resolved["selected"] or {}

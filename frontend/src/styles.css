@@ -2902,3 +2902,11 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .spatial-camera-label{font-size:10px;fill:var(--muted)}
 .spatial-movements{font-size:11px;color:var(--ink-2)}
 .spatial-movements ul{margin:4px 0 0;padding-left:18px}
+.motion-lora-panel { margin: 12px 0; min-width: 0; }
+.motion-lora-panel p { font-size: 12px; line-height: 1.6; }
+.motion-lora-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; }
+.motion-lora-preset { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; min-width: 0; }
+.motion-lora-weight { overflow-wrap: anywhere; opacity: .8; }
+.motion-lora-selector { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.motion-lora-selector select { max-width: 100%; }
+.motion-lora-selector .status-badge { white-space: normal; overflow-wrap: anywhere; }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -23,6 +23,7 @@ from shine.comfyops.loras import (
     freeze_image_lora_style,
     image_style_payload,
     import_style_lora,
+    list_h3_motion_lora_presets,
     list_style_loras,
     probe_live_lora_object_info,
     project_style_lora_asset,
@@ -90,15 +91,23 @@ def resolve_image_style_request(
 
 
 @router.get("")
-def get_loras(request: Request, db: DBSession, base_model: StyleLoraBase = H3_LORA_BASE) -> dict[str, Any]:
+def get_loras(
+    request: Request, db: DBSession,
+    base_model: Literal["h3", "minimax_h3", "qwen_image_21", "krea2"] = H3_LORA_BASE,
+) -> dict[str, Any]:
     """Discover built-in realism LoRA and project live ComfyUI visibility."""
     settings = request.app.state.settings
+    if base_model == "h3":
+        base_model = H3_LORA_BASE
     if base_model == IMAGE_LORA_BASE:
         live_info, _ = probe_live_lora_object_info(db, settings, base_model=base_model)
         db.execute(text("BEGIN IMMEDIATE"))
         result = list_style_loras(db, settings, base_model=base_model, object_info=live_info, probe_comfy=False)
     else:
-        result = list_style_loras(db, settings, base_model=base_model)
+        live_info, _ = probe_live_lora_object_info(db, settings, base_model=base_model)
+        result = list_style_loras(db, settings, base_model=base_model, object_info=live_info, probe_comfy=False)
+        if base_model == H3_LORA_BASE:
+            result["motion_presets"] = list_h3_motion_lora_presets(db, settings, object_info=live_info)
     db.commit()
     if base_model == IMAGE_LORA_BASE:
         # The generation forms read this ledger to let a person assemble a

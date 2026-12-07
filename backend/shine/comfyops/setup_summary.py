@@ -53,6 +53,7 @@ CATALOG_FILE_BY_CAPABILITY = {
     CAPABILITY_H3_LMS: LMS_CATALOG,
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
+    "h3_motion_loras": deployment.H3_MOTION_LORA_CATALOG,
 }
 H3_CATALOG = "h3-ref2va-windows-x64"
 
@@ -69,14 +70,15 @@ CAPABILITY_LABELS = {
     CAPABILITY_H3_FL2VA: "H3 FL2VA（首帧 / 首尾帧）",
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色五视图定妆照",
+    "h3_motion_loras": "H3 专用 Motion LoRA（5 组预设 / 6 个权重）",
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
     *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
-    "image_loras", "character_sheet",
+    "image_loras", "character_sheet", "h3_motion_loras",
 })
-IMAGE_LORA_PACK_CAPABILITIES = frozenset({"image_loras", "character_sheet"})
+IMAGE_LORA_PACK_CAPABILITIES = deployment.FILES_ONLY_CAPABILITIES
 
 
 # --- installation selection -------------------------------------------------
@@ -509,6 +511,8 @@ def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, 
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
     if capability == CAPABILITY_H3_LMS:
+        return set(_catalog_components(catalog))
+    if capability == "h3_motion_loras":
         return set(_catalog_components(catalog))
     if capability == "image_loras":
         return set(_catalog_components(catalog)).intersection(deployment.IMAGE_LORA_COMPONENTS)
@@ -1298,6 +1302,7 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
             "state": "READY",
             "label": "权重已核验，可生成 16:9 角色五视图定妆照"
             if capability == "character_sheet"
+            else "权重已核验，由 H3 单镜预设按需加载" if capability == "h3_motion_loras"
             else "权重已核验，由素材生图加载",
         }
     elif (
@@ -1376,6 +1381,13 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
         return "FOUND", "已找到资源，尚未核验并登记。", {
             "code": "FILES_NOT_VERIFIED", "label": "核验已有文件",
             "reason": "文件已在本机，还没有逐字节核验。", "action": "RECONCILE",
+        }
+    if capability == "h3_motion_loras":
+        if facts.get("RESOURCE_REGISTERED"):
+            return "READY", "已核验可下载权重；未公开 pin 的两项可通过 LoRA 导入。本能力缺席时使用原生 H3。", None
+        return "VERIFIED", "Motion LoRA 已核验，待放入受管目录。", {
+            "code": "FILES_PENDING_PLACEMENT", "label": "整备 Motion LoRA",
+            "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if capability == "image_loras":
         if facts.get("RESOURCE_REGISTERED"):

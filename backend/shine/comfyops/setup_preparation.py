@@ -37,6 +37,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 
 from shine.comfyops.capability import CAPABILITY_H3_LMS
+from shine.comfyops.deployment import FILES_ONLY_CAPABILITIES
 from shine.materialprep.engines import moss_krea2
 from shine.models import AppSetting, utcnow
 
@@ -65,7 +66,7 @@ STEP_LABELS = {
 }
 
 
-IMAGE_LORA_PACK_CAPS = frozenset({"image_loras", "character_sheet"})
+IMAGE_LORA_PACK_CAPS = FILES_ONLY_CAPABILITIES
 MOSS_ALL_CAPS = moss_krea2.SETUP_CAPABILITIES
 
 

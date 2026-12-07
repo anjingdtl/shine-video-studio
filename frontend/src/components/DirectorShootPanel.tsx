@@ -29,6 +29,7 @@ import {
   type VariantAvailability,
 } from '../api';
 import { StyleLoraAssemblyPanel } from '../shared/StyleLoraAssemblyPanel';
+import { MotionLoraBadge, MotionLoraPresetPanel } from '../shared/MotionLoraPresetPanel';
 import { ElapsedTime } from '../shared/ElapsedTime';
 import { frameSize, ORIENTATION_LABELS, RESOLUTION_SCALES, scaleLabel, type Orientation } from '../outputFrame';
 import { useRailPresent, useStageRail } from './StageRail';
@@ -663,6 +664,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
                           ? `（未应用：${g.excluded_features.map((f) => f.reason).join('；')}）`
                           : ''}
                         {g.mode_resolution?.warning ? ` · 提示：${g.mode_resolution.warning}` : ''}
+                        <MotionLoraBadge resolution={g.motion_lora_resolution} />
                       </li>;
                     })}
                   </ul>
@@ -806,6 +808,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
             loraSupported={selectedVariantLoraSupported}
             disabled={running || busy !== ''}
           />
+          <MotionLoraPresetPanel />
         </div>
 
         {problem && !blockers.length && <p role="alert" className="form-error">{describeError(problem)}</p>}

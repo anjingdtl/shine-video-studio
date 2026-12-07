@@ -22,12 +22,14 @@ from shine.foundation.h3 import (
     H3ExecutionError,
     ModePolicyError,
     ModeResolution,
+    MotionLoraSpec,
     SecondPassSpec,
     ShotStrategyProjection,
     StyleLoraConfig,
     StyleLoraError,
     StyleLoraSpec,
     UpscaleConfig,
+    apply_motion_lora_triggers,
     apply_style_lora_triggers,
     compile_h3_graph,
     compile_h3_ref2va_graph,
@@ -38,11 +40,16 @@ from shine.foundation.h3 import (
     extract_last_frame_png,
     extract_video_output,
     fl2va_machine_readiness_for_platform,
+    has_specialized_motion_lora_intent,
+    project_h3_motion_loras,
     project_strategy_for_shot_mode,
+    resolve_h3_motion_loras,
     resolve_shot_generation_mode,
     same_scene_cut_anchor_timestamp,
     same_scene_cut_window,
+    validate_motion_lora_preset,
     verified_variants_catalog,
+    verify_frozen_motion_loras,
 )
 
 
@@ -80,6 +87,7 @@ def compile_m4_h3_workflow(
     object_info: dict[str, Any] | None = None,
     low_vram_attention: bool | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> CompiledWorkflow:
     """Single mode-aware graph compiler adapter for Manual4 (Ref2VA / I2VA / FL2VA)."""
     _ = (aspect_ratio, resolution_scale)
@@ -96,6 +104,7 @@ def compile_m4_h3_workflow(
             object_info=object_info,
             low_vram_attention=low_vram_attention,
             style_loras=style_loras,
+            motion_loras=motion_loras,
         )
     except (GraphCompileError, H3ExecutionError) as exc:
         code_map = {
@@ -119,6 +128,7 @@ def compile_m4_ref2va_workflow(
     object_info: dict[str, Any] | None = None,
     low_vram_attention: bool | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
 ) -> CompiledWorkflow:
     _ = (aspect_ratio, resolution_scale)
     try:
@@ -133,6 +143,7 @@ def compile_m4_ref2va_workflow(
             object_info=object_info,
             low_vram_attention=low_vram_attention,
             style_loras=style_loras,
+            motion_loras=motion_loras,
         )
     except (GraphCompileError, H3ExecutionError) as exc:
         code_map = {
@@ -143,6 +154,13 @@ def compile_m4_ref2va_workflow(
 
 
 __all__ = [
+    "verify_frozen_motion_loras",
+    "validate_motion_lora_preset",
+    "resolve_h3_motion_loras",
+    "has_specialized_motion_lora_intent",
+    "project_h3_motion_loras",
+    "apply_motion_lora_triggers",
+    "MotionLoraSpec",
     "ACCELERATORS",
     "AUDIO_REFERENCE_LIMIT",
     "FL2VA_ACCELERATORS",
