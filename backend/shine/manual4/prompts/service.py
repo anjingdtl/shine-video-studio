@@ -917,6 +917,7 @@ def update_shot_render_options(
     blocking_anchor: str | None = None,
     generation_mode_override: str | None = None,
     frame_roles: dict[str, str | None] | None = None,
+    tail_continuity_mode: str | None = None,
 ) -> dict[str, Any]:
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
     prev_ar = shot.aspect_ratio
@@ -927,6 +928,7 @@ def update_shot_render_options(
     span = dict(shot.source_span or {}) if isinstance(shot.source_span, dict) else {}
     prev_mode_override = str(span.get("generation_mode_override") or "auto")
     prev_frame_roles = dict(span.get("frame_roles") or {}) if isinstance(span.get("frame_roles"), dict) else {}
+    prev_tail_cm = str(span.get("tail_continuity_mode") or "auto")
     if aspect_ratio is not None:
         ar = aspect_ratio.strip()
         if ar not in {"16:9", "9:16"}:
@@ -988,6 +990,19 @@ def update_shot_render_options(
         else:
             span.pop("frame_roles", None)
         if cleaned_roles != prev_frame_roles:
+            span_changed = True
+    if tail_continuity_mode is not None:
+        norm_tail_cm = tail_continuity_mode.strip().lower()
+        if norm_tail_cm not in {"auto", "next_first_frame", "off"}:
+            raise HTTPException(
+                422,
+                {"code": "M4_TAIL_CONTINUITY_INVALID", "message": f"不支持的尾帧衔接方式：{norm_tail_cm}"},
+            )
+        if norm_tail_cm == "auto":
+            span.pop("tail_continuity_mode", None)
+        else:
+            span["tail_continuity_mode"] = norm_tail_cm
+        if norm_tail_cm != prev_tail_cm:
             span_changed = True
     if span_changed:
         shot.source_span = span
@@ -1084,6 +1099,7 @@ def update_shot_render_options(
             payload={
                 "aspect_ratio": shot.aspect_ratio,
                 "continuity_mode": shot.continuity_mode,
+                "tail_continuity_mode": str(span.get("tail_continuity_mode") or "auto"),
                 "anchor_shot_id": shot.anchor_shot_id,
                 "carry_prev_tail": bool(shot.carry_prev_tail),
                 "blocking_anchor": str(shot.blocking_anchor or ""),
@@ -1098,6 +1114,7 @@ def update_shot_render_options(
         "shot_revision": shot.revision,
         "aspect_ratio": shot.aspect_ratio,
         "continuity_mode": shot.continuity_mode,
+        "tail_continuity_mode": str(span.get("tail_continuity_mode") or "auto"),
         "anchor_shot_id": shot.anchor_shot_id,
         "carry_prev_tail": bool(shot.carry_prev_tail),
         "blocking_anchor": str(shot.blocking_anchor or ""),

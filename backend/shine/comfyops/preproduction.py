@@ -534,13 +534,21 @@ def _enforce_continuity_reference(db, project_id, request, ref, *, data_dir=None
     source job, the same mode, the same bytes.
     """
     from shine.media.continuity import load_continuity_reference
+    from shine.schemas import FrameRole
 
     continuity = request.shot_spec.continuity
-    if continuity.mode.value == "cut" or not continuity.previous_job_id:
-        raise HTTPException(409, "PREPRODUCTION_CONTINUITY_INVALID")
+    is_next_first = ref.frame_role == FrameRole.LAST and bool(continuity.next_job_id)
+    if is_next_first:
+        source_job_id = continuity.next_job_id
+        cont_mode = "next_first_frame"
+    else:
+        if continuity.mode.value == "cut" or not continuity.previous_job_id:
+            raise HTTPException(409, "PREPRODUCTION_CONTINUITY_INVALID")
+        source_job_id = continuity.previous_job_id
+        cont_mode = continuity.mode.value
     try:
         derived = load_continuity_reference(
-            db, project_id, ref.asset_id, continuity.previous_job_id, continuity.mode.value,
+            db, project_id, ref.asset_id, source_job_id, cont_mode,
         )
     except ValueError as exc:
         raise HTTPException(409, "PREPRODUCTION_CONTINUITY_OUTDATED") from exc

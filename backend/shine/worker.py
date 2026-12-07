@@ -2063,16 +2063,23 @@ def _load_comfy_context(
                 details={"label": item.label, "asset_id": item.asset_id},
             )
         from shine.media.continuity import load_continuity_reference
+        from shine.schemas import FrameRole
 
         continuity = request.shot_spec.continuity
-        if continuity.mode.value == "cut" or not continuity.previous_job_id:
-            raise ComfyReferenceError(
-                "A continuity reference has no bound source job",
-                details={"label": item.label, "asset_id": item.asset_id},
-            )
+        if item.frame_role == FrameRole.LAST and continuity.next_job_id:
+            source_job_id = continuity.next_job_id
+            cont_mode = "next_first_frame"
+        else:
+            if continuity.mode.value == "cut" or not continuity.previous_job_id:
+                raise ComfyReferenceError(
+                    "A continuity reference has no bound source job",
+                    details={"label": item.label, "asset_id": item.asset_id},
+                )
+            source_job_id = continuity.previous_job_id
+            cont_mode = continuity.mode.value
         try:
             assets[item.asset_id] = load_continuity_reference(
-                db, job.project_id, item.asset_id, continuity.previous_job_id, continuity.mode.value,
+                db, job.project_id, item.asset_id, source_job_id, cont_mode,
             )
         except ValueError as exc:
             raise ComfyReferenceError(

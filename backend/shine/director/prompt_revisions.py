@@ -626,10 +626,12 @@ def _prompt_preview_body(db, project, shot: Shot):
 
 def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False) -> dict[str, Any]:
     """The prompt a person would edit: the compiler's preview plus the frozen row."""
+    from shine.media.continuity import resolve_next_first_frame_source
     from shine.services import make_render_request
 
     spec = _spec_of(shot)
     frozen = _latest(db, shot.id, "FROZEN")
+    _next_job, next_first_info = resolve_next_first_frame_source(db, project.id, shot)
     payload: dict[str, Any] = {
         "shot_id": shot.id,
         "shot_revision": shot.revision,
@@ -638,6 +640,8 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
         "dialogue": [line.model_dump(mode="json") for line in spec.dialogue],
         "has_bindings": bool(_binding_inputs(db, shot)),
         "generation_mode_override": spec.generation_mode_override or "auto",
+        "tail_continuity_mode": spec.tail_continuity_mode or "auto",
+        "next_first_frame_source": next_first_info,
         "mode_resolution": None,
     }
     try:

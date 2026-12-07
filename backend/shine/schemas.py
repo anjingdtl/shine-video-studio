@@ -208,6 +208,8 @@ class ContinuitySettings(APIModel):
     )
     previous_shot_id: str | None = None
     previous_job_id: str | None = None
+    next_shot_id: str | None = None
+    next_job_id: str | None = None
     anchor_shot_id: str | None = None
     anchor_job_id: str | None = None
     carry_prev_tail: bool = False
@@ -233,6 +235,10 @@ class ContinuitySettings(APIModel):
         # Preserve byte-identical historical ShotSpec hashes when new fields stay at defaults.
         data = handler(self)
         if isinstance(data, dict):
+            if self.next_shot_id is None:
+                data.pop("next_shot_id", None)
+            if self.next_job_id is None:
+                data.pop("next_job_id", None)
             if self.anchor_shot_id is None:
                 data.pop("anchor_shot_id", None)
             if self.anchor_job_id is None:
@@ -731,6 +737,8 @@ class ShotSpec(APIModel):
     world: ShotWorld | None = None
     #: Optional per-shot generation mode override (None / "auto" -> mode_policy router).
     generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    #: Optional FL2VA tail-frame continuity bridge to the succeeding shot's frame 0.
+    tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_lists(self, handler):
@@ -759,6 +767,8 @@ class ShotSpec(APIModel):
                 data.pop("world", None)
             if data.get("generation_mode_override") in (None, "", "auto"):
                 data.pop("generation_mode_override", None)
+            if data.get("tail_continuity_mode") in (None, "", "auto"):
+                data.pop("tail_continuity_mode", None)
         return data
 
     @model_validator(mode="after")

@@ -2029,8 +2029,19 @@ export type ShotModeResolution = {
   first_frame_asset_id?: string | null;
   last_frame_asset_id?: string | null;
   uses_continuity_first_frame?: boolean;
+  uses_continuity_last_frame?: boolean;
   blocked_code?: string | null;
   blocked_message?: string | null;
+};
+
+export type ShotNextFirstFrameSource = {
+  has_next_shot: boolean;
+  available: boolean;
+  shot_id?: string | null;
+  shot_code?: string | null;
+  job_id?: string | null;
+  reason_code?: string | null;
+  message?: string | null;
 };
 
 export type ShotPromptView = {
@@ -2042,6 +2053,8 @@ export type ShotPromptView = {
   has_bindings: boolean;
   mode: string | null;
   generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off' | string;
+  next_first_frame_source?: ShotNextFirstFrameSource | null;
   mode_resolution?: ShotModeResolution | null;
   strategy_projection?: ShotStrategyProjection | null;
   prompt: string;
@@ -2064,12 +2077,17 @@ export const fetchShotPrompt = (projectId: string, shotId: string, compiler = fa
 export const updateShotGenerationMode = (
   projectId: string,
   shotId: string,
-  generation_mode_override: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
-) =>
-  api<ShotPromptView>(
+  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
+  tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off',
+) => {
+  const payload: Record<string, string> = {};
+  if (generation_mode_override !== undefined) payload.generation_mode_override = generation_mode_override;
+  if (tail_continuity_mode !== undefined) payload.tail_continuity_mode = tail_continuity_mode;
+  return api<ShotPromptView>(
     `/projects/${projectId}/director/storyboard/shots/${shotId}/generation-mode`,
-    json('PUT', { generation_mode_override }),
+    json('PUT', payload),
   );
+};
 
 export const saveShotPrompt = (projectId: string, shotId: string, body: {
   prompt: string; mode: string; freeze: boolean; expected_revision?: number;

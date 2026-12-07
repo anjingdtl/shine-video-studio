@@ -718,6 +718,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     opts: {
       aspect_ratio?: string;
       continuity_mode?: string;
+      tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
       generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
       frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
     },
@@ -1973,6 +1974,34 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         <option value="last_frame">尾帧延续</option>
                       </select>
                     </label>
+                    {sh.next_first_frame_source?.has_next_shot && (
+                      <label>
+                        尾帧：
+                        <select
+                          className="m4-input"
+                          aria-label={`${sh.shot_code} 尾帧衔接`}
+                          style={{ width: 180 }}
+                          disabled={busyKey !== null || hasActiveRun}
+                          value={sh.tail_continuity_mode || 'auto'}
+                          onChange={(e) =>
+                            void handleOptionChange(sh.id, {
+                              tail_continuity_mode: e.target.value as 'auto' | 'next_first_frame' | 'off',
+                            })
+                          }
+                        >
+                          <option value="auto">
+                            {sh.next_first_frame_source.available
+                              ? `自动（FL2VA 接 ${sh.next_first_frame_source.shot_code} 首帧）`
+                              : '自动（后镜未出片）'}
+                          </option>
+                          <option value="next_first_frame">
+                            接续 {sh.next_first_frame_source.shot_code} 首帧
+                            {sh.next_first_frame_source.available ? '' : '（待出片）'}
+                          </option>
+                          <option value="off">仅用手动尾帧图</option>
+                        </select>
+                      </label>
+                    )}
                     <label>
                       模式：
                       <select
@@ -2021,6 +2050,26 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       {sh.mode_resolution.reason}
                     </div>
                   )}
+                  {!hasActiveRun && displayedMode === 'FL2VA' && !sh.mode_resolution?.blocked_code && (
+                    <div className="m4-footer-note" style={{ marginTop: 4 }}>
+                      FL2VA 帧源：首帧 = {sh.mode_resolution?.uses_continuity_first_frame ? '上一镜尾帧' : '绑定首帧图'}
+                      {' · '}
+                      尾帧 ={' '}
+                      {sh.mode_resolution?.uses_continuity_last_frame
+                        ? `后一镜 ${sh.next_first_frame_source?.shot_code ?? ''} 首帧`
+                        : '手动绑定尾帧图'}
+                    </div>
+                  )}
+                  {!hasActiveRun &&
+                    sh.tail_continuity_mode === 'next_first_frame' &&
+                    sh.next_first_frame_source &&
+                    !sh.next_first_frame_source.available &&
+                    !sh.mode_resolution?.blocked_message &&
+                    sh.next_first_frame_source.message && (
+                      <div className="m4-badge warn" style={{ marginTop: 4, display: 'inline-block' }}>
+                        {sh.next_first_frame_source.message}
+                      </div>
+                    )}
                   {secondPassMode !== 'off' && sh.second_pass_supported === false && (
                     <div className="m4-footer-note" style={{ marginTop: 4 }}>
                       二次精修仅支持 Ref2VA 模式，本镜（{sh.resolved_generation_mode}）未应用二次精修（不影响其他镜头）。

@@ -101,17 +101,26 @@ def profile_metadata(graph, mode, parameter_map, media_transfers):
     weights = _weight_names(graph)
     identity = resolve_variant(graph, weights)
     verified = identity["verified"]
-    has_soft = (
-        mode == "Ref2VA"
-        and any(k.startswith(("reference_subject_", "reference_picture_", "reference_image_"))
-                for k in parameter_map)
+    has_image_slot = any(
+        k.startswith(("reference_subject_", "reference_picture_", "reference_image_"))
+        for k in parameter_map
     )
+    has_fl2va_node = any(
+        isinstance(node, dict) and node.get("class_type") == "MiniMaxH3ImageToVideo"
+        for node in (graph or {}).values()
+    )
+    has_soft = mode in {"Ref2VA", "I2VA", "FL2VA"} and has_image_slot
+    has_hard = mode in {"I2VA", "FL2VA"} and has_image_slot and has_fl2va_node
     has_video_ref = (
         mode == "Ref2VA"
         and any(k.startswith("reference_video_") for k in parameter_map)
         and isinstance((media_transfers or {}).get("video"), dict)
     )
-    continuity_modes = ([SOFT] if has_soft else []) + ([VIDEO] if has_video_ref else [])
+    continuity_modes = (
+        ([SOFT] if has_soft else [])
+        + ([HARD] if has_hard else [])
+        + ([VIDEO] if has_video_ref else [])
+    )
     return {
         "model_family": "MiniMax-H3",
         "generation_mode": mode,
@@ -126,7 +135,7 @@ def profile_metadata(graph, mode, parameter_map, media_transfers):
         "graph_version": "registered-api-v1",
         "source": "registered_graph_and_explicit_mapping",
         "continuity_modes": continuity_modes,
-        "hard_continuity": "PENDING_HARD_CONTINUITY_TEST",
+        "hard_continuity": "VERIFIED_NATIVE_FL2VA" if has_hard else "PENDING_HARD_CONTINUITY_TEST",
         "video_reference": (
             "VERIFIED_TRANSFER" if has_video_ref
             else "SUPPORTED_NODE_UNVERIFIED_TRANSFER" if mode == "Ref2VA"

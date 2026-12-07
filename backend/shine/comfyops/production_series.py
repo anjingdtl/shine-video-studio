@@ -136,6 +136,8 @@ def _effective_spec(
     previous_shot_id: str | None,
     anchor_job_id: str | None = None,
     anchor_shot_id: str | None = None,
+    next_job_id: str | None = None,
+    next_shot_id: str | None = None,
 ) -> ShotSpec:
     """The shot spec with its continuity source bound to a real job.
 
@@ -145,21 +147,80 @@ def _effective_spec(
     """
     spec = ShotSpec.model_validate(shot.spec)
     mode = spec.continuity.mode.value
+    extra_next: dict[str, Any] = {}
+    if next_job_id or next_shot_id:
+        extra_next = {
+            "next_job_id": next_job_id,
+            "next_shot_id": next_shot_id or spec.continuity.next_shot_id,
+        }
     if mode == "cut":
-        return spec
+        if not extra_next:
+            return spec
+        continuity = spec.continuity.model_copy(update=extra_next)
+        return spec.model_copy(update={"continuity": continuity})
     if mode == "same_scene_cut":
         continuity = spec.continuity.model_copy(update={
             "anchor_job_id": anchor_job_id,
             "anchor_shot_id": anchor_shot_id or spec.continuity.anchor_shot_id,
             "previous_job_id": previous_job_id or anchor_job_id,
             "previous_shot_id": previous_shot_id or spec.continuity.previous_shot_id,
+            **extra_next,
         })
         return spec.model_copy(update={"continuity": continuity})
     continuity = spec.continuity.model_copy(update={
         "previous_job_id": previous_job_id,
         "previous_shot_id": previous_shot_id,
+        **extra_next,
     })
     return spec.model_copy(update={"continuity": continuity})
+
+
+def _resolve_item_next_first_frame_job(
+    db,
+    series: ProductionSeries,
+    shot: Shot,
+    frozen_gen: Mapping[str, Any] | None,
+) -> Job | None:
+    """Resolve the verified next-shot PASSED job when this item uses next-first-frame FL2VA."""
+    from shine.media.continuity import resolve_next_first_frame_source
+
+    spec = ShotSpec.model_validate(shot.spec)
+    tail_cm = (spec.tail_continuity_mode or "auto").strip().lower()
+    if frozen_gen is not None:
+        raw_res = frozen_gen.get("mode_resolution") or {}
+        if not bool(raw_res.get("uses_continuity_last_frame")):
+            return None
+        pinned_id = frozen_gen.get("next_first_frame_job_id")
+        if pinned_id:
+            pinned_job = db.get(Job, str(pinned_id))
+            if (
+                pinned_job is not None
+                and pinned_job.project_id == series.project_id
+                and pinned_job.status == "PASSED"
+                and not pinned_job.stale
+            ):
+                return pinned_job
+            raise HTTPException(409, "PRODUCTION_SERIES_NEXT_SOURCE_NOT_PASSED")
+        nxt, _info = resolve_next_first_frame_source(db, series.project_id, shot)
+        if nxt is None:
+            raise HTTPException(409, "PRODUCTION_SERIES_NEXT_SOURCE_NOT_PASSED")
+        return nxt
+
+    if tail_cm == "off":
+        return None
+    has_bound_last = any(
+        b.use_as == "picture" and b.frame_role == "last_frame"
+        for b in shot.bindings
+    )
+    eff_explicit = series.generation_mode or spec.generation_mode_override
+    wants_next = (
+        (eff_explicit == "FL2VA" and (tail_cm == "next_first_frame" or not has_bound_last))
+        or (eff_explicit in (None, "", "auto") and tail_cm == "next_first_frame")
+    )
+    if not wants_next:
+        return None
+    nxt, _info = resolve_next_first_frame_source(db, series.project_id, shot)
+    return nxt
 
 
 def _create_body(series: ProductionSeries, shot: Shot) -> CreateJob:
@@ -479,17 +540,23 @@ def create_series(
 
         first_shot = shots[0]
         first_spec = ShotSpec.model_validate(first_shot.spec)
-        if first_spec.continuity.mode.value != "cut":
-            # The continuation source is not bound yet; the Worker binds it to the
-            # job that really produced it and derives the reference it needs.
-            defer_first = True
-        if defer_first:
-            return series, None
         first_frozen_generation = (
             frozen_generation_by_shot.get(first_shot.id)
             if frozen_generation_by_shot
             else None
         )
+        if (
+            first_spec.continuity.mode.value != "cut"
+            or first_spec.generation_mode_override == "FL2VA"
+            or first_spec.tail_continuity_mode == "next_first_frame"
+            or series.generation_mode == "FL2VA"
+            or bool(((first_frozen_generation or {}).get("mode_resolution") or {}).get("uses_continuity_last_frame"))
+        ):
+            # The continuation source is not bound yet; the Worker binds it to the
+            # job that really produced it and derives the reference it needs.
+            defer_first = True
+        if defer_first:
+            return series, None
         job, _meta = create_render_job(
             db, project, first_shot, body, settings=settings, offline=offline, spec=first_spec,
             series_item_id=first_item.id,
@@ -1016,6 +1083,8 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
     from shine.services import create_render_job
 
     source_slots: list[tuple[str, str]] = []
+    next_first_job_id: str | None = None
+    next_first_shot_id: str | None = None
     derivative_id = None
     derivative_ids: dict[str, str] = {}
     mode = "cut"
@@ -1036,7 +1105,14 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             spec = ShotSpec.model_validate(shot.spec)
             mode = spec.continuity.mode.value
             start_s, end_s = spec.continuity.reference_start_s, spec.continuity.reference_end_s
-    if source_slots and not offline:
+        from shine.director.package import frozen_shot_generation_for_series
+
+        frozen_gen_pre, _, _ = frozen_shot_generation_for_series(db, series.id, shot.id)
+        next_src = _resolve_item_next_first_frame_job(db, series, shot, frozen_gen_pre)
+        if next_src is not None:
+            next_first_job_id = next_src.id
+            next_first_shot_id = next_src.shot_id
+    if (source_slots or next_first_job_id) and not offline:
         from shine.media.continuity import prepare_continuity_artifact
 
         try:
@@ -1054,6 +1130,14 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
                 derivative_ids[role_slot] = art_id
                 if derivative_id is None:
                     derivative_id = art_id
+            if next_first_job_id is not None:
+                derivative_ids["next_first_frame"] = prepare_continuity_artifact(
+                    session_factory,
+                    settings,
+                    project_id,
+                    next_first_job_id,
+                    "next_first_frame",
+                )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -1091,17 +1175,22 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             elif item.position:
                 preceding = next(row for row in _items(db, series.id) if row.position == item.position - 1)
                 previous_shot_id = ShotSpec.model_validate(shot.spec).continuity.previous_shot_id or preceding.shot_id
+        from shine.director.package import frozen_shot_generation_for_series
+
+        frozen_gen, is_legacy_or_standalone, pkg_id = frozen_shot_generation_for_series(
+            db, series.id, shot.id
+        )
+        verified_next = _resolve_item_next_first_frame_job(db, series, shot, frozen_gen)
+        if (verified_next.id if verified_next is not None else None) != next_first_job_id:
+            raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_CHANGED")
         spec = _effective_spec(
             shot,
             previous_job_id=previous_job_id,
             previous_shot_id=previous_shot_id,
             anchor_job_id=anchor_job_id,
             anchor_shot_id=anchor_shot_id,
-        )
-        from shine.director.package import frozen_shot_generation_for_series
-
-        frozen_gen, is_legacy_or_standalone, pkg_id = frozen_shot_generation_for_series(
-            db, series.id, shot.id
+            next_job_id=next_first_job_id,
+            next_shot_id=next_first_shot_id,
         )
         if not is_legacy_or_standalone and frozen_gen is None and series.generation_strategy is not None:
             raise HTTPException(409, {

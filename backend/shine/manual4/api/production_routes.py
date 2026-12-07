@@ -58,6 +58,7 @@ class M4ShotOptionsBody(BaseModel):
     blocking_anchor: str | None = None
     generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
     frame_roles: dict[str, Literal["first_frame", "last_frame"] | None] | None = None
+    tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
 
 class M4PromptDraftBody(BaseModel):
@@ -178,6 +179,7 @@ def m4_update_shot_options(
         blocking_anchor=body.blocking_anchor,
         generation_mode_override=body.generation_mode_override,
         frame_roles=body.frame_roles,
+        tail_continuity_mode=body.tail_continuity_mode,
     )
     m4_db.commit()
     settings = getattr(request.app.state, "settings", None)

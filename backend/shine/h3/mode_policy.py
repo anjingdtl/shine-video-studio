@@ -74,6 +74,7 @@ class ModeResolution:
     first_frame_asset_id: str | None = None
     last_frame_asset_id: str | None = None
     uses_continuity_first_frame: bool = False
+    uses_continuity_last_frame: bool = False
     blocked_code: str | None = None
     blocked_message: str | None = None
 
@@ -89,6 +90,7 @@ class ModeResolution:
             "first_frame_asset_id": self.first_frame_asset_id,
             "last_frame_asset_id": self.last_frame_asset_id,
             "uses_continuity_first_frame": self.uses_continuity_first_frame,
+            "uses_continuity_last_frame": self.uses_continuity_last_frame,
             "blocked_code": self.blocked_code,
             "blocked_message": self.blocked_message,
         }
@@ -134,6 +136,9 @@ def resolve_shot_generation_mode(
     last_frame_bound: bool = False,
     continuity_mode: str | None = None,
     has_continuity_source: bool = False,
+    tail_continuity_mode: str | None = None,
+    has_next_first_frame_source: bool = False,
+    next_shot_code: str | None = None,
     previous_visible_subjects: Sequence[str] | None = None,
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
@@ -156,6 +161,9 @@ def resolve_shot_generation_mode(
        - Everything else -> ``Ref2VA``.
     """
     norm_continuity = str(continuity_mode or "").strip().lower()
+    norm_tail_continuity = str(tail_continuity_mode or "auto").strip().lower()
+    if norm_tail_continuity not in {"auto", "next_first_frame", "off"}:
+        norm_tail_continuity = "auto"
     raw_explicit = (
         None
         if explicit_mode is None
@@ -180,7 +188,18 @@ def resolve_shot_generation_mode(
             and has_continuity_source
             and not first_frame_bound
         )
+        uses_continuity_last = False
+        if actual == GenerationMode.FL2VA:
+            if norm_tail_continuity == "next_first_frame":
+                uses_continuity_last = bool(has_next_first_frame_source)
+            elif norm_tail_continuity == "auto":
+                uses_continuity_last = bool(has_next_first_frame_source and not last_frame_bound)
         has_first = first_frame_bound or uses_continuity_first or scene_picture_count >= 1 or picture_count >= 1
+        has_last = (
+            uses_continuity_last
+            if norm_tail_continuity == "next_first_frame"
+            else (last_frame_bound or uses_continuity_last)
+        )
         ignores_audio = bool(has_audio_reference)
         ignores_subjects = bool(subject_count > 0 or has_video_reference)
         ignored_parts: list[str] = []
@@ -207,23 +226,48 @@ def resolve_shot_generation_mode(
         elif actual == GenerationMode.I2VA and not has_first:
             blocked_code = "FL2VA_FRAME_SLOT_MISSING"
             blocked_message = "已手动指定 I2VA 单首帧模式，但该镜缺少可用首帧图片（或上一镜尾帧）。"
-        elif actual == GenerationMode.FL2VA and (not has_first or not last_frame_bound):
-            missing_slot = "首帧与尾帧" if (not has_first and not last_frame_bound) else (
-                "首帧" if not has_first else "尾帧（FrameRole.LAST）"
-            )
+        elif actual == GenerationMode.FL2VA and (not has_first or not has_last):
             blocked_code = "FL2VA_FRAME_SLOT_MISSING"
-            blocked_message = f"已手动指定 FL2VA 首尾帧模式，但该镜缺少{missing_slot}绑定。"
+            if not has_first and not has_last:
+                blocked_message = "已手动指定 FL2VA 首尾帧模式，但该镜缺少首帧与尾帧绑定。"
+            elif not has_first:
+                blocked_message = "已手动指定 FL2VA 首尾帧模式，但该镜缺少首帧绑定。"
+            elif norm_tail_continuity == "next_first_frame":
+                if next_shot_code:
+                    blocked_message = (
+                        f"已指定尾帧接续后一镜 {next_shot_code} 首帧，但 {next_shot_code} "
+                        "尚未产出匹配当前版本的通过成片（请先完成其出片或改用手动尾帧图）。"
+                    )
+                else:
+                    blocked_message = "已指定尾帧接续后一镜首帧，但本镜为本集最后一镜，无后一镜可提取首帧。"
+            else:
+                hint = (
+                    f"（后一镜 {next_shot_code} 暂无可用通过成片，请先完成其出片或手动绑定尾帧图）"
+                    if (norm_tail_continuity == "auto" and next_shot_code)
+                    else ""
+                )
+                blocked_message = f"已手动指定 FL2VA 首尾帧模式，但该镜缺少尾帧（FrameRole.LAST）绑定{hint}。"
+        reason = f"用户手动指定 {actual.value} 模式。"
+        if actual == GenerationMode.FL2VA and uses_continuity_last:
+            target_desc = f"后一镜 {next_shot_code} 首帧" if next_shot_code else "后一镜首帧"
+            source_desc = "手动指定接续" if norm_tail_continuity == "next_first_frame" else "自动接续"
+            reason = f"用户手动指定 FL2VA 模式（尾帧{source_desc}{target_desc}）。"
         return ModeResolution(
             mode=actual,
             source="explicit",
             reason_code=f"USER_SELECTED_{actual.value}",
-            reason=f"用户手动指定 {actual.value} 模式。",
+            reason=reason,
             ignores_audio_references=ignores_audio,
             ignores_subject_references=ignores_subjects,
             warning=warning,
             first_frame_asset_id=None if uses_continuity_first else first_frame_asset_id,
-            last_frame_asset_id=last_frame_asset_id if actual == GenerationMode.FL2VA else None,
+            last_frame_asset_id=(
+                None
+                if uses_continuity_last
+                else (last_frame_asset_id if actual == GenerationMode.FL2VA else None)
+            ),
             uses_continuity_first_frame=uses_continuity_first,
+            uses_continuity_last_frame=uses_continuity_last,
             blocked_code=blocked_code,
             blocked_message=blocked_message,
         )
@@ -244,6 +288,14 @@ def resolve_shot_generation_mode(
             reason="同场景切机位（same_scene_cut）第 0 帧非前镜尾帧，自动保持 Ref2VA 模式。",
         )
 
+    # In automatic mode, next-shot first-frame continuity activates only when the operator
+    # explicitly selects ``tail_continuity_mode='next_first_frame'`` so untouched shots keep
+    # their existing Ref2VA / I2VA behavior.
+    uses_continuity_last_auto = bool(
+        norm_tail_continuity == "next_first_frame" and has_next_first_frame_source
+    )
+    target_next_desc = f"后一镜 {next_shot_code} 首帧" if next_shot_code else "后一镜首帧"
+
     is_empty_cast = bool(explicitly_empty) or (
         visible_subjects is not None and len(_clean_names(visible_subjects)) == 0
     )
@@ -254,16 +306,25 @@ def resolve_shot_generation_mode(
         and subject_count == 0
         and scene_picture_count == 1
         and picture_count == 1
-        and not last_frame_bound
         and norm_continuity not in {"last_frame", "hard_frame_anchor"}
     ):
-        return ModeResolution(
-            mode=GenerationMode.I2VA,
-            source="auto",
-            reason_code="AUTO_EMPTY_SCENE_I2VA",
-            reason="纯环境空镜（无人物、无音色参考、单张场景底图），自动切入单首帧 I2VA 锁图防脑补人物。",
-            first_frame_asset_id=first_frame_asset_id,
-        )
+        if uses_continuity_last_auto:
+            return ModeResolution(
+                mode=GenerationMode.FL2VA,
+                source="auto",
+                reason_code="AUTO_EMPTY_SCENE_FL2VA",
+                reason=f"纯环境空镜并指定接续{target_next_desc}，自动切入首尾帧 FL2VA。",
+                first_frame_asset_id=first_frame_asset_id,
+                uses_continuity_last_frame=True,
+            )
+        if not last_frame_bound:
+            return ModeResolution(
+                mode=GenerationMode.I2VA,
+                source="auto",
+                reason_code="AUTO_EMPTY_SCENE_I2VA",
+                reason="纯环境空镜（无人物、无音色参考、单张场景底图），自动切入单首帧 I2VA 锁图防脑补人物。",
+                first_frame_asset_id=first_frame_asset_id,
+            )
 
     if norm_continuity in {"last_frame", "hard_frame_anchor"} and has_continuity_source:
         if has_audio_reference:
@@ -287,6 +348,15 @@ def resolve_shot_generation_mode(
                 reason_code="AUTO_CONTINUITY_KEEP_REF2VA_NEW_CAST",
                 reason="尾帧续镜存在首帧之外的新入画角色（或前镜人物未知），自动留在 Ref2VA 以保持角色一致。",
             )
+        if uses_continuity_last_auto:
+            return ModeResolution(
+                mode=GenerationMode.FL2VA,
+                source="auto",
+                reason_code="AUTO_CONTINUITY_FL2VA",
+                reason=f"安全尾帧续镜且指定尾帧接续{target_next_desc}，自动切入首尾帧 FL2VA。",
+                uses_continuity_first_frame=True,
+                uses_continuity_last_frame=True,
+            )
         if last_frame_bound:
             return ModeResolution(
                 mode=GenerationMode.FL2VA,
@@ -306,7 +376,7 @@ def resolve_shot_generation_mode(
 
     if (
         first_frame_bound
-        and last_frame_bound
+        and (last_frame_bound or uses_continuity_last_auto)
         and subject_count == 0
         and not has_audio_reference
         and not has_video_reference
@@ -315,9 +385,14 @@ def resolve_shot_generation_mode(
             mode=GenerationMode.FL2VA,
             source="auto",
             reason_code="AUTO_EXPLICIT_FIRST_LAST_FL2VA",
-            reason="已显式绑定首帧与尾帧图片且无额外主体/音色/视频参考，自动切入首尾帧 FL2VA。",
+            reason=(
+                f"已绑定首帧并指定尾帧接续{target_next_desc}，自动切入首尾帧 FL2VA。"
+                if uses_continuity_last_auto
+                else "已显式绑定首帧与尾帧图片且无额外主体/音色/视频参考，自动切入首尾帧 FL2VA。"
+            ),
             first_frame_asset_id=first_frame_asset_id,
-            last_frame_asset_id=last_frame_asset_id,
+            last_frame_asset_id=None if uses_continuity_last_auto else last_frame_asset_id,
+            uses_continuity_last_frame=uses_continuity_last_auto,
         )
 
     return ModeResolution(

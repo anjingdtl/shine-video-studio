@@ -787,8 +787,19 @@ export type M4ShotModeResolution = {
   ignores_subject_references?: boolean;
   warning?: string | null;
   uses_continuity_first_frame?: boolean;
+  uses_continuity_last_frame?: boolean;
   blocked_code?: string | null;
   blocked_message?: string | null;
+};
+
+export type M4NextFirstFrameSource = {
+  has_next_shot: boolean;
+  available: boolean;
+  shot_id?: string | null;
+  shot_code?: string | null;
+  job_id?: string | null;
+  reason_code?: string | null;
+  message?: string | null;
 };
 
 export type M4ProductionShot = {
@@ -802,6 +813,8 @@ export type M4ProductionShot = {
   dialogue: Array<{ speaker: string; text: string }>;
   aspect_ratio: string;
   continuity_mode: string;
+  tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off' | string;
+  next_first_frame_source?: M4NextFirstFrameSource | null;
   generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   resolved_generation_mode?: 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
   mode_resolution?: M4ShotModeResolution | null;
@@ -882,6 +895,7 @@ export function updateM4ShotOptions(
   opts: {
     aspect_ratio?: string;
     continuity_mode?: string;
+    tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
     generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
     frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
   },

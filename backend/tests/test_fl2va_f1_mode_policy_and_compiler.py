@@ -202,6 +202,111 @@ def test_f1_explicit_override_warns_on_ignored_refs_and_blocks_missing_weights()
     assert missing_last.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
 
 
+def test_f1_fl2va_next_first_frame_continuity_auto_manual_and_off():
+    # Explicit FL2VA + default tail_continuity_mode="auto" auto-uses next shot's first frame
+    auto_next = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        tail_continuity_mode="auto",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert auto_next.mode == GenerationMode.FL2VA
+    assert auto_next.blocked_code is None
+    assert auto_next.uses_continuity_first_frame is True
+    assert auto_next.uses_continuity_last_frame is True
+    assert "ep02-s07" in auto_next.reason
+
+    # Explicit FL2VA + auto + explicit bound FrameRole.LAST -> bound asset wins
+    bound_wins = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        last_frame_bound=True,
+        last_frame_asset_id="asset-last",
+        tail_continuity_mode="auto",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert bound_wins.blocked_code is None
+    assert bound_wins.uses_continuity_last_frame is False
+    assert bound_wins.last_frame_asset_id == "asset-last"
+
+    # Explicit FL2VA + manual tail_continuity_mode="next_first_frame" overrides bound FrameRole.LAST
+    manual_next = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        last_frame_bound=True,
+        last_frame_asset_id="asset-last",
+        tail_continuity_mode="next_first_frame",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert manual_next.blocked_code is None
+    assert manual_next.uses_continuity_last_frame is True
+    assert manual_next.last_frame_asset_id is None
+
+    # Explicit FL2VA + tail_continuity_mode="off" refuses auto-bridging next shot
+    opted_out = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        tail_continuity_mode="off",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert opted_out.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
+    assert opted_out.uses_continuity_last_frame is False
+
+    # Explicit FL2VA + manual next_first_frame when next shot not rendered yet -> blocks with shot code
+    missing_next_video = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        tail_continuity_mode="next_first_frame",
+        has_next_first_frame_source=False,
+        next_shot_code="ep02-s07",
+    )
+    assert missing_next_video.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
+    assert missing_next_video.blocked_message and "ep02-s07" in missing_next_video.blocked_message
+
+    # Auto mode + tail_continuity_mode="auto" keeps I2VA untouched (no surprise FL2VA hijack)
+    untouched_auto = resolve_shot_generation_mode(
+        fl2va_ready=True,
+        visible_subjects=["Lin"],
+        previous_visible_subjects=["Lin"],
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        tail_continuity_mode="auto",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert untouched_auto.mode == GenerationMode.I2VA
+    assert untouched_auto.uses_continuity_last_frame is False
+
+    # Auto mode + explicit tail_continuity_mode="next_first_frame" enters FL2VA
+    explicit_tail_auto = resolve_shot_generation_mode(
+        fl2va_ready=True,
+        visible_subjects=["Lin"],
+        previous_visible_subjects=["Lin"],
+        continuity_mode="last_frame",
+        has_continuity_source=True,
+        tail_continuity_mode="next_first_frame",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert explicit_tail_auto.mode == GenerationMode.FL2VA
+    assert explicit_tail_auto.uses_continuity_first_frame is True
+    assert explicit_tail_auto.uses_continuity_last_frame is True
+
+
 def _ref(
     label: str,
     asset_id: str,

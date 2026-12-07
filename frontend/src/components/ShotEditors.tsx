@@ -151,11 +151,34 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
     setProblem('');
     setResult('');
     try {
-      const updated = await updateShotGenerationMode(projectId, shot.shot_id, nextMode);
+      const updated = await updateShotGenerationMode(projectId, shot.shot_id, nextMode, undefined);
       setView(updated);
       setPrompt(updated.prompt ?? '');
       setResult(`已切换本镜模式覆盖为「${nextMode === 'auto' ? '自动推荐' : nextMode}」。`);
       onChanged?.('镜头生成模式已更新。');
+    } catch (error) {
+      setProblem(describeError(error));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function changeTailContinuityMode(nextTail: 'auto' | 'next_first_frame' | 'off') {
+    setBusy('mode');
+    setProblem('');
+    setResult('');
+    try {
+      const updated = await updateShotGenerationMode(projectId, shot.shot_id, undefined, nextTail);
+      setView(updated);
+      setPrompt(updated.prompt ?? '');
+      setResult(
+        nextTail === 'next_first_frame'
+          ? '已设为尾帧接续后一镜首帧。'
+          : nextTail === 'off'
+            ? '已切换为仅使用手动绑定尾帧图。'
+            : '已切换为自动尾帧衔接。',
+      );
+      onChanged?.('镜头尾帧衔接已更新。');
     } catch (error) {
       setProblem(describeError(error));
     } finally {
@@ -223,6 +246,30 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
           <option value="FL2VA">FL2VA 首尾帧</option>
         </select>
       </label>
+      {view?.next_first_frame_source?.has_next_shot && (
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span>尾帧：</span>
+          <select
+            aria-label="镜头尾帧衔接"
+            disabled={busy !== ''}
+            value={(view?.tail_continuity_mode as 'auto' | 'next_first_frame' | 'off') || 'auto'}
+            onChange={(event) =>
+              void changeTailContinuityMode(event.target.value as 'auto' | 'next_first_frame' | 'off')
+            }
+          >
+            <option value="auto">
+              {view.next_first_frame_source.available
+                ? `自动（FL2VA 接 ${view.next_first_frame_source.shot_code} 首帧）`
+                : '自动（后镜未出片）'}
+            </option>
+            <option value="next_first_frame">
+              接续 {view.next_first_frame_source.shot_code} 首帧
+              {view.next_first_frame_source.available ? '' : '（待出片）'}
+            </option>
+            <option value="off">仅用手动尾帧图</option>
+          </select>
+        </label>
+      )}
       {view?.strategy_projection && (
         <span className="head-chip" title={`实际执行权重 ${view.strategy_projection.variant_id} · 加速 ${view.strategy_projection.accelerator_id}`}>
           {view.strategy_projection.mode} · {view.strategy_projection.variant_id} · {view.strategy_projection.accelerator_id}
@@ -234,6 +281,15 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
         </span>
       )}
     </div>
+    {effectiveMode === 'FL2VA' && !modeResolution?.blocked_code && (
+      <p className="run-hint" style={{ marginTop: 0, marginBottom: 8 }}>
+        FL2VA 帧源：首帧 = {modeResolution?.uses_continuity_first_frame ? '上一镜尾帧' : '绑定首帧图'}
+        {' · '}
+        尾帧 = {modeResolution?.uses_continuity_last_frame
+          ? `后一镜 ${view?.next_first_frame_source?.shot_code ?? ''} 首帧`
+          : '手动绑定尾帧图'}
+      </p>
+    )}
     {modeResolution?.warning && <div className="blocked-callout" role="status">
       <AlertTriangle size={14} />
       <span>{modeResolution.warning}</span>

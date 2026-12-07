@@ -319,7 +319,8 @@ def unfreeze_shot_prompt(project_id: str, shot_id: str, actor: Operator, db: DBS
 
 
 class ShotGenerationModeBody(APIModel):
-    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] = "auto"
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 
 
 @router.put("/projects/{project_id}/director/storyboard/shots/{shot_id}/generation-mode")
@@ -330,7 +331,7 @@ def update_shot_generation_mode(
     actor: Operator,
     db: DBSession,
 ) -> dict:
-    """Update a shot's generation-mode override (auto / Ref2VA / I2VA / FL2VA) without new DB tables."""
+    """Update a shot's generation-mode override and tail continuity without new DB tables."""
     from shine.director.prompt_revisions import shot_prompt_view
     from shine.models import Shot
     from shine.schemas import ShotSpec
@@ -340,9 +341,17 @@ def update_shot_generation_mode(
     if shot is None or shot.project_id != project_id:
         raise HTTPException(404, "SHOT_NOT_FOUND")
     spec = ShotSpec.model_validate(shot.spec)
-    next_override = None if body.generation_mode_override == "auto" else body.generation_mode_override
-    if spec.generation_mode_override != next_override:
-        updated = spec.model_copy(update={"generation_mode_override": next_override})
+    updates: dict[str, Any] = {}
+    if body.generation_mode_override is not None:
+        next_override = None if body.generation_mode_override == "auto" else body.generation_mode_override
+        if spec.generation_mode_override != next_override:
+            updates["generation_mode_override"] = next_override
+    if body.tail_continuity_mode is not None:
+        next_tail = None if body.tail_continuity_mode == "auto" else body.tail_continuity_mode
+        if spec.tail_continuity_mode != next_tail:
+            updates["tail_continuity_mode"] = next_tail
+    if updates:
+        updated = spec.model_copy(update=updates)
         shot.spec = updated.model_dump(mode="json")
         shot.revision += 1
         add_audit(
@@ -351,7 +360,11 @@ def update_shot_generation_mode(
             "SHOT_GENERATION_MODE_UPDATED",
             "shot",
             shot.id,
-            {"generation_mode_override": body.generation_mode_override, "revision": shot.revision},
+            {
+                "generation_mode_override": updated.generation_mode_override or "auto",
+                "tail_continuity_mode": updated.tail_continuity_mode or "auto",
+                "revision": shot.revision,
+            },
             project_id=project.id,
         )
         db.commit()

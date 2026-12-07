@@ -97,6 +97,7 @@ def load_continuity_reference(
         expected_type = {
             "last_frame": "image/png",
             "hard_frame_anchor": "image/png",
+            "next_first_frame": "image/png",
             "video_reference": "video/mp4",
             "audio_reference": "audio/wav",
         }.get(mode)
@@ -135,6 +136,122 @@ def _latest_passed_job_for_shot(db, project_id: str, shot_id: str):
         if shot is not None and job.shot_revision == shot.revision:
             return job
     return None
+
+
+def resolve_next_first_frame_source(
+    db,
+    project_id: str,
+    shot,
+    *,
+    ordered_shot_ids: list[str] | None = None,
+) -> tuple[object | None, dict[str, object]]:
+    """Single 7-stage adjudicator for the succeeding shot's verified PASSED job."""
+    from sqlalchemy import select
+
+    from shine.director.contracts import shot_order
+    from shine.models import Job, MediaArtifact, Shot
+
+    ids = list(ordered_shot_ids or [])
+    if not ids or shot.id not in ids:
+        from shine.director.models import DirectorEpisodePlan
+
+        plan = db.scalars(
+            select(DirectorEpisodePlan)
+            .where(DirectorEpisodePlan.project_id == project_id)
+            .order_by(DirectorEpisodePlan.version.desc())
+            .limit(1)
+        ).first()
+        if plan is not None and isinstance(plan.payload, dict):
+            for ep in plan.payload.get("episodes") or []:
+                ep_ids = list(ep.get("shot_ids") or []) if isinstance(ep, dict) else []
+                if shot.id in ep_ids:
+                    ids = ep_ids
+                    break
+        if not ids or shot.id not in ids:
+            all_shots = shot_order(
+                db.scalars(select(Shot).where(Shot.project_id == project_id)).all()
+            )
+            ids = [s.id for s in all_shots]
+
+    next_shot = None
+    if shot.id in ids:
+        idx = ids.index(shot.id)
+        if idx + 1 < len(ids):
+            next_shot = db.get(Shot, ids[idx + 1])
+    if next_shot is None or next_shot.project_id != project_id:
+        return None, {
+            "has_next_shot": False,
+            "available": False,
+            "shot_id": None,
+            "shot_code": None,
+            "job_id": None,
+            "reason_code": "NO_NEXT_SHOT",
+            "message": "本镜为当前序列最后一镜，无后一镜可接续首帧。",
+        }
+
+    next_label = str(getattr(next_shot, "name", "") or next_shot.id)
+    rows = list(
+        db.scalars(
+            select(Job)
+            .where(
+                Job.project_id == project_id,
+                Job.shot_id == next_shot.id,
+                Job.status == "PASSED",
+            )
+            .order_by(Job.created_at.desc())
+        )
+    )
+    fresh_real: list[Job] = []
+    fresh_mock: list[Job] = []
+    has_any_passed = False
+    for job in rows:
+        art = db.get(MediaArtifact, job.artifact_id) if job.artifact_id else None
+        if art is not None and art.artifact_kind == "video":
+            has_any_passed = True
+        if job.stale or job.shot_revision != next_shot.revision:
+            continue
+        if job.provider == "comfyui":
+            try:
+                _source_identity(db, project_id, job.id)
+            except ValueError:
+                continue
+            fresh_real.append(job)
+        elif art is not None and art.artifact_kind == "video":
+            fresh_mock.append(job)
+
+    chosen = fresh_real[0] if fresh_real else (fresh_mock[0] if fresh_mock else None)
+    if chosen is not None:
+        return chosen, {
+            "has_next_shot": True,
+            "available": True,
+            "shot_id": next_shot.id,
+            "shot_code": next_label,
+            "job_id": chosen.id,
+            "reason_code": None,
+            "message": None,
+        }
+    if has_any_passed:
+        return None, {
+            "has_next_shot": True,
+            "available": False,
+            "shot_id": next_shot.id,
+            "shot_code": next_label,
+            "job_id": None,
+            "reason_code": "NEXT_CONTINUITY_SOURCE_STALE",
+            "message": (
+                f"后一镜「{next_label}」已有旧版成片，但镜头或提示词已改动尚未重拍，"
+                "请先重新出片后再接续其首帧。"
+            ),
+        }
+    return None, {
+        "has_next_shot": True,
+        "available": False,
+        "shot_id": next_shot.id,
+        "shot_code": next_label,
+        "job_id": None,
+        "reason_code": "NEXT_CONTINUITY_SOURCE_MISSING",
+        "message": f"后一镜「{next_label}」尚未产出匹配当前版本的通过成片，暂无法提取其首帧作为尾帧。",
+    }
 
 
 def _verified_explicit_job(db, project_id: str, job_id: str, *, require_passed: bool = False):
@@ -655,6 +772,7 @@ def prepare_continuity_artifact(
             mode_type = {
                 "last_frame": "image/png",
                 "hard_frame_anchor": "image/png",
+                "next_first_frame": "image/png",
                 "video_reference": "video/mp4",
                 "audio_reference": "audio/wav",
             }.get(mode, "")
@@ -738,7 +856,14 @@ def derive_continuity_media(
     The window is explicit in the result. H3 audio/video references must be
     between 2 and 15 seconds; invalid windows are refused, never truncated.
     """
-    if mode not in {"last_frame", "hard_frame_anchor", "video_reference", "same_scene_cut", "audio_reference"}:
+    if mode not in {
+        "last_frame",
+        "hard_frame_anchor",
+        "next_first_frame",
+        "video_reference",
+        "same_scene_cut",
+        "audio_reference",
+    }:
         raise ValueError("CONTINUITY_MODE_UNSUPPORTED")
     ffmpeg = shutil.which(ffmpeg_path)
     if not ffmpeg or not shutil.which(ffprobe_path):
@@ -752,7 +877,8 @@ def derive_continuity_media(
     info = probe_file(source, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
     if info.tool != "ffprobe" or not info.duration_s or not math.isfinite(info.duration_s):
         raise ValueError("CONTINUITY_SOURCE_PROBE_FAILED")
-    frame = mode in {"last_frame", "hard_frame_anchor"}
+    first_frame = mode == "next_first_frame"
+    frame = mode in {"last_frame", "hard_frame_anchor", "next_first_frame"}
     still_anchor = mode == "same_scene_cut" and (role_slot or "scene_anchor") == "scene_anchor"
     video_ref = mode == "video_reference" or (mode == "same_scene_cut" and not still_anchor)
     if (frame or still_anchor or video_ref) and not info.has_video:
@@ -794,7 +920,9 @@ def derive_continuity_media(
             "frame.png" if (frame or still_anchor) else "clip.mp4" if video_ref else "audio.wav"
         )
         command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-        if frame:
+        if first_frame:
+            command += ["-i", str(source), "-frames:v", "1", str(target)]
+        elif frame:
             # Reverse decoding gives the last actual frame, even with variable FPS.
             command += ["-sseof", "-1", "-i", str(source), "-vf", "reverse", "-frames:v", "1", str(target)]
         elif still_anchor:

@@ -51,6 +51,7 @@ from shine.foundation.h3 import (
     extract_comfy_prompt_texts,
     extract_continuity_still_frame,
     extract_continuity_video_segment,
+    extract_first_frame_png,
     extract_last_frame_png,
     extract_video_output,
     format_comfy_history_error,
@@ -587,6 +588,8 @@ def _execute_single_job(
     # 1. Verify frozen prompt + reference integrity + continuity dependency BEFORE I/O or renderer
     prev_video_rel: str | None = None
     prev_output_sha: str | None = None
+    next_video_rel: str | None = None
+    next_output_sha: str | None = None
     same_scene_sources: list[tuple[str, str, str]] = []
     job_continuity_mode = "cut"
     exec_gen = int(run_info.get("execution_generation", 2) or 2)
@@ -690,6 +693,24 @@ def _execute_single_job(
                     ("prev_tail", prev_tail_job.output_storage_path, prev_tail_job.output_sha256)
                 )
 
+        if bool(snap_item.get("uses_continuity_last_frame")):
+            next_job_id = str(snap_item.get("next_first_frame_job_id") or "").strip()
+            next_job = db.get(M4Job, next_job_id) if next_job_id else None
+            if (
+                next_job is None
+                or next_job.status != "PASSED"
+                or not next_job.output_storage_path
+                or not next_job.output_sha256
+            ):
+                job.status = "BLOCKED"
+                job.failure_code = "M4_NEXT_CONTINUITY_SOURCE_NOT_PASSED"
+                job.failure_detail = "后一衔接镜头未通过质检，禁止推测或强行提取首帧作为尾帧。"
+                job.state_version += 1
+                job.updated_at = m4_utcnow()
+                return "BLOCKED"
+            next_video_rel = next_job.output_storage_path
+            next_output_sha = next_job.output_sha256
+
         cfg = run_info["config"]
         try:
             sp_spec = SecondPassConfig.model_validate(cfg.get("second_pass") or {}).to_spec()
@@ -724,6 +745,7 @@ def _execute_single_job(
     h3_refs: list[H3ReferenceInput] = []
     ref_files_to_upload: list[tuple[str, str, bytes, str]] = []
     continuity_ref_item: dict[str, Any] | None = None
+    next_first_h3_ref: H3ReferenceInput | None = None
     continuity_image_items: list[dict[str, Any]] = []
     continuity_video_items: list[dict[str, Any]] = []
     try:
@@ -804,6 +826,36 @@ def _execute_single_job(
                 "frame_role": "first_frame",
                 "sha256": frame_sha,
             }
+
+        if next_video_rel is not None and next_output_sha is not None:
+            next_video_path = safe_m4_path(m4_root, next_video_rel)
+            if not next_video_path.is_file() or sha256_bytes(next_video_path.read_bytes()) != next_output_sha:
+                return _fail_job_precheck(
+                    m4_factory,
+                    job_id,
+                    expected_state_ver=expected_state_ver,
+                    status="FAILED",
+                    code="M4_CONTINUITY_SOURCE_SHA_MISMATCH",
+                    detail="后一衔接成片缺失或校验和变化，拒绝提取首帧作为尾帧。",
+                )
+            next_frame_png = safe_m4_path(
+                m4_root, f"projects/{run_info['project_id']}/continuity/c_{job_id}_next_first.png"
+            )
+            ffmpeg_bin = (getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg"
+            extract_first_frame_png(next_video_path, next_frame_png, ffmpeg_path=ffmpeg_bin)
+            raw_next_frame = next_frame_png.read_bytes()
+            next_frame_sha = sha256_bytes(raw_next_frame)
+            next_first_h3_ref = H3ReferenceInput(
+                family="image",
+                path=next_frame_png,
+                filename=next_frame_png.name,
+                content_type="image/png",
+                sha256=next_frame_sha,
+                role_label="next_first_frame_continuity",
+            )
+            ref_files_to_upload.append(
+                ("next_first_frame_continuity", next_frame_png.name, raw_next_frame, "image/png")
+            )
 
         for idx, item in enumerate(aud_items):
             p = _resolve_manifest_ref_path(m4_root, item, platform_factory=platform_factory, settings=settings)
@@ -1000,6 +1052,7 @@ def _execute_single_job(
         raw_frame_roles = snap_item.get("frame_roles")
         shot_frame_roles = dict(raw_frame_roles) if isinstance(raw_frame_roles, dict) else {}
         uses_continuity_first = bool(snap_item.get("uses_continuity_first_frame"))
+        uses_continuity_last = bool(snap_item.get("uses_continuity_last_frame"))
 
         resolved_loras: tuple[StyleLoraSpec, ...] = ()
         if raw_style_loras:
@@ -1232,9 +1285,12 @@ def _execute_single_job(
                     raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", f"{shot_generation_mode} 缺少可用首帧图片。")
                 eff_refs = [chosen_first_ref]
                 if shot_generation_mode == "FL2VA":
-                    eff_last_frame_ref = ref_by_ver.get(last_ver_id) if last_ver_id else (
-                        img_h3_refs[1] if len(img_h3_refs) >= 2 else None
-                    )
+                    if uses_continuity_last and next_first_h3_ref is not None:
+                        eff_last_frame_ref = next_first_h3_ref
+                    else:
+                        eff_last_frame_ref = ref_by_ver.get(last_ver_id) if last_ver_id else (
+                            img_h3_refs[1] if len(img_h3_refs) >= 2 else None
+                        )
                     if eff_last_frame_ref is None:
                         raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "FL2VA 缺少尾帧图片。")
             h3_req = H3ExecutionRequest(

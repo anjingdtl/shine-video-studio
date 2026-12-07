@@ -260,3 +260,28 @@ def test_f2_executor_runs_fl2va_and_unloads_on_ref2va_to_fl2va_transition(tmp_pa
         assert client.submitted_graphs[-1]["41"]["inputs"]["image"] == "shine/last.png"
     finally:
         reset_renderer_unet_family(client)
+
+
+def test_f2_profile_metadata_declares_continuity_for_fl2va_graphs():
+    from shine.comfy.capabilities import HARD, SOFT, profile_metadata
+
+    fl2va_compiled = compile_fl2va_workflow(generation_mode="FL2VA")
+    meta = profile_metadata(
+        fl2va_compiled.graph,
+        "FL2VA",
+        fl2va_compiled.parameter_map,
+        fl2va_compiled.media_transfers,
+    )
+    assert SOFT in meta["continuity_modes"]
+    assert HARD in meta["continuity_modes"]
+    assert meta["hard_continuity"] == "VERIFIED_NATIVE_FL2VA"
+
+    i2va_compiled = compile_fl2va_workflow(generation_mode="I2VA")
+    meta_i2 = profile_metadata(
+        i2va_compiled.graph,
+        "I2VA",
+        i2va_compiled.parameter_map,
+        i2va_compiled.media_transfers,
+    )
+    assert SOFT in meta_i2["continuity_modes"]
+    assert HARD in meta_i2["continuity_modes"]

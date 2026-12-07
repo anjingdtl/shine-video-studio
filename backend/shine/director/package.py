@@ -230,6 +230,7 @@ def _build_shot_generation_snapshot(
         reference_manifest,
         previous_shot_id_override=prev_shot_id_override,
         has_continuity_source_override=has_continuity_override,
+        ordered_shot_ids=ep_shot_ids,
     )
     explicit_mode = (
         spec.generation_mode_override
@@ -255,6 +256,9 @@ def _build_shot_generation_snapshot(
             last_frame_bound=mode_inputs["last_frame_bound"],
             continuity_mode=mode_inputs["continuity_mode"],
             has_continuity_source=mode_inputs["has_continuity_source"],
+            tail_continuity_mode=mode_inputs["tail_continuity_mode"],
+            has_next_first_frame_source=mode_inputs["has_next_first_frame_source"],
+            next_shot_code=mode_inputs["next_shot_code"],
             previous_visible_subjects=mode_inputs["previous_visible_subjects"],
             first_frame_asset_id=mode_inputs["first_frame_asset_id"],
             last_frame_asset_id=mode_inputs["last_frame_asset_id"],
@@ -295,6 +299,9 @@ def _build_shot_generation_snapshot(
         "warnings": list(projection.warnings) if projection is not None else [],
         "reference_manifest_sha256": reference_manifest_identity_sha256(reference_manifest),
         "continuity_source_shot_ids": dep_ids,
+        "next_first_frame_job_id": (
+            mode_inputs.get("next_first_frame_job_id") if mode_resolution.uses_continuity_last_frame else None
+        ),
     }
 
 
@@ -1062,12 +1069,17 @@ def _compiled_shot_blockers(
             is_fl2va_shot = shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
             compile_manifest = reference_manifest
             if is_fl2va_shot and reference_manifest:
-                mode_inputs = extract_shot_mode_inputs(db, shot, spec, reference_manifest)
+                mode_inputs = extract_shot_mode_inputs(
+                    db, shot, spec, reference_manifest, ordered_shot_ids=ep_shot_ids
+                )
                 try:
                     compile_manifest = project_fl2va_manifest(
                         shot_mode_hint,
                         uses_continuity_first_frame=bool(
                             shot_mode_resolution and shot_mode_resolution.get("uses_continuity_first_frame")
+                        ),
+                        uses_continuity_last_frame=bool(
+                            shot_mode_resolution and shot_mode_resolution.get("uses_continuity_last_frame")
                         ),
                         shot_id=shot.id,
                         pictures_in_manifest=mode_inputs["_pictures_in_manifest"],
@@ -1075,6 +1087,9 @@ def _compiled_shot_blockers(
                         first_pic=mode_inputs["_first_pic"],
                         last_pic=mode_inputs["_last_pic"],
                         cont_pic=mode_inputs["_cont_pic"],
+                        next_cont_pic=mode_inputs["_next_cont_pic"],
+                        allow_pending_continuity_last_frame=True,
+                        next_first_frame_job_id=mode_inputs.get("next_first_frame_job_id"),
                     )
                 except HTTPException as exc:
                     detail = exc.detail if isinstance(exc.detail, dict) else {"code": "FL2VA_FRAME_SLOT_MISSING"}

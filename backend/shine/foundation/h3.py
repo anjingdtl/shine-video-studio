@@ -630,6 +630,31 @@ def extract_continuity_video_segment(
     return out_mp4_path, start, end, round(end - start, 3)
 
 
+def extract_first_frame_png(video_path: Path, out_png_path: Path, *, ffmpeg_path: str = "ffmpeg") -> Path:
+    """Extract the first PNG frame (frame 0) from a completed shot video using FFmpeg."""
+    executable = shutil.which(ffmpeg_path)
+    if not executable:
+        raise H3ExecutionError("FFMPEG_MISSING", "未检测到 FFmpeg，无法提取后一镜首帧。")
+    out_png_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        executable,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-vframes",
+        "1",
+        str(out_png_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    if res.returncode != 0 or not out_png_path.is_file() or out_png_path.stat().st_size == 0:
+        stderr = res.stderr.decode("utf-8", errors="replace").strip()
+        raise H3ExecutionError("CONTINUITY_FRAME_FAILED", f"提取后一镜首帧失败：{stderr[:200]}")
+    return out_png_path
+
+
 def extract_last_frame_png(video_path: Path, out_png_path: Path, *, ffmpeg_path: str = "ffmpeg") -> Path:
     """Extract the tail PNG frame from a completed shot video using FFmpeg."""
     executable = shutil.which(ffmpeg_path)
@@ -1287,6 +1312,7 @@ __all__ = [
     "extract_comfy_lora_names",
     "extract_comfy_prompt_texts",
     "extract_continuity_video_segment",
+    "extract_first_frame_png",
     "extract_last_frame_png",
     "extract_video_output",
     "fl2va_machine_readiness_for_platform",

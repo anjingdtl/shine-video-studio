@@ -1606,6 +1606,7 @@ def extract_shot_mode_inputs(
     *,
     previous_shot_id_override: str | None = None,
     has_continuity_source_override: bool | None = None,
+    ordered_shot_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Extract the single authoritative set of inputs for ``resolve_shot_generation_mode``.
 
@@ -1632,9 +1633,38 @@ def extract_shot_mode_inputs(
             or item.role in {"location", "scene", "environment"}
         )
     ]
-    first_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.FIRST), None)
-    last_pic = next((item for item in pictures_in_manifest if item.frame_role == FrameRole.LAST), None)
-    cont_pic = next((item for item in pictures_in_manifest if item.role == "continuity_derivative"), None)
+    first_pic = next(
+        (
+            item
+            for item in pictures_in_manifest
+            if item.role != "continuity_derivative" and item.frame_role == FrameRole.FIRST
+        ),
+        None,
+    )
+    last_pic = next(
+        (
+            item
+            for item in pictures_in_manifest
+            if item.role != "continuity_derivative" and item.frame_role == FrameRole.LAST
+        ),
+        None,
+    )
+    cont_pic = next(
+        (
+            item
+            for item in pictures_in_manifest
+            if item.role == "continuity_derivative" and item.frame_role != FrameRole.LAST
+        ),
+        None,
+    )
+    next_cont_pic = next(
+        (
+            item
+            for item in pictures_in_manifest
+            if item.role == "continuity_derivative" and item.frame_role == FrameRole.LAST
+        ),
+        None,
+    )
 
     prev_visible_chars: list[str] | None = None
     if spec.continuity.mode.value in {"last_frame", "hard_frame_anchor"} and db is not None:
@@ -1654,6 +1684,43 @@ def extract_shot_mode_inputs(
                 if not is_narrator_speaker(name)
             ]
 
+    next_first_job = None
+    next_first_info: dict[str, Any] = {
+        "has_next_shot": False,
+        "available": False,
+        "shot_id": None,
+        "shot_code": None,
+        "job_id": None,
+        "reason_code": "NO_NEXT_SHOT",
+        "message": None,
+    }
+    if db is not None:
+        from shine.media.continuity import resolve_next_first_frame_source
+
+        next_first_job, next_first_info = resolve_next_first_frame_source(
+            db, shot.project_id, shot, ordered_shot_ids=ordered_shot_ids
+        )
+        if spec.continuity.next_job_id and (next_first_job is None or next_first_job.id != spec.continuity.next_job_id):
+            explicit_next_job = db.get(Job, spec.continuity.next_job_id)
+            if (
+                explicit_next_job is not None
+                and explicit_next_job.project_id == shot.project_id
+                and explicit_next_job.status == "PASSED"
+                and not explicit_next_job.stale
+            ):
+                next_shot_obj = db.get(Shot, explicit_next_job.shot_id)
+                next_label = str(getattr(next_shot_obj, "name", "") or explicit_next_job.shot_id)
+                next_first_job = explicit_next_job
+                next_first_info = {
+                    "has_next_shot": True,
+                    "available": True,
+                    "shot_id": explicit_next_job.shot_id,
+                    "shot_code": next_label,
+                    "job_id": explicit_next_job.id,
+                    "reason_code": None,
+                    "message": None,
+                }
+
     explicitly_empty = (
         not visible_characters
         and (
@@ -1667,6 +1734,7 @@ def extract_shot_mode_inputs(
         if has_continuity_source_override is not None
         else bool(cont_pic is not None or spec.continuity.previous_job_id or spec.continuity.previous_shot_id)
     )
+    has_next_first_frame_source = bool(next_cont_pic is not None or next_first_job is not None)
     first_frame_asset_id = (
         first_pic.asset_id
         if first_pic is not None
@@ -1688,6 +1756,13 @@ def extract_shot_mode_inputs(
         "last_frame_bound": last_pic is not None,
         "continuity_mode": spec.continuity.mode.value,
         "has_continuity_source": has_continuity_source,
+        "tail_continuity_mode": spec.tail_continuity_mode or "auto",
+        "has_next_first_frame_source": has_next_first_frame_source,
+        "next_shot_code": next_first_info.get("shot_code"),
+        "next_first_frame_source": next_first_info,
+        "next_first_frame_job_id": (
+            next_first_job.id if next_first_job is not None else spec.continuity.next_job_id
+        ),
         "previous_visible_subjects": prev_visible_chars,
         "first_frame_asset_id": first_frame_asset_id,
         "last_frame_asset_id": last_pic.asset_id if last_pic is not None else None,
@@ -1696,6 +1771,7 @@ def extract_shot_mode_inputs(
         "_first_pic": first_pic,
         "_last_pic": last_pic,
         "_cont_pic": cont_pic,
+        "_next_cont_pic": next_cont_pic,
     }
 
 
@@ -1709,6 +1785,10 @@ def project_fl2va_manifest(
     first_pic: ReferenceManifestItem | None,
     last_pic: ReferenceManifestItem | None,
     cont_pic: ReferenceManifestItem | None,
+    uses_continuity_last_frame: bool = False,
+    next_cont_pic: ReferenceManifestItem | None = None,
+    allow_pending_continuity_last_frame: bool = False,
+    next_first_frame_job_id: str | None = None,
 ) -> list[ReferenceManifestItem]:
     """Deterministically project a shot's references onto 1 (I2VA) or 2 (FL2VA) keyframe slots."""
     chosen_first = (
@@ -1732,7 +1812,21 @@ def project_fl2va_manifest(
         )
     ]
     if mode == GenerationMode.FL2VA:
-        chosen_last = last_pic
+        if uses_continuity_last_frame:
+            chosen_last = next_cont_pic
+            if chosen_last is None and allow_pending_continuity_last_frame:
+                chosen_last = ReferenceManifestItem(
+                    label="<Picture 2>",
+                    asset_id=f"pending_next_first_frame:{next_first_frame_job_id or shot_id}",
+                    use_as=ReferenceUse.PICTURE,
+                    role="continuity_derivative",
+                    frame_role=FrameRole.LAST,
+                    sha256="0" * 64,
+                    storage_key="",
+                    content_type="image/png",
+                )
+        else:
+            chosen_last = last_pic
         if chosen_last is None or chosen_last.asset_id == chosen_first.asset_id:
             raise HTTPException(status_code=422, detail={
                 "code": "FL2VA_FRAME_SLOT_MISSING",
@@ -1926,6 +2020,31 @@ def make_render_request(
                 frame_role="first_frame" if mode == "hard_frame_anchor" else None,
                 ordinal=len(bindings),
             ))
+    next_source_job_id = spec.continuity.next_job_id
+    next_art_id_hint = (continuity_artifact_ids or {}).get("next_first_frame")
+    if (next_source_job_id or next_art_id_hint) and body.provider == RenderProvider.COMFYUI and not offline:
+        from shine.media.continuity import find_continuity_artifact, load_continuity_reference
+
+        if not next_source_job_id:
+            raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
+        next_art_id = next_art_id_hint
+        if next_art_id is None:
+            existing_next = find_continuity_artifact(db, project.id, next_source_job_id, "next_first_frame")
+            if existing_next is None:
+                raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
+            next_art_id = existing_next.id
+        try:
+            next_ref = load_continuity_reference(db, project.id, next_art_id, next_source_job_id, "next_first_frame")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        assets[next_ref.id] = next_ref
+        bindings.append(ShotBindingInput(
+            asset_id=next_ref.id,
+            use_as=ReferenceUse.PICTURE,
+            role="continuity_derivative",
+            frame_role=FrameRole.LAST,
+            ordinal=len(bindings),
+        ))
     ordered = sorted(bindings, key=lambda item: (item.ordinal, item.asset_id))
     asset_root = None
     if settings is not None:
@@ -1956,6 +2075,7 @@ def make_render_request(
     first_pic: ReferenceManifestItem | None = mode_inputs["_first_pic"]
     last_pic: ReferenceManifestItem | None = mode_inputs["_last_pic"]
     cont_pic: ReferenceManifestItem | None = mode_inputs["_cont_pic"]
+    next_cont_pic: ReferenceManifestItem | None = mode_inputs["_next_cont_pic"]
 
     strict_mode = (
         body.provider != RenderProvider.MOCK
@@ -2014,6 +2134,7 @@ def make_render_request(
             first_frame_asset_id=str(raw_res["first_frame_asset_id"]) if raw_res.get("first_frame_asset_id") else None,
             last_frame_asset_id=str(raw_res["last_frame_asset_id"]) if raw_res.get("last_frame_asset_id") else None,
             uses_continuity_first_frame=bool(raw_res.get("uses_continuity_first_frame", False)),
+            uses_continuity_last_frame=bool(raw_res.get("uses_continuity_last_frame", False)),
             blocked_code=str(raw_res["blocked_code"]) if raw_res.get("blocked_code") else None,
             blocked_message=str(raw_res["blocked_message"]) if raw_res.get("blocked_message") else None,
         )
@@ -2143,6 +2264,9 @@ def make_render_request(
                     last_frame_bound=mode_inputs["last_frame_bound"],
                     continuity_mode=mode_inputs["continuity_mode"],
                     has_continuity_source=mode_inputs["has_continuity_source"],
+                    tail_continuity_mode=mode_inputs["tail_continuity_mode"],
+                    has_next_first_frame_source=mode_inputs["has_next_first_frame_source"],
+                    next_shot_code=mode_inputs["next_shot_code"],
                     previous_visible_subjects=mode_inputs["previous_visible_subjects"],
                     first_frame_asset_id=mode_inputs["first_frame_asset_id"],
                     last_frame_asset_id=mode_inputs["last_frame_asset_id"],
@@ -2244,12 +2368,16 @@ def make_render_request(
         manifest = project_fl2va_manifest(
             mode_resolution.mode,
             uses_continuity_first_frame=mode_resolution.uses_continuity_first_frame,
+            uses_continuity_last_frame=mode_resolution.uses_continuity_last_frame,
             shot_id=shot.id,
             pictures_in_manifest=pictures_in_manifest,
             scene_pics=scene_pics,
             first_pic=first_pic,
             last_pic=last_pic,
             cont_pic=cont_pic,
+            next_cont_pic=next_cont_pic,
+            allow_pending_continuity_last_frame=(body.provider != RenderProvider.COMFYUI or offline),
+            next_first_frame_job_id=mode_inputs.get("next_first_frame_job_id"),
         )
 
     if (not resolved_is_fl2va
@@ -2630,6 +2758,7 @@ def make_render_request(
     compiler_meta = {
         "mode": compiled.mode.value,
         "mode_resolution": mode_resolution.to_dict() if mode_resolution is not None else None,
+        "next_first_frame_source": mode_inputs.get("next_first_frame_source"),
         "excluded_features": (
             [dict(item) for item in strategy_projection.excluded_features]
             if strategy_projection is not None
@@ -2784,10 +2913,8 @@ def resolve_continuity_sources(
     """Resolve all continuity dependency jobs for a shot as ``[(job_id, dep_kind), ...]``."""
     continuity = spec.continuity
     mode = continuity.mode.value
-    if mode == "cut":
-        return []
+    deps: list[tuple[str, str]] = []
     if mode == "same_scene_cut":
-        deps = []
         for intent in same_scene_cut_source_intents(db, project_id, spec):
             if not intent.job_id:
                 raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
@@ -2795,19 +2922,29 @@ def resolve_continuity_sources(
                 db, project_id, intent.job_id, expected_shot_id=intent.shot_id, provider=provider,
             )
             deps.append((source.id, f"continuity:same_scene_cut:{intent.role_slot}"))
-        return deps
-
-    previous_job_id = continuity.previous_job_id
-    if not previous_job_id:
-        raise HTTPException(status_code=422, detail="Continuity modes require a previous_job_id")
-    previous = _validate_continuity_source_job(
-        db,
-        project_id,
-        previous_job_id,
-        expected_shot_id=continuity.previous_shot_id,
-        provider=provider,
-    )
-    return [(previous.id, f"continuity:{mode}")]
+    elif mode != "cut":
+        previous_job_id = continuity.previous_job_id
+        if not previous_job_id:
+            raise HTTPException(status_code=422, detail="Continuity modes require a previous_job_id")
+        previous = _validate_continuity_source_job(
+            db,
+            project_id,
+            previous_job_id,
+            expected_shot_id=continuity.previous_shot_id,
+            provider=provider,
+        )
+        deps.append((previous.id, f"continuity:{mode}"))
+    if continuity.next_job_id:
+        nxt = _validate_continuity_source_job(
+            db,
+            project_id,
+            continuity.next_job_id,
+            expected_shot_id=continuity.next_shot_id,
+            provider=provider,
+        )
+        if nxt.id not in {d[0] for d in deps}:
+            deps.append((nxt.id, "continuity:next_first_frame"))
+    return deps
 
 
 def resolve_continuity_source(

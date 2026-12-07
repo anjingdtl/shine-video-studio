@@ -170,7 +170,7 @@ def _serialize_run(
     }
 
 
-def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str]]:
+def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str], str]:
     span = shot.source_span if isinstance(shot.source_span, dict) else {}
     raw_override = str(span.get("generation_mode_override") or "").strip()
     override = raw_override if raw_override in {"Ref2VA", "I2VA", "FL2VA"} else None
@@ -180,7 +180,9 @@ def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str]]:
         for k, v in raw_roles.items()
         if str(v) in {"first_frame", "last_frame"}
     }
-    return override, frame_roles
+    raw_tail_cm = str(span.get("tail_continuity_mode") or "auto").strip().lower()
+    tail_cm = raw_tail_cm if raw_tail_cm in {"auto", "next_first_frame", "off"} else "auto"
+    return override, frame_roles, tail_cm
 
 
 def _m4_visible_characters(shot: M4Shot, manifest: list[dict[str, Any]]) -> list[str]:
@@ -206,8 +208,10 @@ def _resolve_m4_shot_mode(
     prev_manifest: list[dict[str, Any]] | None,
     has_continuity_source: bool,
     fl2va_ready: bool,
+    has_next_first_frame_source: bool = False,
+    next_shot_code: str | None = None,
 ):
-    override, frame_roles = _m4_shot_mode_settings(shot)
+    override, frame_roles, tail_cm = _m4_shot_mode_settings(shot)
     img_items = [m for m in manifest if m.get("use_as") == "image"]
     aud_items = [m for m in manifest if m.get("use_as") == "audio"]
     vid_items = [m for m in manifest if m.get("use_as") == "video"]
@@ -254,11 +258,14 @@ def _resolve_m4_shot_mode(
         last_frame_bound=last_id is not None,
         continuity_mode=shot.continuity_mode,
         has_continuity_source=has_continuity_source,
+        tail_continuity_mode=tail_cm,
+        has_next_first_frame_source=has_next_first_frame_source,
+        next_shot_code=next_shot_code,
         previous_visible_subjects=prev_visible,
         first_frame_asset_id=first_id or fallback_first_id,
         last_frame_asset_id=last_id,
     )
-    return resolution, override or "auto", frame_roles
+    return resolution, override or "auto", frame_roles, tail_cm
 
 
 def get_production_state(
@@ -338,18 +345,31 @@ def get_production_state(
         shots_by_ep: dict[str, list[dict[str, Any]]] = {}
         manifest_by_shot_id: dict[str, list[dict[str, Any]]] = {}
         prev_shot_by_ep: dict[str, M4Shot] = {}
+        next_shot_by_id: dict[str, M4Shot | None] = {}
+        for idx_s, s_row in enumerate(shots):
+            next_shot_by_id[s_row.id] = (
+                shots[idx_s + 1]
+                if idx_s + 1 < len(shots) and shots[idx_s + 1].episode_id == s_row.episode_id
+                else None
+            )
         for sh in shots:
             manifest = build_shot_reference_manifest(m4_db, sh)
             manifest_by_shot_id[sh.id] = manifest
             prev_sh = prev_shot_by_ep.get(sh.episode_id)
             prev_shot_by_ep[sh.episode_id] = sh
-            mode_res, mode_override, frame_roles = _resolve_m4_shot_mode(
+            next_sh = next_shot_by_id.get(sh.id)
+            next_first_job, next_first_info = resolve_m4_next_first_frame_source(
+                m4_db, sh, next_shot=next_sh
+            )
+            mode_res, mode_override, frame_roles, tail_cm = _resolve_m4_shot_mode(
                 sh,
                 manifest,
                 prev_shot=prev_sh,
                 prev_manifest=manifest_by_shot_id.get(prev_sh.id) if prev_sh else None,
                 has_continuity_source=(sh.continuity_mode == "last_frame" and prev_sh is not None),
                 fl2va_ready=fl2va_ready,
+                has_next_first_frame_source=(next_first_job is not None),
+                next_shot_code=(next_sh.shot_code if next_sh is not None else None),
             )
             guide_slot = shot_continuity_guide_slot(m4_db, sh, manifest)
             revs = prompts_by_shot.get(sh.id, [])
@@ -402,6 +422,8 @@ def get_production_state(
                     "dialogue": sh.dialogue,
                     "aspect_ratio": sh.aspect_ratio,
                     "continuity_mode": sh.continuity_mode,
+                    "tail_continuity_mode": tail_cm,
+                    "next_first_frame_source": next_first_info,
                     "generation_mode_override": mode_override,
                     "resolved_generation_mode": mode_res.mode.value,
                     "mode_resolution": mode_res.to_dict(),
@@ -754,6 +776,105 @@ def resolve_m4_continuity_source_job(
     )
 
 
+def resolve_m4_next_first_frame_source(
+    m4_db: Session,
+    shot: M4Shot,
+    *,
+    next_shot: M4Shot | None = None,
+) -> tuple[M4Job | None, dict[str, Any]]:
+    """Single adjudicator for the verified succeeding shot's PASSED job backing FL2VA last-frame bridging."""
+    if next_shot is None:
+        next_shot = m4_db.scalar(
+            select(M4Shot)
+            .where(
+                M4Shot.storyboard_revision_id == shot.storyboard_revision_id,
+                M4Shot.episode_id == shot.episode_id,
+                M4Shot.shot_no > shot.shot_no,
+            )
+            .order_by(M4Shot.shot_no.asc())
+            .limit(1)
+        )
+    if next_shot is None:
+        return None, {
+            "has_next_shot": False,
+            "available": False,
+            "shot_id": None,
+            "shot_code": None,
+            "job_id": None,
+            "reason_code": "NO_NEXT_SHOT",
+            "message": "本镜为本集最后一镜，无后一镜可接续首帧。",
+        }
+
+    next_prompt = m4_db.scalar(
+        select(M4ManualPromptRevision)
+        .where(
+            M4ManualPromptRevision.shot_id == next_shot.id,
+            M4ManualPromptRevision.status == "FROZEN",
+        )
+        .order_by(M4ManualPromptRevision.revision.desc())
+        .limit(1)
+    )
+    ok_next_prompt, _ = validate_frozen_prompt_for_shot(m4_db, next_shot, next_prompt)
+    next_manifest_sha = manifest_digest(build_shot_reference_manifest(m4_db, next_shot))
+    candidates = m4_db.scalars(
+        select(M4Job)
+        .where(
+            M4Job.shot_id == next_shot.id,
+            M4Job.status == "PASSED",
+        )
+        .order_by(M4Job.created_at.desc())
+    ).all()
+    fresh: list[M4Job] = []
+    has_any_passed = False
+    for cand in candidates:
+        if cand.output_storage_path and cand.output_sha256:
+            has_any_passed = True
+        if (
+            ok_next_prompt
+            and next_prompt is not None
+            and cand.shot_revision == next_shot.revision
+            and (cand.prompt_sha256 == next_prompt.prompt_sha256 or cand.prompt_revision_id == next_prompt.id)
+            and cand.reference_manifest_sha256 == next_manifest_sha
+            and cand.output_storage_path
+            and cand.output_sha256
+        ):
+            fresh.append(cand)
+    if fresh:
+        fresh.sort(key=lambda j: (1 if j.provider != "mock" else 0, j.created_at), reverse=True)
+        chosen = fresh[0]
+        return chosen, {
+            "has_next_shot": True,
+            "available": True,
+            "shot_id": next_shot.id,
+            "shot_code": next_shot.shot_code,
+            "job_id": chosen.id,
+            "reason_code": None,
+            "message": None,
+        }
+    if has_any_passed:
+        return None, {
+            "has_next_shot": True,
+            "available": False,
+            "shot_id": next_shot.id,
+            "shot_code": next_shot.shot_code,
+            "job_id": None,
+            "reason_code": "M4_NEXT_CONTINUITY_SOURCE_STALE",
+            "message": (
+                f"后一镜 {next_shot.shot_code} 已有旧版成片，但分镜/提示词已改动尚未重拍，"
+                "请先重新出片后再接续其首帧。"
+            ),
+        }
+    return None, {
+        "has_next_shot": True,
+        "available": False,
+        "shot_id": next_shot.id,
+        "shot_code": next_shot.shot_code,
+        "job_id": None,
+        "reason_code": "M4_NEXT_CONTINUITY_SOURCE_MISSING",
+        "message": f"后一镜 {next_shot.shot_code} 尚未产出匹配当前版本的通过成片，暂无法提取其首帧作为尾帧。",
+    }
+
+
 def _resolve_scope_shots(
     m4_db: Session,
     project: M4Project,
@@ -845,10 +966,16 @@ def _build_snapshot_payload(
         .order_by(M4Shot.episode_id, M4Shot.shot_no)
     ).all()
     prev_shot_id_in_ep: dict[str, str | None] = {}
+    next_shot_by_id: dict[str, M4Shot | None] = {}
     last_by_ep: dict[str, str] = {}
-    for csh in all_confirmed_shots:
+    for idx_c, csh in enumerate(all_confirmed_shots):
         prev_shot_id_in_ep[csh.id] = last_by_ep.get(csh.episode_id)
         last_by_ep[csh.episode_id] = csh.id
+        next_shot_by_id[csh.id] = (
+            all_confirmed_shots[idx_c + 1]
+            if idx_c + 1 < len(all_confirmed_shots) and all_confirmed_shots[idx_c + 1].episode_id == csh.episode_id
+            else None
+        )
 
     normalized_upscale = _normalize_upscale_config(upscale)
     try:
@@ -976,13 +1103,19 @@ def _build_snapshot_payload(
         )
         prev_sh_obj = m4_db.get(M4Shot, true_prev_shot_id) if true_prev_shot_id else None
         prev_sh_manifest = build_shot_reference_manifest(m4_db, prev_sh_obj) if prev_sh_obj is not None else None
-        mode_res, _mode_override, frame_roles = _resolve_m4_shot_mode(
+        next_sh_obj = next_shot_by_id.get(sh.id)
+        next_first_job, _next_first_info = resolve_m4_next_first_frame_source(
+            m4_db, sh, next_shot=next_sh_obj
+        )
+        mode_res, _mode_override, frame_roles, tail_cm = _resolve_m4_shot_mode(
             sh,
             manifest,
             prev_shot=prev_sh_obj,
             prev_manifest=prev_sh_manifest,
             has_continuity_source=has_continuity_source,
             fl2va_ready=fl2va_ready_now,
+            has_next_first_frame_source=(next_first_job is not None),
+            next_shot_code=(next_sh_obj.shot_code if next_sh_obj is not None else None),
         )
         if mode_res.blocked_code and provider == "comfyui":
             status = 409 if mode_res.blocked_code == "STRATEGY_BLOCKED" else 422
@@ -1140,7 +1273,15 @@ def _build_snapshot_payload(
                 "excluded_features": [dict(x) for x in projection.excluded_features],
                 "strategy_warnings": list(projection.warnings),
                 "frame_roles": frame_roles,
+                "tail_continuity_mode": tail_cm,
                 "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
+                "uses_continuity_last_frame": bool(mode_res.uses_continuity_last_frame),
+                "next_first_frame_job_id": (
+                    next_first_job.id if mode_res.uses_continuity_last_frame and next_first_job is not None else None
+                ),
+                "next_first_frame_shot_code": (
+                    next_sh_obj.shot_code if mode_res.uses_continuity_last_frame and next_sh_obj is not None else None
+                ),
                 "mode_resolution": mode_res.to_dict(),
                 "anchor_shot_id": sh.anchor_shot_id,
                 "carry_prev_tail": bool(sh.carry_prev_tail),
@@ -1230,6 +1371,8 @@ def _build_snapshot_payload(
                     "prompt_sha256": i["prompt_sha256"],
                     "reference_manifest_sha256": i["reference_manifest_sha256"],
                     "recipe_sha256": i["recipe_sha256"],
+                    "uses_continuity_last_frame": bool(i.get("uses_continuity_last_frame")),
+                    "next_first_frame_job_id": i.get("next_first_frame_job_id"),
                 }
                 for i in items
             ],
