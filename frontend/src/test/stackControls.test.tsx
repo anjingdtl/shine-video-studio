@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { LifecycleStatus } from '../api';
 
 const stopWorkerAndWaitOffline = vi.fn(async () => {});
 const startWorker = vi.fn(async () => ({ status: 'RUNNING' }));
 const stopStack = vi.fn(async () => ({ status: 'STOPPING' }));
-const lifecycleStatus = vi.fn(async () => ({
+const stopWorker = vi.fn(async () => ({ status: 'STOPPED', detail: 'Worker 与受管渲染器已停止。' }));
+const lifecycleStatus = vi.fn<() => Promise<LifecycleStatus>>(async () => ({
   idle_shutdown_minutes: 5, ever_seen: true, last_seen_age_s: 1,
   stack_running: true, worker: 'running', last_stop: null,
 }));
@@ -19,7 +21,7 @@ vi.mock('../api', () => ({
   lifecycleStatus: () => lifecycleStatus(),
   startWorker: () => startWorker(),
   stopStack: () => stopStack(),
-  stopWorker: vi.fn(),
+  stopWorker: () => stopWorker(),
   stopWorkerAndWaitOffline: () => stopWorkerAndWaitOffline(),
 }));
 
@@ -51,6 +53,15 @@ describe('工作栈监控生命周期控制', () => {
     expect(screen.getByText('确认退出')).toBeTruthy();
     fireEvent.click(screen.getByText('确认退出'));
     await waitFor(() => expect(stopStack).toHaveBeenCalled());
+  });
+
+  it('仅四阶 Worker 在线时仍显示停止，并在 Worker 面板内显示真实停止回执', async () => {
+    lifecycleStatus.mockResolvedValueOnce({ idle_shutdown_minutes: 5, ever_seen: true,
+      last_seen_age_s: 1, stack_running: true, worker: 'stopped', worker_m4: 'running', last_stop: null });
+    render(<WorkStackMonitor />);
+    fireEvent.click(await screen.findByRole('button', { name: '停止 Worker' }));
+    await waitFor(() => expect(stopWorker).toHaveBeenCalled());
+    expect(await screen.findByText('Worker 与受管渲染器已停止。')).toBeInTheDocument();
   });
 });
 describe('工作栈监控的配置等待项口径', () => {

@@ -1,7 +1,7 @@
 /** Isolated API client for Manual4 (`/api/v1/manual4/*` only).
  *  Never calls seven-stage endpoints. */
 
-import type { MaterialPromptCompileResult, MaterialReparserMeta, SecondPassConfig, SecondPassOptions } from '../../api';
+import type { MaterialPromptCompileResult, MaterialReparserMeta, SecondPassConfig, SecondPassOptions, StrategyOptions } from '../../api';
 
 const M4_API_BASE = '/api/v1';
 
@@ -45,6 +45,8 @@ export type M4ReadinessVerdict = {
 export type M4RunProgress = {
   run_id: string;
   status: string;
+  created_at?: string | null;
+  updated_at?: string | null;
   scope_kind: string;
   provider: string;
   phase: string;
@@ -672,6 +674,12 @@ export type M4PromptRevision = {
 };
 
 export type M4Job = {
+  execution?: {
+    generation_mode?: string | null;
+    variant_id?: string | null;
+    accelerator_id?: string | null;
+    effective_strategy_sha256?: string | null;
+  } | null;
   id: string;
   run_id: string;
   episode_id: string;
@@ -826,6 +834,7 @@ export type M4ProductionState = {
   }>;
   runs: M4ProductionRun[];
   options: {
+    fl2va?: StrategyOptions['fl2va'];
     variants: Array<{ variant_id: string; label: string; verified: boolean; lora_supported?: boolean; accelerators: string[] }>;
     accelerators: Array<{
       id: string;

@@ -33,6 +33,7 @@ from shine.foundation.runtime import (
     OwnedProcessGroup,
     acquire_m4_gpu_lease,
     heartbeat_m4_gpu_lease,
+    inspect_named_group,
     launch_owned_comfyui_group,
     named_group_active_processes,
     process_identity,
@@ -88,7 +89,7 @@ def _renderer_is_gone(state: M4RendererState) -> bool:
     return True
 
 
-def reconcile_m4_renderer(platform_factory, m4_factory, data_dir: Path) -> dict[str, Any]:
+def reconcile_m4_renderer(platform_factory, m4_factory, data_dir: Path, *, interrupt: bool = False) -> dict[str, Any]:
     """Reconcile the Manual4 renderer and its GPU lease as the single executor.
 
     A renderer proven gone has its lease released.  A renderer that lingers alive
@@ -123,7 +124,7 @@ def reconcile_m4_renderer(platform_factory, m4_factory, data_dir: Path) -> dict[
         gone = _renderer_is_gone(state)
 
     if not gone:
-        if active_run is not None:
+        if active_run is not None and not interrupt:
             raise HTTPException(
                 409,
                 {
@@ -134,6 +135,10 @@ def reconcile_m4_renderer(platform_factory, m4_factory, data_dir: Path) -> dict[
         # Idle orphan: stop the renderer this installation owns, then re-prove gone.
         if job_name:
             try:
+                if (not state.pid or not state.birth
+                        or process_identity(int(state.pid)) != str(state.birth)
+                        or not inspect_named_group(str(job_name), int(state.pid), str(state.birth))):
+                    raise HTTPException(409, {"code": "M4_RENDERER_OWNERSHIP_UNVERIFIED"})
                 terminate_named_group(str(job_name), timeout=15)
             except Exception:  # noqa: BLE001 - re-proven below; never blind-release
                 logger.warning("m4_idle_renderer_terminate_failed job_name=%s", job_name)

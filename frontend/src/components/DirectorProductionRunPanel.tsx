@@ -21,10 +21,11 @@ import { useStageRail, useRailPresent, type StageRegistration } from './StageRai
 import type { RailAction } from './ActionRail';
 import { ArmedButton } from './ArmedButton';
 import { secondPassLabel } from '../shared/SecondPassSelector';
+import { ElapsedTime } from '../shared/ElapsedTime';
 
 type Mode = 'plan' | 'package' | 'run' | 'post';
 
-const RUN_ACTIVE = ['QUEUED', 'RUNNING', 'PAUSE_REQUESTED', 'RECONCILING'];
+const RUN_ACTIVE = ['QUEUED', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED', 'RECONCILING'];
 
 const STATUS_TEXT: Record<string, string> = {
   DRAFT: '草案',
@@ -832,6 +833,9 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
               icon={<Square size={12} />} onConfirm={() => control('cancel')} />}
           </div>
         </div>
+
+        <ElapsedTime startedAt={activeRun.created_at} endedAt={activeRun.finished_at ?? activeRun.last_progress_at}
+          running={RUN_ACTIVE.includes(activeRun.status)} label="运行耗时（含排队）" />
 
         {demo && activeRun && ['QUEUED', 'RUNNING'].includes(activeRun.status) && <div className="blocked-callout">
           <AlertTriangle size={13} /> 当前是演示体验：后台不会真的开拍，这次运行会一直停在「已排队」。

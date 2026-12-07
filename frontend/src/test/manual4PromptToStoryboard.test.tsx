@@ -185,7 +185,7 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
         respond: (_url, init) => {
           capturedConfirmBody = JSON.parse(String(init?.body ?? '{}'));
           confirmCalls += 1;
-          if (confirmCalls === 1) {
+          if (!capturedConfirmBody?.acknowledge_duration_mismatch) {
             return jsonResponse({ detail: {
               code: 'M4_EPISODE_DURATION_DEVIATION',
               message: '请确认以实际镜头时长之和为准',
@@ -217,17 +217,13 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
     await user.click(promptModeBtn);
     expect(promptModeBtn).toHaveAttribute('aria-pressed', 'true');
 
-    // Auto-checked auxiliary LLM with remote consent gate active
-    const llmCheckbox = screen.getByLabelText(/启用辅助模型抽取角色\/场景\/道具/);
-    expect(llmCheckbox).toBeChecked();
-    const consentCheckbox = await screen.findByLabelText(/确认允许将提示词文本发送至远程 LLM 接口/);
+    // 辅助解析与文本发送默认启用，不再设置重复确认门。
+    expect(screen.queryByLabelText(/启用辅助模型抽取角色\/场景\/道具/)).toBeNull();
+    expect(screen.queryByLabelText(/确认允许将提示词文本发送至远程 LLM 接口/)).toBeNull();
     const parseBtn = screen.getByRole('button', { name: '解析粘贴文本' });
 
     const pasteBox = screen.getByRole('textbox', { name: '粘贴整份提示词文本' });
     fireEvent.change(pasteBox, { target: { value: 'ep01-s01\n[0-4s] 雨夜窄巷。\n[4-8.5s] 回头。' } });
-    expect(parseBtn).toBeDisabled();
-
-    await user.click(consentCheckbox);
     expect(parseBtn).toBeEnabled();
     await user.click(parseBtn);
 
@@ -257,19 +253,15 @@ describe('Manual4 阶段① 提示词直导逆向解析分镜与自动预填', (
 
     await user.click(screen.getByRole('button', { name: '确认并冻结分镜计划' }));
 
-    expect(await screen.findByText(/请确认以实际镜头时长之和为准/)).toBeVisible();
-    expect(screen.getByText('草稿第 2 版')).toBeVisible();
-    await user.click(screen.getByLabelText(/如有分集总时长偏差/));
-    await user.click(screen.getByRole('button', { name: '确认并冻结分镜计划' }));
-
     await waitFor(() => expect(capturedConfirmBody).not.toBeNull());
     expect(capturedConfirmBody).toMatchObject({
       expected_revision: 2,
       expected_summary_sha256: importedDraft.summary_sha256,
       prefill_prompt_drafts: true,
+      acknowledge_duration_mismatch: true,
     });
     expect(await screen.findByText(/已自动预填 1 镜提示词草稿（跳过 1 镜已有内容）/)).toBeVisible();
-    expect(confirmCalls).toBe(2);
+    expect(confirmCalls).toBe(1);
     expect(onMessage).toHaveBeenCalledWith(
       expect.stringContaining('已自动预填 1 镜提示词草稿（跳过 1 镜已有内容）'),
       'success',

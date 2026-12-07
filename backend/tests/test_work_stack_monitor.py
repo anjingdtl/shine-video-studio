@@ -74,3 +74,26 @@ def test_record_key_matches_the_monitor_row_id():
     assert renderer_release._record_key(
         _record("vlm-service", prefix="review-startup:", service_id="vlm-service"),
     ) == "review:vlm-service"
+
+
+def test_worker_list_and_counts_follow_both_original_ledgers_and_explicit_offline_status(api):
+    import os
+
+    from shine.manual4.storage.models import M4WorkerInstance
+    from shine.models import WorkerInstance, utcnow
+
+    client, factory, _settings = api
+    m4_factory = client.app.state.m4_session_factory
+    with factory.begin() as db:
+        db.add(WorkerInstance(worker_id="old-seven", version="test", status="stopped", last_heartbeat_at=utcnow()))
+    with m4_factory.begin() as db:
+        db.add(M4WorkerInstance(worker_id="live-four", pid=os.getpid(), version="test", status="ONLINE",
+                                last_heartbeat_at=utcnow()))
+    snapshot = client.get("/api/v1/setup/work-stacks").json()
+    assert snapshot["counts"]["workers_online"] == 1
+    assert {row["worker_id"]: row["online"] for row in snapshot["workers"]} == {
+        "old-seven": False, "live-four": True,
+    }
+    with m4_factory.begin() as db:
+        db.get(M4WorkerInstance, "live-four").status = "OFFLINE"
+    assert client.get("/api/v1/setup/work-stacks").json()["counts"]["workers_online"] == 0

@@ -328,7 +328,7 @@ describe('P1 平台选线与四阶隔离挂载', () => {
     });
   });
 
-  it('分镜辅助解析对远端模型（is_local=false）显示授权勾选并随提交发送', async () => {
+  it('分镜辅助解析默认选中已配置模型，切换本地或远端模型均不重复索要授权', async () => {
     const user = userEvent.setup();
     const m4Id = 'proj-m4-consent';
     const projects = [
@@ -374,10 +374,11 @@ describe('P1 平台选线与四阶隔离挂载', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: '打开当前作品' }));
     await screen.findByTestId('manual4-workbench');
-    await user.click(await screen.findByLabelText(/使用辅助模型解析非结构化文本/));
-    expect(await screen.findByLabelText(/确认允许将分镜文本发送至远程 LLM 接口/)).toBeInTheDocument();
+    expect(await screen.findByLabelText('辅助模型配置')).toHaveValue('prof-remote');
+    expect(screen.queryByLabelText(/使用辅助模型解析非结构化文本/)).toBeNull();
+    expect(screen.queryByLabelText(/确认允许将分镜文本发送至远程 LLM 接口/)).toBeNull();
 
-    // Switch to local Ollama -> remote consent checkbox disappears
+    // 模型选择保留，重复授权控件始终不出现。
     await user.selectOptions(screen.getByLabelText('辅助模型配置'), 'prof-local');
     await waitFor(() => {
       expect(screen.queryByLabelText(/确认允许将分镜文本发送至远程 LLM 接口/)).toBeNull();

@@ -112,11 +112,28 @@ afterEach(() => {
 });
 
 describe('⑥ 显性生产进度条', () => {
+  it('取消收尾期间耗时继续走秒，进度仍只跟读服务端台账', async () => {
+    vi.setSystemTime(new Date('2026-11-19T00:10:00Z'));
+    stub.add({ method: 'GET', pattern: /\/api\/v1\/projects\/proj-1\/director\/overview/,
+      respond: () => jsonResponse({ ...overviewBody(), run: { run_id: 'run-1', status: 'CANCEL_REQUESTED',
+        active: true, scope_episode_ids: ['ep-01'] } }) });
+    stub.add({ method: 'GET', pattern: /\/api\/v1\/production-runs\/run-1$/,
+      respond: () => jsonResponse({ ...runBody(), status: 'CANCEL_REQUESTED' }) });
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const elapsed = screen.getByLabelText('运行耗时（含排队）');
+    const initial = elapsed.textContent;
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(elapsed.textContent).not.toBe(initial);
+    expect(screen.getByRole('progressbar', { name: '视频生产进度' })).toHaveAttribute('aria-valuenow', '33');
+  });
+
   it('显示第几镜与百分比，随台账动态前进，拍完到 100%', async () => {
     render(<App />);
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
 
     const bar = screen.getByRole('progressbar', { name: '视频生产进度' });
+    expect(screen.getByLabelText('运行耗时（含排队）')).toBeInTheDocument();
     expect(bar).toHaveAttribute('aria-valuenow', '33');
     expect(screen.getByText('正在生成第 4 / 9 镜')).toBeInTheDocument();
     expect(screen.getByText(/正在渲染「镜4」/)).toBeInTheDocument();

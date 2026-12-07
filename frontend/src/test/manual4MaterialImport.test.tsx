@@ -296,7 +296,7 @@ it('四阶素材页复用平台导演风格目录并持久化绑定', async () =
   ]);
 
   const user = userEvent.setup();
-  render(
+  const view = render(
     <MaterialsStagePage
       overview={{ project: { id: 'p1' } } as unknown as M4Overview}
       onRefresh={async () => {}}
@@ -307,12 +307,22 @@ it('四阶素材页复用平台导演风格目录并持久化绑定', async () =
   const styleSelect = await screen.findByLabelText('选择导演风格');
   await user.selectOptions(styleSelect, 'wong-kar-wai');
   await user.selectOptions(screen.getByLabelText('导演风格强度'), 'strong');
+  await user.selectOptions(screen.getByLabelText('选择影片类型'), 'animation');
+  // App 的轮询更新会替换回调；不能因此重新载入旧值，覆盖尚未提交的三个选择。
+  view.rerender(<MaterialsStagePage
+    overview={{ project: { id: 'p1' } } as unknown as M4Overview}
+    onRefresh={async () => {}} onNextStage={() => {}} onMessage={() => {}} />);
+  await waitFor(() => expect(screen.getByLabelText('选择影片类型')).toHaveValue('animation'));
+  expect(screen.getByLabelText('选择导演风格')).toHaveValue('wong-kar-wai');
+  expect(screen.getByLabelText('导演风格强度')).toHaveValue('strong');
+  expect(stub.callsOf('GET', /materials\/requirements$/)).toHaveLength(1);
   await user.click(screen.getByRole('button', { name: '应用导演风格' }));
 
   await waitFor(() => expect(stub.callsOf('PUT', /manual4\/projects\/p1\/director-style$/)).toHaveLength(1));
   expect(stub.callsOf('PUT', /manual4\/projects\/p1\/director-style$/)[0].body).toMatchObject({
     profile_id: 'wong-kar-wai',
     strength: 'strong',
+    film_type: 'animation',
   });
   expect(await screen.findByText(/当前生效：王家卫风格（强烈）/)).toBeInTheDocument();
 });
@@ -596,6 +606,8 @@ it('四阶开拍后全局顶部显示动态进度条与当前执行阶段', asyn
     production_progress: {
       run_id: 'run-1',
       status: 'RUNNING',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:10Z',
       scope_kind: 'episode',
       provider: 'comfyui',
       phase: 'RENDERING',
@@ -621,6 +633,7 @@ it('四阶开拍后全局顶部显示动态进度条与当前执行阶段', asyn
 
   render(<Manual4App projectId="p1" initialStage="production" onBackToProjects={() => {}} />);
   const bar = await screen.findByRole('progressbar', { name: '四阶视频生产进度' });
+  expect(screen.getByLabelText('运行耗时（含排队）')).toBeInTheDocument();
   expect(bar).toHaveAttribute('aria-valuenow', '32');
   expect(screen.getByText('H3 正在渲染视频')).toBeInTheDocument();
   expect(screen.getByText(/正在生成第 3 \/ 8 镜（ep01-s03）/)).toBeInTheDocument();
@@ -718,8 +731,9 @@ it('四阶排片参数在切换页面后保留快照，且无本地缓存时从�
   expect(screen.getByLabelText(/RelayVSR 2 倍超分/)).toBeChecked();
 });
 
-it('远程分镜解析未勾选授权前直接提示并阻止 409 往返，且排片批次卡片内提供对账按钮', async () => {
+it('远程分镜解析默认发送辅助解析参数与文本授权，排片批次保留原对账入口', async () => {
   let importCalls = 0;
+  let importForm: FormData | null = null;
   stub.restore();
   stub = new StudioStub([
     {
@@ -754,9 +768,13 @@ it('远程分镜解析未勾选授权前直接提示并阻止 409 往返，且�
     {
       method: 'POST',
       pattern: /manual4\/projects\/p1\/storyboard\/import$/,
-      respond: () => {
+      respond: (_url, init) => {
         importCalls += 1;
-        return jsonResponse({ detail: { code: 'M4_REMOTE_LLM_CONSENT_REQUIRED' } }, 409);
+        importForm = init?.body as FormData;
+        return jsonResponse({ draft: {
+          revision: 1, status: 'DRAFT', source_sha256: '',
+          payload: { episodes: [], ambiguities: [], extractor: 'llm_assisted' },
+        } });
       },
     },
   ]);
@@ -771,10 +789,13 @@ it('远程分镜解析未勾选授权前直接提示并阻止 409 往返，且�
     />,
   );
   await user.type(await screen.findByLabelText('粘贴分镜文本'), '第1集 第1镜 沙丘');
-  await user.click(screen.getByLabelText('使用辅助模型解析非结构化文本'));
-  expect(await screen.findByText(/需先勾选上方远程授权确认/)).toBeInTheDocument();
-  expect(screen.getByRole('button', { name: '解析粘贴文本' })).toBeDisabled();
-  expect(importCalls).toBe(0);
+  expect(screen.queryByLabelText('使用辅助模型解析非结构化文本')).toBeNull();
+  expect(screen.getByRole('button', { name: '解析粘贴文本' })).toBeEnabled();
+  await user.click(screen.getByRole('button', { name: '解析粘贴文本' }));
+  await waitFor(() => expect(importCalls).toBe(1));
+  expect(importForm!.get('use_llm')).toBe('true');
+  expect(importForm!.get('remote_consent')).toBe('true');
+  expect(importForm!.get('llm_profile_id')).toBe('llm-remote');
   sbView.unmount();
 
   const prodState: M4ProductionState = {

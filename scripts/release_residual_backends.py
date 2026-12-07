@@ -125,7 +125,9 @@ def main() -> int:
             print(f"[{item['outcome']}] residual backend pid {item['pid']}")
         for error in report["errors"]:
             print(f"[error] {error}")
-    return 1 if report["errors"] else 0
+    return 1 if report["errors"] or report["managed"]["refused"] or any(
+        item["outcome"] == "refused" for item in report["residual"]
+    ) else 0
 
 
 if __name__ == "__main__":

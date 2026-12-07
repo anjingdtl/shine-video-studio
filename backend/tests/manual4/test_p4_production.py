@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from shine.comfyops.models import ResourceLease
 from shine.config import Settings
@@ -485,6 +486,8 @@ def test_idle_m4_renderer_orphan_is_stopped_and_lease_released(tmp_path, monkeyp
     _m4_renderer_state(mf, lease_id, "m4:worker-1")
 
     alive = {"value": True}
+    monkeypatch.setattr(managed_instance, "process_identity", lambda pid: "birth-x")
+    monkeypatch.setattr(managed_instance, "inspect_named_group", lambda *a: True)
     monkeypatch.setattr(managed_instance, "_renderer_is_gone", lambda state: not alive["value"])
     terminated = []
 
@@ -505,8 +508,9 @@ def test_idle_m4_renderer_orphan_is_stopped_and_lease_released(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("run_status", ["RUNNING", "CANCEL_REQUESTED"])
-def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkeypatch, run_status):
-    """有活跃运行时渲染器是真在途工作，reconcile 不得停止它，租约保留。"""
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_active_m4_renderer_only_stops_for_explicit_operator_interrupt(tmp_path, monkeypatch, run_status, interrupt):
+    """自动对账保护活跃运行；用户显式停止复用同一执行者，并保留运行记录。"""
     from shine.manual4.comfy import managed_instance
     from shine.manual4.storage.models import (
         M4ExecutionSnapshot,
@@ -536,24 +540,34 @@ def test_reconcile_never_stops_a_renderer_serving_an_active_run(tmp_path, monkey
             project_id=project.id, execution_snapshot_id=snapshot.id,
             idempotency_key="active-run-1", scope_kind="project", status=run_status))
 
-    monkeypatch.setattr(managed_instance, "_renderer_is_gone", lambda state: False)
+    gone = {"value": False}
+    monkeypatch.setattr(managed_instance, "_renderer_is_gone", lambda state: gone["value"])
+    monkeypatch.setattr(managed_instance, "process_identity", lambda pid: "birth-x")
+    monkeypatch.setattr(managed_instance, "inspect_named_group", lambda *a: True)
 
     termination_attempts = []
 
-    def forbidden_terminate(job_name, timeout=15):
+    def terminate(job_name, timeout=15):
         termination_attempts.append(job_name)
-        raise AssertionError("an active run's renderer must never be stopped")
+        assert interrupt, "automatic reconciliation must not stop an active run"
+        gone["value"] = True
+        return {"active_processes": 0}
 
-    monkeypatch.setattr(managed_instance, "terminate_named_group", forbidden_terminate)
-    with pytest.raises(HTTPException) as exc:
-        managed_instance.reconcile_m4_renderer(pf, mf, data_dir)
-    assert exc.value.status_code == 409
-    assert exc.value.detail["code"] == "M4_RENDERER_STILL_RUNNING"
-    assert termination_attempts == []
+    monkeypatch.setattr(managed_instance, "terminate_named_group", terminate)
+    if interrupt:
+        result = managed_instance.reconcile_m4_renderer(pf, mf, data_dir, interrupt=True)
+        assert result["reconciled"] and termination_attempts == [r"Local\ShineM4Handoff-test"]
+    else:
+        with pytest.raises(HTTPException) as exc:
+            managed_instance.reconcile_m4_renderer(pf, mf, data_dir)
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == "M4_RENDERER_STILL_RUNNING"
+        assert termination_attempts == []
     with pf() as db:
-        assert db.get(ResourceLease, lease_id).status == "ACTIVE"
+        assert db.get(ResourceLease, lease_id).status == ("RELEASED" if interrupt else "ACTIVE")
     with mf() as db:
-        assert db.get(M4RendererState, "comfyui-m4").status == "RECONCILE_REQUIRED"
+        assert db.get(M4RendererState, "comfyui-m4").status == ("STOPPED" if interrupt else "RECONCILE_REQUIRED")
+        assert db.scalar(select(M4ProductionRun)).status == run_status
 
 
 def test_live_m4_renderer_reports_busy_not_reconciling_and_failed_run_closes_queued_jobs(tmp_path, monkeypatch):
@@ -778,6 +792,7 @@ def test_p4_episode_scope_does_not_block_on_other_episode_readiness(tmp_path):
         assert prog["phase"] == "COMPLETED"
         assert prog["progress_pct"] == 100
         assert prog["passed_jobs"] == 1 and prog["total_jobs"] == 1
+        assert prog["created_at"].endswith("Z") and prog["updated_at"].endswith("Z")
 
 
 def test_p4_job_elapsed_seconds_and_open_folder(tmp_path, monkeypatch):

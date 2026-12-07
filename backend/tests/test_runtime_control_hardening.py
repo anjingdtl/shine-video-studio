@@ -418,7 +418,8 @@ def test_image_stop_takes_the_installation_guard(api, monkeypatch):
     assert seen == [INSTALLATION]
 
 
-def test_release_guards_every_installation_in_sorted_order(api, monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_release_guards_every_installation_in_sorted_order(api, monkeypatch, interrupt):
     from shine.comfyops import renderer_release
 
     order = []
@@ -440,8 +441,9 @@ def test_release_guards_every_installation_in_sorted_order(api, monkeypatch):
         ],
     )
 
-    def fake_release(db, *, actor, reason, locked_installations, only=None):
+    def fake_release(db, *, actor, reason, locked_installations, only=None, interrupt=False):
         released["actor"] = actor
+        released["interrupt"] = interrupt
         # A global release (no target) still guards every installation.
         assert only is None
         assert locked_installations == {INSTALLATION, OTHER_INSTALLATION}
@@ -449,9 +451,10 @@ def test_release_guards_every_installation_in_sorted_order(api, monkeypatch):
 
     monkeypatch.setattr(renderer_release, "release_managed_processes", fake_release)
     _, factory, _ = api
-    report = renderer_release.release_managed_processes_guarded(factory, actor="test", reason="r")
+    report = renderer_release.release_managed_processes_guarded(factory, actor="test", reason="r", interrupt=interrupt)
     assert order == sorted([INSTALLATION, OTHER_INSTALLATION])
     assert released["actor"] == "test"
+    assert released["interrupt"] is interrupt
     assert report["stopped"] == []
 
 

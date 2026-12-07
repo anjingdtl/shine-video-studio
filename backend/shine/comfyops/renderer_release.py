@@ -453,13 +453,17 @@ def _mark_instance_stopped(db, job_name: str | None, instance_id: str | None = N
         db.flush()
 
 
-def _release_lease(db, lease_id: str | None) -> str | None:
+def _release_lease(db, lease_id: str | None, *, interrupted: bool = False) -> str | None:
     """Release one lease whose renderer is gone or has just been stopped."""
     if not lease_id:
         return None
     lease = db.get(ResourceLease, lease_id)
     if not lease or lease.status == "RELEASED":
         return "already_released"
+    if interrupted:
+        # 物理停止不等于外部结果已结清：保留原 owner 与提交身份，交原恢复链对账。
+        lease.status = "RECONCILE_REQUIRED"
+        return "reconciliation_required"
     from shine.comfyops.scheduler import ResourceScheduler
 
     ResourceScheduler().release(db, lease_id, lease.owner, reconciled=True)
@@ -499,7 +503,8 @@ def installation_ids_of_managed_processes(db, *, only: set[str] | None = None) -
 
 
 def release_managed_processes_guarded(factory, *, actor: str, reason: str,
-                                      only: set[str] | None = None) -> dict[str, Any]:
+                                      only: set[str] | None = None,
+                                      interrupt: bool = False) -> dict[str, Any]:
     """Release managed processes while owning each installation's section.
 
     ``only`` names the process records a targeted close asked for; the same
@@ -518,19 +523,46 @@ def release_managed_processes_guarded(factory, *, actor: str, reason: str,
 
     with factory() as db:
         installation_ids = installation_ids_of_managed_processes(db, only=only)
+        from shine.platform_gpu import data_dir_for_session
+
+        data_dir = data_dir_for_session(db)
     with ExitStack() as stack:
         for installation_id in installation_ids:
             stack.enter_context(renderer_lifecycle_guard(installation_id))
         with factory.begin() as db:
-            return release_managed_processes(
+            report = release_managed_processes(
                 db, actor=actor, reason=reason, locked_installations=set(installation_ids),
-                only=only,
+                only=only, interrupt=interrupt,
             )
+    # 四阶仍由它原有的生命周期执行者处理，停止口覆盖两条生产线。
+    if only is None:
+        from pathlib import Path
+
+        if isinstance(data_dir, Path) and (data_dir / "manual4.sqlite").is_file():
+            from shine.manual4.comfy.managed_instance import reconcile_m4_renderer
+            from shine.manual4.storage.db import make_m4_engine, make_m4_session_factory, manual4_database_url
+
+            engine = make_m4_engine(manual4_database_url(data_dir))
+            try:
+                result = reconcile_m4_renderer(
+                    factory, make_m4_session_factory(engine), data_dir, interrupt=interrupt,
+                )
+                if result.get("reconciled"):
+                    report["stopped"].append({"kind": "renderer", "id": "comfyui-m4", "outcome": "stopped"})
+            except Exception as exc:  # noqa: BLE001 - preserve ownership refusals in the same report
+                report["refused"].append({
+                    "id": "comfyui-m4", "outcome": "unverified",
+                    "reason": getattr(exc, "detail", None) or str(exc),
+                })
+            finally:
+                engine.dispose()
+    return report
 
 
 def release_managed_processes(
     db, *, actor: str, reason: str, locked_installations: set[str] | None = None,
     only: set[str] | None = None,
+    interrupt: bool = False,
 ) -> dict[str, Any]:
     """Stop every managed process this installation owns and free the memory.
 
@@ -590,12 +622,14 @@ def release_managed_processes(
                 if continuation_release:
                     released.append(continuation_release)
             continue
-        if lease.get("in_flight"):
+        image_in_flight = record.get("purpose") == "image" and _image_work_in_flight(db)
+        interrupted = interrupt and bool(lease.get("in_flight") or image_in_flight)
+        if lease.get("in_flight") and not interrupt:
             entry["outcome"] = "busy"
             entry["reason"] = "an attempt is running on this renderer"
             refused.append(entry)
             continue
-        if record.get("purpose") == "image" and _image_work_in_flight(db):
+        if image_in_flight and not interrupt:
             entry["outcome"] = "busy"
             entry["reason"] = "an image task is running on this renderer"
             refused.append(entry)
@@ -608,7 +642,9 @@ def release_managed_processes(
                 refused.append(entry)
                 continue
         if state == "GONE":
-            outcome = _release_lease(db, record.get("lease_id"))
+            outcome = _release_lease(db, record.get("lease_id"), interrupted=interrupted)
+            if interrupted and lease.get("lease_id") != record.get("lease_id"):
+                _release_lease(db, lease.get("lease_id"), interrupted=True)
             _mark_instance_stopped(db, facts["job_name"], record.get("instance_id"))
             _write_stopped(db, record)
             entry["outcome"] = outcome or "recorded_stopped"
@@ -654,12 +690,15 @@ def release_managed_processes(
                 entry["stop_checks"] = stopped_facts
                 refused.append(entry)
                 continue
-        outcome = _release_lease(db, record.get("lease_id"))
+        outcome = _release_lease(db, record.get("lease_id"), interrupted=interrupted)
+        if interrupted and lease.get("lease_id") != record.get("lease_id"):
+            _release_lease(db, lease.get("lease_id"), interrupted=True)
         _mark_instance_stopped(db, facts["job_name"], record.get("instance_id"))
         _write_stopped(db, record)
         entry["outcome"] = "stopped"
         entry["evidence"] = evidence
         entry["stop_checks"] = stopped_facts
+        entry["reconciliation_required"] = interrupted
         stopped.append(entry)
         released.append({"id": entry["id"], "lease_id": record.get("lease_id"), "outcome": outcome})
         continuation_release = _reconcile_pre_submit_reservation(db, record, actor=actor)

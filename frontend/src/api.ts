@@ -356,6 +356,8 @@ export type LifecycleStatus = {
   last_seen_age_s: number | null;
   stack_running: boolean;
   worker: 'running' | 'stopped' | 'unknown' | 'absent';
+  worker_m4?: 'running' | 'stopped' | 'unknown' | 'absent';
+  phase?: string;
   last_stop: { at: number; kind: string; ok: boolean; detail: string } | null;
 };
 
@@ -377,7 +379,7 @@ export async function lifecycleStatus(): Promise<LifecycleStatus> {
   return response.json();
 }
 
-export async function stopStack(): Promise<{ status?: string; code?: string; blockers?: string[] }> {
+export async function stopStack(): Promise<{ status?: string; code?: string; detail?: string; blockers?: string[] }> {
   const response = await fetch(`${supervisorBase()}/stop-stack`, {
     method: 'POST', headers: supervisorHeaders, signal: timeoutSignal(15000),
   });

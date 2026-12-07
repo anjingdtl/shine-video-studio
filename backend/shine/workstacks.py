@@ -57,15 +57,23 @@ def _job_facts(db) -> list[dict[str, Any]]:
     return rows
 
 
-def _worker_facts(db) -> list[dict[str, Any]]:
+def _worker_facts(db, *, m4_db=None) -> list[dict[str, Any]]:
     titles = _project_titles(db)
     now = utcnow()
     rows: list[dict[str, Any]] = []
-    for worker in db.scalars(select(WorkerInstance)):
+    worker_rows = [(worker, db, Job) for worker in db.scalars(select(WorkerInstance))]
+    if m4_db is not None:
+        from shine.manual4.storage.models import M4Job, M4WorkerInstance
+
+        worker_rows.extend((worker, m4_db, M4Job) for worker in m4_db.scalars(select(M4WorkerInstance)))
+    for worker, source_db, job_type in worker_rows:
         heartbeat = worker.last_heartbeat_at
         age = (now - heartbeat).total_seconds() if heartbeat else None
-        online = age is not None and age <= WORKER_LIVENESS_SECONDS
-        current_job = db.get(Job, worker.current_job_id) if worker.current_job_id else None
+        online = (
+            str(worker.status).lower() not in {"stopped", "offline"}
+            and age is not None and age <= WORKER_LIVENESS_SECONDS
+        )
+        current_job = source_db.get(job_type, worker.current_job_id) if worker.current_job_id else None
         rows.append({
             "worker_id": worker.worker_id,
             "pid": worker.pid,
@@ -82,7 +90,7 @@ def _worker_facts(db) -> list[dict[str, Any]]:
     return rows
 
 
-def work_stack_snapshot(db, settings=None) -> dict[str, Any]:
+def work_stack_snapshot(db, settings=None, *, m4_factory=None) -> dict[str, Any]:
     """Everything that is running, with the honest state of each unit."""
     stacks: list[dict[str, Any]] = []
     try:
@@ -128,7 +136,11 @@ def work_stack_snapshot(db, settings=None) -> dict[str, Any]:
         })
 
     jobs = _job_facts(db)
-    workers = _worker_facts(db)
+    if m4_factory is None:
+        workers = _worker_facts(db)
+    else:
+        with m4_factory() as m4_db:
+            workers = _worker_facts(db, m4_db=m4_db)
     running = [row for row in jobs]
     try:
         from shine.comfyops.runtime_configuration import idle_configuration_blockers

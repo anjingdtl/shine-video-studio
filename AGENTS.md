@@ -39,6 +39,7 @@
 晋升/确认/上传/合并共用一个采纳执行者，journey/overview/导演包/素材清单读同一份 `shot.bindings` 事实。
 
 **防叠床架屋补则（2026-12-04 修订）：**
+- **个人工作台禁止重复确认小门禁。** 用户主动发起文本解析、素材描述/提示词编译，即默认使用其已配置并选定的 LLM（包括远端接口）；四阶辅助解析、文本发送与按各镜实际时长之和冻结均默认启用，移除对应勾选框、授权弹窗和重复拦截，不得换成另一种确认入口。一般操作直接执行，只有会删除作品、覆盖用户已锁定内容或采纳主素材等需要用户作出实质决定的动作才保留确认；不影响素材字节外传、未知提交对账与进程归属的既有规则。（2026-12-07 修订）
 - **基础配置是唯一环境整备与检查口，离开基础配置不得再埋审核门。** 只要基础配置已绑定可用运行时（`binding_state == "READY"`），素材中心、四阶/七阶生产入口与 Worker 直接放行并交给实际执行器（ComfyUI）运行；真实缺件、缺节点或显存不足由执行器报错并如实呈现，严禁在下游各环节再叠加验证小样门票、分族/尺寸预审、重复哈希复扫或二次节点合同审计。
 - **一次整备一步到位，禁止强塞耗时小样与假未完成死锁。** 基础配置能力卡以「文件核验 + 实例绑定 + 节点存在核对」达到 `READY`（已就绪），不得把「生成多张验证小样」作为 `READY` 前提或默认强绑进整备流程；全盘后台兜底扫描（`source="drive"`）到达 `DONE` 后，系统盘固有权限受限目录与盘符扫描深度截断不得把真缺件锁死为 `UNKNOWN` 而跳过下载。
 
@@ -148,6 +149,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 所有本机模型阶段共用一张全局资源租约表：`ResourceScheduler.admit` 只允许一个 `ACTIVE`（显存够也不并排），跨线互斥同一套；等待显卡不是失败。
 - 独占租约是对活进程的占有：释放只认 PID/birth + 命名 Job Object + 端口空闲三证；读不到身份是不确定，不是死亡；租约释放与 series `COMPLETED/RELEASED` 在同一事务提交。
 - 渲染器与审片器属于工作台：只停经双重证明归本安装所有的进程，关闭动作只有 `POST /api/v1/setup/managed-processes/release`；不得用脚本手工拉起 ComfyUI。`/free` 是异步请求，HTTP 200 不是释放证明（`free_models()` 轮询取证）。不跨外部提交持有 SQLite 写事务。
+- 用户显式点击「停止 Worker」或「停止后台并退出」时，停止口必须先按记录身份停两条生产线的 Worker，再复用 `release_managed_processes_guarded` 和四阶 `reconcile_m4_renderer` 停归属明确的在途渲染器，不得被空闲判断拒绝，也不得被 watchdog 或核验结束后的自动恢复重新拉起；原提交身份、历史和未知结果保留供对账，物理停止不冒充任务成功或已结清。自动关页退出与重启仍遵循原空闲裁决。（2026-12-07 修订）
 - 提交意图先落盘、外部 ID 随后落盘。**`UNKNOWN` 不重发、不替代、不释放身份**，核对结论 `UNCONFIRMABLE`；只有 `NOT_SENT_PROVEN` 才可再请求；唯一例外是用户显式确认后的一次重发（原因记 `USER_AUTHORIZED_NEW_REQUEST`，不写 `NOT_SENT_PROVEN`）。
 - 外部结果必须经 `agent_call.classify_external_outcome()` 分为 `NOT_SENT` / `RESPONSE_RECEIVED` / `UNKNOWN`，依据 Provider 层已记录的 HTTP 状态，不猜测；流式响应「headers 未到不等于请求未送达」。被服务端确认过的流绝不静默重发。
 - 已落盘产物在整条身份链吻合时是权威：从已存字节续跑质检，不联系渲染器、不重提；记录采纳前先核验磁盘字节。
@@ -260,7 +262,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
   Same-origin loopback UI actions use a CSRF marker, with the actor recorded as `local-user`.
   This is a personal-machine trust boundary, not authenticated proof of human identity.
 - Keep action/snapshot-bound one-use grants, file integrity checks, candidate promotion gates,
-  style freezing, cloud consent, and uncertain-submission reconciliation.
+  style freezing, asset-byte cloud consent, and uncertain-submission reconciliation;
+  user-initiated text parsing and prompt compilation use the selected configured LLM directly.
 - One explicit download confirmation may cover the displayed pinned deployment and its ordered
   instance/configuration steps. Stop on failure or changed page/project; never blind-retry.
 - Normal installers do not generate or request an operator password. Preserve existing secrets

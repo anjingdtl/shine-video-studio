@@ -725,6 +725,8 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
     return {
         "run_id": run.id,
         "status": run.status,
+        "created_at": run.created_at.isoformat() + "Z",
+        "updated_at": run.updated_at.isoformat() + "Z",
         "scope_kind": run.scope_kind,
         "provider": run.provider,
         "phase": phase,

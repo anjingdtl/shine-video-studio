@@ -21,9 +21,9 @@ Safety contract:
     cannot trigger any action (the local-action marker alone is not enough);
   * every mutating endpoint requires the same-origin ``x-shine-local-action``
     marker used by the rest of the personal-desktop workbench;
-  * stop/restart/worker-stop are refused while live work exists (active jobs /
-    series / runs / GPU leases / installing attempts / deliveries) via the
-    product idle gates — never a silent kill of an in-flight render;
+  * explicit stop/worker-stop halt the recorded Workers and owned renderers;
+    unknown submissions keep their identities for reconciliation. Restart and
+    unattended idle shutdown still wait for the existing idle verdict;
   * stop and start reuse the identity-verified ``stop_shine.py`` and the
     idempotent ``start_shine.ps1``; no PID-only kill is introduced here;
   * a full stop also finishes this supervisor (same venv, same site-packages),
@@ -217,8 +217,18 @@ def auto_stop_decision(*, now: float, last_seen: float | None, ever_seen: bool,
 
 
 def _run_stop(data_dir: Path, kind: str) -> None:
-    global _LAST_STOP
+    global _LAST_STOP, _WORKER_HELD_STOP
+    with _LOCK:
+        _WORKER_HELD_STOP = True
+        _STATE.update(phase="stopping", detail="正在停止工作栈…", started_at=time.time(), finished_at=None)
     try:
+        if kind == "manual":
+            code, payload = _stop_worker(data_dir)
+            if code != 200 and payload.get("code") not in {"STACK_NOT_RUNNING", "WORKER_NOT_RECORDED"}:
+                raise RuntimeError(payload.get("detail") or payload.get("code"))
+            release_report = _release_backends(data_dir, interrupt=True)
+        else:
+            release_report = {"refused": []}
         stop = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "stop_shine.py"),
              "--data-dir", str(data_dir)],
@@ -226,7 +236,7 @@ def _run_stop(data_dir: Path, kind: str) -> None:
             env={**os.environ, "SHINE_STARTUP_GUARD_HELD": "0",
                  "SHINE_STOP_KEEP_SUPERVISOR": "1"},
         )
-        if stop.returncode not in (0, 1):
+        if stop.returncode != 0:
             with _LOCK:
                 _LAST_STOP = {"at": time.time(), "kind": kind,
                               "detail": f"停止未完全收尾（exit {stop.returncode}）",
@@ -239,15 +249,37 @@ def _run_stop(data_dir: Path, kind: str) -> None:
         )
         with _LOCK:
             _LAST_STOP = {
-                "at": time.time(), "kind": kind, "ok": True,
-                "detail": "后台已停止，显存已释放。"
-                if release.returncode == 0 else
-                f"后台已停止；显存释放未完全确认（exit {release.returncode}）。",
+                "at": time.time(), "kind": kind,
+                "ok": release.returncode == 0 and not release_report["refused"],
+                "detail": "后台已停止；在途提交记录保留，重新启动后按原记录对账。"
+                if release.returncode == 0 and not release_report["refused"] else
+                "工作栈已停止；部分后台归属或外部结果待核对，未强行关闭，不能确认显存全部释放。",
             }
     except Exception as exc:  # noqa: BLE001 - surfaced, never silent
         with _LOCK:
             _LAST_STOP = {"at": time.time(), "kind": kind, "ok": False,
                           "detail": f"停止异常：{exc}"}
+    finally:
+        with _LOCK:
+            _STATE.update(phase="idle" if _LAST_STOP and _LAST_STOP.get("ok") else "failed",
+                          finished_at=time.time())
+
+
+def _release_backends(data_dir: Path, *, interrupt: bool) -> dict:
+    """Both pipelines use the existing guarded release and lifecycle executors."""
+    from shine.comfyops.renderer_release import release_managed_processes_guarded
+    from shine.db import make_engine, make_session_factory
+
+    if not (data_dir / "shine.db").is_file():
+        return {"stopped": [], "refused": []}
+    engine = make_engine(_settings(data_dir).database_url)
+    try:
+        return release_managed_processes_guarded(
+            make_session_factory(engine), actor="local-user", reason="supervisor:manual_stop",
+            interrupt=interrupt,
+        )
+    finally:
+        engine.dispose()
 
 
 def heal_stopped_workers(data_dir: Path) -> bool:
@@ -435,7 +467,7 @@ def _stop_worker(data_dir: Path) -> tuple[int, dict]:
             return 409, {"code": "WORKER_NOT_RECORDED"}
         # Use the same identity-verified stop path for all recorded worker entries.
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
-                                         encoding="utf-8") as handle:
+                                         encoding="utf-8", dir=data_dir / "run") as handle:
             json.dump({"processes": entries}, handle)
             temp_path = Path(handle.name)
         try:
@@ -468,6 +500,7 @@ def _mark_worker_stopped(data_dir: Path) -> None:
 
     engine = make_engine(_settings(data_dir).database_url)
     factory = make_session_factory(engine)
+
     try:
         with factory.begin() as db:
             for row in db.scalars(select(WorkerInstance)).all():
@@ -507,18 +540,22 @@ def _birth_to_iso(birth: str | None) -> str | None:
     return datetime.fromtimestamp(unix_s, tz=timezone.utc).astimezone().isoformat()
 
 
-def _start_worker(data_dir: Path) -> tuple[int, dict]:
+def _start_worker(data_dir: Path, *, automatic: bool = False, stop_marker: dict | None = None) -> tuple[int, dict]:
     global _WORKER_HELD_STOP
     import stop_shine
     import shine_processes
     from shine.comfyops.installer import process_identity
-    with _LOCK:
-        _WORKER_HELD_STOP = False
     # Read the record, start and record the Worker under the same guard as a
     # whole-stack stop. A concurrent stop must see the new Worker or finish
     # before this request reads the manifest.
     guard = stop_shine._acquire_startup_guard(data_dir)
     try:
+        with _LOCK:
+            if _STATE["phase"] in {"stopping", "starting"}:
+                return 409, {"code": "SUPERVISOR_RESTART_IN_PROGRESS"}
+            if automatic and _LAST_STOP is not stop_marker:
+                return 409, {"code": "WORKER_STOP_REQUESTED"}
+            _WORKER_HELD_STOP = False
         manifest = _read_manifest(data_dir)
         if not manifest:
             return 409, {"code": "STACK_NOT_RUNNING"}
@@ -607,6 +644,16 @@ def _validate_services_background(data_dir: Path, delegation: dict | None = None
     from shine.comfyops.setup_preparation import TASK_KEY
     from shine.db import make_engine, make_session_factory
     from shine.models import AppSetting, utcnow
+
+    with _LOCK:
+        stop_before_validation = _LAST_STOP
+
+    def restore_worker() -> None:
+        # A user's stop during validation takes precedence over automatic restoration.
+        with _LOCK:
+            if _LAST_STOP is not stop_before_validation or _STATE["phase"] == "stopping":
+                return
+        _start_worker(data_dir, automatic=True, stop_marker=stop_before_validation)
 
     # The Worker is at its VALIDATE checkpoint for a fenced delegation. A
     # standalone request can arrive mid-tick and keeps the worker-stop guard.
@@ -722,7 +769,7 @@ def _validate_services_background(data_dir: Path, delegation: dict | None = None
             return {"status": "FAILED", "code": code, "detail": detail}
         with factory() as db:
             if not _task_and_candidate_valid(db):
-                _start_worker(data_dir)
+                restore_worker()
                 return {"status": "STALE", "code": "TASK_SUPERSEDED"}
             report = runtime_report(db, settings)
         candidate = report.get("candidate") or {}
@@ -730,7 +777,7 @@ def _validate_services_background(data_dir: Path, delegation: dict | None = None
         project_id = candidate.get("project_id")
         if not recipe_sha256:
             mark_task("FAILED", "GENERATE_RUNTIME_CONFIGURATION_FIRST", "还没有可核验的运行配置。")
-            _start_worker(data_dir)
+            restore_worker()
             return {"status": "FAILED", "code": "GENERATE_RUNTIME_CONFIGURATION_FIRST"}
         try:
             with factory() as db:
@@ -758,7 +805,7 @@ def _validate_services_background(data_dir: Path, delegation: dict | None = None
             mark_task("FAILED", "SERVICE_VALIDATION_FAILED", detail)
             return {"status": "FAILED", "code": "SERVICE_VALIDATION_FAILED", "detail": detail}
         finally:
-            _start_worker(data_dir)
+            restore_worker()
     finally:
         engine.dispose()
 
@@ -847,6 +894,7 @@ class Handler(BaseHTTPRequestHandler):
                 "worker": _worker_state(manifest),
                 "worker_m4": _worker_state(manifest, "worker-m4"),
                 "last_stop": last_stop,
+                "phase": _STATE["phase"],
             }, origin)
         else:
             self._send(404, {"code": "SUPERVISOR_UNKNOWN_PATH"}, origin)
@@ -866,10 +914,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stop-stack":
             if self._refused_marker(origin):
                 return
-            blockers = _stack_blockers(self.data_dir)
-            if blockers:
-                self._send(409, {"code": "STACK_BUSY", "blockers": blockers}, origin)
-                return
+            with _LOCK:
+                if _STATE["phase"] in {"stopping", "starting"}:
+                    self._send(409, {"code": "SUPERVISOR_RESTART_IN_PROGRESS"}, origin)
+                    return
+                _STATE.update(phase="stopping", started_at=time.time(), finished_at=None)
             threading.Thread(target=_run_stop, args=(self.data_dir, "manual"),
                              daemon=True).start()
             self._send(202, {"status": "STOPPING"}, origin)
@@ -877,11 +926,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stop-worker":
             if self._refused_marker(origin):
                 return
-            blockers = _stack_blockers(self.data_dir)
-            if blockers:
-                self._send(409, {"code": "STACK_BUSY", "blockers": blockers}, origin)
-                return
+            global _LAST_STOP
+            with _LOCK:
+                _LAST_STOP = {"at": time.time(), "kind": "worker", "ok": False, "detail": "正在停止 Worker…"}
             code, payload = _stop_worker(self.data_dir)
+            release_ok = code == 200
+            if code == 200:
+                try:
+                    report = _release_backends(self.data_dir, interrupt=True)
+                    payload["detail"] = (
+                        "Worker 已停止；部分后台归属或外部结果待核对，详见后台列表。"
+                        if report["refused"] else
+                        "Worker 与受管渲染器已停止，在途提交记录保留供恢复时对账。"
+                    )
+                    payload["refused"] = report["refused"]
+                    release_ok = not report["refused"]
+                except Exception as exc:  # noqa: BLE001 - the Worker is stopped even if release failed
+                    release_ok = False
+                    payload["detail"] = f"Worker 已停止；后台释放未完成：{type(exc).__name__}。"
+            with _LOCK:
+                _LAST_STOP = {"at": time.time(), "kind": "worker", "ok": release_ok,
+                              "detail": payload.get("detail") or payload.get("code", "")}
             self._send(code, payload, origin)
             return
         if path == "/start-worker":

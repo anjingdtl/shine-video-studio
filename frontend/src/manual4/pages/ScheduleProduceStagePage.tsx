@@ -1146,8 +1146,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             </label>
           )}
           <label>
-            模型变体：
-            <select className="m4-input" value={variantId} onChange={(e) => { markEdited(); setVariantId(e.target.value); }}>
+            Ref2VA 权重：
+            <select className="m4-input" aria-label="Ref2VA 权重" value={activeRun?.config?.variant_id ?? variantId}
+              disabled={hasActiveRun} onChange={(e) => { markEdited(); setVariantId(e.target.value); }}>
               {(state?.options.variants?.length
                 ? state.options.variants
                 : [{ variant_id: 'h3-ref2va-int8-convrot', label: 'H3 Ref2VA INT8 ConvRot（本机基线）', verified: true, accelerators: ['pdd8', 'native20'] }]
@@ -1160,7 +1161,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           </label>
           <label>
             Ref2VA 采样：
-            <select className="m4-input" value={acceleratorId} onChange={(e) => { markEdited(); setAcceleratorId(e.target.value); }}>
+            <select className="m4-input" value={activeRun?.config?.accelerator_id ?? acceleratorId} disabled={hasActiveRun}
+              onChange={(e) => { markEdited(); setAcceleratorId(e.target.value); }}>
               {(state?.options.accelerators?.length
                 ? state.options.accelerators
                 : [
@@ -1245,6 +1247,13 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               {!upscaleReady ? '（本机还没就绪）' : ''}
             </label>
           </div>
+        </div>
+
+        <div className="m4-footer-note" role="note" aria-label="H3 模式与权重对应关系">
+          每镜的生成模式决定执行权重：Ref2VA 使用上方权重与采样；I2VA / FL2VA 共用
+          {' '}{state?.options.fl2va?.variant_id ?? '基础配置中的 FL2VA 权重'}
+          {state?.options.fl2va?.default_accelerator_id ? ` · ${state.options.fl2va.default_accelerator_id}` : ''}。
+          下方每镜显示对应方案，开拍后以该批次冻结的执行快照为准。
         </div>
 
         {scopeKind === 'shot' && (
@@ -1873,6 +1882,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
 
             {ep.shots.map((sh) => {
               const lj = sh.latest_job;
+              const frozenExecution = (activeRun?.jobs.find((job) => job.shot_id === sh.id) ?? lj)?.execution;
+              const displayedMode = hasActiveRun ? frozenExecution?.generation_mode : sh.resolved_generation_mode;
               const currentText = promptTextForShot(sh);
               const editingPrompt = sh.draft_prompt ?? sh.active_prompt;
               const preview = promptPreview?.shotId === sh.id && promptPreview.source === currentText
@@ -1968,8 +1979,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         className="m4-input"
                         aria-label={`${sh.shot_code} 生成模式`}
                         style={{ width: 145 }}
-                        disabled={busyKey !== null}
-                        value={sh.generation_mode_override || 'auto'}
+                        disabled={busyKey !== null || hasActiveRun}
+                        value={hasActiveRun ? displayedMode ?? 'auto' : sh.generation_mode_override || 'auto'}
                         onChange={(e) =>
                           void handleOptionChange(sh.id, {
                             generation_mode_override: e.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
@@ -1988,17 +1999,23 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       className={`m4-badge ${sh.mode_resolution?.blocked_code ? 'warn' : 'ok'}`}
                       title={sh.mode_resolution?.reason || ''}
                     >
-                      {sh.resolved_generation_mode === 'I2VA'
+                      {displayedMode === 'I2VA'
                         ? 'I2VA 首帧'
-                        : sh.resolved_generation_mode === 'FL2VA'
+                        : displayedMode === 'FL2VA'
                           ? 'FL2VA 首尾帧'
                           : 'Ref2VA'}
                     </span>
-                    <span className="m4-badge" title="本镜实际执行权重与加速策略">
-                      {sh.effective_variant_id ?? variantId} · {sh.effective_accelerator_id ?? acceleratorId}
-                    </span>
+                    {hasActiveRun ? (
+                      <span className="m4-badge" title="读取本批次不可变执行快照">
+                        本次执行：{frozenExecution?.generation_mode ?? '待回读'} · {frozenExecution?.variant_id ?? '待回读'} · {frozenExecution?.accelerator_id ?? '待回读'}
+                      </span>
+                    ) : (
+                      <span className="m4-badge" title="本镜待提交权重与采样">
+                        待提交：{sh.effective_variant_id ?? variantId} · {sh.effective_accelerator_id ?? acceleratorId}
+                      </span>
+                    )}
                   </div>
-                  {sh.mode_resolution?.reason && (
+                  {!hasActiveRun && sh.mode_resolution?.reason && (
                     <div className="m4-footer-note" style={{ marginTop: 4 }}>
                       {sh.mode_resolution.source === 'explicit' ? '手动指定：' : '自动判定：'}
                       {sh.mode_resolution.reason}

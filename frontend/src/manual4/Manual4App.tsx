@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Loader2, Pause, Play, RefreshCw, Square } from 'lucide-react';
 import { SETUP_CAPABILITY_LABEL } from '../api';
+import { ElapsedTime } from '../shared/ElapsedTime';
 import './styles/manual4.css';
 import {
   controlM4Run,
@@ -285,6 +286,9 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onGoSetu
             />
           </div>
 
+          <ElapsedTime startedAt={progress.created_at} endedAt={progress.updated_at}
+            running={progress.is_working} label="运行耗时（含排队）" />
+
           <div className="m4-phase-steps" aria-label="当前生产阶段">
             {EXEC_PHASES.map((step, idx) => {
               const activeIdx = EXEC_PHASES.findIndex((p) => p.phases.includes(progress.phase));
@@ -384,6 +388,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onGoSetu
       )}
       {overview && activeStage === 'materials' && (
         <MaterialsStagePage
+          key={projectId}
           overview={overview}
           stage={stageByKey.materials}
           onRefresh={refresh}

@@ -247,7 +247,7 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
       fireEvent.click(screen.getByRole('button', { name: '自定义提示词' }));
       expect(await screen.findByPlaceholderText(/沿用当前选定的 MOSS \+ Krea 2 工作流生产/)).toBeInTheDocument();
       fireEvent.change(screen.getByLabelText('背嵬军骑兵 自定义生图提示词'), { target: { value: '宋朝背嵬军骑兵' } });
-      fireEvent.click(screen.getByLabelText('授权发送素材描述至该远端模型编译英文视觉提示词'));
+      expect(screen.queryByLabelText('授权发送素材描述至该远端模型编译英文视觉提示词')).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: /MOSS \+ Krea 2 生成/ }));
 
       const calls = stub.callsOf('POST', /req-bw\/select-or-generate$/);

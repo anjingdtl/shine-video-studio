@@ -56,6 +56,8 @@ export function WorkStackMonitor() {
   const [lifecycle, setLifecycle] = useState<LifecycleStatus | null>(null);
   const [confirmExit, setConfirmExit] = useState(false);
   const [workerBusy, setWorkerBusy] = useState(false);
+  const [workerMessage, setWorkerMessage] = useState('');
+  const [exitBusy, setExitBusy] = useState(false);
   const [busyId, setBusyId] = useState('');
   const [confirmId, setConfirmId] = useState('');
   const [message, setMessage] = useState('');
@@ -63,6 +65,7 @@ export function WorkStackMonitor() {
   const [backendOpen, setBackendOpen] = useState(true);
   const [showHistory, setShowHistory] = useState(false);
   const alive = useRef(true);
+  const exitPreviousStopAt = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -85,6 +88,14 @@ export function WorkStackMonitor() {
     const timer = window.setInterval(() => { void load(); }, 5000);
     return () => { alive.current = false; window.clearInterval(timer); };
   }, [load]);
+
+  useEffect(() => {
+    if (!exitBusy || !lifecycle?.last_stop || lifecycle.phase === 'stopping') return;
+    if (lifecycle.last_stop.kind !== 'manual') return;
+    if (lifecycle.last_stop.at === exitPreviousStopAt.current) return;
+    setMessage(lifecycle.last_stop.detail);
+    setExitBusy(false);
+  }, [exitBusy, lifecycle]);
 
   async function close(stack: WorkStack) {
     if (!stack.closeable) {
@@ -125,6 +136,7 @@ export function WorkStackMonitor() {
   const idleBlockers = snapshot?.idle_blockers ?? [];
 
   const workers = snapshot?.workers ?? [];
+  const workerRunning = lifecycle?.worker === 'running' || lifecycle?.worker_m4 === 'running';
   return <div className="work-stack-monitors" aria-label="工作栈监控">
     <section className={`stack-monitor work-stack-pane${workerOpen ? ' open' : ''}`} aria-label="Worker 控制窗">
       <button type="button" className="stack-monitor-head" onClick={() => setWorkerOpen((value) => !value)}
@@ -163,25 +175,26 @@ export function WorkStackMonitor() {
         </div>
         <div className="stack-monitor-meta work-stack-pane-actions">
           <button type="button" className="ghost-mini" disabled={workerBusy}
-            title="手动维护 Worker。基础配置会自动完成运行核对和恢复。"
+            title="停止两条生产线的 Worker 与受管渲染器，在途提交保留记录供恢复时核对。"
             onClick={() => void (async () => {
               setWorkerBusy(true);
-              setMessage('');
+              setWorkerMessage('正在停止或启动 Worker…');
               try {
-                const result = lifecycle?.worker === 'running' ? await stopWorker() : await startWorker();
-                setMessage(result.code
+                const result = workerRunning ? await stopWorker() : await startWorker();
+                setWorkerMessage(result.code
                   ? `Worker 操作被拒绝：${result.detail || result.code}`
-                  : (lifecycle?.worker === 'running' ? 'Worker 已停止。' : 'Worker 已启动。'));
+                  : (result.detail || (workerRunning ? 'Worker 已停止。' : 'Worker 已启动。')));
                 await load();
               } catch (error) {
-                setMessage(error instanceof Error ? error.message : String(error));
+                setWorkerMessage(error instanceof Error ? error.message : String(error));
               } finally {
                 setWorkerBusy(false);
               }
             })()}>
-            {workerBusy ? '…' : lifecycle?.worker === 'running' ? '停止 Worker' : '启动 Worker'}
+            {workerBusy ? '…' : workerRunning ? '停止 Worker' : '启动 Worker'}
           </button>
         </div>
+        {workerMessage && <p className="stack-monitor-message" role="status">{workerMessage}</p>}
       </div>}
     </section>
 
@@ -238,25 +251,31 @@ export function WorkStackMonitor() {
           <button type="button" className="ghost-mini" onClick={() => { setConfirmId(''); setMessage(''); }}>取消</button>
         </div>}
         <div className="stack-monitor-meta work-stack-pane-actions">
-          <button type="button" className="ghost-mini"
+          <button type="button" className="ghost-mini" disabled={exitBusy}
             onClick={() => void (async () => {
               if (!confirmExit) {
                 setConfirmExit(true);
-                setMessage('停止整个后台（API/Worker/Web）并释放显存？有活任务时会被拒绝，不会打断在途渲染。');
+                setMessage('停止整个工作栈和受管渲染器。在途提交保留原记录，恢复时先核对结果。');
                 return;
               }
               setConfirmExit(false);
-              setMessage('');
+              exitPreviousStopAt.current = lifecycle?.last_stop?.at ?? null;
+              setExitBusy(true);
+              setMessage('正在停止后台…');
               try {
                 const result = await stopStack();
-                setMessage(result.code === 'STACK_BUSY'
-                  ? `现在还不能停止：${(result.blockers ?? []).join('；')}`
-                  : '后台正在停止…停止后本页将不可用，再次使用请双击桌面快捷方式。');
+                if (result.code) {
+                  setExitBusy(false);
+                  setMessage(`停止未完成：${result.detail || result.code}`);
+                } else {
+                  setMessage('后台正在停止…停止后本页将不可用，再次使用请双击桌面快捷方式。');
+                }
               } catch (error) {
+                setExitBusy(false);
                 setMessage(error instanceof Error ? error.message : String(error));
               }
             })()}>
-            {confirmExit ? '确认退出' : '停止后台并退出'}
+            {exitBusy ? '正在停止…' : confirmExit ? '确认退出' : '停止后台并退出'}
           </button>
           {confirmExit && <button type="button" className="ghost-mini" onClick={() => { setConfirmExit(false); setMessage(''); }}>取消</button>}
         </div>

@@ -29,6 +29,7 @@ import {
   type VariantAvailability,
 } from '../api';
 import { StyleLoraAssemblyPanel } from '../shared/StyleLoraAssemblyPanel';
+import { ElapsedTime } from '../shared/ElapsedTime';
 import { frameSize, ORIENTATION_LABELS, RESOLUTION_SCALES, scaleLabel, type Orientation } from '../outputFrame';
 import { useRailPresent, useStageRail } from './StageRail';
 import type { RailAction } from './ActionRail';
@@ -251,7 +252,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   /** 与 App 的投影跟读同节奏：运行卡不能比集卡旧。 */
   refreshEpoch?: number;
   /**  job 台账里正在渲染的任务（同一事实，App 透传）：进度条「第几镜」用它。 */
-  activeJob?: { shot_id: string; shot_name: string; status: string; attempts?: { progress: number }[] } | null;
+  activeJob?: { shot_id: string; shot_name: string; status: string; attempts?: { progress: number; submit_intent_at?: string | null }[] } | null;
   /** 本次运行范围内等待人工决定的镜头（未知结果 / 已放弃）：同一份 job 台账。 */
   attentionJobs?: Job[];
   onMessage?: (message: string, tone?: 'success' | 'error') => void;
@@ -863,6 +864,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         aria-valuemin={0} aria-valuemax={100} aria-label="视频生产进度">
         <i style={{ width: `${progressPct}%` }} className={barWorking ? 'is-working' : ''} />
       </div>
+      <ElapsedTime startedAt={run.created_at} endedAt={run.finished_at ?? run.last_progress_at}
+        running={RUN_RENDERING.includes(run.status)} label="运行耗时（含排队）" />
       <p className="run-progress-note">
         {productionDone ? `${totalShots} 镜全部通过。成片可在装配完成后逐集确认。`
           : `已通过 ${passedShots} / ${totalShots} 镜${barWorking && activeJob && activeShotNo > 0
@@ -878,6 +881,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         aria-valuemin={0} aria-valuemax={100} aria-label="单镜重拍进度">
         <i style={{ width: `${retakePct}%` }} className={activeJob.status !== 'PASSED' ? 'is-working' : ''} />
       </div>
+      <ElapsedTime startedAt={activeJob.attempts?.at(-1)?.submit_intent_at}
+        running={activeJob.status !== 'PASSED'} />
       <p className="run-progress-note">
         {activeJob.status === 'PASSED'
           ? '到「后期成片」把新版本选为当前装配版本，再重新生成字幕并装配。'

@@ -1282,7 +1282,9 @@ def work_stacks(request: Request, db: DBSession):
     """
     from shine.workstacks import work_stack_snapshot
 
-    return work_stack_snapshot(db, request.app.state.settings)
+    return work_stack_snapshot(
+        db, request.app.state.settings, m4_factory=getattr(request.app.state, "m4_session_factory", None),
+    )
 
 
 @router.get('/hardware-telemetry')

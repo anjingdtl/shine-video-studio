@@ -214,7 +214,6 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [revision, setRevision] = useState(0);
   const [draftStatus, setDraftStatus] = useState('EMPTY');
   const [sourceSha, setSourceSha] = useState('');
-  const [ackDeviation, setAckDeviation] = useState(false);
   const [prefillPromptDrafts, setPrefillPromptDrafts] = useState(true);
   const [prefillFeedback, setPrefillFeedback] = useState('');
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
@@ -227,10 +226,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [operation, setOperation] = useState<'paste' | 'file' | 'save' | 'confirm' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
-  const [useLlm, setUseLlm] = useState(false);
   const [llmProfileId, setLlmProfileId] = useState('');
-  const [remoteConsent, setRemoteConsent] = useState(false);
-  const userToggledLlm = useRef(false);
   const uploadInput = useRef<HTMLInputElement>(null);
 
   const busy = operation !== null;
@@ -243,9 +239,8 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     /(?:subject_definitions\s*:|detailed_description\s*:|<Subject\s+\d+>)/i.test(pasteText);
   const allDraftShotCodes = payload.episodes.flatMap((ep) => ep.shots.map((sh) => sh.shot_code));
 
-  const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
-  const needsRemoteConsent = Boolean(useLlm && selectedLlm && selectedLlm.is_local !== true);
-  const missingRemoteConsent = needsRemoteConsent && !remoteConsent;
+  // 个人工作台默认使用已配置的辅助模型；没有模型时仍可用本地结构化解析。
+  const useLlm = llmOptions.length > 0;
 
   const showDraft = useCallback((draft: M4StoryboardState['draft']) => {
     setPayload(draft.payload);
@@ -274,23 +269,13 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
     void loadDraft();
   }, [loadDraft]);
 
-  useEffect(() => {
-    if (importMode === 'prompts' && llmOptions.length > 0 && !userToggledLlm.current) {
-      setUseLlm(true);
-    }
-  }, [importMode, llmOptions.length]);
-
   const handleSwitchImportMode = (mode: 'storyboard' | 'prompts') => {
-    if (mode !== importMode) setRemoteConsent(false);
     setImportMode(mode);
     setErrorText('');
-    if (mode === 'prompts' && llmOptions.length > 0 && !userToggledLlm.current) {
-      setUseLlm(true);
-    }
   };
 
   const handleImport = async (source: ImportSource) => {
-    if (busy || missingRemoteConsent || ('text' in source && !source.text.trim())) return;
+    if (busy || ('text' in source && !source.text.trim())) return;
     setOperation('file' in source ? 'file' : 'paste');
     setErrorText('');
     setPrefillFeedback('');
@@ -300,7 +285,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         importMode,
         useLlm,
         llmProfileId: useLlm ? llmProfileId || undefined : undefined,
-        remoteConsent: useLlm ? remoteConsent : false,
+        remoteConsent: true,
       });
       showDraft(res.draft);
       setExpandedPrompts({});
@@ -606,7 +591,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       const res = await confirmM4Storyboard(overview.project.id, {
         expectedRevision: saved.draft.revision,
         expectedSummarySha256: saved.draft.summary_sha256,
-        acknowledgeDurationMismatch: ackDeviation,
+        acknowledgeDurationMismatch: true,
         prefillPromptDrafts: hasSourcePrompts ? prefillPromptDrafts : true,
       });
       showDraft(res.confirmed);
@@ -733,29 +718,13 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           }
         />
         <div className="m4-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <input
-              type="checkbox"
-              checked={useLlm}
-              disabled={busy}
-              onChange={(e) => {
-                userToggledLlm.current = true;
-                setUseLlm(e.target.checked);
-              }}
-            />
-            {importMode === 'prompts' ? '启用辅助模型抽取角色/场景/道具' : '使用辅助模型解析非结构化文本'}
-          </label>
-          {useLlm && (
-            <>
+          <label className="m4-footer-note">辅助解析模型</label>
               <select
                 className="m4-input"
                 aria-label="辅助模型配置"
                 value={llmProfileId}
                 disabled={busy || llmOptions.length === 0}
-                onChange={(e) => {
-                  setLlmProfileId(e.target.value);
-                  setRemoteConsent(false);
-                }}
+                onChange={(e) => setLlmProfileId(e.target.value)}
               >
                 {llmOptions.length === 0 ? (
                   <option value="">暂无可用 LLM 配置</option>
@@ -767,33 +736,10 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                   ))
                 )}
               </select>
-              {needsRemoteConsent && (
-                <>
-                  <label className="m4-footer-note" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <input
-                      type="checkbox"
-                      checked={remoteConsent}
-                      disabled={busy}
-                      onChange={(e) => setRemoteConsent(e.target.checked)}
-                    />
-                    {importMode === 'prompts'
-                      ? '确认允许将提示词文本发送至远程 LLM 接口'
-                      : '确认允许将分镜文本发送至远程 LLM 接口'}
-                  </label>
-                  {missingRemoteConsent && (
-                    <div className="m4-blocker-box" role="status">
-                      需先勾选上方远程授权确认，才能使用「{selectedLlm?.name ?? '远程模型'}」进行解析或导入。
-                    </div>
-                  )}
-                </>
-              )}
-            </>
-          )}
           <button
             type="button"
             className="btn-secondary"
-            disabled={busy || !pasteText.trim() || missingRemoteConsent}
-            title={missingRemoteConsent ? '请先勾选远程 LLM 授权确认' : undefined}
+            disabled={busy || !pasteText.trim()}
             onClick={() => void handleImport({ text: pasteText })}
           >
             解析粘贴文本
@@ -801,8 +747,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
           <button
             type="button"
             className="btn-secondary"
-            disabled={busy || missingRemoteConsent}
-            title={missingRemoteConsent ? '请先勾选远程 LLM 授权确认' : undefined}
+            disabled={busy}
             onClick={() => uploadInput.current?.click()}
           >
             导入文件 (.txt/.md/.docx/.pdf)
@@ -812,7 +757,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
             type="file"
             aria-label="分镜文件"
             accept=".txt,.md,.markdown,.json,.docx,.pdf"
-            disabled={busy || missingRemoteConsent}
+            disabled={busy}
             hidden
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];
@@ -1175,9 +1120,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
 
       <div className="m4-footer-bar">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label className="m4-footer-note">
-            <input type="checkbox" checked={ackDeviation} onChange={(e) => setAckDeviation(e.target.checked)} /> 如有分集总时长偏差，按各镜实际时长之和冻结
-          </label>
+          <span className="m4-footer-note">分集总时长按各镜实际时长之和冻结。</span>
           {hasSourcePrompts && (
             <label className="m4-footer-note">
               <input

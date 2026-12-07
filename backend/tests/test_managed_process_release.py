@@ -113,6 +113,48 @@ def test_an_owned_renderer_is_stopped_and_its_lease_released(api, monkeypatch):
         assert db.get(AppSetting, "renderer-startup:renderer-1").value["stage"] == "STOPPED"
 
 
+@pytest.mark.parametrize("owned", [True, False])
+def test_explicit_interrupt_stops_owned_active_renderer_but_preserves_submission(api, monkeypatch, owned):
+    from shine.models import JobAttempt
+    from tests.conftest import create_job, create_project, create_shot, freeze_style
+
+    client, factory, _settings = api
+    physical = _owned(monkeypatch, owned=owned)
+    project = create_project(client)
+    style = freeze_style(client, project)
+    shot = create_shot(client, project, style["id"])
+    job_id = create_job(client, project, shot["id"])["id"]
+    with factory.begin() as db:
+        job = db.get(Job, job_id)
+        job.status, job.provider_job_id = "RUNNING", "ack-preserved"
+        frozen_request = job.request
+        attempt = JobAttempt(job_id=job_id, attempt_no=1, request_fingerprint="a" * 64,
+                             status="RUNNING", provider_job_id="ack-preserved", prompt_graph_sha256="b" * 64,
+                             lease_owner="stopped-worker", lease_expires_at=utcnow())
+        db.add(attempt)
+        lease = _lease(db, owner="h3:" + job_id)
+        _record(db, lease_id=lease.id)
+        lease_id, attempt_id = lease.id, attempt.id
+
+    def terminate(name, **kwargs):
+        assert owned
+        physical.update(alive=False, members=0, port_busy=False)
+        return {"job_name": name, "active_processes": 0}
+
+    monkeypatch.setattr(release, "terminate_named_group", terminate)
+    report = release.release_managed_processes_guarded(
+        factory, actor="local-user", reason="manual-stop", interrupt=True,
+    )
+    assert bool(report["stopped"]) is owned
+    assert bool(report["refused"]) is not owned
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == ("RECONCILE_REQUIRED" if owned else "ACTIVE")
+        assert db.get(Job, job_id).request == frozen_request
+        assert db.get(Job, job_id).provider_job_id == "ack-preserved"
+        assert db.get(JobAttempt, attempt_id).prompt_graph_sha256 == "b" * 64
+        assert db.get(JobAttempt, attempt_id).provider_job_id == "ack-preserved"
+
+
 def test_a_process_without_proven_ownership_is_never_touched(api, monkeypatch):
     client, factory, _settings = api
     _owned(monkeypatch, alive=True, owned=False, members=1)

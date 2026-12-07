@@ -284,6 +284,14 @@ def test_m3_manual4_worker_executes_mixed_and_legacy_snapshot_without_rerouting(
     assert run_res.status_code in (200, 201), run_res.text
     run_id = run_res.json()["run"]["id"]
 
+    # UI 的本次执行身份必须逐镜读取冻结快照，不能被全局 Ref2VA 表单覆盖。
+    frozen_state = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+    execution_rows = [job["execution"] for job in frozen_state["runs"][0]["jobs"]]
+    assert [row["generation_mode"] for row in execution_rows] == ["Ref2VA", "I2VA", "FL2VA"]
+    assert [row["variant_id"] for row in execution_rows] == [INT8_VARIANT_ID, FL2VA_VARIANT_ID, FL2VA_VARIANT_ID]
+    for shot, frozen in zip(frozen_state["episodes"][0]["shots"], execution_rows, strict=True):
+        assert shot["latest_job"]["execution"] == frozen
+
     # Forbid any mode routing during Manual4 Worker execution
     monkeypatch.setattr(
         "shine.h3.mode_policy.resolve_shot_generation_mode",

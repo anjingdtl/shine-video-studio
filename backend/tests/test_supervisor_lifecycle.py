@@ -62,6 +62,9 @@ def test_worker_start_reads_the_record_after_taking_the_stack_guard(tmp_path, mo
 def server(tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor, "_PRESENCE", {"last_seen": None, "ever_seen": False})
     monkeypatch.setattr(supervisor, "_LAST_STOP", None)
+    monkeypatch.setattr(supervisor, "_STATE", {"phase": "idle", "started_at": None, "finished_at": None})
+    monkeypatch.setattr(supervisor, "_WORKER_HELD_STOP", False)
+    monkeypatch.setattr(supervisor, "_release_backends", lambda *a, **k: {"stopped": [], "refused": []})
     handler = supervisor.Handler
     handler.data_dir = tmp_path
     handler.api_port = 8000
@@ -136,13 +139,14 @@ def test_presence_requires_marker_and_loopback_origin(server):
         assert supervisor._PRESENCE["ever_seen"] is True
 
 
-def test_stop_stack_refused_while_busy(server, monkeypatch):
+def test_explicit_stop_stack_is_accepted_while_busy(server, monkeypatch):
     base, _ = server
     monkeypatch.setattr(supervisor, "_stack_blockers", lambda data_dir: ["1 个镜头任务待执行或正在生成"])
+    stopped = threading.Event()
+    monkeypatch.setattr(supervisor, "_run_stop", lambda *a: stopped.set())
     code, body = _post(base, "/stop-stack")
-    assert code == 409
-    assert body["code"] == "STACK_BUSY"
-    assert body["blockers"]
+    assert code == 202 and body["status"] == "STOPPING"
+    assert stopped.wait(2)
 
 
 def test_stop_stack_idle_queues_stop(server, monkeypatch):
@@ -165,7 +169,7 @@ def test_stop_worker_uses_temp_manifest_and_keeps_real_record(server, monkeypatc
     manifest = {"processes": [{"name": "worker", "pid": 1, "birth": "x",
                                "owners": [{"pid": 1, "birth": "x"}]}]}
     (run / "processes.json").write_text(json.dumps(manifest), encoding="utf-8")
-    monkeypatch.setattr(supervisor, "_stack_blockers", lambda data_dir: [])
+    monkeypatch.setattr(supervisor, "_stack_blockers", lambda data_dir: ["1 个四阶镜头正在生成"])
     seen = {}
 
     import stop_shine
@@ -199,6 +203,47 @@ def test_start_worker_refuses_when_running(server, monkeypatch):
     code, body = _post(base, "/start-worker")
     assert code == 409
     assert body["code"] == "WORKER_ALREADY_RUNNING"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PID/birth stop integration")
+def test_explicit_worker_stop_stops_both_real_processes_without_idle_gate(server, monkeypatch):
+    import subprocess
+
+    from shine.comfyops.installer import process_identity
+
+    base, data_dir = server
+    children = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+                for _ in range(2)]
+    try:
+        record = {"processes": [
+            {"name": name, "owners": [{"pid": child.pid, "birth": process_identity(child.pid)}]}
+            for name, child in zip(("worker", "worker-m4"), children, strict=True)
+        ]}
+        (data_dir / "run").mkdir(exist_ok=True)
+        (data_dir / "run" / "processes.json").write_text(json.dumps(record), encoding="utf-8")
+        monkeypatch.setattr(supervisor, "_stack_blockers", lambda _: pytest.fail("manual stop must work while busy"))
+        code, result = _post(base, "/stop-worker")
+        assert code == 200 and result["status"] == "STOPPED"
+        for child in children:
+            child.wait(timeout=5)
+        assert supervisor._WORKER_HELD_STOP is True
+        assert supervisor.heal_stopped_workers(data_dir) is False
+        assert json.loads((data_dir / "run" / "processes.json").read_text()) == record
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)
+
+
+def test_automatic_worker_restore_cannot_override_a_later_manual_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(supervisor, "_STATE", {"phase": "idle"})
+    previous_stop = {"at": 1, "kind": "worker"}
+    monkeypatch.setattr(supervisor, "_LAST_STOP", {"at": 2, "kind": "worker"})
+    monkeypatch.setattr(supervisor, "_WORKER_HELD_STOP", True)
+    code, result = supervisor._start_worker(tmp_path, automatic=True, stop_marker=previous_stop)
+    assert code == 409 and result["code"] == "WORKER_STOP_REQUESTED"
+    assert supervisor._WORKER_HELD_STOP is True
 
 
 def test_a_stopped_worker_is_recorded_offline_at_once(tmp_path, monkeypatch):
@@ -265,7 +310,7 @@ def test_late_supervisor_validation_cannot_affect_newer_task_or_lease(tmp_path, 
 
     # 1. Late failure from an older task/claim must not mark new-task FAILED.
     monkeypatch.setattr(supervisor, "_stop_worker", lambda _d: (200, {}))
-    monkeypatch.setattr(supervisor, "_start_worker", lambda _d: (200, {}))
+    monkeypatch.setattr(supervisor, "_start_worker", lambda _d, **kw: (200, {}))
     monkeypatch.setattr(
         "shine.comfyops.service_validation.validate_services",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("LATE_BOOM")),
@@ -384,7 +429,7 @@ def test_accepted_validation_delegation_survives_normal_worker_wait(tmp_path, mo
     monkeypatch.setattr(supervisor, "_stack_blockers",
                         lambda _d: pytest.fail("delegated validation is not a whole-stack stop"))
     monkeypatch.setattr(supervisor, "_stop_worker", lambda _d: (200, {}))
-    monkeypatch.setattr(supervisor, "_start_worker", lambda _d: (200, {}))
+    monkeypatch.setattr(supervisor, "_start_worker", lambda _d, **kw: (200, {}))
     monkeypatch.setattr(
         service_validation,
         "validate_services",

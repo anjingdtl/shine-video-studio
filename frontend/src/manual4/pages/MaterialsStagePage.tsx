@@ -317,6 +317,9 @@ function describeGenProgress(
 
 export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, onMessage }: Props) {
   const projectId = overview.project.id;
+  const onMessageRef = useRef(onMessage);
+  onMessageRef.current = onMessage;
+  const styleEditedRef = useRef(false);
   const [state, setState] = useState<M4MaterialsState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -333,7 +336,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [llmOptions, setLlmOptions] = useState<M4LlmOption[]>([]);
   const [useLlmPrompt, setUseLlmPrompt] = useState(true);
   const [llmProfileId, setLlmProfileId] = useState('');
-  const [remoteConsent, setRemoteConsent] = useState(false);
   const [specExpandedOverride, setSpecExpandedOverride] = useState<boolean | null>(null);
 
   // Step 2: filters, selection, card progressive disclosure & modals
@@ -363,9 +365,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const [centerPickerReq, setCenterPickerReq] = useState<M4MaterialRequirement | null>(null);
   const uploadInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  const selectedLlm = llmOptions.find((o) => o.id === llmProfileId) ?? null;
-  const needsRemoteConsent = Boolean(useLlmPrompt && selectedLlm && !selectedLlm.is_local);
-
   const syncStyleControlsFromState = useCallback((data: M4MaterialsState) => {
     setStyleProfileId(data.director_style?.profile_id ?? '');
     setStyleStrength(
@@ -392,26 +391,17 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         fetchM4LlmOptions(projectId).catch(() => [] as M4LlmOption[]),
       ]);
       setState(data);
-      syncStyleControlsFromState(data);
+      if (!styleEditedRef.current) syncStyleControlsFromState(data);
       setLlmOptions(llms);
       if (llms.length > 0) {
-        setLlmProfileId((prev) => {
-          const chosen = prev && llms.some((item) => item.id === prev) ? prev : llms[0].id;
-          try {
-            const remembered = window.sessionStorage.getItem(`m4-mat-llm-consent:${projectId}:${chosen}`);
-            setRemoteConsent(remembered === 'true');
-          } catch {
-            setRemoteConsent(false);
-          }
-          return chosen;
-        });
+        setLlmProfileId((prev) => prev && llms.some((item) => item.id === prev) ? prev : llms[0].id);
       }
     } catch (err) {
-      onMessage?.(`读取四阶素材状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      onMessageRef.current?.(`读取四阶素材状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setLoading(false);
     }
-  }, [projectId, onMessage, syncStyleControlsFromState]);
+  }, [projectId, syncStyleControlsFromState]);
 
   useEffect(() => {
     void load();
@@ -420,10 +410,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const applyNewState = useCallback(
     async (nextState: M4MaterialsState) => {
       setState(nextState);
-      syncStyleControlsFromState(nextState);
       await onRefresh();
     },
-    [onRefresh, syncStyleControlsFromState],
+    [onRefresh],
   );
 
   const handleEngineChange = useCallback((nextEngine: ImageEngine) => {
@@ -459,23 +448,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   const engineDisplay = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen-Image 2.1';
   const engineShort = imageEngine === 'moss_krea2' ? 'MOSS + Krea 2' : 'Qwen';
 
-  const ensureLlmReady = useCallback(() => {
-    if (needsRemoteConsent && !remoteConsent) {
-      onMessage?.(
-        '当前文本模型为远端服务，请先在「步骤 1 · LLM 视觉提示词编译」勾选授权发送描述，或取消勾选 LLM 编译后直接生图。',
-        'error',
-      );
-      return false;
-    }
-    return true;
-  }, [needsRemoteConsent, remoteConsent, onMessage]);
-
   const llmRequestFields = useMemo(
     () => ({
       use_llm_prompt: useLlmPrompt,
-      ...(useLlmPrompt && llmProfileId ? { llm_profile_id: llmProfileId, remote_consent: remoteConsent } : {}),
+      ...(useLlmPrompt ? { remote_consent: true, ...(llmProfileId ? { llm_profile_id: llmProfileId } : {}) } : {}),
     }),
-    [useLlmPrompt, llmProfileId, remoteConsent],
+    [useLlmPrompt, llmProfileId],
   );
 
   const pendingTaskIds = (state?.requirements ?? [])
@@ -529,6 +507,8 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         strength: styleStrength,
         film_type: filmType || null,
       });
+      styleEditedRef.current = false;
+      syncStyleControlsFromState(res.state);
       await applyNewState(res.state);
       const savedFilmLabel = res.director_style?.film_type
         ? FILM_TYPE_LABELS[res.director_style.film_type] ?? res.director_style.film_type
@@ -552,22 +532,19 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   };
 
   const handleCompilePrompts = async (ids: string[], force = false) => {
-    if (!ids.length || !ensureLlmReady()) return;
+    if (!ids.length) return;
     if (!useLlmPrompt) {
       onMessage?.('请先启用素材提示词编译模型。', 'error');
       return;
     }
     if (force && activeRequirements.some((req) => ids.includes(req.id) && req.compiled_prompt?.user_edited)
       && !window.confirm('重新解析会替换这项已手动锁定的提示词。确认继续？')) return;
-    if (needsRemoteConsent && !window.confirm(
-      '深度解析会把所选需求关联的剧本、分镜与 H3 提示词摘录发送至所选远端模型。确认发送？',
-    )) return;
     setBusyKey('compile-prompts');
     setPromptCompileReport(`正在解析 ${ids.length} 项…`);
     try {
       const res = await compileM4MaterialPrompts(projectId, {
         requirement_ids: ids, force, llm_profile_id: llmProfileId || undefined,
-        remote_consent: needsRemoteConsent && remoteConsent,
+        remote_consent: true,
       });
       await applyNewState(res.state);
       setPromptCompileReport(summarizePromptCompilation(res));
@@ -591,7 +568,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   };
 
   const handleGenerate = async (req: M4MaterialRequirement) => {
-    if ((!req.compiled_prompt || promptsByReq[req.id]?.trim()) && !ensureLlmReady()) return;
     const reqId = req.id;
     setBusyKey(`gen:${reqId}`);
     setSubmittingGenIds([reqId]);
@@ -830,8 +806,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     opts?: { clearSelection?: boolean; label?: string },
   ) => {
     if (targetIds.length === 0) return;
-    if (action === 'generate' && requirements.some((req) => targetIds.includes(req.id)
-      && (!req.compiled_prompt || promptsByReq[req.id]?.trim())) && !ensureLlmReady()) return;
     setBusyKey(`batch:${action}`);
     if (action === 'generate') {
       setSubmittingGenIds(targetIds);
@@ -1468,7 +1442,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                         aria-label="选择影片类型"
                         value={filmType}
                         disabled={busyKey !== null}
-                        onChange={(e) => setFilmType(e.target.value as '' | 'live_action' | 'animation')}
+                        onChange={(e) => { styleEditedRef.current = true; setFilmType(e.target.value as '' | 'live_action' | 'animation'); }}
                       >
                         <option value="">跟随默认（未指定）</option>
                         <option value="live_action">真人实拍（live_action）</option>
@@ -1482,7 +1456,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                         aria-label="选择导演风格"
                         value={styleProfileId}
                         disabled={busyKey !== null}
-                        onChange={(e) => setStyleProfileId(e.target.value)}
+                        onChange={(e) => { styleEditedRef.current = true; setStyleProfileId(e.target.value); }}
                       >
                         <option value="">不使用导演风格（中性基线）</option>
                         {(state?.available_director_styles ?? []).map((opt) => (
@@ -1499,7 +1473,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                         aria-label="导演风格强度"
                         value={styleStrength}
                         disabled={busyKey !== null || !styleProfileId}
-                        onChange={(e) => setStyleStrength(e.target.value as 'subtle' | 'balanced' | 'strong')}
+                        onChange={(e) => { styleEditedRef.current = true; setStyleStrength(e.target.value as 'subtle' | 'balanced' | 'strong'); }}
                       >
                         <option value="subtle">轻度（subtle）</option>
                         <option value="balanced">均衡（balanced）</option>
@@ -1546,17 +1520,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                           style={{ maxWidth: 260 }}
                           value={llmProfileId}
                           disabled={busyKey !== null}
-                          onChange={(e) => {
-                            const nextId = e.target.value;
-                            setLlmProfileId(nextId);
-                            let nextConsent = false;
-                            try {
-                              nextConsent = window.sessionStorage.getItem(`m4-mat-llm-consent:${projectId}:${nextId}`) === 'true';
-                            } catch {
-                              nextConsent = false;
-                            }
-                            setRemoteConsent(nextConsent);
-                          }}
+                          onChange={(e) => setLlmProfileId(e.target.value)}
                         >
                           {llmOptions.map((opt) => (
                             <option key={opt.id} value={opt.id}>
@@ -1564,28 +1528,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                             </option>
                           ))}
                         </select>
-                      )}
-                      {needsRemoteConsent && (
-                        <label className="m4-req-check">
-                          <input
-                            type="checkbox"
-                            checked={remoteConsent}
-                            disabled={busyKey !== null}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setRemoteConsent(checked);
-                              try {
-                                window.sessionStorage.setItem(
-                                  `m4-mat-llm-consent:${projectId}:${llmProfileId}`,
-                                  checked ? 'true' : 'false',
-                                );
-                              } catch {
-                                /* ignore */
-                              }
-                            }}
-                          />
-                          <span>授权发送素材描述至该远端模型编译英文视觉提示词</span>
-                        </label>
                       )}
                     </div>
                   )}

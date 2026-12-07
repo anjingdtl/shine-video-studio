@@ -14,8 +14,6 @@ from sqlalchemy.orm import Session
 from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
-    FL2VA_DEFAULT_ACCELERATOR_ID,
-    FL2VA_VARIANT_ID,
     GenerationStrategy,
     M4GraphCompileError,
     StyleLoraError,
@@ -82,7 +80,9 @@ def _job_elapsed_seconds(job: M4Job, attempts: list[M4JobAttempt] | None = None)
     return max(0, round((end - start).total_seconds()))
 
 
-def _serialize_job(job: M4Job, attempts: list[M4JobAttempt] | None = None) -> dict[str, Any]:
+def _serialize_job(
+    job: M4Job, attempts: list[M4JobAttempt] | None = None, *, execution: dict | None = None,
+) -> dict[str, Any]:
     return {
         "id": job.id,
         "run_id": job.run_id,
@@ -114,6 +114,10 @@ def _serialize_job(job: M4Job, attempts: list[M4JobAttempt] | None = None) -> di
         "failure_code": job.failure_code,
         "failure_detail": job.failure_detail,
         "elapsed_seconds": _job_elapsed_seconds(job, attempts),
+        "execution": {
+            key: execution.get(key)
+            for key in ("generation_mode", "variant_id", "accelerator_id", "effective_strategy_sha256")
+        } if execution else None,
         "media_url": (
             f"/api/v1/manual4/projects/{job.project_id}/jobs/{job.id}/media"
             if job.output_storage_path
@@ -312,7 +316,15 @@ def get_production_state(
                 latest_job_by_shot.setdefault(job.shot_id, job)
 
         latest_job_attempts: dict[str, list[M4JobAttempt]] = {}
+        execution_by_run: dict[str, dict[str, dict]] = {}
         if latest_job_by_shot:
+            latest_run_ids = {job.run_id for job in latest_job_by_shot.values()}
+            for run_id, items in m4_db.execute(
+                select(M4ProductionRun.id, M4ExecutionSnapshot.items_json)
+                .join(M4ExecutionSnapshot, M4ExecutionSnapshot.id == M4ProductionRun.execution_snapshot_id)
+                .where(M4ProductionRun.id.in_(latest_run_ids))
+            ):
+                execution_by_run[run_id] = {item["shot_id"]: item for item in (items or [])}
             lj_ids = [j.id for j in latest_job_by_shot.values()]
             for att in m4_db.scalars(
                 select(M4JobAttempt)
@@ -377,6 +389,7 @@ def get_production_state(
             lj = latest_job_by_shot.get(sh.id)
             seed_text, seed_origin = resolve_stage1_seed_prompt(stage1_payload_map.get(sh.shot_code), sh)
             is_fl2va_preview = mode_res.mode.value in {"I2VA", "FL2VA"}
+            projection = project_strategy_for_shot_mode(GenerationStrategy(), mode_res.mode.value)
             shots_by_ep.setdefault(sh.episode_id, []).append(
                 {
                     "id": sh.id,
@@ -392,8 +405,8 @@ def get_production_state(
                     "generation_mode_override": mode_override,
                     "resolved_generation_mode": mode_res.mode.value,
                     "mode_resolution": mode_res.to_dict(),
-                    "effective_variant_id": FL2VA_VARIANT_ID if is_fl2va_preview else None,
-                    "effective_accelerator_id": FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_preview else None,
+                    "effective_variant_id": projection.variant_id if is_fl2va_preview else None,
+                    "effective_accelerator_id": projection.accelerator_id if is_fl2va_preview else None,
                     "second_pass_supported": not is_fl2va_preview,
                     "frame_roles": frame_roles,
                     "anchor_shot_id": sh.anchor_shot_id,
@@ -410,7 +423,10 @@ def get_production_state(
                     "active_prompt": _with_live_warnings(active_prompt),
                     "prompt_valid_for_run": valid_frozen,
                     "prompt_invalid_reason": invalid_reason,
-                    "latest_job": _serialize_job(lj, latest_job_attempts.get(lj.id, [])) if lj else None,
+                    "latest_job": _serialize_job(
+                        lj, latest_job_attempts.get(lj.id, []),
+                        execution=execution_by_run.get(lj.run_id, {}).get(lj.shot_id),
+                    ) if lj else None,
                 }
             )
         for ep in episodes:
@@ -433,12 +449,15 @@ def get_production_state(
     ).all()
     run_ids = [r.id for r in runs]
     snap_config_by_id: dict[str, dict[str, Any]] = {}
+    snap_items_by_id: dict[str, dict[str, dict]] = {}
     snap_ids = [r.execution_snapshot_id for r in runs if r.execution_snapshot_id]
     if snap_ids:
         for snap in m4_db.scalars(
             select(M4ExecutionSnapshot).where(M4ExecutionSnapshot.id.in_(snap_ids))
         ).all():
             snap_config_by_id[snap.id] = dict(snap.config_json or {})
+            snap_items_by_id[snap.id] = {item["shot_id"]: item for item in (snap.items_json or [])}
+    snapshot_id_by_run = {run.id: run.execution_snapshot_id for run in runs}
     jobs_by_run: dict[str, list[dict[str, Any]]] = {}
     if run_ids:
         jobs = m4_db.scalars(
@@ -454,7 +473,10 @@ def get_production_state(
             ).all():
                 attempts_by_job.setdefault(att.job_id, []).append(att)
         for j in jobs:
-            jobs_by_run.setdefault(j.run_id, []).append(_serialize_job(j, attempts_by_job.get(j.id, [])))
+            jobs_by_run.setdefault(j.run_id, []).append(_serialize_job(
+                j, attempts_by_job.get(j.id, []),
+                execution=snap_items_by_id.get(snapshot_id_by_run.get(j.run_id), {}).get(j.shot_id),
+            ))
 
     verdict = evaluate_m4_readiness(m4_db, project)
     from shine.foundation.environment import h3_strategy_options
