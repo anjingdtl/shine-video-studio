@@ -164,7 +164,7 @@ export function ImageEngineSelector({
       ) : isMoss ? (
         mossReady ? (
           <span className="material-hint">
-            已就绪：单图走 MOSS 构图起底 + Krea 2 质感精修（单次显卡租约自动切换）；开启人物五视图或场景四视图时，由 MOSS + Krea 2 产出主图后自动衔接 Qwen 多视角编辑。
+            已就绪：单图走 MOSS 构图起底 + Krea 2 质感精修（单次显卡租约自动切换）；开启人物两视图或场景四视图时，由 MOSS + Krea 2 产出主图后自动衔接 Qwen 视图编辑。
           </span>
         ) : (
           <span className="material-hint">

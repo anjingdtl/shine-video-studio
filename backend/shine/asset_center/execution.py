@@ -20,9 +20,9 @@ from shine.asset_center import service
 from shine.asset_center.character_sheet import (
     CHARACTER_SHEET_BASE_SAMPLING,
     CHARACTER_SHEET_LAYOUT_VERSION,
-    CHARACTER_SHEET_LORA_SAMPLING,
     CHARACTER_SHEET_OPERATION,
     CHARACTER_SHEET_SOURCE_MODE,
+    LEGACY_CHARACTER_SHEET_LAYOUT_VERSIONS,
     STEP_SPECS,
     build_step_prompts,
     compose_character_sheet,
@@ -1220,12 +1220,9 @@ def _save_character_sheet_candidates(
     closeup_front_bytes: bytes,
     closeup_front_prompt: str,
     closeup_front_graph_sha: str,
-    closeup_3_4_bytes: bytes,
-    closeup_3_4_prompt: str,
-    closeup_3_4_graph_sha: str,
-    triview_bytes: bytes,
-    triview_prompt: str,
-    triview_graph_sha: str,
+    fullbody_headless_bytes: bytes,
+    fullbody_headless_prompt: str,
+    fullbody_headless_graph_sha: str,
     composite_bytes: bytes,
     composite_layout: dict[str, Any],
     step_records: list[dict[str, Any]],
@@ -1250,31 +1247,23 @@ def _save_character_sheet_candidates(
     artifact_specs = [
         (
             "closeup_front",
-            "肩上正面照",
-            f"{base_title} · 肩上正面照",
+            "肩上正面面容照",
+            f"{base_title} · 肩上正面面容照",
             closeup_front_bytes,
             closeup_front_prompt,
             closeup_front_graph_sha,
         ),
         (
-            "closeup_3_4",
-            "3/4 侧面肩上照",
-            f"{base_title} · 3/4 侧面肩上照",
-            closeup_3_4_bytes,
-            closeup_3_4_prompt,
-            closeup_3_4_graph_sha,
-        ),
-        (
-            "fullbody_triview",
-            "全身三视图（正面/侧面/背面）",
-            f"{base_title} · 全身三视图",
-            triview_bytes,
-            triview_prompt,
-            triview_graph_sha,
+            "fullbody_headless",
+            "无头全身形体照",
+            f"{base_title} · 无头全身形体照",
+            fullbody_headless_bytes,
+            fullbody_headless_prompt,
+            fullbody_headless_graph_sha,
         ),
         (
             "composite_sheet",
-            "16:9 整体角色定妆照（正面/3/4 侧面肩上 + 全身三视图）",
+            "16:9 两视图人物定妆照",
             base_title,
             composite_bytes,
             payload.get("character_sheet_note") or "",
@@ -1315,7 +1304,7 @@ def _save_character_sheet_candidates(
         )
 
     source_ref_sha = str(((payload.get("references") or [{}])[0]).get("sha256") or "")
-    lora_meta = dict((payload.get("style_loras") or [{}])[0])
+    lora_meta = dict(payload["style_loras"][0]) if payload.get("style_loras") else None
     last_prompt_id = str(step_records[-1]["prompt_id"])
 
     with factory.begin() as db:
@@ -1538,6 +1527,15 @@ def _save_character_sheet_candidates(
 def _execute_character_sheet(
     factory, settings, task_id: str, worker_id: str, payload: dict[str, Any], expected_state: int
 ) -> None:
+    if payload.get("character_sheet_layout_version") in LEGACY_CHARACTER_SHEET_LAYOUT_VERSIONS:
+        _finish_interrupted_sheet(
+            factory,
+            task_id,
+            worker_id,
+            "CHARACTER_SHEET",
+            RuntimeError("LEGACY_CHARACTER_SHEET_LAYOUT_RETIRED"),
+        )
+        return
     base_seed = payload.get("seed")
     if base_seed is None:
         base_seed = int.from_bytes(hashlib.sha256(task_id.encode()).digest()[:8], "big")
@@ -1565,12 +1563,6 @@ def _execute_character_sheet(
             clients["client"] = client
             object_info = resolved.get("object_info")
             live_object_info = object_info if object_info is not None else client.object_info()
-            style_loras = resolve_live_image_loras(
-                factory, settings, payload, object_info=live_object_info,
-            )
-            if not style_loras:
-                raise RuntimeError("CHARACTER_SHEET_LORA_REQUIRED")
-            payload = {**payload, "style_loras": [row.canonical_dict() for row in style_loras]}
 
             reference_rows = sorted(payload.get("references") or [], key=lambda row: row["order"])
             if len(reference_rows) != 1:
@@ -1583,42 +1575,30 @@ def _execute_character_sheet(
             step_records: list[dict[str, Any]] = []
             step_prompts: dict[str, str] = {}
             step_graph_hashes: dict[str, str] = {}
-            front_dims: tuple[int, int] | None = None
+            source_ref_sha = str(reference_rows[0]["sha256"])
 
             for step_index, spec in enumerate(STEP_SPECS):
                 step_seed = (base_seed + step_index) & qwen_workflow.MAX_SEED
-                step_loras = style_loras if spec.uses_lora else ()
-                step_sampling = dict(CHARACTER_SHEET_LORA_SAMPLING if spec.uses_lora else CHARACTER_SHEET_BASE_SAMPLING)
+                step_sampling = dict(CHARACTER_SHEET_BASE_SAMPLING)
 
-                if spec.reference_source == "input":
-                    if spec.key.startswith("closeup_"):
-                        step_w, step_h = spec.target_width, spec.target_height
-                    else:
-                        step_w, step_h = step_dimensions(
-                            ref_info.width,
-                            ref_info.height,
-                            target_width=spec.target_width,
-                            target_height=spec.target_height,
-                        )
-                    step_ref_bytes, step_ref_type = ref_bytes, ref_content_type
-                    step_ref_sha = str(reference_rows[0]["sha256"])
+                if spec.key.startswith("closeup_"):
+                    step_w, step_h = spec.target_width, spec.target_height
                 else:
-                    front_bytes = step_outputs["fullbody_front"]
-                    step_w, step_h = front_dims or (spec.target_width, spec.target_height)
-                    step_ref_bytes, step_ref_type = front_bytes, "image/png"
-                    step_ref_sha = hashlib.sha256(front_bytes).hexdigest()
+                    step_w, step_h = step_dimensions(
+                        ref_info.width,
+                        ref_info.height,
+                        target_width=spec.target_width,
+                        target_height=spec.target_height,
+                    )
 
-                step_pos, step_neg = build_step_prompts(
-                    spec.key,
-                    note=note,
-                    style_loras=payload["style_loras"] if spec.uses_lora else (),
-                )
+                step_pos, step_neg = build_step_prompts(spec.key, note=note)
                 step_payload = {
                     **payload,
+                    "style_loras": [],
                     "prompt": step_pos,
                     "negative_prompt": step_neg,
                     "style_sampling": step_sampling,
-                    "graph_references": [{"order": 0, "role": "subject", "sha256": step_ref_sha}],
+                    "graph_references": [{"order": 0, "role": "subject", "sha256": source_ref_sha}],
                 }
                 graph = _edit_graph(
                     client,
@@ -1626,9 +1606,9 @@ def _execute_character_sheet(
                     step_w,
                     step_h,
                     step_seed,
-                    [(step_ref_bytes, step_ref_type)],
+                    [(ref_bytes, ref_content_type)],
                     object_info=live_object_info,
-                    style_loras=step_loras,
+                    style_loras=(),
                 )
                 # Recheck authoritative source rights & digest immediately before SUBMIT_INTENT.
                 _read_reference(factory, settings, reference_rows[0])
@@ -1639,10 +1619,7 @@ def _execute_character_sheet(
                     settings=settings,
                     task_id=task_id,
                     worker_id=worker_id,
-                    payload={
-                        **step_payload,
-                        "style_loras": [row.canonical_dict() for row in step_loras],
-                    },
+                    payload=step_payload,
                     operation=CHARACTER_SHEET_OPERATION,
                     client=client,
                     lease_id=lease_id,
@@ -1663,19 +1640,14 @@ def _execute_character_sheet(
                 if not ok:
                     return
                 expected_state = step["expected_state"]
-                step_records.append(step["record"])
+                step_records.append({**step["record"], "source_reference_sha256": source_ref_sha})
                 step_outputs[spec.key] = step["content"]
                 step_prompts[spec.key] = step_pos
                 step_graph_hashes[spec.key] = step["graph_sha"]
-                if spec.key == "fullbody_front":
-                    front_dims = (step["width"], step["height"])
 
             composed = compose_character_sheet(
                 closeup_front_bytes=step_outputs["closeup_front"],
-                closeup_3_4_bytes=step_outputs["closeup_3_4"],
-                front_bytes=step_outputs["fullbody_front"],
-                side_bytes=step_outputs["fullbody_side"],
-                back_bytes=step_outputs["fullbody_back"],
+                fullbody_headless_bytes=step_outputs["fullbody_headless"],
             )
             _save_character_sheet_candidates(
                 factory,
@@ -1685,18 +1657,9 @@ def _execute_character_sheet(
                 closeup_front_bytes=step_outputs["closeup_front"],
                 closeup_front_prompt=step_prompts["closeup_front"],
                 closeup_front_graph_sha=step_graph_hashes["closeup_front"],
-                closeup_3_4_bytes=step_outputs["closeup_3_4"],
-                closeup_3_4_prompt=step_prompts["closeup_3_4"],
-                closeup_3_4_graph_sha=step_graph_hashes["closeup_3_4"],
-                triview_bytes=composed["fullbody_triview_bytes"],
-                triview_prompt=step_prompts["fullbody_front"],
-                triview_graph_sha=canonical_hash(
-                    [
-                        step_graph_hashes["fullbody_front"],
-                        step_graph_hashes["fullbody_side"],
-                        step_graph_hashes["fullbody_back"],
-                    ]
-                ),
+                fullbody_headless_bytes=step_outputs["fullbody_headless"],
+                fullbody_headless_prompt=step_prompts["fullbody_headless"],
+                fullbody_headless_graph_sha=step_graph_hashes["fullbody_headless"],
                 composite_bytes=composed["composite_sheet_bytes"],
                 composite_layout=composed["layout"],
                 step_records=step_records,
@@ -2075,9 +2038,7 @@ def _finish_interrupted_sheet(factory, task_id: str, worker_id: str, kind: str, 
 def _execute_t2i_character_sheet(
     factory, settings, task_id: str, worker_id: str, payload: dict[str, Any], expected_state: int
 ) -> None:
-    """Generate a 16:9 5-view character sheet from a T2I prompt inside ONE GPU lease."""
-    from shine.asset_center.character_sheet import freeze_character_sheet_lora
-
+    """Generate a 16:9 two-view character sheet from a T2I seed portrait inside ONE GPU lease."""
     started_mono = time.monotonic()
     base_seed = payload.get("seed")
     if base_seed is None:
@@ -2110,23 +2071,6 @@ def _execute_t2i_character_sheet(
             clients["client"] = client
             live_object_info = resolved.get("object_info") or client.object_info()
 
-            cs_frozen = payload.get("character_sheet_lora")
-            if not isinstance(cs_frozen, dict) or not cs_frozen.get("style_loras"):
-                with factory.begin() as db:
-                    cs_frozen = freeze_character_sheet_lora(db, settings)
-            cs_loras = resolve_live_image_loras(
-                factory,
-                settings,
-                {
-                    "style_loras": cs_frozen["style_loras"],
-                    "style_sampling": cs_frozen.get("style_sampling") or dict(CHARACTER_SHEET_LORA_SAMPLING),
-                },
-                object_info=live_object_info,
-            )
-            if not cs_loras:
-                raise StyleLoraError("CHARACTER_SHEET_LORA_REQUIRED", "缺少「Qwen 多视角镜头」LoRA 权重。")
-            lora_dicts = [row.canonical_dict() for row in cs_loras]
-
             total_steps = 1 + len(STEP_SPECS)
             step_records: list[dict[str, Any]] = []
 
@@ -2139,7 +2083,7 @@ def _execute_t2i_character_sheet(
                 if seed_res is None:
                     return
                 _release_between_stages(
-                    factory, task_id, worker_id, seed_res["expected_state"], client, "显存切换 · 加载 Qwen 多视角",
+                    factory, task_id, worker_id, seed_res["expected_state"], client, "显存切换 · 加载 Qwen 两视图",
                 )
                 seed_res["record"] = {**seed_res["record"], "step_key": "t2i_seed_portrait", "label": "基础角色定妆图",
                         "image_engine": ENGINE_MOSS_KREA2}
@@ -2186,36 +2130,25 @@ def _execute_t2i_character_sheet(
             seed_sha = seed_res["sha256"]
 
             step_outputs: dict[str, bytes] = {}
-            front_dims: tuple[int, int] | None = None
             last_step_res = seed_res
             for idx, spec in enumerate(STEP_SPECS, start=1):
                 step_seed = (base_seed + idx) & qwen_workflow.MAX_SEED
-                step_loras = cs_loras if spec.uses_lora else ()
-                step_sampling = dict(CHARACTER_SHEET_LORA_SAMPLING if spec.uses_lora else CHARACTER_SHEET_BASE_SAMPLING)
-                if spec.reference_source == "input":
-                    if spec.key.startswith("closeup_"):
-                        step_w, step_h = spec.target_width, spec.target_height
-                    else:
-                        step_w, step_h = step_dimensions(
-                            seed_w, seed_h, target_width=spec.target_width, target_height=spec.target_height
-                        )
-                    ref_bytes, ref_type, ref_sha = seed_bytes, seed_type, seed_sha
+                step_sampling = dict(CHARACTER_SHEET_BASE_SAMPLING)
+                if spec.key.startswith("closeup_"):
+                    step_w, step_h = spec.target_width, spec.target_height
                 else:
-                    ref_bytes = step_outputs["fullbody_front"]
-                    ref_type = "image/png"
-                    ref_sha = hashlib.sha256(ref_bytes).hexdigest()
-                    step_w, step_h = front_dims or (spec.target_width, spec.target_height)
-                step_pos, step_neg = build_step_prompts(
-                    spec.key, note=note, style_loras=lora_dicts if spec.uses_lora else ()
-                )
+                    step_w, step_h = step_dimensions(
+                        seed_w, seed_h, target_width=spec.target_width, target_height=spec.target_height
+                    )
+                step_pos, step_neg = build_step_prompts(spec.key, note=note)
                 step_payload = {
                     **payload,
                     "mode": "I2I",
-                    "style_loras": lora_dicts if spec.uses_lora else [],
+                    "style_loras": [],
                     "prompt": step_pos,
                     "negative_prompt": step_neg,
                     "style_sampling": step_sampling,
-                    "graph_references": [{"order": 0, "role": "subject", "sha256": ref_sha}],
+                    "graph_references": [{"order": 0, "role": "subject", "sha256": seed_sha}],
                 }
                 graph = _edit_graph(
                     client,
@@ -2223,9 +2156,9 @@ def _execute_t2i_character_sheet(
                     step_w,
                     step_h,
                     step_seed,
-                    [(ref_bytes, ref_type)],
+                    [(seed_bytes, seed_type)],
                     object_info=live_object_info,
-                    style_loras=step_loras,
+                    style_loras=(),
                 )
                 ok, sres = _run_sheet_step(
                     factory=factory,
@@ -2254,18 +2187,13 @@ def _execute_t2i_character_sheet(
                 if not ok:
                     return
                 expected_state = sres["expected_state"]
-                step_records.append(sres["record"])
+                step_records.append({**sres["record"], "source_reference_sha256": seed_sha})
                 step_outputs[spec.key] = sres["content"]
-                if spec.key == "fullbody_front":
-                    front_dims = (sres["width"], sres["height"])
                 last_step_res = sres
 
             composed = compose_character_sheet(
                 closeup_front_bytes=step_outputs["closeup_front"],
-                closeup_3_4_bytes=step_outputs["closeup_3_4"],
-                front_bytes=step_outputs["fullbody_front"],
-                side_bytes=step_outputs["fullbody_side"],
-                back_bytes=step_outputs["fullbody_back"],
+                fullbody_headless_bytes=step_outputs["fullbody_headless"],
             )
             elapsed = max(0, round(time.monotonic() - started_mono))
             save_payload = {
@@ -2292,6 +2220,7 @@ def _execute_t2i_character_sheet(
                     "character_sheet": {
                         "layout_version": CHARACTER_SHEET_LAYOUT_VERSION,
                         "layout": composed["layout"],
+                        "source_reference_sha256": seed_sha,
                         "steps": step_records,
                         "note": note,
                     },

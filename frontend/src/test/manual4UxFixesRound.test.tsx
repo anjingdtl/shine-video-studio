@@ -281,7 +281,7 @@ describe('四阶流水线 7 项修复前端回归', () => {
     );
 
     // Issue 7: candidate displays elapsed time and sheet mode
-    expect(await screen.findByText(/人物五视图.*生成耗时 1分8秒（68秒）/)).toBeInTheDocument();
+    expect(await screen.findByText(/人物两视图.*生成耗时 1分8秒（68秒）/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '一键深度解析并写入生图提示词' }));
     expect(await screen.findByText(/已写入 1 \/ 2 项/)).toBeInTheDocument();
     expect(activeStub.callsOf('POST', /compile-prompts$/)[0].body).toMatchObject({ requirement_ids: ['req-char', 'req-scene'] });
@@ -299,13 +299,13 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await waitFor(() => expect(activeStub?.callsOf('PUT', /director-style$/)).toHaveLength(1));
     expect(activeStub.callsOf('PUT', /director-style$/)[0].body).toMatchObject({ film_type: 'animation' });
 
-    // Issue 4: toggle 人物五视图 & 场景四视图 and trigger generate
-    const charToggle = await screen.findByLabelText(/人物生成 16:9 五视图定妆照/);
+    // Issue 4: toggle 人物两视图 & 场景四视图 and trigger generate
+    const charToggle = await screen.findByLabelText(/人物生成 16:9 两视图定妆照/);
     const sceneToggle = await screen.findByLabelText(/场景生成 16:9 四视图母版/);
     await waitFor(() => expect(charToggle).toBeEnabled());
     await user.click(charToggle);
     await user.click(sceneToggle);
-    await user.click(screen.getByRole('button', { name: /重新生成（五视图）/ }));
+    await user.click(screen.getByRole('button', { name: /重新生成（两视图）/ }));
     await waitFor(() => expect(activeStub?.callsOf('POST', /req-char\/select-or-generate$/)).toHaveLength(1));
     expect(activeStub.callsOf('POST', /req-char\/select-or-generate$/)[0].body).toMatchObject({
       mode: 'generate',

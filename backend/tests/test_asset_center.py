@@ -13,7 +13,6 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from shine import api_asset_center
 from shine.asset_center import execution as asset_execution
 from shine.asset_center import service
 from shine.asset_center.contracts import (
@@ -799,27 +798,16 @@ def test_a_refusal_carries_the_card_s_own_words_and_next_step(api, monkeypatch):
     )
 
 
-def test_character_sheet_needs_the_multiview_lora_and_nothing_else(api, monkeypatch):
-    """定妆照只比图生图多问一件事：那枚 LoRA 在不在。不再要求先有一份图生图小样。"""
+def test_character_sheet_follows_base_i2i_readiness_without_multiview_lora(api, monkeypatch):
+    """人物两视图定妆照直接复用基础 Qwen 图生图能力，不再额外要求多视角镜头 LoRA。"""
     client, _factory, _settings = api
     _stub_image_card(monkeypatch)
-    lora = {"ready": False}
-
-    def listed(*_args, **_kwargs):
-        return {"lora_ready": lora["ready"], "display_name": "Qwen 多视角镜头", "lora_status": "NOT_INSTALLED",
-                "setup_hint": "请前往基础配置安装。", "lora_id": "mva", "lora_sha256": "0" * 64}
-
-    monkeypatch.setattr(api_asset_center, "project_character_sheet_lora", listed)
     key = "QWEN_IMAGE_CHARACTER_SHEET"
-
-    def sheet():
-        return client.get("/api/v1/asset-center/capabilities").json()["image_capabilities"][key]
-
-    assert sheet()["can_generate"] is False
-    assert "LoRA" in sheet()["reason"]
-    lora["ready"] = True
-    assert sheet()["can_generate"] is True
-    assert sheet()["reason"] == "与「基础配置」同一结论：出图环境已准备好，尚需生成一次验证样片。"
+    sheet = client.get("/api/v1/asset-center/capabilities").json()["image_capabilities"][key]
+    assert sheet["can_generate"] is True
+    assert sheet["lora_required"] is False
+    assert sheet["lora_ready"] is True
+    assert sheet["reason"] == "与「基础配置」同一结论：出图环境已准备好，尚需生成一次验证样片。"
 
 
 def test_image_and_voice_request_retries_with_same_idempotency_key_reuse_task(api):

@@ -355,7 +355,6 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     getVisualFacts(projectId).then((facts) => { if (alive) setVisualFacts(facts); }).catch(() => { if (alive) setVisualFacts(null); });
     return () => { alive = false; };
   }, [projectId, inheritsProject]);
-  const characterSheetCapability = capabilities?.image_capabilities.QWEN_IMAGE_CHARACTER_SHEET;
   const readyTaskIds = tasks.filter((task) => task.status === 'CANDIDATE_READY').map((task) => task.id).join('|');
   const mossProjection = capabilities?.image_engines?.engines.moss_krea2;
   useEffect(() => {
@@ -524,10 +523,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     setBusy(true); setError(''); setNotice('');
     try {
       if (isCharacterSheet) {
-        if (references.length !== 1) throw new Error('角色定妆照需要且只需要一张角色参考图。');
-        if (characterSheetCapability && !characterSheetCapability.lora_ready) {
-          throw new Error(characterSheetCapability.setup_hint || '缺少「Qwen 多视角镜头」LoRA，请前往「设置 → 制作环境」下载。');
-        }
+        if (references.length !== 1) throw new Error('人物两视图定妆照需要且只需要一张人物参考图。');
       }
       const countNeedsCanvas = ['I2I', 'INPAINT', 'MULTIREF', 'WARDROBE'].includes(mode);
       if (isMossRefine && references.length !== 1) throw new Error('质感精修需要且只需要一张底图。');
@@ -678,7 +674,6 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const manualCutoutReady = mode === 'RGBA' && references.length === 1 && Boolean(maskMedia)
     && references[0].filename.toLowerCase().endsWith('.png')
     && references[0].width === width && references[0].height === height;
-  const csLoraMissing = Boolean(characterSheetCapability && !characterSheetCapability.lora_ready);
   const noticeNeedsSetup = Boolean(notice && notice.includes('基础配置'));
   const taskPageCount = Math.max(1, Math.ceil(taskTotal / IMAGE_TASK_PAGE_SIZE));
   return <div className="asset-workshop-layout">
@@ -726,32 +721,23 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           <div className="asset-cs-head">
             <div>
               <div className="asset-cs-title-row">
-                <b>角色定妆照生成</b>
-                <span className="asset-cs-badge">左特写 + 右三视图</span>
+                <b>人物两视图定妆照生成</b>
+                <span className="asset-cs-badge">左面容 + 右无头全身形体</span>
               </div>
-              <p>基于单张角色参考图在单次租约内生成肩上正面照、3/4 侧面肩上照与全身正面/侧面/背面三视图，并确定性拼合为 16:9 横版角色定妆照（中性浅灰底色，不叠加风格配方）。</p>
+              <p>基于单张人物参考图在单次租约内独立生成左侧肩上正面面容照与右侧无头全身形体照（包含人体躯干、身材体态、四肢及完整服装），确定性拼合为 16:9 两视图母版（中性浅灰底色，不叠加风格配方，无需多视角 LoRA）。</p>
             </div>
             <label className="asset-cs-toggle">
               <input
                 type="checkbox"
                 role="switch"
-                aria-label="启用角色定妆照生成"
+                aria-label="启用人物两视图定妆照生成"
                 checked={characterSheet}
                 disabled={busy}
                 onChange={(event) => toggleCharacterSheet(event.target.checked)}
               />
-              <span>{characterSheet ? '已启用定妆照' : '启用'}</span>
+              <span>{characterSheet ? '已启用两视图' : '启用'}</span>
             </label>
           </div>
-          {isCharacterSheet && csLoraMissing && (
-            <div className="asset-cs-lora-warn" role="status">
-              <b>缺少「Qwen 多视角镜头」LoRA（{characterSheetCapability?.lora_status ?? 'NOT_INSTALLED'}）</b>
-              <p>{characterSheetCapability?.setup_hint || '请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载并完成纳管；角色定妆照不会静默降级为无 LoRA 生图。'}</p>
-              {onOpenImageSetup && (
-                <button type="button" className="btn-secondary" onClick={onOpenImageSetup}>前往设置 → 制作环境</button>
-              )}
-            </div>
-          )}
         </div>
       )}
       {isCharacterSheet ? (
@@ -761,7 +747,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
             onChange={(event) => setCharacterSheetNote(event.target.value)}
             rows={3}
             maxLength={600}
-            placeholder="可选：补充下半身服装、鞋履或材质说明（例如：深色长裤与黑色长靴），防止半身原图补全全身时自由发挥过度。"
+            placeholder="可选：补充身材体态、比例、服装或鞋履细节（例如：修长体型、深色长裤与黑色长靴），无补充也可直接生成。"
           />
         </label>
       ) : (
@@ -805,8 +791,10 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
       </div>
       {isMoss && mode === 'T2I' && mossSheetFamily && <div className="asset-character-sheet-card">
         <label className="asset-checkbox"><input type="checkbox" checked={mossSheet}
-          onChange={(event) => setMossSheet(event.target.checked)} /><span>{mossSheetFamily === 'scene' ? '生成场景四视图' : '生成角色五视图定妆照'}</span></label>
-        {hybridFamily && <p className="asset-muted">主图由 MOSS + Krea 2 起底，其余视角由 Qwen 2.1 生成。</p>}
+          onChange={(event) => setMossSheet(event.target.checked)} /><span>{mossSheetFamily === 'scene' ? '生成场景四视图' : '生成角色两视图定妆照'}</span></label>
+        {hybridFamily && <p className="asset-muted">{hybridFamily === 'scene'
+          ? '主图由 MOSS + Krea 2 起底，其余视角由 Qwen 2.1 生成。'
+          : '主图由 MOSS + Krea 2 起底，左右两视图（肩上正面面容照与无头全身形体照）由 Qwen 2.1 独立生成。'}</p>}
       </div>}
       {!isCharacterSheet && hybridFamily !== 'scene' && <div className="asset-field-row asset-size-row">
         <label className="asset-field"><span>宽度（像素）</span><input type="number" min={256} max={2048} step={32} value={width} onChange={(event) => setWidth(Number(event.target.value))} /></label>
@@ -846,8 +834,8 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
           <button type="button" className="btn-text" onClick={onOpenImageSetup}>前往基础配置</button>
         )}
       </div>}
-      <button className="btn-primary btn-wide" disabled={busy || (isMossRefine && references.length !== 1) || (isCharacterSheet ? (csLoraMissing || references.length !== 1) : ((mode === 'T2I' && references.length > 0) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit()}>
-        {busy ? <><LoaderCircle className="asset-spin" size={16} />正在保存请求…</> : isCharacterSheet ? (csLoraMissing ? <><ShieldCheck size={16} />定妆照暂不可用</> : <><WandSparkles size={16} />生成 16:9 角色定妆照（双肩上 + 三视图）</>) : manualCutoutReady ? <><Eraser size={16} />生成透明 PNG 候选</> : <><WandSparkles size={16} />生成图片候选</>}
+      <button className="btn-primary btn-wide" disabled={busy || (isMossRefine && references.length !== 1) || (isCharacterSheet ? references.length !== 1 : ((mode === 'T2I' && references.length > 0) || (mode !== 'RGBA' && !prompt.trim()) || (mode === 'RGBA' && !manualCutoutReady && !prompt.trim())))} onClick={() => void submit()}>
+        {busy ? <><LoaderCircle className="asset-spin" size={16} />正在保存请求…</> : isCharacterSheet ? <><WandSparkles size={16} />生成 16:9 人物两视图定妆照（面容 + 无头全身形体）</> : manualCutoutReady ? <><Eraser size={16} />生成透明 PNG 候选</> : <><WandSparkles size={16} />生成图片候选</>}
       </button>
     </section>
     <aside className="asset-workshop-side">
@@ -1474,19 +1462,27 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, onDelete, onT
   const csInfo = task.character_sheet;
   const csProgress = csInfo?.progress;
   const csOutputs = csInfo?.outputs;
+  const isLegacyFiveView = Boolean(
+    csInfo?.enabled && (
+      (csInfo.layout_version && csInfo.layout_version !== 'character-sheet-16x9-face-body-v1' && !csOutputs?.fullbody_headless)
+      || csOutputs?.closeup_3_4
+      || csOutputs?.fullbody_triview
+    ),
+  );
   const result = task.result_version?.kind === 'image' ? task.result_version : undefined;
   // 定妆照 / 多视图是一个专门的多步产物，已有自己的预览与各视角入口；它不是一张可以
   // 「继续修改」的底图，所以只给重新生成与入库。
   const sheetMode = Boolean(csInfo?.enabled || task.request?.character_sheet_mode || task.request?.scene_sheet_mode);
+  const csTotalSteps = csProgress?.total_steps || (isLegacyFiveView ? 5 : 2);
   const csStepText = csInfo?.enabled && task.status === 'RUNNING' && csProgress?.current_step_label
-    ? ` · 步骤 ${Math.min((csProgress.completed_steps?.length ?? 0) + 1, csProgress.total_steps || 5)}/${csProgress.total_steps || 5}：${csProgress.current_step_label}`
+    ? ` · 步骤 ${Math.min((csProgress.completed_steps?.length ?? 0) + 1, csTotalSteps)}/${csTotalSteps}：${csProgress.current_step_label}`
     : '';
   const engineStep = task.status === 'RUNNING' && !csStepText
     ? task.sheet_progress?.current_step_label ?? task.image_engine_progress?.current_step_label : null;
   return <div className="asset-task-card-wrap">
     <div className="asset-task-row"><span className={`asset-task-kind ${task.kind}`}>
       {task.kind === 'image' ? <FileImage size={15} /> : <FileAudio2 size={15} />}
-    </span><div><b>{csInfo?.enabled ? '角色定妆照' : task.image_engine === 'moss_krea2' ? 'MOSS + Krea 2 候选' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{engineStep && ` · ${engineStep}`}{typeof task.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(task.elapsed_seconds)}` : ''}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
+    </span><div><b>{csInfo?.enabled ? (isLegacyFiveView ? '角色五视图定妆照（历史）' : '人物两视图定妆照') : task.image_engine === 'moss_krea2' ? 'MOSS + Krea 2 候选' : task.mode === 'T2I' ? '图片候选' : task.kind === 'voice' ? '声音任务' : task.mode}</b><small>{taskLabel(task)}{csStepText}{engineStep && ` · ${engineStep}`}{typeof task.elapsed_seconds === 'number' ? ` · 耗时 ${formatElapsedSeconds(task.elapsed_seconds)}` : ''}{task.external_prompt_id ? ` · ${task.external_prompt_id.slice(0, 8)}` : ''}</small>
       {reconcileMessage && <small role="status">{reconcileMessage}</small>}</div>
       {task.kind === 'image' && ['UNKNOWN', 'RECONCILE_REQUIRED'].includes(task.status)
         ? <button className="btn-text" disabled={reconciling} title="只读取已有任务结果，不会重新提交" onClick={() => void reconcile()}>{reconciling ? '核对中…' : '对账'}</button>
@@ -1497,7 +1493,7 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, onDelete, onT
           : <span className={`asset-task-status ${task.status === 'BLOCKED_CAPABILITY' ? 'pending' : ''}`}>{LABELS[task.status] ?? task.status}</span>}
     </div>
     {result && <div className="asset-result-card" data-testid="image-task-result">
-      {!sheetMode && <ImagePreview thumbnail={result.media_url} original={result.media_url}
+      {!(csInfo?.enabled && csOutputs?.composite_sheet) && <ImagePreview thumbnail={result.media_url} original={result.media_url}
         label={`${result.asset_title ?? '生成结果'} V${result.ordinal}`}
         buttonClassName="asset-result-preview" imgClassName="asset-result-image" />}
       <div className="asset-result-meta">
@@ -1520,24 +1516,34 @@ function TaskRow({ task, onLibrary, onEdit, onRegenerate, onAdmit, onDelete, onT
     </div>}
     {csInfo?.enabled && csOutputs?.composite_sheet && (
       <div className="asset-cs-task-outputs" data-testid="character-sheet-task-outputs">
-        <img src={csOutputs.composite_sheet.media_url} alt="整体角色定妆照预览" className="asset-cs-task-preview" loading="lazy" />
+        <img
+          src={csOutputs.composite_sheet.media_url}
+          alt={isLegacyFiveView ? '整体角色定妆照预览' : '16:9 两视图人物定妆照预览'}
+          className="asset-cs-task-preview"
+          loading="lazy"
+        />
         <div className="asset-cs-output-links">
           <a href={csOutputs.composite_sheet.media_url} target="_blank" rel="noreferrer">
-            整体定妆照（{csOutputs.composite_sheet.width}×{csOutputs.composite_sheet.height}）
+            {csOutputs.composite_sheet.label || (isLegacyFiveView ? '整体定妆照' : '16:9 两视图人物定妆照')}（{csOutputs.composite_sheet.width}×{csOutputs.composite_sheet.height}）
           </a>
           {csOutputs.closeup_front && (
             <a href={csOutputs.closeup_front.media_url} target="_blank" rel="noreferrer">
-              肩上正面照（{csOutputs.closeup_front.width}×{csOutputs.closeup_front.height}）
+              {csOutputs.closeup_front.label || (isLegacyFiveView ? '肩上正面照' : '肩上正面面容照')}（{csOutputs.closeup_front.width}×{csOutputs.closeup_front.height}）
+            </a>
+          )}
+          {csOutputs.fullbody_headless && (
+            <a href={csOutputs.fullbody_headless.media_url} target="_blank" rel="noreferrer">
+              {csOutputs.fullbody_headless.label || '无头全身形体照'}（{csOutputs.fullbody_headless.width}×{csOutputs.fullbody_headless.height}）
             </a>
           )}
           {csOutputs.closeup_3_4 && (
             <a href={csOutputs.closeup_3_4.media_url} target="_blank" rel="noreferrer">
-              3/4 侧面肩上照（{csOutputs.closeup_3_4.width}×{csOutputs.closeup_3_4.height}）
+              {csOutputs.closeup_3_4.label || '3/4 侧面肩上照'}（{csOutputs.closeup_3_4.width}×{csOutputs.closeup_3_4.height}）
             </a>
           )}
           {csOutputs.fullbody_triview && (
             <a href={csOutputs.fullbody_triview.media_url} target="_blank" rel="noreferrer">
-              全身三视图（{csOutputs.fullbody_triview.width}×{csOutputs.fullbody_triview.height}）
+              {csOutputs.fullbody_triview.label || '全身三视图'}（{csOutputs.fullbody_triview.width}×{csOutputs.fullbody_triview.height}）
             </a>
           )}
         </div>

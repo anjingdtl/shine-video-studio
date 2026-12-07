@@ -30,6 +30,17 @@ function lorasPayload(loraReady: boolean) {
     presets: [],
     comfy_reachable: true,
     max_style_loras: 3,
+    scene_sheet: {
+      lora_id: 'qwen-image-2.1-lora-multiple-angles',
+      lora_sha256: '548c57977c3f1c09c2c9e5f4e83e930cbc6f719c878a576ab8666ce29fef39b6',
+      lora_status: loraReady ? 'READY' : 'NOT_INSTALLED',
+      lora_ready: loraReady,
+      comfy_reachable: true,
+      display_name: 'Qwen 多视角镜头',
+      setup_hint: loraReady
+        ? ''
+        : '场景四视图需要「Qwen 多视角镜头」LoRA，请前往「设置 → 制作环境」勾选下载并完成纳管。',
+    },
     character_sheet: {
       lora_id: 'qwen-image-2.1-lora-multiple-angles',
       lora_sha256: '548c57977c3f1c09c2c9e5f4e83e930cbc6f719c878a576ab8666ce29fef39b6',
@@ -39,7 +50,7 @@ function lorasPayload(loraReady: boolean) {
       display_name: 'Qwen 多视角镜头',
       setup_hint: loraReady
         ? ''
-        : '请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载并完成纳管；角色定妆照不会静默降级为无 LoRA 生图。',
+        : '场景四视图需要「Qwen 多视角镜头」LoRA，请前往「设置 → 制作环境」勾选下载并完成纳管。',
     },
   };
 }
@@ -52,7 +63,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('MaterialPreparationPanel：人物 16:9 五视图定妆照开关', () => {
+describe('MaterialPreparationPanel：人物 16:9 两视图定妆照 & 场景四视图开关', () => {
   function setupMaterialRoutes(loraReady: boolean) {
     const state = {
       project_id: 'p1',
@@ -89,27 +100,29 @@ describe('MaterialPreparationPanel：人物 16:9 五视图定妆照开关', () =
     ]);
   }
 
-  it('未整备多视角 LoRA 时开关默认关闭且禁用，展示中文引导并可跳转设置', async () => {
+  it('缺少多视角 LoRA 时人物两视图仍可直接勾选，场景四视图保持禁用并给出设置引导', async () => {
     stub = setupMaterialRoutes(false);
     window.location.hash = '#d/assets';
     const user = userEvent.setup();
     render(<MaterialPreparationPanel projectId="p1" />);
 
-    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
-    await waitFor(() => expect(screen.getByText(/设置 → 制作环境 → 角色五视图定妆照/)).toBeInTheDocument());
-    expect(toggle).not.toBeChecked();
-    expect(toggle).toBeDisabled();
+    const charToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
+    const sceneToggle = await screen.findByRole('checkbox', { name: /场景生成 16:9 四视图母版/ });
+    await waitFor(() => expect(screen.getByText(/场景四视图需要「Qwen 多视角镜头」LoRA/)).toBeInTheDocument());
+    expect(charToggle).toBeEnabled();
+    expect(sceneToggle).not.toBeChecked();
+    expect(sceneToggle).toBeDisabled();
 
     await user.click(screen.getByRole('button', { name: /前往「设置 → 制作环境」下载/ }));
     expect(window.location.hash).toBe('#d/setup');
   });
 
-  it('多视角 LoRA 就绪后可一步勾选并在生成请求中传入 character_sheet_mode: true', async () => {
-    stub = setupMaterialRoutes(true);
+  it('人物两视图勾选后在生成请求中传入 character_sheet_mode: true', async () => {
+    stub = setupMaterialRoutes(false);
     const user = userEvent.setup();
     render(<MaterialPreparationPanel projectId="p1" />);
 
-    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
+    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
     await waitFor(() => expect(toggle).toBeEnabled());
     expect(toggle).not.toBeChecked();
 
@@ -125,7 +138,7 @@ describe('MaterialPreparationPanel：人物 16:9 五视图定妆照开关', () =
   });
 });
 
-describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开关', () => {
+describe('ShotMaterialsPanel（精简流）：人物 16:9 两视图定妆照 & 场景四视图开关', () => {
   function setupStreamlineRoutes(loraReady: boolean) {
     return new StudioStub([
       { method: 'GET', pattern: /loras\?base_model=qwen_image_21$/, respond: () => jsonResponse(lorasPayload(loraReady)) },
@@ -174,7 +187,7 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
     ]);
   }
 
-  it('未整备时禁用开关并触发 setup-env 导航', async () => {
+  it('未整备多视角 LoRA 时场景四视图禁用并触发 setup-env 导航，人物两视图可用', async () => {
     stub = setupStreamlineRoutes(false);
     const goStage = vi.fn();
     const user = userEvent.setup();
@@ -184,16 +197,18 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
       </StageRailProvider>,
     );
 
-    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
-    await waitFor(() => expect(screen.getByText(/设置 → 制作环境 → 角色五视图定妆照/)).toBeInTheDocument());
-    expect(toggle).not.toBeChecked();
-    expect(toggle).toBeDisabled();
+    const charToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
+    const sceneToggle = await screen.findByRole('checkbox', { name: /场景生成 16:9 四视图母版/ });
+    await waitFor(() => expect(screen.getByText(/场景四视图需要「Qwen 多视角镜头」LoRA/)).toBeInTheDocument());
+    expect(charToggle).toBeEnabled();
+    expect(sceneToggle).not.toBeChecked();
+    expect(sceneToggle).toBeDisabled();
 
     await user.click(screen.getByRole('button', { name: /前往「设置 → 制作环境」下载/ }));
     expect(goStage).toHaveBeenCalledWith('setup-env');
   });
 
-  it('就绪后一步勾选，提交与重新生成均携带 character_sheet_mode: true', async () => {
+  it('一步勾选人物两视图，提交与重新生成均携带 character_sheet_mode: true', async () => {
     stub = setupStreamlineRoutes(true);
     const user = userEvent.setup();
     render(
@@ -202,7 +217,7 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
       </StageRailProvider>,
     );
 
-    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
+    const toggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
     await waitFor(() => expect(toggle).toBeEnabled());
     await user.click(toggle);
     expect(toggle).toBeChecked();
@@ -221,8 +236,11 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
     });
   });
 
-  it('刷新恢复已保存的五视图状态、切换作品隔离、且缺 LoRA 时自动禁用不选中', async () => {
-    const prefsByProject: Record<string, boolean> = { p1: true, p2: false };
+  it('刷新恢复已保存的两视图状态、切换作品隔离、且缺 LoRA 时仅禁用场景四视图', async () => {
+    const prefsByProject: Record<string, { char: boolean; scene: boolean }> = {
+      p1: { char: true, scene: true },
+      p2: { char: false, scene: false },
+    };
     let loraReady = true;
     stub = new StudioStub([
       { method: 'GET', pattern: /loras\?base_model=qwen_image_21$/, respond: () => jsonResponse(lorasPayload(loraReady)) },
@@ -233,14 +251,17 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         respond: (url) => {
           const match = url.match(/projects\/([^/]+)\//);
           const pid = match?.[1] ?? 'p1';
-          const saved = Boolean(prefsByProject[pid]);
+          const saved = prefsByProject[pid] ?? { char: false, scene: false };
           return jsonResponse({
             plan_revision_id: `plan-${pid}`,
             expected_snapshot: 'a'.repeat(64),
             preferences: {
-              character_sheet_mode: saved,
-              effective_character_sheet_mode: saved && loraReady,
-              character_sheet_lora_ready: loraReady,
+              character_sheet_mode: saved.char,
+              effective_character_sheet_mode: saved.char,
+              character_sheet_lora_ready: true,
+              scene_sheet_mode: saved.scene,
+              effective_scene_sheet_mode: saved.scene && loraReady,
+              scene_sheet_lora_ready: loraReady,
             },
             requirements: [{
               requirement_id: `req-${pid}`,
@@ -266,12 +287,18 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         respond: (url, init) => {
           const match = url.match(/projects\/([^/]+)\//);
           const pid = match?.[1] ?? 'p1';
-          const parsed = JSON.parse(String(init?.body ?? '{}')) as { character_sheet_mode?: boolean };
-          prefsByProject[pid] = Boolean(parsed.character_sheet_mode);
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { character_sheet_mode?: boolean; scene_sheet_mode?: boolean };
+          const cur = prefsByProject[pid] ?? { char: false, scene: false };
+          if (typeof parsed.character_sheet_mode === 'boolean') cur.char = parsed.character_sheet_mode;
+          if (typeof parsed.scene_sheet_mode === 'boolean') cur.scene = parsed.scene_sheet_mode;
+          prefsByProject[pid] = cur;
           return jsonResponse({
-            character_sheet_mode: prefsByProject[pid],
-            effective_character_sheet_mode: prefsByProject[pid] && loraReady,
-            character_sheet_lora_ready: loraReady,
+            character_sheet_mode: cur.char,
+            effective_character_sheet_mode: cur.char,
+            character_sheet_lora_ready: true,
+            scene_sheet_mode: cur.scene,
+            effective_scene_sheet_mode: cur.scene && loraReady,
+            scene_sheet_lora_ready: loraReady,
           });
         },
       },
@@ -282,7 +309,7 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         <ShotMaterialsPanel projectId="p1" />
       </StageRailProvider>,
     );
-    const toggleP1 = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
+    const toggleP1 = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
     await waitFor(() => expect(toggleP1).toBeChecked());
 
     // Simulate reload on p1 -> still checked.
@@ -292,7 +319,7 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         <ShotMaterialsPanel projectId="p1" />
       </StageRailProvider>,
     );
-    const reloadedToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
+    const reloadedToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
     await waitFor(() => expect(reloadedToggle).toBeChecked());
 
     // Switch project to p2 -> isolated as unchecked.
@@ -301,9 +328,9 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         <ShotMaterialsPanel projectId="p2" />
       </StageRailProvider>,
     );
-    await waitFor(() => expect(screen.getByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ })).not.toBeChecked());
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ })).not.toBeChecked());
 
-    // Missing LoRA -> reload on p1 resets effective=false & disabled.
+    // Missing LoRA -> reload on p1 keeps character two-view checked & enabled, while scene 4-view disables.
     loraReady = false;
     view2.unmount();
     render(
@@ -311,8 +338,11 @@ describe('ShotMaterialsPanel（精简流）：人物 16:9 五视图定妆照开�
         <ShotMaterialsPanel projectId="p1" />
       </StageRailProvider>,
     );
-    const disabledToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 五视图定妆照/ });
-    await waitFor(() => expect(disabledToggle).toBeDisabled());
-    expect(disabledToggle).not.toBeChecked();
+    const charToggle = await screen.findByRole('checkbox', { name: /人物生成 16:9 两视图定妆照/ });
+    const sceneToggle = await screen.findByRole('checkbox', { name: /场景生成 16:9 四视图母版/ });
+    await waitFor(() => expect(charToggle).toBeChecked());
+    expect(charToggle).toBeEnabled();
+    await waitFor(() => expect(sceneToggle).toBeDisabled());
+    expect(sceneToggle).not.toBeChecked();
   });
 });

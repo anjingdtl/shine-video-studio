@@ -95,7 +95,7 @@ const STRENGTH_LABELS: Record<string, string> = {
 };
 
 const SHEET_MODE_LABELS: Record<string, string> = {
-  character_sheet: '人物五视图',
+  character_sheet: '人物两视图',
   scene_sheet: '场景四视图',
 };
 
@@ -281,11 +281,11 @@ function describeGenProgress(
     const ep = req.pending_task?.image_engine_progress;
     if (req.pending_task?.character_sheet_mode && cs?.current_step_label) {
       const done = cs.completed_steps?.length ?? 0;
-      const total = cs.total_steps ?? 6;
+      const total = cs.total_steps ?? 3;
       return {
         working: true,
         tone: 'busy',
-        label: `人物五视图 ${Math.min(done + 1, total)}/${total} · ${cs.current_step_label}`,
+        label: `人物两视图 ${Math.min(done + 1, total)}/${total} · ${cs.current_step_label}`,
       };
     }
     if (req.pending_task?.scene_sheet_mode && ss?.current_step_label) {
@@ -953,7 +953,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     } else {
       parts.push('中性基线');
     }
-    if (characterSheetMode) parts.push('人物五视图');
+    if (characterSheetMode) parts.push('人物两视图');
     if (sceneSheetMode) parts.push('场景四视图');
     return parts.join(' · ');
   })();
@@ -996,7 +996,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     const badge = phaseMeta[phase];
     const sheetSuffix =
       req.family === 'character' && characterSheetMode
-        ? '（五视图）'
+        ? '（两视图）'
         : req.family === 'scene' && sceneSheetMode
           ? '（四视图）'
           : '';

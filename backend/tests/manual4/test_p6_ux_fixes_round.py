@@ -81,7 +81,7 @@ def _create_m4_project(client: TestClient, title: str = "四阶修复回归") ->
 
 @pytest.mark.parametrize(
     ("family", "expected_steps", "interrupted"),
-    [("character", 6, False), ("scene", 4, False), ("scene", 4, True)],
+    [("character", 3, False), ("scene", 4, False), ("scene", 4, True)],
 )
 def test_manual4_multiview_worker_submits_each_step_and_imports_the_composite(
     tmp_path, monkeypatch, family, expected_steps, interrupted,
@@ -183,9 +183,10 @@ def test_manual4_multiview_worker_submits_each_step_and_imports_the_composite(
     )
     assert queued.status_code == 200, queued.text
     task_id = queued.json()["task_id"]
-    in_use = client.delete(f"/api/v1/loras/{lora.id}", headers=HEADERS)
-    assert in_use.status_code == 409, in_use.text
-    assert in_use.json()["detail"]["code"] == "LORA_IN_USE"
+    if family == "scene":
+        in_use = client.delete(f"/api/v1/loras/{lora.id}", headers=HEADERS)
+        assert in_use.status_code == 409, in_use.text
+        assert in_use.json()["detail"]["code"] == "LORA_IN_USE"
 
     execution.run_one_pending_job(factory, settings, "m4-shared-worker")
 

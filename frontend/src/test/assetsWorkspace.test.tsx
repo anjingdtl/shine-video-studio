@@ -157,7 +157,7 @@ it('MOSS 引擎与 2K 尺寸在图片工坊直接可创作，不再挂侧栏能�
   await user.click(screen.getByRole('button', { name: 'MOSS + Krea 2 电影质感' }));
   expect(screen.queryByText('MOSS + Krea 2 本机能力')).toBeNull();
   expect(screen.queryByRole('button', { name: '出图环境尚未准备好' })).toBeNull();
-  await user.click(screen.getByRole('checkbox', { name: '生成角色五视图定妆照' }));
+  await user.click(screen.getByRole('checkbox', { name: '生成角色两视图定妆照' }));
   const widthInput = screen.getByRole('spinbutton', { name: '宽度（像素）' });
   await user.clear(widthInput);
   await user.type(widthInput, '2048');

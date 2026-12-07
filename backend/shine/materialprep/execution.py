@@ -1261,20 +1261,17 @@ def _render_character_sheet_inside_lease(
     moss_resolved: dict[str, Any] | None = None,
     moss_dims: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Generate a production character as T2I seed portrait -> 5-view 16:9 Character Sheet in 1 lease."""
+    """Generate a production character as T2I seed portrait -> 2-view 16:9 Character Sheet in 1 lease."""
     import hashlib
 
     from shine.asset_center.character_sheet import (
         CHARACTER_SHEET_BASE_SAMPLING,
         CHARACTER_SHEET_LAYOUT_VERSION,
-        CHARACTER_SHEET_LORA_SAMPLING,
         CHARACTER_SHEET_OPERATION,
-        CHARACTER_SHEET_SETUP_HINT,
         STEP_SPECS,
         build_step_prompts,
         compose_character_sheet,
         extract_character_sheet_note_from_material,
-        freeze_character_sheet_lora,
         step_dimensions,
     )
     from shine.asset_center.contracts import build_qwen_edit_graph
@@ -1285,22 +1282,7 @@ def _render_character_sheet_inside_lease(
     item_id = context["item_id"]
     live_object_info = object_info if object_info is not None else client.object_info()
 
-    # Fail-closed before running T2I: re-verify frozen multiple-angles LoRA (or freeze if
-    # legacy item) + live ComfyUI visibility + edit graph contract first.
-    cs_frozen = context["item_payload"].get("character_sheet_lora")
-    if not isinstance(cs_frozen, dict) or not cs_frozen.get("style_loras"):
-        with factory.begin() as db:
-            cs_frozen = freeze_character_sheet_lora(db, settings)
-    cs_style_payload = {
-        "style_loras": cs_frozen["style_loras"],
-        "style_sampling": cs_frozen.get("style_sampling") or dict(CHARACTER_SHEET_LORA_SAMPLING),
-    }
-    cs_loras = resolve_live_image_loras(factory, settings, cs_style_payload, object_info=live_object_info)
-    if not cs_loras:
-        raise StyleLoraError(
-            "CHARACTER_SHEET_LORA_REQUIRED",
-            f"缺少「Qwen 多视角镜头」LoRA 权重。{CHARACTER_SHEET_SETUP_HINT}",
-        )
+    # Validate base Qwen edit graph contract before running T2I (no multi-angle LoRA required).
     probe_graph = build_qwen_edit_graph(
         prompt="probe",
         negative_prompt="probe",
@@ -1308,8 +1290,8 @@ def _render_character_sheet_inside_lease(
         width=STEP_SPECS[0].target_width,
         height=STEP_SPECS[0].target_height,
         seed=1,
-        style_loras=cs_loras,
-        **CHARACTER_SHEET_LORA_SAMPLING,
+        style_loras=(),
+        **CHARACTER_SHEET_BASE_SAMPLING,
     )
     validate_graph(probe_graph, required_nodes=[str(node["class_type"]) for node in probe_graph.values()])
     edit_report = validate_against_object_info(probe_graph, {}, live_object_info)
@@ -1327,7 +1309,6 @@ def _render_character_sheet_inside_lease(
             "completed_steps": [],
             "total_steps": total_steps,
         },
-        character_sheet_lora=cs_frozen,
     )
 
     base_seed = int(context["item_payload"].get("seed") or 0)
@@ -1406,14 +1387,13 @@ def _render_character_sheet_inside_lease(
     )
     step_outputs: dict[str, bytes] = {}
     step_records: list[dict[str, Any]] = []
-    front_dims: tuple[int, int] | None = None
     final_attempt_id = res["attempt_id"]
     final_prompt_id = res["prompt_id"]
     final_graph_sha = t2i_graph_sha
     final_harvest = res["harvest"]
     completed_progress_steps: list[dict[str, Any]] = [t2i_record]
 
-    # Stages 1..5: Fixed Character Sheet pipeline inside the same GPU lease.
+    # Stages 1..2: Independent two-view Character Sheet edits inside the same GPU lease.
     for step_index, spec in enumerate(STEP_SPECS):
         version = _set_character_sheet_progress(
             factory,
@@ -1427,36 +1407,22 @@ def _render_character_sheet_inside_lease(
             },
         )
         step_seed = (base_seed + step_index + 1) & qwen_workflow.MAX_SEED
-        step_loras = cs_loras if spec.uses_lora else ()
-        step_sampling = dict(CHARACTER_SHEET_LORA_SAMPLING if spec.uses_lora else CHARACTER_SHEET_BASE_SAMPLING)
+        step_sampling = dict(CHARACTER_SHEET_BASE_SAMPLING)
 
-        if spec.reference_source == "input":
-            if spec.key.startswith("closeup_"):
-                step_w, step_h = spec.target_width, spec.target_height
-            else:
-                step_w, step_h = step_dimensions(
-                    t2i_info.width, t2i_info.height, target_width=spec.target_width, target_height=spec.target_height
-                )
-            step_ref_bytes = t2i_bytes
-            step_ref_sha = t2i_sha
-            step_ref_type = t2i_type
+        if spec.key.startswith("closeup_"):
+            step_w, step_h = spec.target_width, spec.target_height
         else:
-            step_ref_bytes = step_outputs["fullbody_front"]
-            step_w, step_h = front_dims or (spec.target_width, spec.target_height)
-            step_ref_sha = hashlib.sha256(step_ref_bytes).hexdigest()
-            step_ref_type = "image/png"
+            step_w, step_h = step_dimensions(
+                t2i_info.width, t2i_info.height, target_width=spec.target_width, target_height=spec.target_height
+            )
 
-        step_pos, step_neg = build_step_prompts(
-            spec.key,
-            note=cs_note,
-            style_loras=cs_frozen["style_loras"] if spec.uses_lora else (),
-        )
-        graph_refs = [{"order": 0, "role": "subject", "sha256": step_ref_sha}]
+        step_pos, step_neg = build_step_prompts(spec.key, note=cs_note)
+        graph_refs = [{"order": 0, "role": "subject", "sha256": t2i_sha}]
         uploaded = client.upload_image(
-            f"mat_{step_ref_sha[:16]}.png",
-            step_ref_bytes,
+            f"mat_{t2i_sha[:16]}.png",
+            t2i_bytes,
             subfolder="",
-            content_type=step_ref_type,
+            content_type=t2i_type,
         )
         uploaded_name = str(uploaded.get("name") or "")
         if not uploaded_name or "/" in uploaded_name or "\\" in uploaded_name:
@@ -1468,7 +1434,7 @@ def _render_character_sheet_inside_lease(
             width=step_w,
             height=step_h,
             seed=step_seed,
-            style_loras=step_loras,
+            style_loras=(),
             **step_sampling,
         )
         validate_graph(step_graph, required_nodes=[str(node["class_type"]) for node in step_graph.values()])
@@ -1496,7 +1462,6 @@ def _render_character_sheet_inside_lease(
             extra_attempt_payload={
                 "character_sheet_stage": spec.key,
                 "step_index": step_index + 1,
-                **({"style_loras": cs_frozen["style_loras"]} if spec.uses_lora else {}),
             },
         )
         if not ok:
@@ -1535,17 +1500,16 @@ def _render_character_sheet_inside_lease(
             "prompt_id": step_res["prompt_id"],
             "graph_sha256": step_graph_sha,
             "sha256": step_sha,
+            "source_reference_sha256": t2i_sha,
             "seed": step_seed,
             "width": harvested_info.width,
             "height": harvested_info.height,
-            "uses_lora": spec.uses_lora,
+            "uses_lora": False,
             "sampling": step_sampling,
         }
         step_outputs[spec.key] = step_bytes
         step_records.append(record)
         completed_progress_steps.append(record)
-        if spec.key == "fullbody_front":
-            front_dims = (harvested_info.width, harvested_info.height)
 
         final_attempt_id = step_res["attempt_id"]
         final_prompt_id = step_res["prompt_id"]
@@ -1566,10 +1530,7 @@ def _render_character_sheet_inside_lease(
 
     composed = compose_character_sheet(
         closeup_front_bytes=step_outputs["closeup_front"],
-        closeup_3_4_bytes=step_outputs["closeup_3_4"],
-        front_bytes=step_outputs["fullbody_front"],
-        side_bytes=step_outputs["fullbody_side"],
-        back_bytes=step_outputs["fullbody_back"],
+        fullbody_headless_bytes=step_outputs["fullbody_headless"],
     )
     composite_bytes = composed["composite_sheet_bytes"]
     composite_sha = hashlib.sha256(composite_bytes).hexdigest()
@@ -1579,12 +1540,11 @@ def _render_character_sheet_inside_lease(
         "character_sheet": {
             "operation": CHARACTER_SHEET_OPERATION,
             "artifact_role": "composite_sheet",
-            "artifact_label": "16:9 整体角色定妆照（正面/3/4 侧面肩上 + 全身三视图）",
+            "artifact_label": "16:9 两视图人物定妆照",
             "layout_version": CHARACTER_SHEET_LAYOUT_VERSION,
             "layout": composed["layout"],
             "source_reference_sha256": t2i_sha,
             "note": cs_note,
-            "lora": dict(cs_frozen["style_loras"][0]),
             "steps": step_records,
         },
     }

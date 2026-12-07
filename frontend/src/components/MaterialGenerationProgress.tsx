@@ -314,7 +314,7 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
             const cs = item.character_sheet_progress;
             const ss = item.scene_sheet_progress;
             const csText = item.character_sheet_mode && cs?.current_step_label
-              ? ` · 定妆照 ${Math.min((cs.completed_steps?.length ?? 0) + 1, cs.total_steps ?? 6)}/${cs.total_steps ?? 6} ${cs.current_step_label}`
+              ? ` · 两视图定妆照 ${Math.min((cs.completed_steps?.length ?? 0) + 1, cs.total_steps ?? 3)}/${cs.total_steps ?? 3} ${cs.current_step_label}`
               : item.scene_sheet_mode && ss?.current_step_label
                 ? ` · 场景四视图 ${Math.min((ss.completed_steps?.length ?? 0) + 1, ss.total_steps ?? 4)}/${ss.total_steps ?? 4} ${ss.current_step_label}`
                 : '';

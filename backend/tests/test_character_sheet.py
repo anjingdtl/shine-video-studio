@@ -255,62 +255,193 @@ def _fake_object_info(lora_filename: str) -> dict:
     }
 
 
+def test_two_view_step_specs_prompts_note_and_scene_helpers():
+    from shine.asset_center import scene_sheet as ss
+
+    # Exactly 2 independent steps, both referencing the same original input, no multi-angle LoRA.
+    assert [spec.key for spec in cs.STEP_SPECS] == ["closeup_front", "fullbody_headless"]
+    for spec in cs.STEP_SPECS:
+        assert spec.reference_source == "input"
+        assert spec.uses_lora is False
+        assert spec.target_width % 32 == 0 and spec.target_height % 32 == 0
+
+    # Left view prompt: complete direct front head-and-shoulders portrait (full head/hair/shoulders, not waist-up).
+    cu_pos, cu_neg = cs.build_step_prompts("closeup_front")
+    assert "direct front view head-and-shoulders studio portrait" in cu_pos
+    assert "generous empty headroom above the entire head" in cu_pos
+    assert "both complete outer shoulders" in cu_pos
+    assert "facial features" in cu_pos and "hairstyle" in cu_pos and "headwear" in cu_pos
+    assert "#E8EAED" in cu_pos
+    assert not cu_pos.startswith("<mva>")
+    for required_cu_neg in (
+        "cropped hair",
+        "cropped topknot",
+        "cropped shoulders",
+        "waist",
+        "belt",
+        "waist-up",
+        "half body",
+        "three-quarter view",
+        "full body",
+    ):
+        assert required_cu_neg in cu_neg
+
+    # Right view prompt: headless full-body human physique + complete outfit, no gore, no empty clothes.
+    fb_pos, fb_neg = cs.build_step_prompts(
+        "fullbody_headless",
+        note="tall athletic build, dark blue Ming martial robe, leather belt and black boots",
+    )
+    assert not fb_pos.startswith("<mva>")
+    for required_term in (
+        "shoulder width",
+        "ribcage",
+        "torso",
+        "waist",
+        "hips",
+        "arms",
+        "hands",
+        "legs",
+        "footwear",
+        "posture",
+        "proportions",
+        "complete outfit",
+        "tall athletic build",
+        "black boots",
+    ):
+        assert required_term in fb_pos
+    assert "no head, face, eyes, nose, mouth, ears, hair, helmet, or hat" in fb_pos
+    # Positive prompt must never contain gore/severed/injury vocabulary.
+    for forbidden_positive in ("blood", "gore", "wound", "injury", "severed", "decapitat", "mutilat", "horror"):
+        assert forbidden_positive not in fb_pos.lower()
+    # Negative prompt explicitly blocks head, empty clothes, mannequin, and gore.
+    for required_neg in (
+        "head",
+        "face",
+        "helmet",
+        "empty clothes",
+        "flat lay",
+        "floating armor",
+        "mannequin",
+        "clothes hanger",
+        "blood",
+        "gore",
+        "wound",
+        "injury",
+        "cropped torso",
+        "cropped feet",
+    ):
+        assert required_neg in fb_neg
+
+    # Legacy 5-view step keys are no longer generated.
+    for legacy_key in ("closeup_3_4", "fullbody_front", "fullbody_side", "fullbody_back"):
+        with pytest.raises(ValueError):
+            cs.build_step_prompts(legacy_key)
+
+    # Note extraction reuses physique/body/costume/brief fields and stays non-blocking when empty.
+    assert cs.extract_character_sheet_note_from_material(None, None, "") == ""
+    extracted = cs.extract_character_sheet_note_from_material(
+        {"physique": "lean tall build", "costume": "indigo linen robe and black cloth boots", "description": "heroine"},
+        {"appearance": "refined scholar-warrior", "must_keep": [{"text": "bronze waist sash"}], "era": "Ming dynasty"},
+        brief_note="broad shoulders",
+    )
+    for frag in (
+        "broad shoulders",
+        "refined scholar-warrior",
+        "bronze waist sash",
+        "lean tall build",
+        "black cloth boots",
+    ):
+        assert frag in extracted
+
+    # Shared multiple-angles LoRA helpers required by scene_sheet.py remain intact.
+    assert ss.MULTIPLE_ANGLES_LORA_ID == cs.MULTIPLE_ANGLES_LORA_ID
+    assert ss.MULTIPLE_ANGLES_LORA_SHA256 == cs.MULTIPLE_ANGLES_LORA_SHA256
+    assert callable(cs.project_character_sheet_lora)
+    assert callable(cs.project_character_sheet_lora_from_listed)
+    assert callable(cs.freeze_character_sheet_lora)
+    sc_pos, _sc_neg = ss.build_scene_step_prompts("left_quarter")
+    assert sc_pos.startswith("<mva>")
+
+
 def test_deterministic_pillow_compositor_layout_and_proportional_scaling():
-    closeup_front = _make_png(736, 928, (220, 120, 40))
-    closeup_3_4 = _make_png(736, 928, (200, 50, 50))
-    front = _make_png(576, 1280, (50, 200, 50))
-    side = _make_png(576, 1280, (50, 50, 200))
-    back = _make_png(576, 1280, (200, 200, 50))
+    # Build marked panels (distinct edge stripes) to prove zero cropping and zero stretching.
+    cu_img = Image.new("RGB", (1024, 1024), (220, 120, 40))
+    for x in range(1024):
+        cu_img.putpixel((x, 0), (255, 0, 0))
+        cu_img.putpixel((x, 1023), (0, 255, 0))
+    cu_buf = io.BytesIO()
+    cu_img.save(cu_buf, format="PNG")
+    closeup_front = cu_buf.getvalue()
+
+    fb_img = Image.new("RGB", (960, 1280), (50, 200, 90))
+    for x in range(960):
+        fb_img.putpixel((x, 0), (0, 0, 255))        # neck/collar top edge
+        fb_img.putpixel((x, 1279), (255, 255, 0))   # soles of shoes bottom edge
+    fb_buf = io.BytesIO()
+    fb_img.save(fb_buf, format="PNG")
+    fullbody_headless = fb_buf.getvalue()
 
     composed = cs.compose_character_sheet(
         closeup_front_bytes=closeup_front,
-        closeup_3_4_bytes=closeup_3_4,
-        front_bytes=front,
-        side_bytes=side,
-        back_bytes=back,
+        fullbody_headless_bytes=fullbody_headless,
     )
-    assert composed["fullbody_triview_size"] == {"width": 1872, "height": 1376}
+    assert "fullbody_triview_bytes" not in composed
+    assert "fullbody_triview_size" not in composed
     assert composed["composite_sheet_size"] == {"width": 3584, "height": 2016}
     assert 3584 / 2016 == pytest.approx(16 / 9)
-    assert composed["layout"]["version"] == "character-sheet-16x9-dual-closeup-triview-v2"
-    assert composed["layout"]["aspect_ratio"] == "16:9"
+    layout = composed["layout"]
+    assert layout["version"] == "character-sheet-16x9-face-body-v1"
+    assert layout["aspect_ratio"] == "16:9"
+    assert layout["outer_margin"] == 64
+    assert layout["section_gap"] == 64
+    assert layout["left_slot_width"] == 1344
+    assert layout["right_slot_width"] == 2048
+    assert "triview_boxes" not in layout
+    assert set(layout["composite_boxes"].keys()) == {"closeup_front", "fullbody_headless"}
 
-    with Image.open(io.BytesIO(composed["fullbody_triview_bytes"])) as tri:
-        assert tri.size == (1872, 1376)
-        assert tri.getpixel((10, 10)) == cs.CHARACTER_SHEET_BG_RGB
-        assert tri.getpixel((48 + 288, 48 + 640)) == (50, 200, 50)
-        assert tri.getpixel((48 + 576 + 12, 640)) == cs.CHARACTER_SHEET_BG_RGB  # gap
-        assert tri.getpixel((48 + 576 + 24 + 288, 48 + 640)) == (50, 50, 200)
-        assert tri.getpixel((48 + 576 + 24 + 576 + 24 + 288, 48 + 640)) == (200, 200, 50)
+    cu_box = layout["composite_boxes"]["closeup_front"]
+    fb_box = layout["composite_boxes"]["fullbody_headless"]
+    # Aspect ratios strictly preserved (zero stretch) and completely within slots.
+    assert cu_box["width"] / cu_box["height"] == pytest.approx(1024 / 1024, rel=1e-2)
+    assert fb_box["width"] / fb_box["height"] == pytest.approx(960 / 1280, rel=1e-2)
+    assert cu_box["x"] >= 64 and cu_box["x"] + cu_box["width"] <= 64 + 1344
+    assert fb_box["x"] >= 64 + 1344 + 64 and fb_box["x"] + fb_box["width"] <= 3584 - 64
+    assert cu_box["y"] >= 64 and cu_box["y"] + cu_box["height"] <= 2016 - 64
+    assert fb_box["y"] >= 64 and fb_box["y"] + fb_box["height"] <= 2016 - 64
 
     with Image.open(io.BytesIO(composed["composite_sheet_bytes"])) as comp:
         assert comp.size == (3584, 2016)
         assert comp.getpixel((0, 0)) == cs.CHARACTER_SHEET_BG_RGB
-        assert comp.getpixel((64 + 368, 64 + 464)) == (220, 120, 40)      # top-left closeup_front
-        assert comp.getpixel((64 + 368, 64 + 928 + 16)) == cs.CHARACTER_SHEET_BG_RGB  # vertical closeup gap
-        assert comp.getpixel((64 + 368, 1024 + 464)) == (200, 50, 50)      # bottom-left closeup_3_4
-        assert comp.getpixel((64 + 736 + 32, 1000)) == cs.CHARACTER_SHEET_BG_RGB      # section gap
-        assert comp.getpixel((864 + 432, 64 + 944)) == (50, 200, 50)       # front
-        assert comp.getpixel((1760 + 432, 64 + 944)) == (50, 50, 200)      # side
-        assert comp.getpixel((2656 + 432, 64 + 944)) == (200, 200, 50)     # back
+        assert comp.getpixel((64 + 1344 + 32, 1000)) == cs.CHARACTER_SHEET_BG_RGB  # section gap
+        assert comp.getpixel((cu_box["x"] + cu_box["width"] // 2, cu_box["y"] + cu_box["height"] // 2)) == (
+            220, 120, 40
+        )
+        assert comp.getpixel((fb_box["x"] + fb_box["width"] // 2, fb_box["y"] + fb_box["height"] // 2)) == (
+            50, 200, 90
+        )
+        # Top and bottom edges of full-body panel remain inside canvas (neither torso nor feet cropped).
+        top_edge_px = comp.getpixel((fb_box["x"] + fb_box["width"] // 2, fb_box["y"]))
+        bot_edge_px = comp.getpixel((fb_box["x"] + fb_box["width"] // 2, fb_box["y"] + fb_box["height"] - 1))
+        assert top_edge_px[2] > 150
+        assert bot_edge_px[0] > 150 and bot_edge_px[1] > 150
 
-    # Non-standard input heights must scale proportionally without stretching or cropping.
-    wide_front = _make_png(400, 500, (40, 50, 60))
+    # Non-standard wide/tall input aspects scale proportionally without stretching or cropping.
+    wide_fb = _make_png(1200, 800, (40, 50, 60))
     scaled = cs.compose_character_sheet(
-        closeup_front_bytes=closeup_front,
-        closeup_3_4_bytes=closeup_3_4,
-        front_bytes=wide_front,
-        side_bytes=side,
-        back_bytes=back,
+        closeup_front_bytes=_make_png(512, 1024, (100, 110, 120)),
+        fullbody_headless_bytes=wide_fb,
     )
-    fb_box = scaled["layout"]["composite_boxes"]["front"]
-    assert fb_box["width"] == 864
-    assert fb_box["height"] == round(864 * 500 / 400)
-    assert cs.step_dimensions(576, 1280, target_width=576, target_height=1280) == (576, 1280)
-    assert cs.step_dimensions(1024, 1024, target_width=576, target_height=1280) == (576, 1280)
+    wide_box = scaled["layout"]["composite_boxes"]["fullbody_headless"]
+    assert wide_box["width"] == 2048
+    assert wide_box["height"] == round(2048 * 800 / 1200)
+    tall_cu_box = scaled["layout"]["composite_boxes"]["closeup_front"]
+    assert tall_cu_box["height"] == 1888
+    assert tall_cu_box["width"] == round(1888 * 512 / 1024)
+    assert cs.step_dimensions(576, 1280, target_width=960, target_height=1280) == (576, 1280)
+    assert cs.step_dimensions(1024, 1024, target_width=960, target_height=1280) == (960, 1280)
 
 
-def test_missing_lora_blocks_without_degradation_and_rejects_conflicts(tmp_path, monkeypatch):
+def test_two_view_capabilities_without_lora_and_rejects_conflicts(tmp_path, monkeypatch):
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
     fingerprint = "fp-char-sheet-test"
@@ -334,28 +465,30 @@ def test_missing_lora_blocks_without_degradation_and_rejects_conflicts(tmp_path,
         },
     )
 
+    # Character two-view sheet uses base Qwen I2I and does NOT require multi-angle LoRA.
     caps = client.get("/api/v1/asset-center/capabilities")
     assert caps.status_code == 200
     cs_cap = caps.json()["image_capabilities"]["QWEN_IMAGE_CHARACTER_SHEET"]
-    assert cs_cap["can_generate"] is False
-    assert cs_cap["lora_ready"] is False
-    assert cs_cap["lora_status"] == "NOT_INSTALLED"
-    assert "制作环境" in cs_cap["setup_hint"]
+    assert cs_cap["can_generate"] is True
+    assert cs_cap["state"] == "READY"
+    assert cs_cap["lora_required"] is False
+    assert cs_cap["lora_ready"] is True
+    assert cs_cap["layout_version"] == cs.CHARACTER_SHEET_LAYOUT_VERSION
 
     media = _upload_character_ref(client)
     base_body = {
-        "idempotency_key": "cs-missing-lora-001",
+        "idempotency_key": "cs-no-lora-001",
         "mode": "I2I",
         "category": "character",
         "character_sheet": True,
         "character_sheet_note": "dark boots",
         "references": [{"media_id": media["id"], "order": 0, "role": "subject"}],
     }
-    missing_resp = client.post("/api/v1/asset-center/image-jobs", json=base_body)
-    assert missing_resp.status_code == 409
-    assert missing_resp.json()["detail"]["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
+    queued_resp = client.post("/api/v1/asset-center/image-jobs", json=base_body)
+    assert queued_resp.status_code == 202, queued_resp.text
+    assert queued_resp.json()["items"][0]["status"] == "QUEUED"
 
-    # Parameter conflicts are explicitly refused.
+    # Parameter conflicts are still explicitly refused.
     bad_mode = client.post("/api/v1/asset-center/image-jobs", json={**base_body, "mode": "T2I"})
     assert bad_mode.status_code == 422
     assert bad_mode.json()["detail"]["code"] == "CHARACTER_SHEET_REQUIRES_I2I"
@@ -381,14 +514,12 @@ def test_missing_lora_blocks_without_degradation_and_rejects_conflicts(tmp_path,
     assert bad_note.json()["detail"]["code"] == "CHARACTER_SHEET_NOTE_REQUIRES_MODE"
 
 
-def test_character_sheet_e2e_single_lease_4_steps_rights_and_delete_protection(tmp_path, monkeypatch):
+def test_character_sheet_e2e_single_lease_2_steps_rights_and_outputs(tmp_path, monkeypatch):
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
     fingerprint = "fp-char-sheet-e2e"
     _seed_i2i_validated(factory, fingerprint)
     _stub_image_card_ready(monkeypatch)
-    lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
-    monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
     monkeypatch.setattr(
         image_runtime,
         "load_config",
@@ -419,32 +550,25 @@ def test_character_sheet_e2e_single_lease_4_steps_rights_and_delete_protection(t
         "mode": "I2I",
         "category": "character",
         "character_sheet": True,
-        "character_sheet_note": "black leather boots and dark trousers",
+        "character_sheet_note": "tall slender build, black leather boots and dark trousers",
         "references": [{"media_id": media["id"], "order": 0, "role": "subject"}],
     }
     resp = client.post("/api/v1/asset-center/image-jobs", json=req_body)
     assert resp.status_code == 202, resp.text
     task_id = resp.json()["items"][0]["id"]
 
-    # Idempotent replay returns same task; active task protects LoRA from deletion.
+    # Idempotent replay returns same task.
     replay = client.post("/api/v1/asset-center/image-jobs", json=req_body)
     assert replay.status_code == 202
     assert replay.json()["items"][0]["id"] == task_id
 
-    del_resp = client.delete(f"/api/v1/loras/{lora_row.id}", headers={"X-Shine-Local-Action": "1"})
-    assert del_resp.status_code == 409
-    assert del_resp.json()["detail"]["code"] == "LORA_IN_USE"
-
-    # Mock single GPU lease, renderer, ComfyUIClient, and FFmpeg full-decode QC.
+    # Mock single GPU lease, renderer, ComfyUIClient, and FFmpeg full-decode QC (NO LoRA installed).
     lease_entries: list[str] = []
     submitted_graphs: list[dict] = []
     uploaded_blobs: list[tuple[str, bytes]] = []
     step_outputs = {
-        1: _make_png(736, 928, (220, 120, 40)),   # closeup_front
-        2: _make_png(736, 928, (210, 80, 80)),    # closeup_3_4
-        3: _make_png(576, 1280, (80, 210, 80)),   # fullbody_front
-        4: _make_png(576, 1280, (80, 80, 210)),   # fullbody_side
-        5: _make_png(576, 1280, (210, 210, 80)),  # fullbody_back
+        1: _make_png(1024, 1024, (220, 120, 40)),   # closeup_front
+        2: _make_png(960, 1280, (80, 210, 80)),    # fullbody_headless
     }
 
     @contextmanager
@@ -457,7 +581,7 @@ def test_character_sheet_e2e_single_lease_4_steps_rights_and_delete_protection(t
             self.base_url = base_url
 
         def object_info(self):
-            return _fake_object_info(lora_row.filename)
+            return _fake_object_info("unused.safetensors")
 
         def upload_image(self, filename, content, **_kwargs):
             uploaded_blobs.append((filename, content))
@@ -509,71 +633,180 @@ def test_character_sheet_e2e_single_lease_4_steps_rights_and_delete_protection(t
 
     processed = asset_execution.run_one_pending_job(factory, settings, "worker-cs-test")
     assert processed == 1
-    assert lease_entries == ["lease-1"]  # single GPU lease across all 5 steps
-    assert len(submitted_graphs) == 5
+    assert lease_entries == ["lease-1"]  # single GPU lease across both independent steps
+    assert len(submitted_graphs) == 2
 
-    # Verify prompt syntax and LoRA chain 451 -> 4511 -> 469.
-    g1, g2, g3, g4, g5 = submitted_graphs
-    assert "4511" not in g1  # closeup_front uses base model without LoRA
+    # Verify both steps use base Qwen I2I without multi-angle LoRA and reference the exact same input SHA.
+    g1, g2 = submitted_graphs
+    assert "4511" not in g1 and "4511" not in g2
     assert g1["469"]["inputs"]["model"] == ["451", 0]
-    assert "front view head-and-shoulders" in g1["474"]["inputs"]["prompt"]
+    assert g2["469"]["inputs"]["model"] == ["451", 0]
+    assert g1["700"]["inputs"]["image"] == f"{media['sha256']}.png"
+    assert g2["700"]["inputs"]["image"] == f"{media['sha256']}.png"
+    assert "direct front view head-and-shoulders" in g1["474"]["inputs"]["prompt"]
+    assert not g1["474"]["inputs"]["prompt"].startswith("<mva>")
+    assert "headless full-body front standing human physique" in g2["474"]["inputs"]["prompt"]
+    assert "black leather boots and dark trousers" in g2["474"]["inputs"]["prompt"]
+    assert not g2["474"]["inputs"]["prompt"].startswith("<mva>")
+    # Second step must never use the first step's output as reference.
+    step1_sha = hashlib.sha256(step_outputs[1]).hexdigest()
+    assert step1_sha not in g2["700"]["inputs"]["image"]
 
-    assert g2["474"]["inputs"]["prompt"].startswith("<mva> front-right quarter view, eye-level shot close-up")
-    assert "three-quarter side angle" in g2["474"]["inputs"]["prompt"]
-    assert "straight front view" in g2["474"]["inputs"]["negative_prompt"]
-    assert g2["4511"]["class_type"] == "LoraLoaderModelOnly"
-    assert g2["4511"]["inputs"]["model"] == ["451", 0]
-    assert g2["4511"]["inputs"]["strength_model"] == 0.8
-    assert g2["469"]["inputs"]["model"] == ["4511", 0]
-    assert g2["458"]["inputs"]["steps"] == 36
-    assert g2["458"]["inputs"]["cfg"] == 1.0
-    assert "35mm" not in g2["474"]["inputs"]["prompt"]
-
-    # Step 3 (fullbody_front) uses original ref, NO LoRA, and injects the note.
-    assert "4511" not in g3
-    assert g3["469"]["inputs"]["model"] == ["451", 0]
-    assert "straight front view" not in g3["474"]["inputs"]["negative_prompt"]
-    assert "black leather boots and dark trousers" in g3["474"]["inputs"]["prompt"]
-
-    # Step 4 & 5 use step 3's fullbody_front bytes as <image1>, with <mva> prefix and LoRA chain.
-    front_sha = hashlib.sha256(step_outputs[3]).hexdigest()
-    assert g4["700"]["inputs"]["image"] == f"{front_sha}.png"
-    assert g5["700"]["inputs"]["image"] == f"{front_sha}.png"
-    assert g4["474"]["inputs"]["prompt"].startswith("<mva> right side view, eye-level shot")
-    assert g5["474"]["inputs"]["prompt"].startswith("<mva> back view, eye-level shot")
-    assert g4["4511"]["inputs"]["model"] == ["451", 0]
-    assert g5["469"]["inputs"]["model"] == ["4511", 0]
-
-    # Inspect persisted task & 4 versions.
+    # Inspect persisted task & exactly 3 versions: closeup_front, fullbody_headless, composite_sheet.
     task_json = client.get(f"/api/v1/asset-center/image-jobs/{task_id}").json()
     assert task_json["status"] == "CANDIDATE_READY"
-    assert len(task_json["attempts"]) == 5
+    assert len(task_json["attempts"]) == 2
     cs_info = task_json["character_sheet"]
     assert cs_info["enabled"] is True
-    assert cs_info["outputs"]["closeup_front"]["width"] == 736
-    assert cs_info["outputs"]["closeup_3_4"]["width"] == 736
-    assert cs_info["outputs"]["fullbody_triview"]["width"] == 1872
+    assert cs_info["layout_version"] == cs.CHARACTER_SHEET_LAYOUT_VERSION
+    assert cs_info["progress"]["total_steps"] == 2
+    assert set(cs_info["outputs"].keys()) == {"closeup_front", "fullbody_headless", "composite_sheet"}
+    assert cs_info["outputs"]["closeup_front"]["width"] == 1024
+    assert cs_info["outputs"]["closeup_front"]["height"] == 1024
+    assert cs_info["outputs"]["fullbody_headless"]["width"] == 960
+    assert cs_info["outputs"]["fullbody_headless"]["height"] == 1280
     assert cs_info["outputs"]["composite_sheet"]["width"] == 3584
     assert cs_info["outputs"]["composite_sheet"]["height"] == 2016
+    assert cs_info["outputs"]["composite_sheet"]["version_id"] == task_json["result_version_id"]
 
     with factory() as db:
         comp_ver = db.get(LibraryVersion, task_json["result_version_id"])
         assert comp_ver is not None
         assert comp_ver.source_mode == "CHARACTER_SHEET"
         assert comp_ver.status == "READY_FOR_REVIEW"
+        # All 3 versions share one LibraryAsset.
+        all_vers = db.scalars(
+            select(LibraryVersion).where(LibraryVersion.library_asset_id == comp_ver.library_asset_id)
+        ).all()
+        assert len(all_vers) == 3
         prov_cs = comp_ver.provenance["character_sheet"]
         assert prov_cs["layout_version"] == cs.CHARACTER_SHEET_LAYOUT_VERSION
         assert prov_cs["source_reference_sha256"] == media["sha256"]
-        assert prov_cs["lora"]["sha256"] == lora_row.sha256
-        assert [s["prompt_id"] for s in prov_cs["steps"]] == [
-            "prompt-cs-1", "prompt-cs-2", "prompt-cs-3", "prompt-cs-4", "prompt-cs-5"
-        ]
+        assert prov_cs["lora"] is None
+        assert [s["prompt_id"] for s in prov_cs["steps"]] == ["prompt-cs-1", "prompt-cs-2"]
+        assert [s["source_reference_sha256"] for s in prov_cs["steps"]] == [media["sha256"], media["sha256"]]
         # Inherited rights enforce project-1 scope and non-commercial research.
         comp_rights = db.get(LibraryRights, comp_ver.rights_id)
         assert comp_rights.allowed_project_ids == ["project-1"]
         assert comp_rights.commercial_allowed is False
         refs = db.scalars(select(LibrarySourceReference).where(LibrarySourceReference.version_id == comp_ver.id)).all()
         assert len(refs) == 1 and refs[0].media_id == media["id"]
+
+
+def test_character_sheet_legacy_five_view_history_compatibility(tmp_path):
+    app, factory, _settings = make_studio(tmp_path)
+    client = TestClient(app)
+
+    legacy_layout = "character-sheet-16x9-dual-closeup-triview-v2"
+    with factory.begin() as db:
+        rights = LibraryRights(
+            source_type="generated",
+            license_kind="QWEN_RESEARCH_ONLY",
+            scope="asset",
+            statement="legacy 5-view fixture",
+            subject="legacy",
+            allowed_project_ids=["*"],
+            permitted_uses=["research"],
+            commercial_allowed=False,
+            status="APPROVED",
+            recorded_actor="test",
+            approved_by="test",
+        )
+        asset = LibraryAsset(title="历史五视图角色", kind="image", category="character", created_by="test")
+        db.add_all([rights, asset])
+        db.flush()
+
+        outputs_payload = {}
+        ver_ids = {}
+        for ordinal, (role_key, role_label, w, h) in enumerate(
+            (
+                ("closeup_front", "肩上正面照", 736, 928),
+                ("closeup_3_4", "3/4 侧面肩上照", 736, 928),
+                ("fullbody_triview", "全身三视图（正面/侧面/背面）", 1872, 1376),
+                ("composite_sheet", "16:9 整体角色定妆照（正面/3/4 侧面肩上 + 全身三视图）", 3584, 2016),
+            ),
+            start=1,
+        ):
+            digest = hashlib.sha256(f"legacy-{role_key}".encode()).hexdigest()
+            ver = LibraryVersion(
+                library_asset_id=asset.id,
+                ordinal=ordinal,
+                filename=f"legacy-{role_key}.png",
+                kind="image",
+                content_type="image/png",
+                content_sha256=digest,
+                storage_path=f"unused/legacy-{role_key}.png",
+                byte_size=128,
+                width=w,
+                height=h,
+                source_mode="CHARACTER_SHEET",
+                rights_id=rights.id,
+                provenance={
+                    "character_sheet": {
+                        "operation": cs.CHARACTER_SHEET_OPERATION,
+                        "artifact_role": role_key,
+                        "artifact_label": role_label,
+                        "layout_version": legacy_layout,
+                    }
+                },
+                qc={"technical": "pass", "sha256": digest},
+                status="READY_FOR_REVIEW",
+                is_mock=False,
+                created_by="test",
+            )
+            db.add(ver)
+            db.flush()
+            ver_ids[role_key] = ver.id
+            outputs_payload[role_key] = {
+                "version_id": ver.id,
+                "asset_id": asset.id,
+                "ordinal": ordinal,
+                "label": role_label,
+                "sha256": digest,
+                "width": w,
+                "height": h,
+                "media_url": f"/api/v1/asset-center/versions/{ver.id}/media",
+            }
+
+        legacy_task = LibraryRenderTask(
+            idempotency_key="legacy-5view-history:1",
+            request_hash="f" * 64,
+            kind="image",
+            mode="I2I",
+            payload={
+                "i2i_operation": cs.CHARACTER_SHEET_OPERATION,
+                "character_sheet": True,
+                "character_sheet_layout_version": legacy_layout,
+                "character_sheet_note": "boots",
+                "style_loras": [{"lora_id": cs.MULTIPLE_ANGLES_LORA_ID, "sha256": "0" * 64, "strength_model": 0.8}],
+                "character_sheet_outputs": outputs_payload,
+                "character_sheet_progress": {
+                    "current_step": None,
+                    "current_step_label": None,
+                    "completed_steps": [{"step_key": f"s{i}"} for i in range(5)],
+                    "total_steps": 5,
+                },
+            },
+            status="CANDIDATE_READY",
+            external_outcome="SUCCEEDED",
+            result_version_id=ver_ids["composite_sheet"],
+        )
+        db.add(legacy_task)
+        db.flush()
+        legacy_task_id = legacy_task.id
+
+    detail = client.get(f"/api/v1/asset-center/image-jobs/{legacy_task_id}")
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    cs_data = body["character_sheet"]
+    assert cs_data["layout_version"] == legacy_layout
+    assert cs_data["progress"]["total_steps"] == 5
+    assert set(cs_data["outputs"].keys()) == {"closeup_front", "closeup_3_4", "fullbody_triview", "composite_sheet"}
+    assert cs_data["outputs"]["closeup_3_4"]["label"] == "3/4 侧面肩上照"
+    assert cs_data["outputs"]["fullbody_triview"]["width"] == 1872
+    # Replay request for legacy task drops old multi-angle style_loras so regeneration works cleanly.
+    assert "style_loras" not in body["request"]
+    assert body["request"]["character_sheet"] is True
 
 
 def test_character_sheet_failure_does_not_replay_and_reconcile_refuses_partial_adoption(tmp_path, monkeypatch):
@@ -655,7 +888,7 @@ def test_character_sheet_failure_does_not_replay_and_reconcile_refuses_partial_a
             }
 
         def view(self, *_args, **_kwargs):
-            return _make_png(736, 928, (120, 120, 120))
+            return _make_png(1024, 1024, (120, 120, 120))
 
         def free_models(self):
             return None
@@ -891,9 +1124,8 @@ def test_materialprep_character_runs_t2i_to_16x9_character_sheet_and_keeps_prop_
 ):
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
-    lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
-    monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
 
+    # Runs cleanly without multi-angle LoRA installed!
     project_id, item_ids, ctx = _seed_material_batch(
         client, factory, settings, families=("character", "prop"), character_sheet_mode=True
     )
@@ -911,25 +1143,18 @@ def test_materialprep_character_runs_t2i_to_16x9_character_sheet_and_keeps_prop_
     char_item = items_by_fam["character"]
     prop_item = items_by_fam["prop"]
     assert char_item.payload["character_sheet_mode"] is True
+    assert "character_sheet_lora" not in char_item.payload
     assert prop_item.payload.get("character_sheet_mode") is None
-
-    # Active character material item blocks deleting multiple-angles LoRA (One Adjudicator).
-    del_resp = client.delete(f"/api/v1/loras/{lora_row.id}", headers={"X-Shine-Local-Action": "1"})
-    assert del_resp.status_code == 409
-    assert del_resp.json()["detail"]["code"] == "LORA_IN_USE"
 
     lease_calls: list[str] = []
     submitted: list[tuple[str, dict]] = []
     prompt_outputs = {
         "mat-prompt-1": _make_png(1024, 1024, (140, 140, 140)),  # T2I seed portrait
-        "mat-prompt-2": _make_png(736, 928, (220, 120, 40)),     # closeup_front
-        "mat-prompt-3": _make_png(736, 928, (200, 50, 50)),      # closeup_3_4
-        "mat-prompt-4": _make_png(576, 1280, (50, 200, 50)),     # fullbody_front
-        "mat-prompt-5": _make_png(576, 1280, (50, 50, 200)),     # fullbody_side
-        "mat-prompt-6": _make_png(576, 1280, (200, 200, 50)),    # fullbody_back
-        "mat-prompt-7": _make_png(1024, 1024, (80, 160, 80)),    # prop T2I single step
+        "mat-prompt-2": _make_png(1024, 1024, (220, 120, 40)),    # closeup_front
+        "mat-prompt-3": _make_png(960, 1280, (50, 200, 50)),     # fullbody_headless
+        "mat-prompt-4": _make_png(1024, 1024, (80, 160, 80)),    # prop T2I single step
     }
-    merged_object_info = {**object_info_fixture(), **_fake_object_info(lora_row.filename)}
+    merged_object_info = {**object_info_fixture(), **_fake_object_info("unused.safetensors")}
 
     @contextmanager
     def fake_resource_slot(*_args, **_kwargs):
@@ -991,16 +1216,19 @@ def test_materialprep_character_runs_t2i_to_16x9_character_sheet_and_keeps_prop_
 
     char_res = mat_execution.execute_item(factory, settings, char_item.id, "mat-worker-1")
     assert char_res["status"] == "CANDIDATE_READY", char_res
-    assert lease_calls == ["lease-1"]  # single GPU lease across T2I + 5 Character Sheet steps
-    assert len(submitted) == 6
+    assert lease_calls == ["lease-1"]  # single GPU lease across T2I + 2 independent Character Sheet steps
+    assert len(submitted) == 3
 
     t2i_sha = hashlib.sha256(prompt_outputs["mat-prompt-1"]).hexdigest()
-    front_sha = hashlib.sha256(prompt_outputs["mat-prompt-4"]).hexdigest()
+    # Both I2I edits use the EXACT SAME T2I seed portrait and neither loads a LoRA.
     assert submitted[1][1]["700"]["inputs"]["image"] == f"mat_{t2i_sha[:16]}.png"
-    assert submitted[4][1]["700"]["inputs"]["image"] == f"mat_{front_sha[:16]}.png"
-    assert submitted[2][1]["4511"]["inputs"]["strength_model"] == 0.8
+    assert submitted[2][1]["700"]["inputs"]["image"] == f"mat_{t2i_sha[:16]}.png"
+    assert "4511" not in submitted[1][1]
+    assert "4511" not in submitted[2][1]
 
     with factory() as db:
+        item_after = db.get(MaterialItem, char_item.id)
+        assert item_after.payload["character_sheet_progress"]["total_steps"] == 3
         cand = db.get(CandidateAsset, char_res["candidate_id"])
         assert cand is not None
         assert cand.payload["media"]["width"] == 3584
@@ -1009,28 +1237,28 @@ def test_materialprep_character_runs_t2i_to_16x9_character_sheet_and_keeps_prop_
         prov = cand.payload["provenance"]
         assert prov["pipeline"] == "t2i_to_character_sheet_v2"
         assert prov["t2i_seed_portrait"]["sha256"] == t2i_sha
-        assert len(prov["character_sheet"]["steps"]) == 5
+        assert prov["character_sheet"]["layout_version"] == cs.CHARACTER_SHEET_LAYOUT_VERSION
+        assert prov["character_sheet"]["source_reference_sha256"] == t2i_sha
+        assert [s["step_key"] for s in prov["character_sheet"]["steps"]] == ["closeup_front", "fullbody_headless"]
+        assert all(s["source_reference_sha256"] == t2i_sha and s["uses_lora"] is False
+                   for s in prov["character_sheet"]["steps"])
         attempts = db.scalars(
             select(MaterialImageAttempt)
             .where(MaterialImageAttempt.item_id == char_item.id)
             .order_by(MaterialImageAttempt.attempt_no)
         ).all()
-        assert len(attempts) == 6
+        assert len(attempts) == 3
         assert all(att.status == "SUCCEEDED" for att in attempts)
 
     # Prop item still runs exact single-step T2I.
     prop_res = mat_execution.execute_item(factory, settings, prop_item.id, "mat-worker-1")
     assert prop_res["status"] == "CANDIDATE_READY"
-    assert len(submitted) == 7  # only 1 additional T2I prompt for prop
+    assert len(submitted) == 4  # only 1 additional T2I prompt for prop
 
 
-def test_materialprep_character_fails_closed_without_lora_and_halts_on_unknown_timeout(tmp_path, monkeypatch):
+def test_materialprep_character_halts_on_unknown_timeout_without_lora_gate(tmp_path, monkeypatch):
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
-    # Seed a character-sheet item whose frozen LoRA disappears before Worker execution
-    # (verifies Worker-side last-line defense fails closed without wasting GPU T2I).
-    lora_row_tmp = _install_multiple_angles_lora(factory, settings, tmp_path)
-    monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row_tmp.sha256)
     _project_id, item_ids, ctx = _seed_material_batch(
         client, factory, settings, families=("character",), character_sheet_mode=True
     )
@@ -1040,68 +1268,12 @@ def test_materialprep_character_fails_closed_without_lora_and_halts_on_unknown_t
     mat_runtime = ctx["mat_runtime"]
     object_info_fixture = ctx["object_info_fixture"]
 
-    # Remove the LoRA asset and frozen pin to simulate a pre-execution missing-LoRA condition.
-    from pathlib import Path
-
-    with factory.begin() as db:
-        from shine.comfyops.models import StyleLoraAsset
-
-        item_row = db.get(MaterialItem, char_item_id)
-        item_row.payload = {k: v for k, v in (item_row.payload or {}).items() if k != "character_sheet_lora"}
-        row_to_del = db.get(StyleLoraAsset, lora_row_tmp.id)
-        if row_to_del is not None:
-            db.delete(row_to_del)
-    Path(lora_row_tmp.storage_path).unlink(missing_ok=True)
-
-    submitted: list[dict] = []
+    merged_object_info = {**object_info_fixture(), **_fake_object_info("unused.safetensors")}
+    call_count = {"n": 0}
 
     @contextmanager
     def fake_resource_slot(*_args, **_kwargs):
-        yield "lease-precheck"
-
-    class TrackingClient:
-        def __init__(self, base_url, **_kwargs):
-            self.base_url = base_url
-
-        def object_info(self):
-            return {**object_info_fixture(), **_fake_object_info("missing.safetensors")}
-
-        def queue_prompt(self, graph, **_kwargs):
-            submitted.append(graph)
-            return {"prompt_id": "should-not-run"}
-
-        def free_models(self):
-            return None
-
-    monkeypatch.setattr(mat_execution, "resource_slot", fake_resource_slot)
-    monkeypatch.setattr(mat_execution, "ComfyUIClient", TrackingClient)
-    monkeypatch.setattr(mat_execution, "_ensure_renderer", lambda *_a, **_k: {"renderer_owned": True})
-    monkeypatch.setattr(
-        mat_execution,
-        "resolve_runtime",
-        lambda *_a, **_k: {
-            "config": mat_runtime.ImageRuntimeConfig(),
-            "base_url": "http://127.0.0.1:8188",
-            "fingerprint": "f" * 64,
-            "graph_report": {"complete": True},
-            "object_info": TrackingClient("http://127.0.0.1:8188").object_info(),
-        },
-    )
-
-    fail_res = mat_execution.execute_item(factory, settings, char_item_id, "mat-worker-fail")
-    assert fail_res["status"] == "FAILED"
-    assert fail_res["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
-    assert submitted == []  # failed closed before wasting GPU T2I
-
-    # With LoRA installed, a timeout on edit step 2 halts in NEEDS_REVIEW / UNKNOWN without replaying.
-    lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
-    monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
-    _project_id2, item_ids2, _ctx2 = _seed_material_batch(
-        client, factory, settings, families=("character",), character_sheet_mode=True
-    )
-    char_item_id2 = item_ids2[0]
-    merged_object_info = {**object_info_fixture(), **_fake_object_info(lora_row.filename)}
-    call_count = {"n": 0}
+        yield "lease-unknown"
 
     class Step2TimeoutClient:
         def __init__(self, base_url, **_kwargs):
@@ -1132,12 +1304,14 @@ def test_materialprep_character_fails_closed_without_lora_and_halts_on_unknown_t
         def view(self, filename, **_kwargs):
             if filename == "p-1.png":
                 return _make_png(1024, 1024, (100, 100, 100))
-            return _make_png(736, 928, (200, 100, 100))
+            return _make_png(1024, 1024, (200, 100, 100))
 
         def free_models(self):
             return None
 
+    monkeypatch.setattr(mat_execution, "resource_slot", fake_resource_slot)
     monkeypatch.setattr(mat_execution, "ComfyUIClient", Step2TimeoutClient)
+    monkeypatch.setattr(mat_execution, "_ensure_renderer", lambda *_a, **_k: {"renderer_owned": True})
     monkeypatch.setattr(
         mat_execution,
         "resolve_runtime",
@@ -1149,11 +1323,12 @@ def test_materialprep_character_fails_closed_without_lora_and_halts_on_unknown_t
             "object_info": merged_object_info,
         },
     )
-    uncertain_res = mat_execution.execute_item(factory, settings, char_item_id2, "mat-worker-unknown")
+    monkeypatch.setattr(mat_execution, "POLL_INTERVAL_S", 0.0)
+    uncertain_res = mat_execution.execute_item(factory, settings, char_item_id, "mat-worker-unknown")
     assert uncertain_res["status"] == "NEEDS_REVIEW"
     assert call_count["n"] == 3  # stopped cleanly at step 2 timeout without replaying
     with factory() as db:
-        row = db.get(MaterialItem, char_item_id2)
+        row = db.get(MaterialItem, char_item_id)
         assert row.status == "NEEDS_REVIEW"
 
 
@@ -1365,24 +1540,20 @@ def test_materialprep_character_default_mode_runs_single_t2i_without_lora(tmp_pa
         assert cand.payload["media"]["height"] == 1024
 
 
-def test_materialprep_character_sheet_mode_missing_lora_refuses_synchronously_across_routes(tmp_path, monkeypatch):
+def test_materialprep_character_sheet_mode_queues_without_lora_while_scene_sheet_keeps_lora_gate(
+    tmp_path, monkeypatch
+):
     from sqlalchemy import select
 
     from shine.comfy.workflow import graph_hash
     from shine.comfyops.models import AssetRequirement, PreProductionPlan
     from shine.materialprep import service as mat_service
-    from shine.materialprep.models import MaterialItem, MaterialRun
+    from shine.materialprep.models import MaterialItem
 
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
 
-    # Readiness projection reports not ready when LoRA is absent.
-    loras_before = client.get("/api/v1/loras?base_model=qwen_image_21")
-    assert loras_before.status_code == 200
-    assert loras_before.json()["character_sheet"]["lora_ready"] is False
-    assert "设置 → 制作环境 → 角色五视图定妆照" in loras_before.json()["character_sheet"]["setup_hint"]
-
-    project_id = client.post("/api/v1/projects", json={"title": "同步裁决校验"}).json()["id"]
+    project_id = client.post("/api/v1/projects", json={"title": "两视图与场景四视图分流校验"}).json()["id"]
     with factory.begin() as db:
         plan_payload = {
             "purpose": "asset_preparation",
@@ -1403,126 +1574,100 @@ def test_materialprep_character_sheet_mode_missing_lora_refuses_synchronously_ac
         )
         db.add(plan)
         db.flush()
-        req = AssetRequirement(
+        char_req = AssetRequirement(
             project_id=project_id,
             plan_id=plan.id,
             payload={"family": "character", "entity_id": "燕三娘", "description": "武侠女侠", "strategy": "generate"},
             sha256="c" * 64,
             status="CONFIRMED",
         )
-        db.add(req)
+        scene_req = AssetRequirement(
+            project_id=project_id,
+            plan_id=plan.id,
+            payload={"family": "scene", "entity_id": "竹林客栈", "description": "古风客栈", "strategy": "generate"},
+            sha256="s" * 64,
+            status="CONFIRMED",
+        )
+        db.add_all([char_req, scene_req])
         db.flush()
         conf_id = "a" * 64
         conf_hash = "b" * 64
         plan.payload = {
             **plan_payload,
             "requirements": [
-                {"requirement_id": req.id, "family": "character", "entity_id": "燕三娘", "description": "武侠女侠"}
+                {
+                    "requirement_id": char_req.id,
+                    "family": "character",
+                    "entity_id": "燕三娘",
+                    "description": "武侠女侠",
+                },
+                {
+                    "requirement_id": scene_req.id,
+                    "family": "scene",
+                    "entity_id": "竹林客栈",
+                    "description": "古风客栈",
+                },
             ],
             "confirmation": {"confirmation_id": conf_id, "confirmation_hash": conf_hash},
         }
         plan.sha256 = graph_hash(plan.payload)
         db.flush()
         snapshot = mat_service.confirmation_snapshot_hash(plan)
-        req_id = req.id
+        char_req_id = char_req.id
+        scene_req_id = scene_req.id
         plan_id = plan.id
 
     headers = {"X-Shine-Local-Action": "1"}
 
-    # 1. /generate refuses synchronously with 409 CHARACTER_SHEET_LORA_REQUIRED and creates no run/item.
-    gen_resp = client.post(
+    # 1. Scene 4-view sheet STILL refuses synchronously with 409 SCENE_SHEET_LORA_REQUIRED when LoRA is absent.
+    scene_refuse = client.post(
         f"/api/v1/projects/{project_id}/material-preparation/generate",
         headers=headers,
         json={
             "confirmation_id": conf_id,
             "confirmation_hash": conf_hash,
-            "requirement_ids": [req_id],
-            "idempotency_key": "sync-refuse-gen-1",
+            "requirement_ids": [scene_req_id],
+            "idempotency_key": "sync-refuse-scene-1",
             "mode": "real",
-            "character_sheet_mode": True,
+            "scene_sheet_mode": True,
         },
     )
-    assert gen_resp.status_code == 409
-    assert gen_resp.json()["detail"]["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
-    assert "设置 → 制作环境 → 角色五视图定妆照" in gen_resp.json()["detail"]["message"]
+    assert scene_refuse.status_code == 409
+    assert scene_refuse.json()["detail"]["code"] == "SCENE_SHEET_LORA_REQUIRED"
 
-    # 2. /regenerate refuses synchronously.
-    regen_resp = client.post(
-        f"/api/v1/projects/{project_id}/material-preparation/regenerate",
-        headers=headers,
-        json={
-            "requirement_id": req_id,
-            "confirmation_id": conf_id,
-            "confirmation_hash": conf_hash,
-            "idempotency_key": "sync-refuse-regen-1",
-            "brief": {
-                "schema_version": "1.0",
-                "appearance": "Ming-dynasty wuxia heroine in dark teal martial robe",
-                "must_keep": [],
-                "avoid": [],
-                "questions": [],
-            },
-            "seed": 1,
-            "character_sheet_mode": True,
-        },
-    )
-    assert regen_resp.status_code == 409
-    assert regen_resp.json()["detail"]["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
-
-    # 3. /regenerate-all refuses synchronously.
-    regen_all_resp = client.post(
-        f"/api/v1/projects/{project_id}/material-preparation/regenerate-all",
-        headers=headers,
-        json={"idempotency_key": "sync-refuse-regen-all-1", "requirement_ids": [req_id], "character_sheet_mode": True},
-    )
-    assert regen_all_resp.status_code == 409
-    assert regen_all_resp.json()["detail"]["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
-
-    # 4. /director/materials/commit refuses synchronously and rolls back cleanly.
-    commit_resp = client.post(
-        f"/api/v1/projects/{project_id}/director/materials/commit",
-        headers=headers,
-        json={
-            "plan_revision_id": plan_id,
-            "expected_snapshot": snapshot,
-            "decisions": [{"requirement_id": req_id, "strategy": "generate", "entity_id": "燕三娘"}],
-            "queue_generation": True,
-            "character_sheet_mode": True,
-        },
-    )
-    assert commit_resp.status_code == 409
-    assert commit_resp.json()["detail"]["code"] == "CHARACTER_SHEET_LORA_REQUIRED"
-
-    with factory() as db:
-        assert list(db.scalars(select(MaterialRun).where(MaterialRun.project_id == project_id))) == []
-        assert list(db.scalars(select(MaterialItem).where(MaterialItem.project_id == project_id))) == []
-
-    # 5. Once multiple-angles LoRA is installed, projection turns ready and /generate succeeds with frozen pin.
-    lora_row = _install_multiple_angles_lora(factory, settings, tmp_path)
-    monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora_row.sha256)
-
-    loras_after = client.get("/api/v1/loras?base_model=qwen_image_21")
-    assert loras_after.status_code == 200
-    assert loras_after.json()["character_sheet"]["lora_ready"] is True
-
+    # 2. Character two-view sheet queues synchronously WITHOUT multi-angle LoRA and freezes no LoRA.
     ok_resp = client.post(
         f"/api/v1/projects/{project_id}/material-preparation/generate",
         headers=headers,
         json={
             "confirmation_id": conf_id,
             "confirmation_hash": conf_hash,
-            "requirement_ids": [req_id],
+            "requirement_ids": [char_req_id],
             "idempotency_key": "sync-ok-gen-1",
             "mode": "real",
             "character_sheet_mode": True,
         },
     )
-    assert ok_resp.status_code == 202
+    assert ok_resp.status_code == 202, ok_resp.text
     with factory() as db:
         items = list(db.scalars(select(MaterialItem).where(MaterialItem.project_id == project_id)))
         assert len(items) == 1
         assert items[0].payload["character_sheet_mode"] is True
-        assert items[0].payload["character_sheet_lora"]["style_loras"][0]["sha256"] == lora_row.sha256
+        assert "character_sheet_lora" not in items[0].payload
+
+    # 3. Director materials commit with character_sheet_mode=True also succeeds without multi-angle LoRA.
+    commit_resp = client.post(
+        f"/api/v1/projects/{project_id}/director/materials/commit",
+        headers=headers,
+        json={
+            "plan_revision_id": plan_id,
+            "expected_snapshot": snapshot,
+            "decisions": [{"requirement_id": char_req_id, "strategy": "generate", "entity_id": "燕三娘"}],
+            "queue_generation": False,
+            "character_sheet_mode": True,
+        },
+    )
+    assert commit_resp.status_code in {200, 201}, commit_resp.text
 
 
 def test_setup_download_waits_for_cached_lora_packs_and_validate_defers_when_thread_alive(
@@ -1649,8 +1794,8 @@ def test_setup_download_waits_for_cached_lora_packs_and_validate_defers_when_thr
     assert val_res["code"] == "BACKGROUND_INSTALL_IN_PROGRESS"
 
 
-def test_material_preferences_persist_per_project_and_gate_on_lora(api, tmp_path, monkeypatch):
-    """5-view toggle preference persists per project and forces effective=false if LoRA is absent."""
+def test_material_preferences_persist_per_project_and_scene_gates_on_lora(api, tmp_path, monkeypatch):
+    """Character two-view toggle is immediately effective without LoRA; scene 4-view still gates on LoRA."""
     from shine.asset_center import character_sheet as cs
     from tests.conftest import create_project
 
@@ -1658,23 +1803,30 @@ def test_material_preferences_persist_per_project_and_gate_on_lora(api, tmp_path
     p1 = create_project(client, "偏好项目A")
     p2 = create_project(client, "偏好项目B")
 
-    # Without LoRA, saving True keeps stored preference but effective_character_sheet_mode stays False.
+    # Without LoRA, character two-view is immediately effective, while scene 4-view stays effective=False.
     r1 = client.put(
         f"/api/v1/projects/{p1}/material-preparation/preferences",
-        json={"character_sheet_mode": True},
+        json={"character_sheet_mode": True, "scene_sheet_mode": True},
         headers={"x-shine-local-action": "1"},
     )
     assert r1.status_code == 200, r1.text
     assert r1.json()["character_sheet_mode"] is True
-    assert r1.json()["effective_character_sheet_mode"] is False
+    assert r1.json()["effective_character_sheet_mode"] is True
+    assert r1.json()["character_sheet_lora_ready"] is True
+    assert r1.json()["scene_sheet_mode"] is True
+    assert r1.json()["effective_scene_sheet_mode"] is False
+    assert r1.json()["scene_sheet_lora_ready"] is False
 
-    # Install Multiple-Angles LoRA -> reload reads effective True on p1, still False on p2.
+    # Install Multiple-Angles LoRA -> scene_sheet turns effective True on p1, still False on p2.
     lora = _install_multiple_angles_lora(factory, settings, tmp_path)
     monkeypatch.setattr(cs, "MULTIPLE_ANGLES_LORA_SHA256", lora.sha256)
     g1 = client.get(f"/api/v1/projects/{p1}/material-preparation").json()
     assert g1["preferences"]["effective_character_sheet_mode"] is True
+    assert g1["preferences"]["effective_scene_sheet_mode"] is True
     g2 = client.get(f"/api/v1/projects/{p2}/material-preparation").json()
     assert g2["preferences"]["effective_character_sheet_mode"] is False
+    assert g2["preferences"]["effective_scene_sheet_mode"] is False
     d1 = client.get(f"/api/v1/projects/{p1}/director/materials/requirements").json()
     assert d1["preferences"]["effective_character_sheet_mode"] is True
+    assert d1["preferences"]["effective_scene_sheet_mode"] is True
 

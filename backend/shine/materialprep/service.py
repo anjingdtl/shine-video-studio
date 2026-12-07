@@ -665,31 +665,8 @@ def create_batch(
                         "capability": moss_cap,
                     },
                 )
-    # Single pre-queue adjudicator for character-sheet mode: when the operator
-    # explicitly opted into 16:9 5-view character sheets and this batch has at
-    # least one character requirement, validate and freeze multiple-angles LoRA
-    # synchronously so missing weights fail fast with 409 instead of failing
-    # asynchronously in the background queue.
-    frozen_character_sheet_lora: dict[str, Any] | None = None
-    if use_character_sheet:
-        has_character = False
-        for rid in generate_ids:
-            req_row = db.get(AssetRequirement, rid)
-            if req_row is not None and str((req_row.payload or {}).get("family") or "") == "character":
-                has_character = True
-                break
-        if has_character:
-            from shine.asset_center.character_sheet import freeze_character_sheet_lora
-            from shine.comfyops.loras import StyleLoraError
-
-            try:
-                frozen_character_sheet_lora = freeze_character_sheet_lora(db, settings)
-            except StyleLoraError as exc:
-                raise HTTPException(
-                    exc.http_status,
-                    detail={"code": exc.code, "message": exc.message, "details": exc.details},
-                ) from exc
-
+    # Character two-view sheets use base Qwen I2I (no multi-angle LoRA required).
+    # Scene 4-view sheets still require and freeze the multiple-angles LoRA synchronously.
     frozen_scene_sheet_lora: dict[str, Any] | None = None
     if use_scene_sheet:
         has_scene = False
@@ -760,10 +737,9 @@ def create_batch(
         requirement = db.get(AssetRequirement, requirement_id)
         item_family = str((requirement.payload or {}).get("family") or "")
         extra_character_sheet: dict[str, Any] = {}
-        if use_character_sheet and item_family == "character" and frozen_character_sheet_lora is not None:
+        if use_character_sheet and item_family == "character":
             extra_character_sheet = {
                 "character_sheet_mode": True,
-                "character_sheet_lora": frozen_character_sheet_lora,
             }
         extra_scene_sheet: dict[str, Any] = {}
         if use_scene_sheet and item_family == "scene" and frozen_scene_sheet_lora is not None:
@@ -1943,8 +1919,8 @@ def evaluate_materials(db, project_id: str, *, data_dir=None) -> dict[str, Any]:
     }
 
 def get_material_preferences(db, project_id: str, settings: Any | None = None) -> dict[str, Any]:
-    """Read durable per-project material generation preferences and LoRA gating."""
-    from shine.asset_center.character_sheet import project_character_sheet_lora
+    """Read durable per-project material generation preferences and scene LoRA gating."""
+    from shine.asset_center.scene_sheet import project_scene_sheet_lora
     from shine.models import AppSetting
 
     row = db.get(AppSetting, f"material-prefs:{project_id}")
@@ -1955,19 +1931,19 @@ def get_material_preferences(db, project_id: str, settings: Any | None = None) -
     if saved_engine not in {"qwen_image_2_1", "moss_krea2"}:
         saved_engine = "qwen_image_2_1"
     saved_engine_params = dict(raw_value.get("engine_params") or {}) if saved_engine == "moss_krea2" else {}
-    lora_ready = False
+    scene_lora_ready = False
     try:
-        lora_info = project_character_sheet_lora(db, settings, probe_comfy=False)
-        lora_ready = bool(lora_info.get("lora_ready"))
+        lora_info = project_scene_sheet_lora(db, settings, probe_comfy=False)
+        scene_lora_ready = bool(lora_info.get("lora_ready"))
     except Exception:
-        lora_ready = False
+        scene_lora_ready = False
     return {
         "character_sheet_mode": saved_mode,
-        "effective_character_sheet_mode": bool(saved_mode and lora_ready),
-        "character_sheet_lora_ready": lora_ready,
+        "effective_character_sheet_mode": saved_mode,
+        "character_sheet_lora_ready": True,
         "scene_sheet_mode": saved_scene_mode,
-        "effective_scene_sheet_mode": bool(saved_scene_mode and lora_ready),
-        "scene_sheet_lora_ready": lora_ready,
+        "effective_scene_sheet_mode": bool(saved_scene_mode and scene_lora_ready),
+        "scene_sheet_lora_ready": scene_lora_ready,
         "image_engine": saved_engine,
         "engine_params": saved_engine_params,
     }

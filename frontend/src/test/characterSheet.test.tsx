@@ -10,13 +10,13 @@ const apiMock = vi.hoisted(() => ({
       id: 'cs-task-1', kind: 'image', mode: 'I2I', status: 'RUNNING', state_version: 1,
       error_code: null, external_outcome: 'NOT_SENT', external_prompt_id: null, result_version_id: null,
       capability: { state: 'READY', can_generate: true }, candidate_index: 0,
-        character_sheet: {
-          enabled: true,
-          layout_version: 'character-sheet-16x9-dual-closeup-triview-v2',
-          note: '深色长裤与黑靴',
-          progress: { current_step: 'fullbody_front', current_step_label: '全身正面照', completed_steps: [{ step_key: 'closeup_front' }, { step_key: 'closeup_3_4' }], total_steps: 5 },
-          outputs: {},
-        },
+      character_sheet: {
+        enabled: true,
+        layout_version: 'character-sheet-16x9-face-body-v1',
+        note: '深色长裤与黑靴',
+        progress: { current_step: 'fullbody_headless', current_step_label: '无头全身形体照', completed_steps: [{ step_key: 'closeup_front' }], total_steps: 2 },
+        outputs: {},
+      },
       attempts: [], created_at: '', updated_at: '',
     }],
     capability: { state: 'READY', can_generate: true },
@@ -30,19 +30,18 @@ const apiMock = vi.hoisted(() => ({
   listLibraryImageTasks: vi.fn(async () => ({ items: [] as unknown[], total: 0, limit: 4, offset: 0, has_more: false })),
   getLibraryAsset: vi.fn(),
   getLibraryTask: vi.fn(async () => ({
-    id: 'cs-task-1', kind: 'image', mode: 'I2I', status: 'CANDIDATE_READY', state_version: 5,
-    error_code: null, external_outcome: 'SUCCEEDED', external_prompt_id: 'p-4', result_version_id: 'ver-comp',
+    id: 'cs-task-1', kind: 'image', mode: 'I2I', status: 'CANDIDATE_READY', state_version: 3,
+    error_code: null, external_outcome: 'SUCCEEDED', external_prompt_id: 'p-2', result_version_id: 'ver-comp',
     capability: { state: 'READY', can_generate: true }, candidate_index: 0,
     character_sheet: {
       enabled: true,
-      layout_version: 'character-sheet-16x9-dual-closeup-triview-v2',
+      layout_version: 'character-sheet-16x9-face-body-v1',
       note: '深色长裤与黑靴',
-      progress: { current_step: null, current_step_label: null, completed_steps: [{}, {}, {}, {}, {}], total_steps: 5 },
+      progress: { current_step: null, current_step_label: null, completed_steps: [{}, {}], total_steps: 2 },
       outputs: {
-        composite_sheet: { version_id: 'ver-comp', asset_id: 'a-1', ordinal: 4, status: 'READY_FOR_REVIEW', width: 3584, height: 2016, sha256: 'c'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-comp/media' },
-        closeup_front: { version_id: 'ver-cu-f', asset_id: 'a-1', ordinal: 1, status: 'READY_FOR_REVIEW', width: 736, height: 928, sha256: 'f'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-cu-f/media' },
-        closeup_3_4: { version_id: 'ver-close', asset_id: 'a-1', ordinal: 2, status: 'READY_FOR_REVIEW', width: 736, height: 928, sha256: 'd'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-close/media' },
-        fullbody_triview: { version_id: 'ver-tri', asset_id: 'a-1', ordinal: 3, status: 'READY_FOR_REVIEW', width: 1872, height: 1376, sha256: 'e'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-tri/media' },
+        composite_sheet: { version_id: 'ver-comp', asset_id: 'a-1', ordinal: 3, status: 'READY_FOR_REVIEW', width: 3584, height: 2016, sha256: 'c'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-comp/media', label: '16:9 两视图人物定妆照' },
+        closeup_front: { version_id: 'ver-cu-f', asset_id: 'a-1', ordinal: 1, status: 'READY_FOR_REVIEW', width: 1024, height: 1024, sha256: 'f'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-cu-f/media', label: '肩上正面面容照' },
+        fullbody_headless: { version_id: 'ver-fb-h', asset_id: 'a-1', ordinal: 2, status: 'READY_FOR_REVIEW', width: 960, height: 1280, sha256: 'd'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-fb-h/media', label: '无头全身形体照' },
       },
     },
     attempts: [], created_at: '', updated_at: '',
@@ -84,7 +83,7 @@ afterEach(() => {
   apiMock.listLibraryImageTasks.mockResolvedValue({ items: [], total: 0, limit: 4, offset: 0, has_more: false });
 });
 
-function capabilitiesPayload(loraReady: boolean) {
+function capabilitiesPayload(_loraReady = true) {
   const ready = { state: 'READY', can_generate: true, can_validate: false, reason: 'ok' };
   return {
     workspaces: ['director', 'assets', 'settings'],
@@ -97,13 +96,12 @@ function capabilitiesPayload(loraReady: boolean) {
       QWEN_IMAGE_RGBA: ready,
       QWEN_IMAGE_CHARACTER_SHEET: {
         ...ready,
-        state: loraReady ? 'READY' : 'PENDING_LOCAL_VALIDATION',
-        can_generate: loraReady,
-        lora_id: 'qwen-image-2.1-lora-multiple-angles',
-        lora_status: loraReady ? 'READY' : 'NOT_INSTALLED',
-        lora_ready: loraReady,
-        setup_hint: loraReady ? '' : '请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载并完成纳管；角色定妆照不会静默降级为无 LoRA 生图。',
-        layout_version: 'character-sheet-16x9-dual-closeup-triview-v2',
+        state: 'READY',
+        can_generate: true,
+        lora_required: false,
+        lora_ready: true,
+        setup_hint: '',
+        layout_version: 'character-sheet-16x9-face-body-v1',
       },
     },
     voice_capabilities: { TTS_MANDARIN: { state: 'PENDING_LOCAL_VALIDATION', reason: 'pending' } },
@@ -111,34 +109,33 @@ function capabilitiesPayload(loraReady: boolean) {
   };
 }
 
-it('缺少多视角 LoRA 时展示制作环境引导且禁止提交定妆照任务', async () => {
+it('人物两视图定妆照不依赖多视角 LoRA，清晰说明左右两图内容且单张参考图即可提交', async () => {
   apiMock.getCapabilities.mockResolvedValue(capabilitiesPayload(false));
-  const openSetup = vi.fn();
   const user = userEvent.setup();
-  render(
+  const { container } = render(
     <AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
-      projects={[]} projectId="" projectAssets={[]} onOpenImageSetup={openSetup} />,
+      projects={[]} projectId="" projectAssets={[]} />,
   );
 
   await user.click(screen.getByRole('button', { name: '图生图' }));
   expect(await screen.findByTestId('character-sheet-card')).toBeInTheDocument();
-  // 未开启定妆照开关时，普通图生图不打扰、不显示 LoRA 警告；开启开关后再具名提示。
-  expect(screen.queryByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeNull();
+  expect(screen.getByText('人物两视图定妆照生成')).toBeInTheDocument();
+  expect(screen.getByText(/包含人体躯干、身材体态、四肢及完整服装/)).toBeInTheDocument();
 
-  await user.click(screen.getByRole('switch', { name: '启用角色定妆照生成' }));
-  expect(screen.getByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeInTheDocument();
-  expect(screen.getByText(/设置 → 制作环境 → 角色五视图定妆照/)).toBeInTheDocument();
+  await user.click(screen.getByRole('switch', { name: '启用人物两视图定妆照生成' }));
+  expect(screen.queryByText(/缺少「Qwen 多视角镜头」LoRA/)).toBeNull();
   expect(screen.getByLabelText(/补充描述/)).toBeInTheDocument();
   expect(screen.queryByLabelText(/修改指令/)).not.toBeInTheDocument();
 
-  const submitBtn = screen.getByRole('button', { name: /定妆照暂不可用/ });
-  expect(submitBtn).toBeDisabled();
+  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  await user.upload(fileInput, new File(['png'], 'hero.png', { type: 'image/png' }));
+  await waitFor(() => expect(apiMock.uploadLibraryMedia).toHaveBeenCalled());
 
-  await user.click(screen.getByRole('button', { name: /前往设置 → 制作环境/ }));
-  expect(openSetup).toHaveBeenCalledTimes(1);
+  const submitBtn = screen.getByRole('button', { name: /生成 16:9 人物两视图定妆照/ });
+  expect(submitBtn).toBeEnabled();
 });
 
-it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物入口', async () => {
+it('提交人物两视图任务不带风格配方，展示 2 步进度与三项产物入口', async () => {
   apiMock.getCapabilities.mockResolvedValue(capabilitiesPayload(true));
   const user = userEvent.setup();
   const { container } = render(
@@ -147,14 +144,14 @@ it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物�
   );
 
   await user.click(await screen.findByRole('button', { name: '图生图' }));
-  await user.click(screen.getByRole('switch', { name: '启用角色定妆照生成' }));
+  await user.click(screen.getByRole('switch', { name: '启用人物两视图定妆照生成' }));
 
   await user.type(screen.getByLabelText(/补充描述/), '深色长裤与黑靴');
   const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
   await user.upload(fileInput, new File(['png'], 'hero.png', { type: 'image/png' }));
   await waitFor(() => expect(apiMock.uploadLibraryMedia).toHaveBeenCalled());
 
-  const submitBtn = screen.getByRole('button', { name: /生成 16:9 角色定妆照/ });
+  const submitBtn = screen.getByRole('button', { name: /生成 16:9 人物两视图定妆照/ });
   expect(submitBtn).toBeEnabled();
   apiMock.listLibraryImageTasks.mockImplementation(async () => ({
     items: (await apiMock.createImageJobs.mock.results[0].value).items,
@@ -170,9 +167,8 @@ it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物�
   expect(submitted.style_preset).toBeUndefined();
   expect(submitted.style_loras).toBeUndefined();
 
-  expect(await screen.findByText(/步骤 3\/5：全身正面照/)).toBeInTheDocument();
+  expect(await screen.findByText(/步骤 2\/2：无头全身形体照/)).toBeInTheDocument();
 
-  // The server page carries the completed composite and its intermediate outputs.
   apiMock.listLibraryImageTasks.mockResolvedValue({
     items: [await apiMock.getLibraryTask()], total: 1, limit: 4, offset: 0, has_more: false,
   });
@@ -182,6 +178,40 @@ it('就绪时提交定妆照载荷不带风格配方并展示进度与三产物�
       projects={[]} projectId="" projectAssets={[]} />,
   );
   expect(await screen.findByTestId('character-sheet-task-outputs')).toBeInTheDocument();
+  expect(screen.getByText('人物两视图定妆照')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /16:9 两视图人物定妆照（3584×2016）/ })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /肩上正面面容照（1024×1024）/ })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /无头全身形体照（960×1280）/ })).toBeInTheDocument();
+});
+
+it('历史五视图任务仍正确保留旧产物名称且不被误标为新两视图', async () => {
+  apiMock.getCapabilities.mockResolvedValue(capabilitiesPayload(true));
+  apiMock.listLibraryImageTasks.mockResolvedValue({
+    items: [{
+      id: 'cs-legacy-5view', kind: 'image', mode: 'I2I', status: 'CANDIDATE_READY', state_version: 5,
+      error_code: null, external_outcome: 'SUCCEEDED', external_prompt_id: 'p-5', result_version_id: 'ver-legacy-comp',
+      capability: { state: 'READY', can_generate: true }, candidate_index: 0,
+      character_sheet: {
+        enabled: true,
+        layout_version: 'character-sheet-16x9-dual-closeup-triview-v2',
+        note: '旧版五视图',
+        progress: { current_step: null, current_step_label: null, completed_steps: [{}, {}, {}, {}, {}], total_steps: 5 },
+        outputs: {
+          composite_sheet: { version_id: 'ver-legacy-comp', asset_id: 'a-old', ordinal: 4, status: 'READY_FOR_REVIEW', width: 3584, height: 2016, sha256: 'c'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-legacy-comp/media' },
+          closeup_front: { version_id: 'ver-legacy-cf', asset_id: 'a-old', ordinal: 1, status: 'READY_FOR_REVIEW', width: 736, height: 928, sha256: 'f'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-legacy-cf/media' },
+          closeup_3_4: { version_id: 'ver-legacy-34', asset_id: 'a-old', ordinal: 2, status: 'READY_FOR_REVIEW', width: 736, height: 928, sha256: 'd'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-legacy-34/media' },
+          fullbody_triview: { version_id: 'ver-legacy-tri', asset_id: 'a-old', ordinal: 3, status: 'READY_FOR_REVIEW', width: 1872, height: 1376, sha256: 'e'.repeat(64), media_url: '/api/v1/asset-center/versions/ver-legacy-tri/media' },
+        },
+      },
+      attempts: [], created_at: '', updated_at: '',
+    }],
+    total: 1, limit: 4, offset: 0, has_more: false,
+  });
+  render(
+    <AssetsWorkspace page="images" onNavigate={vi.fn()} onWorkspace={vi.fn()}
+      projects={[]} projectId="" projectAssets={[]} />,
+  );
+  expect(await screen.findByText('角色五视图定妆照（历史）')).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /整体定妆照（3584×2016）/ })).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /肩上正面照（736×928）/ })).toBeInTheDocument();
   expect(screen.getByRole('link', { name: /3\/4 侧面肩上照（736×928）/ })).toBeInTheDocument();

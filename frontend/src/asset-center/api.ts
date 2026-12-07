@@ -43,6 +43,7 @@ export type CharacterSheetOutputRef = {
   height: number | null;
   sha256: string;
   media_url: string;
+  label?: string;
 };
 
 export type CharacterSheetTaskInfo = {
@@ -55,7 +56,12 @@ export type CharacterSheetTaskInfo = {
     completed_steps: Array<Record<string, any>>;
     total_steps: number;
   };
-  outputs: Partial<Record<'composite_sheet' | 'closeup_front' | 'closeup_3_4' | 'fullbody_triview', CharacterSheetOutputRef>>;
+  outputs: Partial<
+    Record<
+      'composite_sheet' | 'closeup_front' | 'fullbody_headless' | 'closeup_3_4' | 'fullbody_triview',
+      CharacterSheetOutputRef
+    >
+  >;
 };
 
 export type LibraryTask = {
@@ -91,7 +97,7 @@ export type MossEngineParams = {
 export type ImageCapability = {
   state: string; can_generate?: boolean; can_validate?: boolean; reason: string; max_total_images?: number;
   graph_report?: ImageGraphReport | null; verified_families?: string[]; inherits?: string;
-  lora_id?: string; lora_sha256?: string; lora_status?: string; lora_ready?: boolean;
+  lora_id?: string; lora_sha256?: string; lora_status?: string; lora_ready?: boolean; lora_required?: boolean;
   setup_hint?: string; layout_version?: string;
   blockers?: Array<{ code: string; filename?: string; stages?: Record<string, ImageGraphReport> }>;
   /** 基础配置那张卡对这份请求的结论，原样带来。能不能生成（`can_generate`）就是它的答案，

@@ -556,16 +556,8 @@ def enqueue_library_image_generation(
             )
 
     if use_char_sheet:
-        from shine.asset_center.character_sheet import freeze_character_sheet_lora
-        from shine.comfyops.loras import StyleLoraError
-
-        try:
-            cs_frozen = freeze_character_sheet_lora(platform_db, settings)
-        except StyleLoraError as exc:
-            raise HTTPException(409, {"code": exc.code, "message": exc.message}) from exc
         sheet_extra = {
             "character_sheet_mode": True,
-            "character_sheet_lora": cs_frozen,
             "character_sheet_note": title[:200],
         }
     elif use_scene_sheet:

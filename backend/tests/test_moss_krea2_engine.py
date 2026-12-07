@@ -119,10 +119,6 @@ def engine(monkeypatch, api, tmp_path):
         "layer": runtime.LAYER_GRAPH_VERIFIED, "fingerprint": qwen_fingerprint, "families": {},
         "renderer": {"state": "RUNNING"}, "scene_sheet_lora": {"lora_ready": lora_ready["ready"]},
     })
-    monkeypatch.setattr(api_asset_center, "project_character_sheet_lora", lambda *_args, **_kwargs: {
-        "lora_ready": lora_ready["ready"], "display_name": "test angles", "lora_status": "test",
-        "setup_hint": "test", "lora_id": "test", "lora_sha256": "test",
-    })
     monkeypatch.setattr(scene_sheet, "project_scene_sheet_lora", lambda *_args, **_kwargs: {
         "lora_ready": lora_ready["ready"], "display_name": "test angles", "lora_status": "test",
         "setup_hint": "test", "lora_id": "test", "lora_sha256": "test",
@@ -287,27 +283,28 @@ def test_i2i_runs_only_krea_refine_without_a_prior_validation_receipt(engine):
         assert db.scalar(select(LibraryMedia).where(LibraryMedia.purpose == "intermediate_stage1")) is None
 
 
-@pytest.mark.parametrize(("family", "pipeline_flag", "edits"), [
-    ("character", "character_sheet_mode", len(character_sheet.STEP_SPECS)),
-    ("scene", "scene_sheet_mode", len(scene_sheet.EDIT_STEP_SPECS)),
+@pytest.mark.parametrize(("family", "pipeline_flag", "edits", "requires_lora"), [
+    ("character", "character_sheet_mode", len(character_sheet.STEP_SPECS), False),
+    ("scene", "scene_sheet_mode", len(scene_sheet.EDIT_STEP_SPECS), True),
 ])
-def test_hybrid_needs_only_the_multiview_lora_and_keeps_existing_qwen_view_order(engine, family, pipeline_flag, edits):
-    """多视图（MOSS 主图 + Qwen 多视角）只比普通文生图多问一件事：那枚 LoRA 在不在。
-
-    不再要求先跑完三类 MOSS 小样，也不再要求 Qwen 图生图的小样——出图环境是否
-    已准备好只由基础配置卡片裁决一次，生产阶段不再层层加门。"""
+def test_hybrid_sheet_lora_gating_and_qwen_view_order(engine, family, pipeline_flag, edits, requires_lora):
+    """人物两视图不再需要多视角 LoRA；场景四视图仍保留多视角 LoRA 门禁与既有执行顺序。"""
     client, fake = engine.client, engine.fake
     engine.lora_ready["ready"] = False
-    blocked = _enqueue(client, category=family, **{pipeline_flag: True}).json()["items"][0]
-    assert blocked["status"] == "BLOCKED_CAPABILITY"
-    assert "LoRA" in blocked["capability"]["reason"]
-    engine.lora_ready["ready"] = True
+    if requires_lora:
+        blocked = _enqueue(client, category=family, **{pipeline_flag: True}).json()["items"][0]
+        assert blocked["status"] == "BLOCKED_CAPABILITY"
+        assert "LoRA" in blocked["capability"]["reason"]
+        engine.lora_ready["ready"] = True
     row = _run(engine, _enqueue(client, category=family, **{pipeline_flag: True}))
     submissions = [item for item in fake.events if item.startswith("submit:")]
     assert submissions == ["submit:561", "submit:661", *["submit:461"] * edits]
     assert fake.events[:8] == ["submit:561", "harvest", "free", "upload", "submit:661", "harvest", "free", "upload"]
     assert len(fake.leases) == 1
     assert len(row["attempts"]) == 2 + edits
+    if family == "character":
+        assert edits == 2
+        assert all("4511" not in graph for graph in fake.submissions[-edits:])
     if family == "scene":
         assert fake.submissions[-edits - 2]["556"]["inputs"]["width"] == 1344
 

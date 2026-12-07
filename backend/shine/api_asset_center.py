@@ -22,10 +22,9 @@ from shine.asset_center.character_sheet import (
     CHARACTER_SHEET_NEGATIVE_PROMPT,
     CHARACTER_SHEET_OPERATION,
     CLOSEUP_TARGET_WIDTH,
+    LEGACY_CHARACTER_SHEET_LAYOUT_VERSIONS,
     STEP_SPECS,
     STEP_TARGET_HEIGHT,
-    freeze_character_sheet_lora,
-    project_character_sheet_lora,
 )
 from shine.asset_center.contracts import (
     MAX_QWEN_EDIT_IMAGES,
@@ -273,7 +272,6 @@ def _capabilities(
         f"与「基础配置」同一结论：{qwen_verdict['summary']}" if qwen_admitted
         else refuse_unprepared_image(qwen_verdict)
     )
-    cs_lora = project_character_sheet_lora(db, settings, object_info=object_info, probe_comfy=False)
     scene_lora = project_scene_sheet_lora(db, settings, object_info=object_info, probe_comfy=False)
 
     def lora_missing(lora: dict) -> str:
@@ -291,8 +289,7 @@ def _capabilities(
             **(extra or {}),
         }
 
-    # 多视图只多问一件事：那枚 LoRA 在不在（不可静默降级为无 LoRA）。
-    cs_ready = qwen_admitted and bool(cs_lora["lora_ready"])
+    # 人物两视图使用基础 Qwen 图生图能力，不再依赖多视角镜头 LoRA。
     from shine.asset_center.voice_execution import can_queue_voice
 
     voices = {
@@ -338,18 +335,14 @@ def _capabilities(
             "QWEN_IMAGE_I2I": qwen_row(provenance),
             "QWEN_IMAGE_CHARACTER_SHEET": qwen_row({
                 **provenance,
-                "state": "READY" if cs_ready else (
-                    str(qwen_verdict["state"]) if not qwen_admitted else "LORA_REQUIRED"
-                ),
-                "can_generate": cs_ready,
+                "state": "READY" if qwen_admitted else str(qwen_verdict["state"]),
+                "can_generate": qwen_admitted,
                 "can_validate": False,
-                "reason": lora_missing(cs_lora) if qwen_admitted and not cs_ready else qwen_reason,
+                "reason": qwen_reason,
                 "inherits": "QWEN_IMAGE_I2I",
-                "lora_id": cs_lora["lora_id"],
-                "lora_sha256": cs_lora["lora_sha256"],
-                "lora_status": cs_lora["lora_status"],
-                "lora_ready": cs_lora["lora_ready"],
-                "setup_hint": cs_lora["setup_hint"],
+                "lora_required": False,
+                "lora_ready": True,
+                "setup_hint": "",
                 "layout_version": CHARACTER_SHEET_LAYOUT_VERSION,
             }),
             "QWEN_IMAGE_INPAINT": qwen_row(provenance),
@@ -426,19 +419,24 @@ def _capabilities(
         moss_krea2.CAPABILITY_KEYS["T2I"]: moss_t2i,
         moss_krea2.CAPABILITY_KEYS["I2I"]: moss_i2i,
     })
-    moss_sheets = {}
-    for family, lora in (("character", cs_lora), ("scene", scene_lora)):
-        sheet_ready = moss_t2i["can_generate"] and bool(lora.get("lora_ready"))
-        sheet_verdict = moss_modes.get("T2I") or moss_card_verdict
-        moss_sheets[family] = {
+    sheet_verdict = moss_modes.get("T2I") or moss_card_verdict
+    scene_ready = moss_t2i["can_generate"] and bool(scene_lora.get("lora_ready"))
+    moss_sheets = {
+        "character": {
             **moss_t2i,
-            "can_generate": sheet_ready,
+            "can_generate": moss_t2i["can_generate"],
             "can_validate": False,
-            "state": "READY" if sheet_ready else (
+        },
+        "scene": {
+            **moss_t2i,
+            "can_generate": scene_ready,
+            "can_validate": False,
+            "state": "READY" if scene_ready else (
                 str(sheet_verdict["state"]) if not sheet_verdict["admitted"] else "LORA_REQUIRED"
             ),
-            "reason": lora_missing(lora) if sheet_verdict["admitted"] and not sheet_ready else moss_t2i["reason"],
-        }
+            "reason": lora_missing(scene_lora) if sheet_verdict["admitted"] and not scene_ready else moss_t2i["reason"],
+        },
+    }
     result["image_engines"] = {
         "default_engine": ENGINE_QWEN_2_1,
         "engines": {
@@ -1110,37 +1108,14 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
                 422,
                 {
                     "code": "CHARACTER_SHEET_STYLE_CONFLICT",
-                    "message": "角色定妆照模式自动挂载「Qwen 多视角镜头」LoRA，禁止叠加其他风格配方或 LoRA",
+                    "message": "人物两视图定妆照使用基础 Qwen 图生图能力，禁止叠加其他风格配方或 LoRA",
                 },
             )
         if body.category not in {"character", "costume"}:
             raise HTTPException(
                 422, {"code": "CHARACTER_SHEET_CATEGORY_INVALID", "message": "角色定妆照仅支持人物或服装分类"}
             )
-        from sqlalchemy import text
-
-        from shine.comfyops.loras import (
-            IMAGE_LORA_BASE,
-            StyleLoraError,
-            evaluate_style_lora_selection,
-            image_style_payload,
-        )
-
-        try:
-            db.execute(text("BEGIN IMMEDIATE"))
-            if prior_payload is not None:
-                image_style = image_style_payload(prior_payload)
-                evaluate_style_lora_selection(
-                    db,
-                    settings,
-                    image_style.get("style_loras"),
-                    base_model=IMAGE_LORA_BASE,
-                    frozen_image_metadata=True,
-                )
-            else:
-                image_style = freeze_character_sheet_lora(db, settings)
-        except StyleLoraError as exc:
-            _raise_lora_http(exc)
+        image_style = {}
     elif is_moss:
         from shine.comfyops.loras import KREA_IMAGE_LORA_BASE
 
@@ -1402,15 +1377,16 @@ def _queue_image_jobs(body: ImageJobRequest, settings, db, *, prior_payload: dic
             )
         report = _capabilities(db, settings, engine_params=params)
         capability, can_queue = _moss_request_capability(report, payload)
-        if can_queue and (body.character_sheet_mode or body.scene_sheet_mode):
+        if can_queue and body.character_sheet_mode:
+            payload["character_sheet_layout_version"] = CHARACTER_SHEET_LAYOUT_VERSION
+        if can_queue and body.scene_sheet_mode:
             from shine.asset_center.scene_sheet import freeze_scene_sheet_lora
             from shine.comfyops.loras import StyleLoraError
 
-            field = "character_sheet_lora" if body.character_sheet_mode else "scene_sheet_lora"
-            freeze_lora = freeze_character_sheet_lora if body.character_sheet_mode else freeze_scene_sheet_lora
+            field = "scene_sheet_lora"
             try:
-                payload[field] = prior_payload[field] if prior_payload and field in prior_payload else freeze_lora(
-                    db, settings,
+                payload[field] = prior_payload[field] if prior_payload and field in prior_payload else (
+                    freeze_scene_sheet_lora(db, settings)
                 )
             except StyleLoraError as exc:
                 _raise_lora_http(exc)
@@ -1607,7 +1583,7 @@ def _task_replay_request(db, payload: dict[str, Any], mode: str) -> dict[str, An
     for key in ("project_id", "character_sheet_note", "style_preset"):
         if payload.get(key):
             request[key] = payload[key]
-    if payload.get("style_loras"):
+    if payload.get("style_loras") and not character_sheet:
         request["style_loras"] = [
             {field: item.get(field) for field in ("lora_id", "sha256", "strength_model")}
             for item in payload["style_loras"] if isinstance(item, dict)
@@ -1632,11 +1608,15 @@ def task_data(db, row: LibraryRenderTask):
     if payload.get("i2i_operation") == CHARACTER_SHEET_OPERATION:
         outputs_map: dict[str, Any] = {}
         raw_outputs = payload.get("character_sheet_outputs") or {}
-        for role_key in ("composite_sheet", "closeup_front", "closeup_3_4", "fullbody_triview"):
+        for role_key in ("composite_sheet", "closeup_front", "fullbody_headless", "closeup_3_4", "fullbody_triview"):
             entry = raw_outputs.get(role_key)
             if isinstance(entry, dict) and entry.get("version_id"):
                 ver = db.get(LibraryVersion, entry["version_id"])
                 if ver is not None and ver.status != "DELETED":
+                    prov_cs = (ver.provenance or {}).get("character_sheet") if isinstance(ver.provenance, dict) else {}
+                    label = entry.get("label") or (
+                        prov_cs.get("artifact_label") if isinstance(prov_cs, dict) else None
+                    )
                     outputs_map[role_key] = {
                         "version_id": ver.id,
                         "asset_id": ver.library_asset_id,
@@ -1646,17 +1626,20 @@ def task_data(db, row: LibraryRenderTask):
                         "height": ver.height,
                         "sha256": ver.content_sha256,
                         "media_url": f"/api/v1/asset-center/versions/{ver.id}/media",
+                        **({"label": label} if label else {}),
                     }
+        layout_version = payload.get("character_sheet_layout_version") or CHARACTER_SHEET_LAYOUT_VERSION
+        default_total = 5 if layout_version in LEGACY_CHARACTER_SHEET_LAYOUT_VERSIONS else len(STEP_SPECS)
         character_sheet_data = {
             "enabled": True,
-            "layout_version": payload.get("character_sheet_layout_version") or CHARACTER_SHEET_LAYOUT_VERSION,
+            "layout_version": layout_version,
             "note": payload.get("character_sheet_note") or "",
             "progress": payload.get("character_sheet_progress")
             or {
                 "current_step": None,
                 "current_step_label": None,
                 "completed_steps": [],
-                "total_steps": len(STEP_SPECS),
+                "total_steps": default_total,
             },
             "outputs": outputs_map,
         }
