@@ -149,6 +149,17 @@ def find_output(
     record: dict[str, Any],
     families: tuple[str, ...] = ("gifs", "videos", "images", "audio"),
 ) -> dict[str, Any] | None:
+    """The first real output file of one history record.
+
+    Only ``type == "output"`` counts.  A node that previews its own input
+    (``LoadVideo`` declares ``has_intermediate_output``) writes a
+    ``type == "input"`` entry into the very same ``images`` family that
+    ``SaveVideo`` uses, and it executes *before* the save node - so an
+    unfiltered scan hands back the **source** media instead of the rendered
+    result.  RelayVSR X2 then downloads the 1x source and fails its own 2x
+    contract with ``RELAYVSR_OUTPUT_SIZE_MISMATCH`` even though the upscale
+    really did run (2026-12-07 实测：2688x1536 产物在盘上，校验拿到 1344x768).
+    """
     outputs = record.get("outputs")
     if not isinstance(outputs, dict):
         return None
@@ -156,9 +167,10 @@ def find_output(
         if not isinstance(node_output, dict):
             continue
         for family in families:
-            items = node_output.get(family) or []
-            if items and isinstance(items[0], dict) and items[0].get("filename"):
-                return items[0]
+            for item in node_output.get(family) or []:
+                if (isinstance(item, dict) and item.get("filename")
+                        and item.get("type", "output") == "output"):
+                    return item
     return None
 
 

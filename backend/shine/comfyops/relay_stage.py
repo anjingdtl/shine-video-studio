@@ -590,13 +590,15 @@ def _source_digest_bytes(content: bytes) -> str:
 
 
 def _output_file(record: dict) -> dict | None:
-    for outputs in ((record.get("outputs") or {}).values()):
-        for key in ("gifs", "videos", "images"):
-            files = outputs.get(key) or []
-            for entry in files:
-                if entry.get("filename") and entry.get("type", "output") == "output":
-                    return entry
-    return None
+    """The upscaled artifact of one history record, through the single output reader.
+
+    Kept as a named seam for the stage's call site, but the decision itself
+    lives in ``comfy.provider.find_output`` so the 7-stage and the 4-stage
+    relay paths cannot disagree about which file a history record produced.
+    """
+    from shine.comfy.provider import find_output
+
+    return find_output(record, ("gifs", "videos", "images"))
 
 
 def run_pending_relay_items(session_factory, *, settings, worker_id: str,
