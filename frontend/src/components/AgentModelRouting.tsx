@@ -20,11 +20,11 @@ const workflows: Array<{ id: string; label: string; roles: string[] | null }> = 
 ];
 
 function roleStatus(role: LlmRole): string {
-  if (!role.profile_id) return '未分配模型';
-  if (role.code) return '需要检查';
-  if (role.readiness_status === 'GENERATION_READY') return '生成检查通过';
-  if (role.readiness_status === 'CONNECTION_READY') return '连接已验证';
-  return role.readiness_status === 'STALE' ? '检查证据过期' : '已分配';
+  if (!role.profile_id) return '未分配';
+  if (role.code) return '待测试';
+  if (role.readiness_status === 'GENERATION_READY') return '已就绪';
+  if (role.readiness_status === 'CONNECTION_READY') return '连接正常';
+  return role.readiness_status === 'STALE' ? '需重新测试' : '已分配';
 }
 
 function roleDisplay(role: LlmRole): string {
@@ -32,7 +32,7 @@ function roleDisplay(role: LlmRole): string {
 }
 
 export function AgentModelRouting({
-  roles, profiles, routes, revision, busy, onPreview, onApply,
+  roles, profiles, routes, busy, onPreview, onApply,
 }: Props) {
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
@@ -113,14 +113,6 @@ export function AgentModelRouting({
 
   async function saveChanges() {
     if (!preview?.can_apply) return;
-    const changed = preview.changes.filter(change => change.action !== 'unchanged');
-    const summary = changed.map(change => {
-      const role = roles.find(item => item.role === change.role);
-      const from = change.from_profile_name || '未配置';
-      const to = change.to_profile_name || '移除分配';
-      return `${role ? roleDisplay(role) : change.role}：${from} → ${to}`;
-    }).join('\n');
-    if (!window.confirm(`即将保存 ${preview.changed_role_count} 项 Agent 分配：\n${summary}\n\n当前预览会绑定新提交的任务；已排队或运行中的任务会保留原模型。继续？`)) return;
     await onApply(preview);
   }
 
@@ -151,11 +143,9 @@ export function AgentModelRouting({
   return <section className="agent-routing" aria-label="Agent 模型分配">
     <div className="agent-routing-heading">
       <div>
-        <span className="section-kicker">AGENT ROUTING</span>
-        <h3>Agent 模型分配</h3>
-        <p>每个文本 Agent 都有明确路由；同一模型可以供多个角色使用。改派先预览，再一次保存。</p>
+        <h3>各环节模型分配</h3>
+        <p>可为全部环节统一指定同一个模型，也可以按环节分别调整。</p>
       </div>
-      <span className="route-revision-state">{revision ? '路由状态已读取' : '等待读取路由'}</span>
     </div>
 
     <div className="agent-routing-bulk">

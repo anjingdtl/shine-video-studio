@@ -21,8 +21,7 @@ type ScanReport = {
   capabilities: Record<string, { found: unknown[]; missing: unknown[] }>;
 };
 
-/** 本机资源检索:固定盘深搜进度、用户检索目录与跨盘发现。
- *  检索是只读的;这里发现的字节仍是候选,核验登记由整备任务完成。 */
+/** 跨盘查找已有模型：只读扫描已有文件，整备时自动复用、不重复下载。 */
 export function ResourceScanCard() {
   const [report, setReport] = useState<ScanReport | null>(null);
   const [busy, setBusy] = useState('');
@@ -66,7 +65,7 @@ export function ResourceScanCard() {
       const picked = await api<{ available: boolean; cancelled: boolean; path: string | null; message?: string }>(
         '/setup/search-directories/select', json('POST', {}));
       if (picked.cancelled) return;
-      if (!picked.path) { setNote(picked.message ?? '没有选到目录，请直接粘贴绝对路径。'); return; }
+      if (!picked.path) { setNote(picked.message ?? '没有选到目录，请直接粘贴文件夹路径。'); return; }
       await addDirectory(picked.path);
     } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(''); }
@@ -83,41 +82,30 @@ export function ResourceScanCard() {
 
   const coverageRows = Object.values(report?.coverage ?? {});
   const doneRoots = coverageRows.filter((row) => row.status === 'DONE').length;
-  const unreadable = coverageRows.flatMap((row) => row.unreadable ?? []);
 
-  return <section className="card section-card resource-scan-card" id="resource-scan">
-    <div className="section-heading compact">
+  return <section className="setup-section-card resource-scan-card" id="resource-scan">
+    <div className="setup-section-head">
       <div>
-        <div className="section-kicker">本机资源检索</div>
-        <h3><FolderSearch size={15} /> 散放在各盘的权重、节点与工作流</h3>
-        <p>固定盘分批深搜，加上你指定的目录。发现的字节先作候选，整备时再逐字节核验；已有文件不会重复下载。</p>
+        <h3><FolderSearch size={15} /> 查找已有模型文件</h3>
+        <p className="setup-section-desc">扫描其他磁盘或指定目录里已有的 ComfyUI 与模型，找到后直接复用、无需重复下载。</p>
       </div>
       <button type="button" className="btn-secondary" disabled={!!busy || scanning} onClick={() => void startScan()}>
         {scanning ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-        {scanning ? '检索中' : '重新检索'}
+        {scanning ? '正在查找' : '重新查找'}
       </button>
     </div>
 
     {report && <p className="run-hint" role="status" data-testid="resource-scan-status">
-      {report.message ?? '还没有开始检索'}
-      {coverageRows.length > 0 && ` · 已完成 ${doneRoots}/${coverageRows.length} 个区域`}
-      {report.queue_remaining > 0 && ` · 剩余 ${report.queue_remaining} 批`}
-      {report.resources.comfy_roots.length > 0 && ` · 发现 ${report.resources.comfy_roots.length} 套 ComfyUI`}
-      {report.resources.model_candidate_count > 0 && ` · ${report.resources.model_candidate_count} 个权重候选`}
-      {report.resources.node_dirs.length > 0 && ` · ${report.resources.node_dirs.length} 个节点包`}
-      {report.resources.workflows.length > 0 && ` · ${report.resources.workflows.length} 个工作流`}
+      {report.message ?? '尚未开始查找'}
+      {coverageRows.length > 0 && ` · 已检查 ${doneRoots}/${coverageRows.length} 个位置`}
+      {report.resources.comfy_roots.length > 0 && ` · 找到 ${report.resources.comfy_roots.length} 套 ComfyUI`}
+      {report.resources.model_candidate_count > 0 && ` · ${report.resources.model_candidate_count} 个模型文件`}
     </p>}
     {scanning && <Meter value={doneRoots} max={coverageRows.length || 1}
-      label="本机资源深搜" count={`${doneRoots}/${coverageRows.length || 0} 区域`} tone="busy" />}
-    {unreadable.length > 0 && <details className="inline-manual-path">
-      <summary>有 {unreadable.length} 个区域读不到（不影响其他区域）</summary>
-      <ul>{unreadable.slice(0, 20).map((path) => <li key={path}>{path}</li>)}</ul>
-    </details>}
+      label="查找已有模型" count={`${doneRoots}/${coverageRows.length || 0}`} tone="busy" />}
 
     <div className="search-directories">
-      <b>检索目录</b>
-      {(report?.directories ?? []).length === 0 && <p className="run-hint">还没有指定目录；固定盘仍会自动深搜。</p>}
-      <ul>
+      {(report?.directories ?? []).length > 0 && <ul>
         {(report?.directories ?? []).map((row) => <li key={row.id}>
           <span>{row.path}</span>
           <button type="button" className="icon-button" aria-label={`删除检索目录 ${row.path}`}
@@ -125,15 +113,15 @@ export function ResourceScanCard() {
             <Trash2 size={13} />
           </button>
         </li>)}
-      </ul>
-      <div className="create-project">
+      </ul>}
+      <div className="setup-dir-input-row">
         <input value={pasted} onChange={(event) => setPasted(event.target.value)}
-          placeholder="粘贴本机绝对路径（支持中文与空格，可以是磁盘根或 models 目录）"
+          placeholder="粘贴包含模型的文件夹路径，例如 E:\Models"
           onKeyDown={(event) => event.key === 'Enter' && pasted.trim() && void addDirectory(pasted.trim())} />
         <button type="button" className="btn-secondary" disabled={!!busy || !pasted.trim()}
           onClick={() => void addDirectory(pasted.trim())}>添加目录</button>
         <button type="button" className="btn-secondary" disabled={!!busy} onClick={() => void pickDirectory()}>
-          {busy === 'pick' ? <Loader2 size={13} className="spin" /> : <FolderSearch size={13} />} 选择目录…
+          {busy === 'pick' ? <Loader2 size={13} className="spin" /> : <FolderSearch size={13} />} 选择文件夹
         </button>
       </div>
     </div>

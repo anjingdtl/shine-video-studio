@@ -564,12 +564,33 @@ def _code_of(exc: Exception) -> str:
     return type(exc).__name__
 
 
+_DETAIL_CODE_ZH = {
+    "ADOPTED_INSTALLATION_CHANGED": "当前 ComfyUI 的文件或节点发生了变化，请重新核对环境配置",
+    "ADOPTED_CAPABILITY_MODEL_EVIDENCE_INCOMPLETE": "该能力的模型文件尚未完成落位核验，请点击按钮重新整备",
+    "ADOPTED_H3_MODEL_EVIDENCE_INCOMPLETE": "H3 视频模型文件尚未完成核验，请重新整备",
+    "ADOPTED_COMFY_FILES_CHANGED": "ComfyUI 模型文件发生了变化，请重新核对",
+    "ADOPTED_COMFY_NODES_CHANGED": "ComfyUI 节点包发生了变化，请重新核对",
+    "ADOPTED_COMFY_REVISION_CHANGED": "ComfyUI 版本发生了变化，请重新核对",
+    "ADOPTED_COMFY_PYTHON_CHANGED": "ComfyUI 运行环境发生了变化，请重新核对",
+}
+
+
 def _message_of(exc: Exception) -> str:
     detail = getattr(exc, "detail", None)
-    if isinstance(detail, dict) and detail.get("message"):
-        return str(detail["message"])[:300]
+    if isinstance(detail, dict):
+        if detail.get("message"):
+            return str(detail["message"])[:300]
+        code = str(detail.get("code") or "")
+        blockers = [str(item) for item in (detail.get("blockers") or []) if item]
+        for blocker in blockers:
+            if blocker in _DETAIL_CODE_ZH:
+                return _DETAIL_CODE_ZH[blocker]
+        if code in _DETAIL_CODE_ZH:
+            return _DETAIL_CODE_ZH[code]
+        if code:
+            return code[:300]
     if isinstance(detail, str):
-        return detail[:300]
+        return _DETAIL_CODE_ZH.get(detail, detail)[:300]
     return str(exc)[:300]
 
 
@@ -1482,6 +1503,21 @@ def _step_recipe(factory, settings, task) -> dict[str, Any]:
                         pass
         _align_existing_image_binding(factory, settings, task)
         return {"status": "DONE", "detail": "运行合同已激活，沿用现有配置，无需重新生成。"}
+    if "h3" not in capabilities:
+        from shine.comfyops.image_renderer import image_recipe_state
+
+        existing_recipe = image_recipe_state(settings)
+        if (
+            existing_recipe.get("state") == "READY"
+            and existing_recipe.get("instance_id") == target["instance_id"]
+            and (
+                not target.get("port")
+                or not existing_recipe.get("port")
+                or int(existing_recipe["port"]) == int(target["port"])
+            )
+        ):
+            _align_existing_image_binding(factory, settings, task)
+            return {"status": "DONE", "detail": "已复用当前 ComfyUI 运行配置，无需重复生成。"}
     # Both capabilities share one physical recipe. H3 owns it when requested,
     # and the image binding consumes that exact recipe instead of rewriting it.
     capability = next((cap for cap in ("h3", "image", *moss_krea2.SETUP_VARIANT_PARAMS) if cap in capabilities), "")

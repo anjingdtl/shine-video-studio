@@ -61,8 +61,8 @@ describe('MOSS + Krea 2 setup card and pipeline engine selector', () => {
 
     render(<SetupEnvironmentStatus projectId="" onPrepare={onPrepare} />);
 
-    expect(await screen.findByText('MOSS + Krea 2 电影质感出图')).toBeInTheDocument();
-    const btn = await screen.findByRole('button', { name: /一键整备 MOSS \+ Krea 2/ });
+    expect(await screen.findByText('MOSS + Krea 2 电影质感')).toBeInTheDocument();
+    const btn = await screen.findByRole('button', { name: /一键整备并启用/ });
     fireEvent.click(btn);
     expect(onPrepare).toHaveBeenCalledWith('moss_krea2', expect.objectContaining({ snapshot_version: 1 }));
   });

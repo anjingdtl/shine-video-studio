@@ -319,10 +319,13 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
                 db, settings, catalog, Path(path) / "models", actor=actor, capability=capability,
             ))
         elif capability in moss_krea2.SETUP_CAPABILITIES and path:
-            served_placed.extend(_place_moss_served(
+            newly_placed = _place_moss_served(
                 db, settings, catalog, Path(path) / "models",
                 actor=actor, capability=capability,
-            ))
+            )
+            served_placed.extend(newly_placed)
+            if newly_placed:
+                report = inspect(path, catalog)
         candidate_paths = {row["path"] for row in candidates}
         candidate_dirs = [cache_root, *(Path(row["path"]).parent for row in candidates)]
         registered = register_verified_packages(db, verified, catalog, root=report["root"],
@@ -632,10 +635,17 @@ def _place_moss_served(
             continue
         for item in component.get("files") or []:
             sha = str(item.get("sha256") or "")
+            rel = str(item["relative_path"])
             source = cache / sha
             if not source.is_file():
-                continue
-            rel = str(item["relative_path"])
+                pkg_dir = verification_receipts.installed_directory(settings, component)
+                candidate = pkg_dir / rel if pkg_dir else None
+                if candidate is not None and candidate.is_file() and verification_receipts.file_digest(
+                    candidate, sha, int(item["size"]), cache_dir=cache,
+                )["verified"]:
+                    source = candidate
+                else:
+                    continue
             # Reuse already-served bytes (including Qwen/qwen_image_vae.safetensors) without duplication.
             existing_served = component_model_sources(served_root, component, Path(rel), {})
             if any(verification_receipts.file_digest(p, sha, int(item["size"]), cache_dir=cache)["verified"]

@@ -272,13 +272,15 @@ describe('基础配置：一次检测、一处确认', () => {
     window.history.replaceState(null, '', '#d/setup');
     render(<App />);
 
-    // 用户裁定：完整整备收进导演页，与专家层共用同一个 SetupCenter。
+    // 用户裁定：完整整备收进导演页，按三类分组统一渲染卡片，不再重复两套能力清单。
     expect(await screen.findByTestId('setup-environment')).toBeInTheDocument();
-    expect(await screen.findByText('要准备哪些能力')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '视频生成' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '图片生成' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '可选增强' })).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /素材出图/ })).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /画面审片/ })).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /语音核对/ })).toBeInTheDocument();
-    expect(await screen.findByText(/选一套 H3 生成方案/)).toBeInTheDocument();
+    expect(await screen.findByRole('radiogroup', { name: '选择 H3 视频模型版本' })).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: '确认准备制作环境' })).toBeNull();
   });
 });

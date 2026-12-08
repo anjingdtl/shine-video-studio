@@ -45,12 +45,12 @@ function clearWhenSaved(outcome: Promise<boolean> | void, onSuccess: () => void)
 
 function checkLabel(value?: string, kind: 'connection' | 'catalog' | 'generation' = 'connection'): string {
   if (kind === 'connection') {
-    return ({ CONNECTED: '连接成功', REACHABLE_AUTH_UNVERIFIED: '服务可达，鉴权待生成检查', FAILED: '连接失败', EXPIRED: '配置变更，证据已过期', NOT_CHECKED: '尚未检查' } as Record<string, string>)[value ?? ''] ?? '尚未检查';
+    return ({ CONNECTED: '连接正常', REACHABLE_AUTH_UNVERIFIED: '接口可连，请测试生成', FAILED: '连接失败', EXPIRED: '需重新测试', NOT_CHECKED: '尚未测试' } as Record<string, string>)[value ?? ''] ?? '尚未测试';
   }
   if (kind === 'catalog') {
-    return ({ LISTED: '目录已列出', NOT_LISTED: '目录未列出此模型', INVALID: '目录响应无法识别', UNAVAILABLE: '服务未提供模型目录', NOT_REPORTED: '目录状态未报告', EXPIRED: '证据已过期', NOT_CHECKED: '尚未检查' } as Record<string, string>)[value ?? ''] ?? '尚未检查';
+    return ({ LISTED: '模型可用', NOT_LISTED: '服务未列出此模型', INVALID: '目录响应异常', UNAVAILABLE: '服务未提供列表', NOT_REPORTED: '未返回', EXPIRED: '需重新测试', NOT_CHECKED: '尚未测试' } as Record<string, string>)[value ?? ''] ?? '尚未测试';
   }
-  return ({ PASSED: '结构化生成通过', PASSED_CATALOG_UNAVAILABLE: '生成通过 · 目录不可用', FAILED: '生成未通过', EXPIRED: '配置变更，证据已过期', NOT_CHECKED: '尚未检查' } as Record<string, string>)[value ?? ''] ?? '尚未检查';
+  return ({ PASSED: '生成测试通过', PASSED_CATALOG_UNAVAILABLE: '生成测试通过', FAILED: '生成未通过', EXPIRED: '需重新测试', NOT_CHECKED: '尚未测试' } as Record<string, string>)[value ?? ''] ?? '尚未测试';
 }
 
 function secretLabel(profile: ProviderProfile): string {
@@ -165,12 +165,11 @@ export function LLMConfiguration({
     clearWhenSaved(outcome, () => setDraft(emptyDraft));
   }
 
-  return <section className="llm-manager" aria-label="AI 模型管理中心">
+  return <section className="setup-section-card llm-manager" aria-label="AI 模型管理中心">
     <div className="llm-manager-heading">
       <div>
-        <span className="section-kicker">MODEL LIBRARY</span>
         <h3><KeyRound size={16} /> AI 模型</h3>
-        <p>密钥只在本机安全存储；一个模型可以承担全部文本工种。</p>
+        <p>密钥仅保存在本机；配置一个模型即可供全部创作环节使用。</p>
       </div>
       <span className="llm-profile-count">{profiles.length} 个模型</span>
     </div>

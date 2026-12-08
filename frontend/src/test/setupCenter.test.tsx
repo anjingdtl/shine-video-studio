@@ -56,22 +56,21 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)[0].body).toMatchObject({ capabilities: ['image_loras'] });
   });
 
-  it('独立展示角色二视图定妆照复选框并通过同一整备入口下发 capabilities: ["character_sheet"]', async () => {
+  it('不再渲染重复的角色二视图定妆照卡片，勾选素材出图即通过同一整备入口提交', async () => {
     stub.add({ method: 'POST', pattern: /setup\/prepare\/execute$/, respond: () => jsonResponse({
-      status: 'QUEUED', task_id: 'character-sheet-pack', steps: ['RECONCILE', 'DOWNLOAD'],
+      status: 'QUEUED', task_id: 'image-pack', steps: ['RECONCILE', 'DOWNLOAD'],
     }) });
     const user = userEvent.setup();
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    expect(screen.getByText(/生图风格 LoRA 包（写实 \/ 奇幻，约 436 MiB）/)).toBeInTheDocument();
-    const csCheckbox = screen.getByRole('checkbox', { name: '角色二视图定妆照' });
-    expect(csCheckbox).not.toBeChecked();
-    expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
-    await user.click(csCheckbox);
+    expect(screen.queryByRole('checkbox', { name: '角色二视图定妆照' })).toBeNull();
+    const imageCheckbox = screen.getByRole('checkbox', { name: /素材出图/ });
+    expect(imageCheckbox).not.toBeChecked();
+    await user.click(imageCheckbox);
     await user.click(screen.getByRole('button', { name: /确认下载素材出图权重/ }));
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1));
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)[0].body).toMatchObject({
-      capabilities: ['character_sheet'],
+      capabilities: ['image'],
       deep_scan: true,
     });
   });
@@ -108,12 +107,9 @@ describe('制作环境：检测快照与候选下载', () => {
     stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse({ detail: '暂时不可用' }, 503) });
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    // 超时/未到达不得显示成「需要下载几十 GiB」。
-    expect(screen.getAllByText(/正在读取本机文件状态/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/读取本机环境失败/)).toBeInTheDocument();
     expect(screen.queryByText(/需要下载/)).toBeNull();
-    expect(screen.getAllByText(/正在读取本机模型状态/).length).toBeGreaterThan(0);
-    const prepare = screen.getByRole('button', { name: /勾选上方能力后开始准备|确认整备所选能力|确认准备 H3 权重/ });
-    expect(prepare).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /确认整备所选能力|确认准备 H3 权重/ })).toBeNull();
   });
 
   it('已有一套权重不锁死候选：候选可选、BLOCKED 仍禁用', async () => {
@@ -138,8 +134,6 @@ describe('制作环境：检测快照与候选下载', () => {
     const user = userEvent.setup();
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    const found = screen.getByText('本机已找到权重');
-    expect(found.className).toContain('cap-found-warn');
 
     const h3Box = screen.getByRole('checkbox', { name: /H3 视频生成/ });
     const checkbox = screen.getByRole('checkbox', { name: /素材出图/ });
@@ -173,7 +167,7 @@ describe('制作环境：检测快照与候选下载', () => {
     await detect();
     expect(screen.getByRole('group', { name: '基础工具补装' })).toHaveTextContent('FFmpeg + FFprobe');
     expect(screen.getByText(/服务端口 8189/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: /自动补装缺失基础工具|确认(下载|准备|整备|并完成配置)/ })).toBeEnabled();
+    expect(screen.getAllByRole('button', { name: /一键补装基础工具/ })[0]).toBeEnabled();
     expect(screen.queryByText(/先处理硬件或工具阻断项/)).toBeNull();
   });
 
@@ -188,7 +182,7 @@ describe('制作环境：检测快照与候选下载', () => {
     render(<SetupCenter projectId="proj-1" />);
     await detect();
     expect(screen.getByText(/先处理硬件或工具阻断项/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: /勾选上方能力后开始准备|确认(下载|准备|整备|并完成配置)/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /勾选上方卡片后批量整备|确认(下载|准备|整备|并完成配置)/ })).toBeDisabled();
   });
 
   it('后端已核验并绑定的权重默认不勾选；用户选仅复用后不重新下载，且无下方重复素材出图条', async () => {
@@ -234,7 +228,7 @@ describe('制作环境：检测快照与候选下载', () => {
     render(<SetupCenter projectId="proj-1" />);
     await detect();
 
-    expect(screen.getByText('本机已核验 · 已绑定')).toBeTruthy();
+    expect(screen.getAllByText('已就绪').length).toBeGreaterThan(0);
     expect(screen.queryByTestId('setup-next-step')).toBeNull();
     expect(screen.queryByText('素材出图能力')).toBeNull();
     expect(screen.queryByRole('button', { name: /交给后台验证出图/ })).toBeNull();
@@ -328,7 +322,7 @@ describe('页面直连执行旁路已收掉', () => {
     stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(unknownSummary) });
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    expect(screen.getAllByText('待确认本机是否已有文件')).toHaveLength(3);
+    expect(screen.getAllByText('待检测')).toHaveLength(3);
     expect(screen.queryByText(/需要下载/)).toBeNull();
   });
 });

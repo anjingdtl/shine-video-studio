@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SetupCenter } from '../components/SetupCenter';
-import { StudioStub, baseRoutes, jsonResponse } from './studioStub';
+import { StudioStub, baseRoutes, jsonResponse, setupSummary } from './studioStub';
 
 /**
  * Mainline V3（归一后）：一次点击提交持久整备任务，准入与下载由后端负责。
@@ -63,15 +63,15 @@ function prepareRoutes(): ReturnType<typeof baseRoutes> {
       status: 'QUEUED', task_id: 'setup-test', steps: ['RECONCILE', 'DOWNLOAD', 'TARGET', 'RECIPE', 'VALIDATE'],
       message: '等待后台开始',
     }) },
-    { method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse({
-      snapshot_version: 1, computed_at: '2026-11-16T00:00:00', project_id: 'proj-1',
-      installation: { selected: null, candidates: [], choice_required: false },
-      capabilities: {}, progress: [], primary_capability: 'image', action_required: null, blockers: [],
+    { method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(setupSummary({
+      project_id: 'proj-1',
+      primary_capability: 'image',
+      action_required: null,
       preparation: { status: 'RUNNING', task_id: 'setup-test', current: 'DOWNLOAD',
         steps: [{ id: 'RECONCILE', label: '核验并登记已有字节', status: 'DONE' },
                 { id: 'DOWNLOAD', label: '下载并安装缺失文件', status: 'RUNNING' }],
         done: 1, total: 2, message: '正在下载并安装' },
-    }) },
+    })) },
   ];
 }
 
@@ -85,7 +85,26 @@ async function detect() {
 
 describe('C-01：一次提交后台任务，浏览器不做全局一刀切', () => {
   it('只准备素材出图时，把 image 能力一次性交给后台任务', async () => {
-    stub = new StudioStub([...routesNoH3(), ...prepareRoutes()]);
+    let submitted = false;
+    stub = new StudioStub(routesNoH3());
+    stub.add({ method: 'POST', pattern: /setup\/prepare\/execute$/, respond: () => {
+      submitted = true;
+      return jsonResponse({
+        status: 'QUEUED', task_id: 'setup-test', steps: ['RECONCILE', 'DOWNLOAD', 'TARGET', 'RECIPE', 'VALIDATE'],
+        message: '等待后台开始',
+      });
+    } });
+    stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(setupSummary({
+      project_id: 'proj-1',
+      primary_capability: 'image',
+      action_required: null,
+      preparation: submitted
+        ? { status: 'RUNNING', task_id: 'setup-test', current: 'DOWNLOAD',
+          steps: [{ id: 'RECONCILE', label: '核验并登记已有字节', status: 'DONE' },
+                  { id: 'DOWNLOAD', label: '下载并安装缺失文件', status: 'RUNNING' }],
+          done: 1, total: 2, message: '正在下载并安装' }
+        : { status: 'IDLE', task_id: null, current: null, steps: [], done: 0, total: 0, message: null },
+    })) });
     const user = userEvent.setup();
     render(<SetupCenter projectId="proj-1" />);
     await detect();
@@ -106,7 +125,10 @@ describe('C-01：一次提交后台任务，浏览器不做全局一刀切', () 
 
 describe('C-02：H3 方案只约束 H3 能力', () => {
   it('没有可安装 H3 方案的机器仍能准备独立能力', async () => {
-    stub = new StudioStub([...routesNoH3(), ...prepareRoutes()]);
+    stub = new StudioStub(routesNoH3());
+    stub.add({ method: 'POST', pattern: /setup\/prepare\/execute$/, respond: () => jsonResponse({
+      status: 'QUEUED', task_id: 'setup-test', steps: ['RECONCILE', 'DOWNLOAD'], message: '等待后台开始',
+    }) });
     const user = userEvent.setup();
     render(<SetupCenter projectId="proj-1" />);
     await detect();

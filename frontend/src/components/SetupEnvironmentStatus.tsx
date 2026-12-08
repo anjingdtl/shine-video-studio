@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  AlertTriangle, Check, ChevronRight, Copy, Download, FolderOpen, Loader2, RefreshCw, X,
+  AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FolderOpen, Loader2, RefreshCw, X,
 } from 'lucide-react';
 import { api, json, setupCapabilityBadge } from '../api';
 import type { SetupCapabilityState, SetupVerdict } from '../api';
@@ -9,28 +9,24 @@ import { describeBlocker } from '../errorActions';
 /**
  * 「制作环境」的唯一事实视图。
  *
- * 这里渲染的每一个结论都来自服务端的 `/setup/summary`：本机找到的安装、每项
- * 能力已经走到哪一层、下一步是什么。界面不推断、不缓存判定、不维护第二套状态
- * 机——它只把服务器已经证明的事实翻译成一句人话和一个按钮。
- *
- * 两个硬约束写进了类型里：
- * - `facts.FILES_FOUND` 不等于 `FILES_VERIFIED`，更不等于 `RENDER_VERIFIED`；
- * - `PENDING_RECIPE` 不是「已就绪」，页面不能给它绿灯。
+ * 所有状态均来自服务端 `/setup/summary`：按「视频生成」「图片生成」「可选增强」
+ * 三类分组展示，使用统一卡片样式与易懂中文文案，不暴露底层工程码。
  */
 
 export type CapabilityKey =
   | 'h3'
+  | 'h3_fl2va'
+  | 'h3_motion_loras'
+  | 'h3_lms'
   | 'image'
   | 'moss_krea2'
   | 'moss_fast_lora'
   | 'moss_base'
-  | 'vlm'
-  | 'asr'
-  | 'relayvsr'
-  | 'h3_lms'
   | 'image_loras'
   | 'character_sheet'
-  | 'h3_motion_loras';
+  | 'relayvsr'
+  | 'vlm'
+  | 'asr';
 
 export type CapabilityFacts = {
   FILES_FOUND?: boolean;
@@ -54,7 +50,6 @@ export type SetupCapability = {
   label: string;
   catalog?: string;
   state: SetupCapabilityState;
-  /** 审片等可选增强：不占机器级「下一步」，卡片如实标注。 */
   optional?: boolean;
   facts: CapabilityFacts;
   summary: string;
@@ -63,7 +58,6 @@ export type SetupCapability = {
   missing_bytes?: number;
   required_files?: number;
   advisories?: Array<{ code?: string; message?: string }>;
-  /** 用户-facing 两步归一：①文件齐不齐 ②跑不跑得通。 */
   two_step?: {
     files: { state: string; label: string; missing_count?: number; missing_bytes?: number };
     run: { state: string; label: string; reason?: string };
@@ -110,7 +104,6 @@ export type SetupSummary = {
   snapshot_version: number;
   computed_at: string;
   project_id: string | null;
-  /** 这份快照描述的是哪套 H3 变体；null = 默认已验收那套。 */
   variant_id?: string | null;
   installation: {
     selected: InstallationCandidate | null;
@@ -130,36 +123,141 @@ export type SetupSummary = {
     message?: string | null; error?: string | null;
     capabilities?: CapabilityKey[];
   };
-  /** 与 /setup/verdict 同一份裁决（summary 内计算一次，各处只读）。 */
   verdict?: SetupVerdict;
   machine_progress?: MachineProgress;
   manual_download_root: string;
 };
 
-/** 机器级唯一进度投影：服务端汇总既有台账，前端只渲染。 */
 export type MachineProgress = {
   active: boolean; percent: number; label: string; detail: string; source: string;
 };
 
-export const CAPABILITY_ORDER: CapabilityKey[] = [
-  'h3', 'image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'vlm', 'asr', 'relayvsr', 'h3_lms', 'image_loras', 'character_sheet', 'h3_motion_loras',
+export type CapabilityGroup = {
+  id: 'video' | 'image' | 'optional';
+  title: string;
+  subtitle: string;
+  keys: CapabilityKey[];
+};
+
+export const CAPABILITY_GROUPS: CapabilityGroup[] = [
+  {
+    id: 'video',
+    title: '视频生成',
+    subtitle: '用于生成镜头视频，H3 视频生成为核心能力，其余按需启用',
+    keys: ['h3', 'h3_fl2va', 'h3_motion_loras', 'h3_lms'],
+  },
+  {
+    id: 'image',
+    title: '图片生成',
+    subtitle: '用于生成人物二视图定妆照、场景与道具参考图',
+    keys: ['image', 'moss_krea2', 'moss_fast_lora', 'moss_base', 'image_loras'],
+  },
+  {
+    id: 'optional',
+    title: '可选增强',
+    subtitle: '画质超分与智能质检辅助，不安装也不影响正常出片',
+    keys: ['relayvsr', 'vlm', 'asr'],
+  },
 ];
+
+export const CAPABILITY_ORDER: CapabilityKey[] = CAPABILITY_GROUPS.flatMap((group) => group.keys);
+
+const CLEAN_TITLES: Partial<Record<CapabilityKey, { raw: string; display: string }>> = {
+  h3: { raw: 'H3 视频生成', display: 'H3 视频生成' },
+  h3_fl2va: { raw: 'H3 FL2VA（首帧 / 首尾帧）', display: 'H3 首帧 / 首尾帧' },
+  h3_motion_loras: { raw: 'H3 专用 Motion LoRA（5 组预设 / 6 个权重）', display: 'H3 运镜预设' },
+  h3_lms: { raw: 'H3 LMS 细节精修（实验性）', display: 'H3 细节精修' },
+  image: { raw: '素材出图（Qwen-Image 2.1）', display: '素材出图（Qwen）' },
+  moss_krea2: { raw: 'MOSS + Krea 2 电影质感出图', display: 'MOSS + Krea 2 电影质感' },
+  moss_fast_lora: { raw: 'MOSS 4步加速 LoRA', display: 'MOSS 4 步加速' },
+  moss_base: { raw: 'MOSS Base 底座模式', display: 'MOSS Base 底座' },
+  image_loras: { raw: '生图风格 LoRA 包', display: '生图风格包' },
+  relayvsr: { raw: 'RelayVSR 2X 精修', display: 'RelayVSR 2X 超分' },
+  vlm: { raw: '画面审片', display: '画面审片' },
+  asr: { raw: '语音核对', display: '语音核对' },
+};
+
+const CAPABILITY_ROLE_HINT: Partial<Record<CapabilityKey, string>> = {
+  h3: '核心视频生成引擎，用于拍摄每集镜头。',
+  h3_fl2va: '支持纯空镜首帧和首尾帧续拍。',
+  h3_motion_loras: '提供 5 组镜头运动风格预设。',
+  h3_lms: '同分辨率画面细节增强（按需开启）。',
+  image: '用于人物二视图定妆照、场景与道具参考图。',
+  moss_krea2: '更高电影质感的角色与场景出图引擎。',
+  moss_fast_lora: '配合 MOSS 使用，加快出图速度。',
+  moss_base: 'MOSS 的另一种基础画风模型。',
+  image_loras: '提供写实、奇幻等生图风格扩展。',
+  relayvsr: '后期成片时将视频清晰度放大 2 倍。',
+  vlm: '出片时自动检查画面一致性并给出建议。',
+  asr: '核对生成对白是否念错、漏念并给出建议。',
+};
 
 function gib(bytes?: number | null): string {
   if (!bytes) return '0 GiB';
   return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 }
 
-function factChips(capability: SetupCapability): Array<{ label: string; ok: boolean }> {
-  const facts = capability.facts ?? {};
-  const chips = [
-    { label: '文件', ok: !!facts.FILES_FOUND },
-    { label: '核验', ok: !!facts.FILES_VERIFIED },
-    { label: '绑定', ok: !!facts.INSTANCE_BOUND },
-    { label: '运行核对', ok: !!facts.WORKFLOW_VALIDATED },
-    { label: '真实出片', ok: !!facts.RENDER_VERIFIED },
-  ];
-  return chips;
+function displayTitle(key: CapabilityKey, rawLabel: string): string {
+  const entry = CLEAN_TITLES[key];
+  if (entry && rawLabel === entry.raw) return entry.display;
+  return rawLabel;
+}
+
+function cleanCopy(text?: string | null): string {
+  if (!text) return '';
+  return text
+    .replace(/还没有核对：Ref2VA。核对会启动受管渲染器并读它的真实节点表。?/g, '模型文件已齐，点击下方按钮即可完成核对并启用。')
+    .replace(/资源与实例都已就位，还没核对运行合同。?/g, '模型文件已就位，点击下方按钮即可完成启用。')
+    .replace(/还没有在本机真实服务上核对节点与输入。?/g, '点击按钮即可自动核对本机环境并启用。')
+    .replace(/已经在本机真实生成并留证。?/g, '已就绪，可直接使用。')
+    .replace(/权重与本机 ComfyUI 节点已就绪，可直接在素材中心与作品中使用。?/g, '已就绪，可直接在素材与作品中使用。')
+    .replace(/已核验可下载权重；未公开 pin 的两项可通过 LoRA 导入。本能力缺席时使用原生 H3。?/g, '运镜预设已就绪，拍摄时可按需选用。')
+    .replace(/本机已检测到 FL2VA 主权重与默认 8 步加速 LoRA（0 下载），支持纯空镜 I2VA 与首尾帧 FL2VA。?/g, '已就绪，支持空镜首帧与首尾帧续拍。')
+    .replace(/可选增强未就绪：缺少 FL2VA 权重，不影响默认 Ref2VA 拍摄。?/g, '未检测到首尾帧模型，不影响正常视频生成。')
+    .replace(/审片资源已就绪，将在出片质检时自动提供建议。?/g, '已就绪，出片质检时自动提供建议。')
+    .replace(/本机还没有这套资源。?/g, '尚未安装，点击下方按钮可自动下载。')
+    .replace(/待核对运行合同/g, '待启用')
+    .replace(/核对运行合同/g, '核对环境')
+    .replace(/受管渲染器/g, '本机渲染环境')
+    .replace(/受管目录/g, '模型目录')
+    .replace(/（0 下载）/g, '')
+    .trim();
+}
+
+function looksRawError(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/^\d{3}:\s*\{/.test(trimmed)) return true;
+  if (trimmed.startsWith('{') && trimmed.includes('code')) return true;
+  if (/^[A-Z][A-Z0-9_]{3,}$/.test(trimmed)) return true;
+  return false;
+}
+
+function extractRawErrorCode(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const blockerMatch = raw.match(/['"]blockers['"]\s*:\s*\[\s*['"]([A-Z0-9_]+)['"]/);
+  if (blockerMatch) return blockerMatch[1];
+  const codeMatch = raw.match(/['"]code['"]\s*:\s*['"]([A-Z0-9_]+)['"]/);
+  if (codeMatch) return codeMatch[1];
+  const bare = raw.trim();
+  if (/^[A-Z][A-Z0-9_]{3,}$/.test(bare)) return bare;
+  return undefined;
+}
+
+export function formatSetupError(code?: string | null, rawMessage?: string | null): string {
+  const message = (rawMessage ?? '').trim();
+  const resolvedCode = extractRawErrorCode(message) || code;
+  if (message && !looksRawError(message)) {
+    const fault = resolvedCode ? describeBlocker(resolvedCode, message) : null;
+    if (fault && fault.reason && fault.reason !== resolvedCode) {
+      return `${fault.reason.trim().replace(/[。！？.!?]+$/u, '')}。`;
+    }
+    return `${cleanCopy(message).replace(/[。！？.!?]+$/u, '')}。`;
+  }
+  const fault = describeBlocker(resolvedCode ?? undefined, '');
+  const reasonText = `${fault.reason.trim().replace(/[。！？.!?]+$/u, '')}。`;
+  const whyText = fault.why ? ` ${fault.why.trim().replace(/[。！？.!?]+$/u, '')}。` : '';
+  return `${reasonText}${whyText}`;
 }
 
 async function copyText(value: string): Promise<void> {
@@ -172,19 +270,24 @@ async function copyText(value: string): Promise<void> {
 
 type Props = {
   projectId: string;
-  /** The director page shows the same facts but performs nothing. */
   readOnly?: boolean;
   refreshEpoch?: number;
-  /** 用户选定的 H3 变体：h3 能力的事实必须跟着它走，而不是默认那套。 */
   variantId?: string | null;
+  detectedAt?: string;
+  selectedCaps?: Partial<Record<CapabilityKey, boolean>>;
+  onToggleCap?: (capability: CapabilityKey, checked: boolean) => void;
+  hardwareSlot?: ReactNode;
+  videoHeaderSlot?: ReactNode;
+  onRefreshAll?: () => void;
   onPrepare?: (capability: CapabilityKey, summary: SetupSummary) => void | Promise<void>;
   onGoSettings?: () => void;
   onSummary?: (summary: SetupSummary | null) => void;
 };
 
 export function SetupEnvironmentStatus({
-  projectId, readOnly = false, refreshEpoch = 0, variantId = null, onPrepare,
-  onGoSettings, onSummary,
+  projectId, readOnly = false, refreshEpoch = 0, variantId = null, detectedAt,
+  selectedCaps, onToggleCap, hardwareSlot, videoHeaderSlot, onRefreshAll,
+  onPrepare, onGoSettings, onSummary,
 }: Props) {
   const [summary, setSummary] = useState<SetupSummary | null>(null);
   const [error, setError] = useState('');
@@ -217,10 +320,8 @@ export function SetupEnvironmentStatus({
     }
   }, [projectId, variantId, onSummary]);
 
-  // 打开页面就检测：不需要先点「检测本机」才看到环境。
   useEffect(() => { void load(); }, [load, refreshEpoch]);
 
-  // 后台在推进时跟着刷新；准备完成后自动停。
   useEffect(() => {
     const status = summary?.preparation?.status;
     if (status !== 'QUEUED' && status !== 'RUNNING') return;
@@ -239,7 +340,8 @@ export function SetupEnvironmentStatus({
       await onPrepare(capability, summary);
       await load();
     } catch (problem) {
-      setActionError({ capability, message: problem instanceof Error ? problem.message : String(problem) });
+      const raw = problem instanceof Error ? problem.message : String(problem);
+      setActionError({ capability, message: formatSetupError(undefined, raw) });
     } finally {
       submitting.current = false;
       if (mounted.current) setBusy('');
@@ -249,10 +351,7 @@ export function SetupEnvironmentStatus({
   async function handleAction() {
     const action = summary?.action_required;
     if (!action) return;
-    if (action.action === 'CHOOSE_INSTALLATION') {
-      // 选哪一套必须是人点的：这里不替人挑列表第一项。
-      return;
-    }
+    if (action.action === 'CHOOSE_INSTALLATION') return;
     if (action.action === 'PREPARE_ENVIRONMENT' || action.action === 'RECONCILE'
         || action.action === 'SCAN'
         || (action.action === 'TRIAL'
@@ -260,8 +359,6 @@ export function SetupEnvironmentStatus({
                 || action.capability === 'moss_krea2'
                 || action.capability === 'moss_fast_lora'
                 || action.capability === 'moss_base'))) {
-      // 只有一个执行入口：核验、登记、下载、绑定、运行核验都是同一个「一键准备」
-      // 后台任务的步骤。H3 真实出片属于作品「⑥ 视频生产」，不在基础配置伪造试镜按钮。
       if (action.capability) await prepareCapability(action.capability);
       return;
     }
@@ -285,157 +382,57 @@ export function SetupEnvironmentStatus({
   const prepWaitHint = prepActive ? '后台正在整备另一项能力，请等待完成后继续' : undefined;
   const verdict = summary
     ? (summary.action_required
-      ? summary.action_required.reason
-      : '这台电脑的制作环境已经准备好，可以继续制作。')
-    : (error ? `读取本机环境失败：${error}` : '正在读取这台电脑的环境…');
+      ? cleanCopy(summary.action_required.reason)
+      : '本机制作环境已就绪，可以开始创作。')
+    : (error ? `读取本机环境失败：${formatSetupError(undefined, error)}` : '正在检测这台电脑的环境…');
+
+  const showTopAction = !readOnly && summary?.action_required
+    && summary.action_required.action !== 'SELECT_PROJECT'
+    && !(summary.action_required.action === 'TRIAL' && summary.action_required.capability === 'h3')
+    && !summary.installation.choice_required;
 
   return <div className="setup-env" data-testid="setup-environment">
-    <div className="setup-env-head">
-      <div>
-        <div className="section-kicker">00 / 制作环境</div>
-        {readOnly && <h2>制作环境</h2>}
-        <p className="setup-verdict"><b>{verdict}</b></p>
+    <div className="setup-overview-card">
+      <div className="setup-env-head">
+        <div>
+          <h2>制作环境</h2>
+          {!summary && error
+            ? <p className="form-error" role="alert">{verdict}</p>
+            : <p className="setup-verdict">{verdict}</p>}
+        </div>
+        <div className="setup-head-actions">
+          {detectedAt && <span className="setup-stamp">上次检测 {new Date(detectedAt).toLocaleTimeString()}</span>}
+          {showTopAction && summary?.action_required && (
+            <button type="button" className="btn-primary" disabled={!!busy || prepActive} title={prepWaitHint}
+              onClick={() => void handleAction()}>
+              {busy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+              {cleanCopy(summary.action_required.label)}
+            </button>
+          )}
+          <button type="button" className="btn-secondary" disabled={!!busy}
+            onClick={() => { void load(); onRefreshAll?.(); }}>
+            {busy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+            重新检查
+          </button>
+        </div>
       </div>
-      <button type="button" className="btn-secondary" disabled={!!busy}
-        onClick={() => void load()}>
-        {busy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-        重新检查
-      </button>
-    </div>
 
-    {summary && <>
-      {chosen && <p className="run-hint" data-testid="setup-installation">
-        使用的 ComfyUI：{chosen.root}
+      {chosen && <p className="setup-install-line" data-testid="setup-installation">
+        当前 ComfyUI：{chosen.root}
         {chosen.port ? ` · 端口 ${chosen.port}` : ''}
-        {chosen.adopted ? ' · 复用本机 ComfyUI 的模型与节点包（受管启动与显存保护）' : ''}
+        {chosen.adopted ? ' · 复用本机模型与插件' : ' · 工作台内置环境'}
       </p>}
-      {summary.installation.choice_required && <div className="setup-choice" role="group" aria-label="选择本机安装">
+
+      {hardwareSlot}
+
+      {summary?.installation.choice_required && <div className="setup-choice" role="group" aria-label="选择本机安装">
         <b>这台电脑上找到不止一套 ComfyUI</b>
-        <span>选一次就好，之后会记住；只有使用权会变的那次才需要你确认。</span>
+        <span>选择一套作为默认环境，之后会自动记住。</span>
         {summary.installation.candidates.map((row) => <button key={row.root} type="button"
           className="btn-secondary setup-choice-row" onClick={() => void chooseInstallation(row)}>
           <span>{row.root}</span><em>{row.reason}</em>
         </button>)}
       </div>}
-
-      <div className="setup-caps-grid">
-        {CAPABILITY_ORDER.map((key) => {
-          const cap = summary.capabilities[key];
-          if (!cap) return null;
-          const chips = factChips(cap);
-          const preparingCard = cap.two_step?.run.state === 'PREPARING';
-          const cardStateClass = preparingCard ? 'bound' : cap.state.toLowerCase();
-          const stateBadgeLabel = setupCapabilityBadge(key, cap);
-          const ownsTask = preparation?.capabilities?.includes(key)
-            || (key === 'character_sheet' && preparation?.capabilities?.includes('image'));
-          const ownsUnfinishedTask = ownsTask && !!cap.next_step;
-          const submittingCard = busy === key;
-          return <article key={key} aria-label={cap.label} aria-busy={submittingCard || preparingCard}
-            className={`setup-cap-card setup-cap-${cardStateClass}`}>
-            <header>
-              <b>{cap.label}</b>
-              {cap.optional && <span className="setup-cap-optional">可选增强</span>}
-              <span className="setup-cap-state">{stateBadgeLabel}</span>
-            </header>
-            <p>{cap.summary}</p>
-            {submittingCard && <p className="run-hint" role="status">
-              <Loader2 size={13} className="spin" /> 正在提交{cap.label}整备请求…
-            </p>}
-            {ownsUnfinishedTask && prepActive && <p className="run-hint" role="status">
-              <Loader2 size={13} className="spin" /> {summary.machine_progress?.detail || preparation?.message || '已排队，等待后台开始整备。'}
-            </p>}
-            {actionError?.capability === key && <p className="form-error" role="alert">{actionError.message}</p>}
-            {ownsUnfinishedTask && preparation?.status === 'FAILED' && <p className="form-error" role="alert">
-              {preparation.message || describeBlocker(preparation.error ?? undefined, '').reason} 已完成的步骤会保留，点击下方按钮继续。
-            </p>}
-            {(cap.advisories ?? []).filter((row) => row.message).length > 0 && <ul className="setup-cap-advisories">
-              {(cap.advisories ?? []).filter((row) => row.message).map((row, index) => <li key={row.code ?? index}>
-                <AlertTriangle size={11} /> {row.message}
-              </li>)}
-            </ul>}
-            {cap.two_step ? <div className="setup-two-step">
-              <div className={`setup-step-row files-${cap.two_step.files.state.toLowerCase()}`}>
-                <span className="setup-step-key">① 文件</span>
-                {cap.two_step.files.state === 'READY' ? <Check size={11} /> : <X size={11} />}
-                <span>{cap.two_step.files.label}</span>
-              </div>
-              <div className={`setup-step-row run-${cap.two_step.run.state.toLowerCase()}`}>
-                <span className="setup-step-key">② 运行</span>
-                {cap.two_step.run.state === 'READY' ? <Check size={11} />
-                  : cap.two_step.run.state === 'PREPARING' ? <span className="setup-phase-dot" />
-                    : <X size={11} />}
-                <span>{cap.two_step.run.label}{cap.two_step.run.reason ? ` · ${cap.two_step.run.reason}` : ''}</span>
-              </div>
-            </div> : <div className="setup-cap-facts">
-              {chips.map((chip) => <span key={chip.label} className={chip.ok ? 'ok' : ''}>
-                {chip.ok ? <Check size={10} /> : <X size={10} />}{chip.label}
-              </span>)}
-            </div>}
-            {cap.two_step && !readOnly && (() => {
-              const run = cap.two_step.run.state;
-              if (run === 'READY') return null;
-              // 整备任务正在推进这项能力：进度面板是唯一事实视图，
-              // 不再挂一个只会重排同一任务的「跑不通」按钮。
-              if (run === 'PREPARING') return null;
-              const action = cap.next_step;
-              if (action?.action === 'TRIAL' && key === 'h3') {
-                return <p className="run-hint">运行合同已核对，可在作品的「⑥ 视频生产」开始真实试镜。</p>;
-              }
-              let label = '一键整备并启用';
-              if (cap.two_step.files.state === 'MISSING') {
-                label = `下载安装缺文件${cap.missing_bytes ? `（约 ${gib(cap.missing_bytes)}）` : ''}`;
-              } else if (cap.two_step.files.state === 'UNKNOWN' || action?.action === 'SCAN') {
-                label = '重新检索并整备';
-              } else if (key === 'image_loras') {
-                label = '整备生图风格 LoRA';
-              } else if (key === 'relayvsr') {
-                label = '一键整备 RelayVSR';
-              } else if (key === 'character_sheet') {
-                label = '整备角色二视图定妆照';
-              } else if (key === 'moss_fast_lora') {
-                label = '一键整备 MOSS 4步加速 LoRA';
-              } else if (key === 'moss_base') {
-                label = '一键整备 MOSS Base 底座';
-              } else if (key === 'moss_krea2') {
-                label = '一键整备 MOSS + Krea 2';
-              }
-              return <button type="button" className="btn-primary setup-cap-fix"
-                disabled={!!busy || prepActive || !onPrepare} aria-busy={submittingCard}
-                title={prepWaitHint} onClick={() => void prepareCapability(key)}>
-                {submittingCard ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-                {submittingCard ? '正在提交整备…' : label}
-              </button>;
-            })()}
-            {cap.missing_files.length > 0 && <button type="button" className="btn-text"
-              onClick={() => setOpenFiles(openFiles === key ? null : key)}>
-              <ChevronRight size={11} />
-              缺少 {cap.missing_files.length} 个文件（{gib(cap.missing_bytes)}）
-            </button>}
-            {openFiles === key && <div className="setup-missing">
-              <p>把文件按原文件名放进下面这个目录即可；系统会自己发现、核验并继续安装。</p>
-              <div className="setup-missing-row">
-                <code>{summary.manual_download_root}</code>
-                <button type="button" className="btn-text" onClick={() => void copyText(summary.manual_download_root)}>
-                  <Copy size={11} />复制目录
-                </button>
-              </div>
-              <ul>
-                {cap.missing_files.slice(0, 40).map((row) => <li key={`${row.component_id}:${row.relative_path}`}>
-                  <span>{row.filename ?? row.relative_path}</span>
-                  <em>{gib(row.size)}</em>
-                  {row.url && <a href={row.url} target="_blank" rel="noreferrer">打开下载链接</a>}
-                  <button type="button" className="btn-text" onClick={() => void copyText(row.url ?? '')}>
-                    <Copy size={10} />复制链接
-                  </button>
-                  <button type="button" className="btn-text" onClick={() => void copyText(row.save_to ?? '')}>
-                    <FolderOpen size={10} />复制保存位置
-                  </button>
-                </li>)}
-              </ul>
-            </div>}
-          </article>;
-        })}
-      </div>
 
       {preparation && preparation.status !== 'IDLE' && (() => {
         const FILE_STEPS = ['SCAN', 'RECONCILE', 'DOWNLOAD', 'INSTANCE', 'TARGET'];
@@ -453,87 +450,172 @@ export function SetupEnvironmentStatus({
           <div className={`setup-step-row files-${st.toLowerCase()}`}>
             <span className="setup-step-key">{key}</span>
             {st === 'DONE' ? <Check size={11} /> : st === 'FAILED' ? <AlertTriangle size={11} /> : <span className="setup-phase-dot" />}
-            <span>{label}{st === 'RUNNING' ? '（进行中）' : st === 'FAILED' ? '（停下，见明细）' : ''}</span>
+            <span>{label}{st === 'RUNNING' ? '（进行中）' : st === 'FAILED' ? '（需要处理）' : ''}</span>
           </div>
         );
+        const cleanPrepMessage = preparation.status === 'FAILED'
+          ? ''
+          : (preparation.message && !looksRawError(preparation.message) ? cleanCopy(preparation.message) : '');
         return <div className="setup-preparation" role="status">
-          <b>{preparation.status === 'DONE' || preparation.status === 'DONE_WITH_WARNINGS'
-            ? '制作环境准备结束'
-            : preparation.status === 'FAILED' ? '准备在中途停下'
-              : '正在后台准备（关闭页面也会继续）'}</b>
-          <span>{preparation.message ?? ''}</span>
-          <div className="setup-two-step">
-            {phaseRow('①', '文件整备：查找复用或下载缺失模型', filePhase)}
-            {phaseRow('②', '启用配置：绑定并核对本机可用节点', runPhase)}
+          <div className="setup-preparation-head">
+            <b>{preparation.status === 'DONE' || preparation.status === 'DONE_WITH_WARNINGS'
+              ? '本轮整备已完成'
+              : preparation.status === 'FAILED' ? '整备在中途暂停'
+                : '正在后台准备（关闭页面也会继续）'}</b>
+            {cleanPrepMessage && <span>{cleanPrepMessage}</span>}
           </div>
-          <details className="setup-details">
-            <summary><ChevronRight size={12} /> 工程明细（{preparation.steps.length} 步）</summary>
-            <ol>
-              {preparation.steps.map((step) => <li key={step.id} className={`setup-step-${step.status.toLowerCase()}`}>
-                {step.status === 'DONE' ? <Check size={10} />
-                  : step.status === 'FAILED' ? <AlertTriangle size={10} /> : <span className="setup-phase-dot" />}
-                {step.label}{step.detail ? ` · ${step.detail}` : ''}
-              </li>)}
-            </ol>
-          </details>
-          {preparation.status === 'FAILED' && (() => {
-            // 失败原因挂同一张错误码映射表：裸类名（ValueError）不是原因。
-            const fault = describeBlocker(preparation.error ?? undefined, preparation.message ?? '');
-            const reasonText = `${fault.reason.trim().replace(/[。！？.!?]+$/u, '')}。`;
-            const whyText = fault.why ? ` ${fault.why.trim().replace(/[。！？.!?]+$/u, '')}。` : '';
-            return <p className="form-error">
-              {reasonText}{whyText} 已完成的步骤会保留，点击对应能力卡片按钮即可继续。
-            </p>;
-          })()}
+          <div className="setup-two-step setup-two-step-inline">
+            {phaseRow('文件', '查找或下载所需模型', filePhase)}
+            {phaseRow('启用', '完成配置并核对可用性', runPhase)}
+          </div>
+          {preparation.status === 'FAILED' && <p className="form-error">
+            {formatSetupError(preparation.error, preparation.message)} 已完成的步骤会保留，点击对应卡片按钮即可继续。
+          </p>}
         </div>;
       })()}
+    </div>
 
-      {!readOnly && summary.action_required && summary.action_required.action !== 'SELECT_PROJECT'
-        && !(summary.action_required.action === 'TRIAL' && summary.action_required.capability === 'h3')
-        && !summary.installation.choice_required
-        && <div className="setup-primary-action">
-          <button type="button" className="btn-primary" disabled={!!busy || prepActive} title={prepWaitHint}
-            onClick={() => void handleAction()}>
-            {busy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
-            {summary.action_required.label}
-          </button>
-          <span className="run-hint">{summary.action_required.reason}</span>
-        </div>}
-      {readOnly && <p className="run-hint">
-        这里是只读摘要。完整整备在「设置 → 制作环境」一处完成。
-        {onGoSettings && <button type="button" className="btn-text" onClick={onGoSettings}>去设置处理</button>}
-      </p>}
-
-      {summary.optional_capabilities && Object.keys(summary.optional_capabilities).length > 0 && (
-        <div className="setup-optional-capabilities" data-testid="setup-optional-capabilities" style={{ marginTop: 10 }}>
-          <div className="run-hint" style={{ marginBottom: 4 }}>
-            按需可选增强（仅在启用对应加速、二采精修、音视频参考或超分时生效，不影响基础 1 图 H3 拍摄）：
-          </div>
-          <div className="setup-cap-facts">
-            {Object.values(summary.optional_capabilities).map((opt) => (
-              <span
-                key={opt.key}
-                className={opt.available ? 'ok' : ''}
-                title={opt.impact ?? ''}
-              >
-                {opt.available ? <Check size={10} /> : <X size={10} />}
-                {opt.label}：{opt.available ? '已就绪' : opt.status === 'UNVERIFIED' ? '待核验（可选）' : '可选未配置'}
-              </span>
-            ))}
-          </div>
+    {summary && CAPABILITY_GROUPS.map((group) => {
+      const items = group.keys
+        .map((key) => ({ key, cap: summary.capabilities[key] }))
+        .filter((entry): entry is { key: CapabilityKey; cap: SetupCapability } => Boolean(entry.cap));
+      if (items.length === 0 && !(group.id === 'video' && videoHeaderSlot)) return null;
+      return <section className="setup-category-section" id={`setup-group-${group.id}`} key={group.id} aria-label={group.title}>
+        <div className="setup-category-head">
+          <h3>{group.title}</h3>
+          <span>{group.subtitle}</span>
         </div>
-      )}
 
-      {summary.blockers.length > 0 && <details className="setup-details">
-        <summary><ChevronRight size={12} /> 诊断与审计（{summary.blockers.length}）</summary>
-        <div className="setup-detail-body">
-          <p>{summary.blockers.join('、')}</p>
-          <p className="run-hint">快照版本 {summary.snapshot_version} · 计算于 {new Date(summary.computed_at).toLocaleString()}</p>
+        {group.id === 'video' && videoHeaderSlot}
+
+        <div className="setup-caps-grid">
+          {items.map(({ key, cap }) => {
+            const preparingCard = cap.two_step?.run.state === 'PREPARING';
+            const readyCard = cap.state === 'READY' || cap.state === 'VERIFIED_RENDER';
+            const cardStateClass = preparingCard ? 'bound' : readyCard ? 'ready' : cap.state.toLowerCase();
+            const stateBadgeLabel = setupCapabilityBadge(key, cap);
+            const ownsTask = preparation?.capabilities?.includes(key);
+            const ownsUnfinishedTask = ownsTask && !readyCard && !!cap.next_step;
+            const submittingCard = busy === key;
+            const canSelect = Boolean(onToggleCap) && !readOnly && key !== 'h3_fl2va';
+            const checked = Boolean(selectedCaps?.[key]);
+            const titleText = displayTitle(key, cap.label);
+            const description = cleanCopy(cap.summary) || CAPABILITY_ROLE_HINT[key] || '';
+            const advisoryMessages = (cap.advisories ?? [])
+              .map((row) => cleanCopy(row.message))
+              .filter((msg) => Boolean(msg) && msg !== description && !looksRawError(msg));
+            const uniqueAdvisory = advisoryMessages.find((msg) => !cap.two_step?.run.reason || !cleanCopy(cap.two_step.run.reason).includes(msg));
+
+            return <article key={key} aria-label={cap.label} aria-busy={submittingCard || preparingCard}
+              className={`setup-cap-card setup-cap-${cardStateClass}${checked ? ' is-selected' : ''}`}>
+              <header>
+                <div className="setup-cap-title-wrap">
+                  {canSelect && <input
+                    type="checkbox"
+                    aria-label={cap.label}
+                    checked={checked}
+                    disabled={!!busy || prepActive}
+                    onChange={(event) => onToggleCap?.(key, event.target.checked)}
+                  />}
+                  <b>{titleText}</b>
+                </div>
+                <span className="setup-cap-state">{stateBadgeLabel}</span>
+              </header>
+
+              <p className="setup-cap-desc">{description}</p>
+
+              {submittingCard && <p className="run-hint" role="status">
+                <Loader2 size={13} className="spin" /> 正在提交{cap.label}整备请求…
+              </p>}
+              {ownsUnfinishedTask && prepActive && <p className="run-hint" role="status">
+                <Loader2 size={13} className="spin" /> {summary.machine_progress?.detail || preparation?.message || '已排队，等待后台开始整备。'}
+              </p>}
+              {actionError?.capability === key && <p className="form-error" role="alert">{actionError.message}</p>}
+              {ownsUnfinishedTask && preparation?.status === 'FAILED' && <p className="form-error" role="alert">
+                {formatSetupError(preparation.error, preparation.message)} 已完成的步骤会保留，点击下方按钮继续。
+              </p>}
+
+              {uniqueAdvisory && !readyCard && <p className="setup-cap-hint">
+                <AlertTriangle size={12} /> {uniqueAdvisory}
+              </p>}
+
+              {cap.two_step && <div className="setup-two-step">
+                <div className={`setup-step-row files-${cap.two_step.files.state.toLowerCase()}`}>
+                  <span className="setup-step-key">文件</span>
+                  {cap.two_step.files.state === 'READY' ? <Check size={11} /> : <X size={11} />}
+                  <span>{cleanCopy(cap.two_step.files.label)}</span>
+                </div>
+                <div className={`setup-step-row run-${cap.two_step.run.state.toLowerCase()}`}>
+                  <span className="setup-step-key">状态</span>
+                  {cap.two_step.run.state === 'READY' ? <Check size={11} />
+                    : cap.two_step.run.state === 'PREPARING' ? <span className="setup-phase-dot" />
+                      : <X size={11} />}
+                  <span>
+                    {cleanCopy(cap.two_step.run.label)}
+                    {cap.two_step.run.reason ? ` · ${cleanCopy(cap.two_step.run.reason)}` : ''}
+                  </span>
+                </div>
+              </div>}
+
+              {cap.two_step && !readOnly && (() => {
+                const run = cap.two_step.run.state;
+                if (run === 'READY' || run === 'PREPARING') return null;
+                if (key === 'h3_fl2va') return null;
+                const action = cap.next_step;
+                if (action?.action === 'TRIAL' && key === 'h3') {
+                  return <p className="run-hint">环境已就绪，可在作品的「视频生产」开始出片。</p>;
+                }
+                let label = '一键整备并启用';
+                if (cap.two_step.files.state === 'MISSING') {
+                  label = `下载安装缺文件${cap.missing_bytes ? `（约 ${gib(cap.missing_bytes)}）` : ''}`;
+                } else if (cap.two_step.files.state === 'UNKNOWN' || action?.action === 'SCAN') {
+                  label = '重新检索并整备';
+                }
+                return <button type="button" className="btn-primary setup-cap-fix"
+                  disabled={!!busy || prepActive || !onPrepare} aria-busy={submittingCard}
+                  title={prepWaitHint} onClick={() => void prepareCapability(key)}>
+                  {submittingCard ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                  {submittingCard ? '正在提交整备…' : label}
+                </button>;
+              })()}
+
+              {cap.missing_files.length > 0 && <button type="button" className="btn-text setup-missing-toggle"
+                onClick={() => setOpenFiles(openFiles === key ? null : key)}>
+                {openFiles === key ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                缺少 {cap.missing_files.length} 个文件（{gib(cap.missing_bytes)}）
+              </button>}
+              {openFiles === key && <div className="setup-missing">
+                <p>也可手动下载并按原文件名放入下面目录，系统会自动识别：</p>
+                <div className="setup-missing-row">
+                  <code>{summary.manual_download_root}</code>
+                  <button type="button" className="btn-text" onClick={() => void copyText(summary.manual_download_root)}>
+                    <Copy size={11} />复制目录
+                  </button>
+                </div>
+                <ul>
+                  {cap.missing_files.slice(0, 40).map((row) => <li key={`${row.component_id}:${row.relative_path}`}>
+                    <span>{row.filename ?? row.relative_path}</span>
+                    <em>{gib(row.size)}</em>
+                    {row.url && <a href={row.url} target="_blank" rel="noreferrer">下载链接</a>}
+                    <button type="button" className="btn-text" onClick={() => void copyText(row.url ?? '')}>
+                      <Copy size={10} />复制链接
+                    </button>
+                    <button type="button" className="btn-text" onClick={() => void copyText(row.save_to ?? '')}>
+                      <FolderOpen size={10} />复制保存位置
+                    </button>
+                  </li>)}
+                </ul>
+              </div>}
+            </article>;
+          })}
         </div>
-      </details>}
-    </>}
+      </section>;
+    })}
 
-    {!summary && error && <p className="form-error" role="alert">读取本机环境失败：{error}</p>}
+    {readOnly && summary && <p className="run-hint">
+      当前为只读状态，请在「基础配置」完成环境整备。
+      {onGoSettings && <button type="button" className="btn-text" onClick={onGoSettings}>前往配置</button>}
+    </p>}
   </div>;
 }
 

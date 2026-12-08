@@ -138,16 +138,18 @@ describe('空数据库与两层界面入口', () => {
     expect([...positions].sort((left, right) => left - right)).toEqual(positions);
   });
 
-  it('基础配置在导演模式内提供安装、模型与可选音色三个入口', async () => {
+  it('基础配置收束为本机生成环境与文本模型两个分页，并在环境页展示三类分组卡片', async () => {
     const user = userEvent.setup();
     render(<App />);
     await screen.findAllByText('雾港夜账');
     await user.click(screen.getByRole('button', { name: /基础配置/ }));
     expect(await screen.findByRole('heading', { name: /先把机器调好/ })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '② 文本模型' }));
+    expect(await screen.findByRole('heading', { name: '视频生成' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '图片生成' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '可选增强' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /独立能力/ })).toBeNull();
+    await user.click(screen.getByRole('tab', { name: /② 文本模型/ }));
     expect(await screen.findByRole('heading', { name: /AI 模型/ })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '③ 独立能力（可选）' }));
-    expect(await screen.findByText(/这三项都不影响出片/)).toBeInTheDocument();
   });
 
   it('已有项目时默认导演工作台;专业切换已下线,高级设置可达', async () => {

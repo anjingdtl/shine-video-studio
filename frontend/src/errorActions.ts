@@ -198,8 +198,39 @@ export const ERROR_ACTIONS: Record<string, ErrorAction> = {
   REAL_RUNTIME_NOT_ACTIVATED: { reason: '真实制作配置还没验证激活', action: { label: '去基础配置完成', target: 'setup-env' } },
   SERVICE_VALIDATION_REQUIRED: { reason: '本机服务或工作流变化，需要重新验证', action: { label: '去重新验证', target: 'setup-env' } },
   ACTIVE_RUNTIME_CONFIGURATION_CHANGED: {
-    reason: '本机制作环境的固定文件或运行配方发生了变化，需要重新核对配置',
-    why: '在基础配置的「H3 视频生成」卡片点击「一键绑定渲染器并核对运行合同」即可重新生成配置并完成验证激活。',
+    reason: '本机 ComfyUI 环境或文件发生了变化，需要重新核对',
+    why: '点击「H3 视频生成」卡片下方的「一键启用」即可自动重新配置并启用。',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_INSTALLATION_CHANGED: {
+    reason: '当前 ComfyUI 的文件或插件发生了变化，需要重新核对',
+    why: '请点击对应能力卡片的按钮重新整备，系统会自动复用已有文件。',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_CAPABILITY_MODEL_EVIDENCE_INCOMPLETE: {
+    reason: '该能力的模型文件尚未完成落位核验',
+    why: '请点击对应能力卡片的按钮继续整备，已下载的文件会自动保留。',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_H3_MODEL_EVIDENCE_INCOMPLETE: {
+    reason: 'H3 视频模型文件尚未完成核验',
+    why: '请点击「H3 视频生成」卡片的按钮重新整备。',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_COMFY_FILES_CHANGED: {
+    reason: 'ComfyUI 模型文件发生了变化，需要重新核对',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_COMFY_NODES_CHANGED: {
+    reason: 'ComfyUI 插件节点发生了变化，需要重新核对',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_COMFY_REVISION_CHANGED: {
+    reason: 'ComfyUI 程序版本发生了变化，需要重新核对',
+    action: { label: '去基础配置核对', target: 'setup-env' },
+  },
+  ADOPTED_COMFY_PYTHON_CHANGED: {
+    reason: 'ComfyUI 运行环境发生了变化，需要重新核对',
     action: { label: '去基础配置核对', target: 'setup-env' },
   },
   RUNTIME_CONFIGURATION_REQUIRES_IDLE_AND_RECONCILED_WORK: {

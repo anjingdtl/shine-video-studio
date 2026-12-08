@@ -283,6 +283,6 @@ describe('本机已有 H3 文件时的诚实表述', () => {
     stub = new StudioStub(routes4070());
     render(<SetupCenter projectId="proj-1" />);
     await detect();
-    expect(screen.getByText(/本机已有这套权重，但当前硬件不具备这一方案的正式生产准入条件/)).toBeTruthy();
+    expect(screen.getByText(/本机已有该模型，但当前硬件暂不支持正式生成/)).toBeTruthy();
   });
 });

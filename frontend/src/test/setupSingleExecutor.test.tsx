@@ -60,19 +60,37 @@ describe('可选审片/语音也只有一个执行入口', () => {
     onBindStandardParameters: () => {},
   };
 
-  it('画面审片交给一键准备，页面不再自己排安装计划', async () => {
+  it('画面审片在可选增强卡片直接交给一键准备，不再重复分页或页面自排计划', async () => {
+    const base = setupSummary();
     stub = new StudioStub(baseRoutes());
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    stub.add({
+      method: 'GET', pattern: /setup\/summary/,
+      respond: () => jsonResponse({
+        ...base,
+        capabilities: {
+          ...base.capabilities,
+          vlm: {
+            ...base.capabilities.vlm,
+            two_step: {
+              files: { state: 'MISSING', label: '缺 13 个文件（约 9.9 GiB）' },
+              run: { state: 'BLOCKED', label: '待整备', reason: '文件未就绪，先补齐文件' },
+            },
+            missing_bytes: 9.9 * 1024 ** 3,
+          },
+        },
+      }),
+    });
     const user = userEvent.setup();
     render(<DirectorSetupPanel {...props} />);
-    await user.click(screen.getByRole('button', { name: '③ 独立能力（可选）' }));
-    await user.click(await screen.findByRole('button', { name: /下载并启用画面审片/ }));
+    const vlmCard = await screen.findByRole('article', { name: '画面审片' });
+    const btn = vlmCard.querySelector('button.setup-cap-fix') as HTMLButtonElement;
+    expect(btn).toBeTruthy();
+    await user.click(btn);
 
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/).length)
       .toBeGreaterThan(0), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[] };
     expect(body.capabilities).toEqual(['vlm']);
     expect(stub.callsOf('POST', /setup\/install-plan/)).toHaveLength(0);
-    expect(await screen.findByText(/已交给后台整备/)).toBeTruthy();
   });
 });

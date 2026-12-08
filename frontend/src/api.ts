@@ -726,23 +726,24 @@ export type SetupCapabilityState =
   | 'MISSING' | 'FOUND' | 'VERIFIED' | 'BOUND' | 'READY' | 'VERIFIED_RENDER' | 'UNKNOWN';
 
 export const SETUP_CAPABILITY_LABEL: Record<SetupCapabilityState, string> = {
-  MISSING: '待配置',
-  FOUND: '待核验',
-  VERIFIED: '待绑定',
-  BOUND: '待核对运行合同',
+  MISSING: '待下载',
+  FOUND: '待启用',
+  VERIFIED: '待启用',
+  BOUND: '待启用',
   READY: '已就绪',
   VERIFIED_RENDER: '已真实验证',
-  UNKNOWN: '状态未知',
+  UNKNOWN: '待检测',
 };
 
 /** 一张能力卡的状态角标。基础配置页与素材中心共用这一处实现，不会各写一套词：
- *  整备任务正在推进这张卡 →「整备中」；其余直接读状态词表（文件与节点过关即「已就绪」）。 */
+ *  整备任务正在推进这张卡 →「整备中」；就绪/已验证统一为「已就绪」。 */
 export function setupCapabilityBadge(
   _key: string,
   cap: { state: SetupCapabilityState; next_step?: { code?: string | null } | null;
     two_step?: { run?: { state?: string } } | null },
 ): string {
   if (cap.two_step?.run?.state === 'PREPARING') return '整备中';
+  if (cap.state === 'VERIFIED_RENDER' || cap.state === 'READY') return '已就绪';
   return SETUP_CAPABILITY_LABEL[cap.state] ?? cap.state;
 }
 

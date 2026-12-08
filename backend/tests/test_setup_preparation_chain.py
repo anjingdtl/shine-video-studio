@@ -653,3 +653,44 @@ def test_worker_runs_scoped_library_validation_when_video_runtime_inactive(env, 
     with factory() as db:
         assert db.get(LibraryRenderTask, unrelated_id).status == "QUEUED"
         assert db.get(LibraryRenderTask, target_id).status == "RUNNING"
+
+
+def test_message_of_translates_adopted_dict_error_without_raw_python_dump():
+    from fastapi import HTTPException
+
+    exc = HTTPException(
+        409,
+        {
+            "code": "ADOPTED_INSTALLATION_CHANGED",
+            "blockers": ["ADOPTED_CAPABILITY_MODEL_EVIDENCE_INCOMPLETE"],
+        },
+    )
+    msg = setup_preparation._message_of(exc)
+    assert "ADOPTED_INSTALLATION_CHANGED" not in msg
+    assert "{" not in msg
+    assert "核验" in msg
+
+
+def test_step_recipe_reuses_ready_image_recipe_for_optional_moss_without_h3(env, monkeypatch):
+    from shine.comfyops import deployment, image_renderer, runtime_configuration
+
+    _, factory, _, settings = env
+    monkeypatch.setattr(runtime_configuration, "runtime_report", lambda db, st: {"status": "INVALID"})
+    monkeypatch.setattr(
+        image_renderer,
+        "image_recipe_state",
+        lambda st: {"state": "READY", "instance_id": "inst-1", "port": 8188, "recipe_sha256": "r" * 64},
+    )
+    called: list[str] = []
+    monkeypatch.setattr(deployment, "generate_configuration", lambda *a, **k: called.append("called"))
+    monkeypatch.setattr(setup_preparation, "_align_existing_image_binding", lambda *a, **k: None)
+
+    task = {
+        "task_id": "setup-moss-fast",
+        "project_id": None,
+        "request": {"capabilities": ["moss_fast_lora"]},
+        "target": {"instance_id": "inst-1", "port": 8188, "name": "shine-h3"},
+    }
+    res = setup_preparation._step_recipe(factory, settings, task)
+    assert res["status"] == "DONE"
+    assert called == []
