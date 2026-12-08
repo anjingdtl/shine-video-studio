@@ -1283,8 +1283,15 @@ function LibraryPage() {
     <section className="asset-library-main">
       <div className="asset-card"><div className="asset-library-toolbar"><div><div className="asset-eyebrow">全局素材库</div><h2>所有素材和版本都在这里</h2></div>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => imageInput.current?.click()}><Upload size={15} />导入图片</button>
-        <select aria-label="导入视频用途" value={videoPurpose} onChange={(event) => setVideoPurpose(event.target.value)}>
-          <option value="motion_reference">动作与步态</option><option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option>
+        <select
+          aria-label="导入视频用途"
+          title="仅作素材分类标注；H3 参考视频会整体参考原视频画面与运动，无法硬隔离动作、运镜或主体外观。"
+          value={videoPurpose}
+          onChange={(event) => setVideoPurpose(event.target.value)}
+        >
+          <option value="motion_reference">标注：动作与步态（整帧参考）</option>
+          <option value="camera_reference">标注：运镜与节奏（整帧参考）</option>
+          <option value="group_motion_reference">标注：群体运动（整帧参考）</option>
         </select>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => videoInput.current?.click()}><Upload size={15} />导入参考视频</button>
         <input ref={videoInput} aria-label="参考视频文件" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" hidden onChange={(event) => {

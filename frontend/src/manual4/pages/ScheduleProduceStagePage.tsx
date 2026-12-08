@@ -870,12 +870,18 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     await onRefresh();
   };
 
+  const isVirtualContinuityRef = (m: M4ProductionShot['reference_manifest'][number]) =>
+    Boolean(m.is_continuity_slot || m.family === 'continuity' || m.asset_version_id.startsWith('continuity:'));
+
+  const realBoundRefs = (shot: M4ProductionShot) =>
+    shot.reference_manifest.filter((m) => !isVirtualContinuityRef(m));
+
   const handleBindPromotedAssetToShot = async (shot: M4ProductionShot, assetId: string) => {
     if (!assetId) return;
     setBusyKey(`bind:${shot.id}`);
     try {
       const next = [
-        ...shot.reference_manifest.map((m) => ({
+        ...realBoundRefs(shot).map((m) => ({
           asset_version_id: m.asset_version_id,
           use_as: m.use_as,
           role_label: m.role_label,
@@ -893,9 +899,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   };
 
   const handleRemoveRefFromShot = async (shot: M4ProductionShot, assetVersionId: string) => {
+    const target = shot.reference_manifest.find((m) => m.asset_version_id === assetVersionId);
+    if (!target || isVirtualContinuityRef(target)) return;
     setBusyKey(`unbind:${shot.id}:${assetVersionId}`);
     try {
-      const next = shot.reference_manifest
+      const next = realBoundRefs(shot)
         .filter((m) => m.asset_version_id !== assetVersionId)
         .map((m) => ({
           asset_version_id: m.asset_version_id,
@@ -913,14 +921,16 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   };
 
   const handleVideoPurpose = async (shot: M4ProductionShot, assetVersionId: string, purpose: string) => {
+    const target = shot.reference_manifest.find((m) => m.asset_version_id === assetVersionId);
+    if (!target || isVirtualContinuityRef(target)) return;
     setBusyKey(`purpose:${shot.id}`);
     try {
-      await putM4ShotBindings(projectId, shot.id, shot.reference_manifest.map((m) => ({
+      await putM4ShotBindings(projectId, shot.id, realBoundRefs(shot).map((m) => ({
         asset_version_id: m.asset_version_id, use_as: m.use_as,
         role_label: m.asset_version_id === assetVersionId ? purpose || m.entity_name || m.role_label : m.role_label,
       })));
       await refreshAfterShotBinding();
-      onMessage?.('参考用途已保存；人工提示词原文保留，请在原编辑区核对并冻结。', 'success');
+      onMessage?.('视频用途标注已保存（仅作整理标注，H3 仍会整体参考原视频画面与运动）；人工提示词原文保留。', 'success');
     } catch (err) {
       onMessage?.(`保存参考用途失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally { setBusyKey(null); }
@@ -932,10 +942,12 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     newAssetVersionId: string,
   ) => {
     if (!newAssetVersionId || newAssetVersionId === oldAssetVersionId) return;
+    const oldTarget = shot.reference_manifest.find((m) => m.asset_version_id === oldAssetVersionId);
+    if (!oldTarget || isVirtualContinuityRef(oldTarget)) return;
     setBusyKey(`replace:${shot.id}:${oldAssetVersionId}`);
     try {
       const replacement = state?.promoted_assets?.find((asset) => asset.id === newAssetVersionId);
-      const next = shot.reference_manifest.map((m) =>
+      const next = realBoundRefs(shot).map((m) =>
         m.asset_version_id === oldAssetVersionId
           ? {
               asset_version_id: newAssetVersionId,
@@ -961,10 +973,15 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     replaceAssetVersionId?: string,
   ) => {
     if (!file) return;
+    const realRefs = realBoundRefs(shot);
+    const effectiveReplaceId =
+      replaceAssetVersionId && realRefs.some((ref) => ref.asset_version_id === replaceAssetVersionId)
+        ? replaceAssetVersionId
+        : undefined;
     setBusyKey(`upload-shot:${shot.id}`);
     try {
-      const replacedRef = shot.reference_manifest.find((ref) => ref.asset_version_id === replaceAssetVersionId);
-      const replacedAsset = state?.promoted_assets?.find((asset) => asset.id === replaceAssetVersionId);
+      const replacedRef = realRefs.find((ref) => ref.asset_version_id === effectiveReplaceId);
+      const replacedAsset = state?.promoted_assets?.find((asset) => asset.id === effectiveReplaceId);
       const inferredFamily = inferUploadFamily(file);
       const mediaKind = inferredFamily === 'voice' ? 'audio' : inferredFamily === 'reference_video' ? 'video' : 'image';
       const sameSlot = replacedRef?.use_as === mediaKind ? replacedRef : undefined;
@@ -976,9 +993,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
         file,
       });
       const promoted = await promoteM4Asset(projectId, uploaded.asset.id);
-      const next = replaceAssetVersionId
-        ? shot.reference_manifest.map((m) =>
-            m.asset_version_id === replaceAssetVersionId
+      const next = effectiveReplaceId
+        ? realRefs.map((m) =>
+            m.asset_version_id === effectiveReplaceId
               ? {
                   asset_version_id: promoted.asset.id,
                   ...(sameSlot ? { use_as: sameSlot.use_as, role_label: sameSlot.role_label } : {}),
@@ -986,7 +1003,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
           )
         : [
-            ...shot.reference_manifest.map((m) => ({
+            ...realRefs.map((m) => ({
               asset_version_id: m.asset_version_id,
               use_as: m.use_as,
               role_label: m.role_label,
@@ -996,7 +1013,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       await putM4ShotBindings(projectId, shot.id, next);
       await refreshAfterShotBinding();
       onMessage?.(
-        replaceAssetVersionId
+        effectiveReplaceId
           ? `已上传并替换镜头 ${shot.shot_code} 的参考素材「${file.name}」。`
           : `已上传并绑定参考素材「${file.name}」至镜头 ${shot.shot_code}。`,
         'success',
@@ -2110,6 +2127,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         <span className="m4-badge warn">缺少参考素材（Ref2VA 必填，请在此绑定或上传）</span>
                       ) : (
                         sh.reference_manifest.map((m) => {
+                          const isVirtualContinuity = isVirtualContinuityRef(m);
                           const replaceCandidates = promotedAssets.filter(
                             (a) =>
                               a.id !== m.asset_version_id
@@ -2138,14 +2156,17 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                 style={{ width: 160, maxWidth: '100%' }} aria-label={`${sh.shot_code} ${m.h3_label} 视频预览`} />}
                               {m.use_as === 'audio' && m.media_url && <audio controls preload="none" src={m.media_url}
                                 aria-label={`${sh.shot_code} ${m.h3_label} 音频预览`} />}
-                              {m.use_as === 'video' && m.family !== 'continuity' && <select
+                              {m.use_as === 'video' && !isVirtualContinuity && <select
                                 className="m4-input m4-ref-replace-select" aria-label={`${sh.shot_code} ${m.h3_label} 视频用途`}
+                                title="仅作素材用途标注；H3 会整体参考原视频画面与运动，无法硬隔离动作、运镜或主体外观。"
                                 disabled={busyKey !== null} value={m.reference_purpose || ''}
                                 onChange={(event) => void handleVideoPurpose(sh, m.asset_version_id, event.target.value)}>
-                                <option value="">原参考用途</option><option value="motion_reference">动作与步态</option>
-                                <option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option>
+                                <option value="">用途标注：通用整帧参考</option>
+                                <option value="motion_reference">标注：动作与步态（整帧参考）</option>
+                                <option value="camera_reference">标注：运镜与节奏（整帧参考）</option>
+                                <option value="group_motion_reference">标注：群体运动（整帧参考）</option>
                               </select>}
-                              {m.use_as === 'image' && (
+                              {m.use_as === 'image' && !isVirtualContinuity && (
                                 <select
                                   className="m4-input m4-ref-replace-select"
                                   aria-label={`${sh.shot_code} ${m.role_label} 关键帧角色`}
@@ -2170,7 +2191,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                   <option value="last_frame">尾帧</option>
                                 </select>
                               )}
-                              {replaceCandidates.length > 0 && (
+                              {!isVirtualContinuity && replaceCandidates.length > 0 && (
                                 <select
                                   className="m4-input m4-ref-replace-select"
                                   aria-label={`替换 ${sh.shot_code} 参考 ${m.role_label}`}
@@ -2190,32 +2211,36 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                   ))}
                                 </select>
                               )}
-                              <label
-                                className="m4-link-btn m4-file-btn"
-                                title="上传本地文件替换该参考素材"
-                              >
-                                换图
-                                <input
-                                  type="file"
-                                  accept="image/*,audio/*,video/*"
-                                  aria-label={`上传替换 ${sh.shot_code} 参考 ${m.role_label}`}
-                                  hidden
+                              {!isVirtualContinuity && (
+                                <label
+                                  className="m4-link-btn m4-file-btn"
+                                  title="上传本地文件替换该参考素材"
+                                >
+                                  换图
+                                  <input
+                                    type="file"
+                                    accept="image/*,audio/*,video/*"
+                                    aria-label={`上传替换 ${sh.shot_code} 参考 ${m.role_label}`}
+                                    hidden
+                                    disabled={busyKey !== null}
+                                    onChange={(e) => {
+                                      void handleUploadAndBindForShot(sh, e.target.files?.[0] ?? null, m.asset_version_id);
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                              )}
+                              {!isVirtualContinuity && (
+                                <button
+                                  type="button"
+                                  className="m4-chip-x"
                                   disabled={busyKey !== null}
-                                  onChange={(e) => {
-                                    void handleUploadAndBindForShot(sh, e.target.files?.[0] ?? null, m.asset_version_id);
-                                    e.target.value = '';
-                                  }}
-                                />
-                              </label>
-                              <button
-                                type="button"
-                                className="m4-chip-x"
-                                disabled={busyKey !== null}
-                                aria-label={`移除 ${sh.shot_code} 参考 ${m.role_label}`}
-                                onClick={() => void handleRemoveRefFromShot(sh, m.asset_version_id)}
-                              >
-                                ×
-                              </button>
+                                  aria-label={`移除 ${sh.shot_code} 参考 ${m.role_label}`}
+                                  onClick={() => void handleRemoveRefFromShot(sh, m.asset_version_id)}
+                                >
+                                  ×
+                                </button>
+                              )}
                             </span>
                           );
                         })

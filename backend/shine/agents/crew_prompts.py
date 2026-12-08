@@ -789,10 +789,7 @@ def crew_prompt(
             "their world positions and scripted lines remain facts. Never describe "
             "a hood, mask or costume change that conflicts with an approved character master image. "
             "A dialogue speaker owns its line even when it never appears on screen. A voice master is "
-            "optional and belongs only to a speaker whose scripted line this segment contains. "
-            "Describe one clear action with its cause and ending state; let reference images carry "
-            "static appearance. Motion or camera reference videos are optional: use only existing approved "
-            "asset IDs relevant to this shot; never invent or download a reference."
+            "optional and belongs only to a speaker whose scripted line this segment contains."
         )
         parts.append(
             "Give each render segment ONE clear action or emotional centre — the single thing the "

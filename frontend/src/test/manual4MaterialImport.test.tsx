@@ -1303,3 +1303,168 @@ it('素材卡片已绑定主图与候选图支持点击放大预览并关闭弹�
   await user.click(candZoomBtn);
   expect(await screen.findByRole('dialog', { name: '图片预览 纸灯笼 · lantern_cand.png' })).toBeInTheDocument();
 });
+
+it('四阶排产页所有素材绑定写回入口均过滤虚拟连续性槽位，避免向绑定接口提交 continuity ID 导致 404', async () => {
+  const putPayloads: Array<Array<Record<string, unknown>>> = [];
+  const stateWithContinuity = {
+    confirmed_revision: { id: 'sb-1', revision: 1 },
+    project_id: 'p1',
+    default_concurrency: 1,
+    active_run: null,
+    runs: [],
+    options: { variants: [], accelerators: [], frames: [] },
+    readiness: {} as M4Overview['readiness'],
+    promoted_assets: [
+      {
+        id: 'asset-img-1',
+        family: 'character',
+        entity_name: '岳飞',
+        variant_name: '',
+        filename: 'yuefei.png',
+        status: 'promoted',
+        sha256: 'a'.repeat(64),
+        is_mock: false,
+      },
+      {
+        id: 'asset-img-2',
+        family: 'scene',
+        entity_name: '石厅',
+        variant_name: '',
+        filename: 'hall.png',
+        status: 'promoted',
+        sha256: 'b'.repeat(64),
+        is_mock: false,
+      },
+      {
+        id: 'asset-vid-1',
+        family: 'reference_video',
+        entity_name: '骑行参考',
+        variant_name: '',
+        filename: 'ride.mp4',
+        status: 'promoted',
+        sha256: 'c'.repeat(64),
+        is_mock: false,
+      },
+    ],
+    episodes: [
+      {
+        id: 'ep-1',
+        episode_no: 1,
+        title: '第1集',
+        shots: [
+          {
+            id: 'shot-2',
+            episode_id: 'ep-1',
+            shot_no: 2,
+            shot_code: 'ep01-s02',
+            target_seconds: 5,
+            aspect_ratio: '16:9',
+            resolution_tier: 'preview_384p',
+            continuity_mode: 'same_scene_cut',
+            generation_mode: 'Ref2VA',
+            status: 'ready',
+            prompt_valid_for_run: false,
+            latest_prompt: null,
+            latest_job: null,
+            frame_roles: {},
+            reference_manifest: [
+              {
+                asset_version_id: 'asset-img-1',
+                h3_label: '<Picture 1>',
+                role_label: '岳飞',
+                entity_name: '岳飞',
+                use_as: 'image',
+                family: 'character',
+                media_url: '/api/v1/manual4/projects/p1/assets/asset-img-1/media',
+                sha256: 'a'.repeat(64),
+              },
+              {
+                asset_version_id: 'asset-vid-1',
+                h3_label: '<Video 1>',
+                role_label: '骑行参考',
+                entity_name: '骑行参考',
+                use_as: 'video',
+                family: 'reference_video',
+                media_url: '/api/v1/manual4/projects/p1/assets/asset-vid-1/media',
+                sha256: 'c'.repeat(64),
+              },
+              {
+                asset_version_id: 'continuity:scene_anchor:shot-1',
+                h3_label: '<Picture 2>',
+                role_label: '同场景定场静帧锚点(ep01-s01)',
+                entity_name: 'same_scene_cut_scene_anchor',
+                use_as: 'image',
+                family: 'continuity',
+                is_continuity_slot: true,
+                sha256: 'continuity:scene_anchor:shot-1:r1',
+              },
+              {
+                asset_version_id: 'continuity:prev_tail:shot-1',
+                h3_label: '<Video 2>',
+                role_label: '上一镜尾段空间更新(ep01-s01)',
+                entity_name: 'same_scene_cut_prev_tail',
+                use_as: 'video',
+                family: 'continuity',
+                is_continuity_slot: true,
+                sha256: 'continuity:prev_tail:shot-1:r1',
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  stub.restore();
+  stub = new StudioStub([
+    { method: 'GET', pattern: /manual4\/projects\/p1\/production\/state$/, respond: () => jsonResponse(stateWithContinuity) },
+    { method: 'GET', pattern: /strategy\/options$/, respond: () => jsonResponse({ accelerators: [], second_pass_recipes: [] }) },
+    {
+      method: 'PUT',
+      pattern: /manual4\/projects\/p1\/shots\/shot-2\/bindings$/,
+      respond: (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        putPayloads.push(parsed.bindings ?? []);
+        return jsonResponse({ ok: true });
+      },
+    },
+  ]);
+
+  const user = userEvent.setup();
+  render(
+    <ScheduleProduceStagePage
+      overview={{ project: { id: 'p1' }, worker_online: true, gpu: { busy: false } } as unknown as M4Overview}
+      onRefresh={async () => {}}
+      onNextStage={() => {}}
+    />,
+  );
+
+  // Virtual continuity chips must not expose mutation controls.
+  const purposeSelect = await screen.findByLabelText('ep01-s02 <Video 1> 视频用途');
+  expect(purposeSelect).toHaveAttribute('title', expect.stringContaining('无法硬隔离'));
+  expect(screen.queryByLabelText('ep01-s02 <Video 2> 视频用途')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('移除 ep01-s02 参考 同场景定场静帧锚点(ep01-s01)')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('移除 ep01-s02 参考 上一镜尾段空间更新(ep01-s01)')).not.toBeInTheDocument();
+
+  // 1. handleVideoPurpose
+  await user.selectOptions(purposeSelect, 'motion_reference');
+  // 2. handleBindPromotedAssetToShot
+  await user.selectOptions(screen.getByLabelText('为 ep01-s02 绑定已有主素材'), 'asset-img-2');
+  // 3. handleReplaceRefOnShot
+  await user.selectOptions(screen.getByLabelText('替换 ep01-s02 参考 岳飞'), 'asset-img-2');
+  // 4. handleRemoveRefFromShot
+  await user.click(screen.getByLabelText('移除 ep01-s02 参考 岳飞'));
+
+  await waitFor(() => expect(putPayloads).toHaveLength(4));
+  for (const bindings of putPayloads) {
+    const ids = bindings.map((item) => String(item.asset_version_id));
+    expect(ids.some((id) => id.startsWith('continuity:'))).toBe(false);
+  }
+  expect(putPayloads[0]).toEqual([
+    { asset_version_id: 'asset-img-1', use_as: 'image', role_label: '岳飞' },
+    { asset_version_id: 'asset-vid-1', use_as: 'video', role_label: 'motion_reference' },
+  ]);
+  expect(putPayloads[1].map((item) => item.asset_version_id)).toEqual(['asset-img-1', 'asset-vid-1', 'asset-img-2']);
+  expect(putPayloads[2].map((item) => item.asset_version_id)).toEqual(['asset-img-2', 'asset-vid-1']);
+  expect(putPayloads[3].map((item) => item.asset_version_id)).toEqual(['asset-vid-1']);
+});

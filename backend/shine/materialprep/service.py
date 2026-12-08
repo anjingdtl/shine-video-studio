@@ -1746,7 +1746,7 @@ def adopt_masters_to_shots(
             spec_payload["required_asset_ids"] = merged
             shot.spec = spec_payload
             shot.revision = (shot.revision or 1) + 1
-        set_shot_bindings(db, project, shot, target, actor=actor, bump_revision=False)
+        set_shot_bindings(db, project, shot, target, actor=actor, bump_revision=False, mark_explicit=False)
         bound += 1
         if shot_id in report_scope:
             rebound_shot_ids.append(shot_id)

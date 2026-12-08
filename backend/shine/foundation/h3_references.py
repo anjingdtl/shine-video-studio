@@ -17,7 +17,11 @@ VIDEO_REFERENCE_PURPOSES = {
 def video_reference_purpose(
     role: str | None = None, provenance: Mapping | None = None, tags: Iterable[str] = (),
 ) -> str | None:
-    """A binding purpose wins over the asset default; unknown old roles keep their meaning."""
+    """Resolve optional video tagging metadata (library organization & 2.24.0 replay only).
+
+    A binding purpose wins over the asset default; unknown old roles keep their meaning.
+    This tag does not isolate motion/camera from source video content or auto-expand H3 references.
+    """
     if role:
         return role if role in VIDEO_REFERENCE_PURPOSES else None
     default = (provenance or {}).get("reference_purpose")

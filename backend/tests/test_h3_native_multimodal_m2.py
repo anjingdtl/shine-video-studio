@@ -68,27 +68,45 @@ def test_per_family_total_and_mix_limits_still_use_existing_manifest_contract():
     ("camera_reference", "camera trajectory and rhythm"),
     ("group_motion_reference", "storyboard's numbers"),
 ])
-def test_reference_purpose_changes_soft_instruction_not_route_or_source_identity(purpose, words):
+def test_reference_purpose_replays_v224_and_does_not_alter_default_v223_production(purpose, words):
+    from shine.h3.compiler import COMPILER_VERSION, H3PromptCompiler
+    from shine.schemas import GenerationMode
+    from tests.test_director_convergence_m2_constraints_and_compiler import _style
+
     manifest = [*_manifest(include_b=False), _video(role=purpose)]
-    compiled = _native(_spec(), manifest)
-    assert words in compiled.sections["retention_analysis"]
-    assert "Use the visual track only" in compiled.sections["retention_analysis"]
-    assert compiled.mode.value == "Ref2VA"
+    # Historical 2.24.0 exact replay remains intact.
+    replayed_v224 = _native(_spec(), manifest)
+    assert words in replayed_v224.sections["retention_analysis"]
+    assert "Use the visual track only" in replayed_v224.sections["retention_analysis"]
+    assert replayed_v224.mode.value == "Ref2VA"
     assert manifest[-1].sha256 == "d" * 64
-    assert "mask" not in compiled.sections["retention_analysis"]
+    assert "mask" not in replayed_v224.sections["retention_analysis"]
+
+    # Formal default 2.23.0 ignores video purpose tags and stays byte-identical to untagged video refs.
+    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    default_tagged = H3PromptCompiler().compile(
+        spec=_spec(), style=_style(), manifest=manifest, mode_hint=GenerationMode.REF2VA,
+    )
+    default_plain = H3PromptCompiler().compile(
+        spec=_spec(), style=_style(), manifest=[*_manifest(include_b=False), _video(role=None)],
+        mode_hint=GenerationMode.REF2VA,
+    )
+    assert default_tagged.compiler_version == "shine-h3-compiler/2.23.0"
+    assert default_tagged.prompt == default_plain.prompt
+    assert default_tagged.prompt_sha256 == default_plain.prompt_sha256
 
 
-def test_binding_purpose_wins_and_new_purpose_is_part_of_manual_prompt_identity():
-    asset = SimpleNamespace(id="clip", kind="video", role="generic", entity_id="walk", tags=[],
+def test_video_purpose_tag_does_not_auto_inject_manifest_role_or_break_prompt_signature():
+    asset = SimpleNamespace(id="clip", kind="video", role="generic", entity_id="walk", tags=["h3:camera_reference"],
                             provenance={"reference_purpose": "camera_reference"}, sha256="a" * 64,
                             storage_path="walk.mp4", content_type="video/mp4", duration_s=2.0)
     auto = build_reference_manifest([ShotBindingInput(asset_id="clip", use_as="video")], {"clip": asset})
     explicit = build_reference_manifest(
         [ShotBindingInput(asset_id="clip", use_as="video", role="motion_reference")], {"clip": asset},
     )
-    assert auto[0].role == "camera_reference" and explicit[0].role == "motion_reference"
+    assert auto[0].role is None and explicit[0].role == "motion_reference"
     assert auto[0].sha256 == explicit[0].sha256
-    assert reference_signature(auto) != reference_signature(explicit)
+    assert reference_signature(auto) == reference_signature(explicit) == [{"label": "<Video 1>", "asset_id": "clip"}]
     assert video_reference_purpose("group_motion_reference", asset.provenance) == "group_motion_reference"
     assert video_reference_purpose("continuity_derivative", asset.provenance) is None
 

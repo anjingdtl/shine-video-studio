@@ -208,8 +208,9 @@ LEGACY_FL2VA_V222_COMPILER_VERSION = "shine-h3-compiler/2.22.0"
 # Ref2VA stays byte-identical to 2.21.0/2.22.0, and all 30 historical versions (1.2.1..2.22.0)
 # replay byte-for-byte unchanged.
 COMPILER_VERSION = "shine-h3-compiler/2.23.0"
-# Candidate until paired real renders establish a quality benefit. Registering
-# it permits exact previews/replay without silently changing existing defaults.
+# Historical compatibility / exact provenance replay only (rolled back from
+# formal production after real A/B video reference regression). Never use as
+# default or in formal automatic production.
 NATIVE_MULTIMODAL_COMPILER_VERSION = "shine-h3-compiler/2.24.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,

@@ -309,7 +309,8 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
                   </select>
                   <input
                     value={editBindings[asset.id]?.role ?? ''}
-                    placeholder={asset.kind === 'video' ? '参考用途' : '角色 / 实体'}
+                    placeholder={asset.kind === 'video' ? '用途标注（仅备注，H3 整帧参考）' : '角色 / 实体'}
+                    title={asset.kind === 'video' ? '仅作素材用途标注；H3 会整体参考原视频画面与运动，无法硬隔离动作、运镜或主体外观。' : undefined}
                     list={asset.kind === 'video' ? 'h3-video-reference-purposes' : undefined}
                     onChange={(event) => setEditBindings((rows) => ({ ...rows, [asset.id]: { ...rows[asset.id], role: event.target.value } }))}
                   />
@@ -322,7 +323,7 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
                 </div>
               ))}
               <div className="editor-actions">
-                <datalist id="h3-video-reference-purposes"><option value="motion_reference">动作与步态</option><option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option></datalist>
+                <datalist id="h3-video-reference-purposes"><option value="motion_reference">标注：动作与步态（整帧参考，不硬隔离）</option><option value="camera_reference">标注：运镜与节奏（整帧参考，不硬隔离）</option><option value="group_motion_reference">标注：群体运动（整帧参考，不硬隔离）</option></datalist>
                 <button className="btn-secondary" disabled={bindingSaving} onClick={() => saveBindings(shot.id)}><Save size={13} /> {bindingSaving ? '正在保存…' : '保存绑定'}</button>
                 <button className="btn-secondary" disabled={bindingSaving} onClick={() => setEditingShot('')}>取消</button>
               </div>

@@ -276,6 +276,7 @@ def test_the_director_prompt_states_the_official_reference_rules():
     assert "Keep off-screen observers and off-screen speakers out of character-image asset_ids" in prompt
     assert "A voice master is optional" in prompt
     assert "master of EVERY speaker" not in prompt
+    assert "Motion or camera reference videos" not in prompt
 
 
 # --- the chain --------------------------------------------------------------------

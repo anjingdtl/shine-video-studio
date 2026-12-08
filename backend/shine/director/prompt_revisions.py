@@ -95,12 +95,7 @@ def reference_signature(manifest) -> list[dict[str, str]]:
     not change under a frozen prompt, so it is read off the real manifest rather
     than from a second, approximate copy of it.
     """
-    from shine.foundation.h3_references import video_reference_purpose
-
-    return [{"label": item.label, "asset_id": item.asset_id,
-             **({"reference_purpose": purpose}
-                if item.use_as == ReferenceUse.VIDEO and (purpose := video_reference_purpose(item.role)) else {})}
-            for item in manifest]
+    return [{"label": item.label, "asset_id": item.asset_id} for item in manifest]
 
 
 def content_signature(spec) -> dict[str, Any]:
@@ -256,9 +251,14 @@ def _reference_purpose(item: Any) -> str:
     if use_as == "video":
         from shine.foundation.h3_references import VIDEO_REFERENCE_PURPOSES, video_reference_purpose
 
+        if role == "continuity_derivative":
+            return "同场连续性参考（整帧视频参考）"
         if purpose := video_reference_purpose(role):
-            return VIDEO_REFERENCE_PURPOSES[purpose] + "参考（外观与场景仍按本镜素材）"
-        return "运动/同场连续性参考"
+            return (
+                f"整帧视频参考（用途标注：{VIDEO_REFERENCE_PURPOSES[purpose]}；"
+                "H3 会整体参考原视频画面与运动，不硬隔离动作/运镜）"
+            )
+        return "运动/同场连续性参考（整帧视频参考）"
     if use_as == "audio":
         return "音色/环境声参考"
     return "参考素材"

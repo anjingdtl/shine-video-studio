@@ -583,7 +583,7 @@ def _declared_cast_roles(shot: Shot, bindings: list[ShotBindingInput],
 
 def set_shot_bindings(
     db: Session, project: Project, shot: Shot, bindings: list[ShotBindingInput], *,
-    actor: str = "user", bump_revision: bool = True,
+    actor: str = "user", bump_revision: bool = True, mark_explicit: bool | None = None,
 ) -> list[ShotAssetBinding]:
     assets = _validate_binding_inputs(db, project, bindings)
     cast_roles = _declared_cast_roles(shot, bindings, assets)
@@ -613,7 +613,8 @@ def set_shot_bindings(
     # Binding IS the request: exactly these assets, nothing from another shot.
     spec_payload = dict(shot.spec or {})
     explicit_ids = set(spec_payload.get("explicit_reference_asset_ids") or [])
-    if actor in {"user", "local-user"}:
+    record_explicit = (actor in {"user", "local-user"}) if mark_explicit is None else mark_explicit
+    if record_explicit:
         explicit_ids = set(assets)
     explicit_ids.intersection_update(assets)
     explicit = [row.asset_id for row in rows if row.asset_id in explicit_ids]
@@ -984,7 +985,7 @@ def apply_missing_character_bindings(db: Session, project: Project, shots: list[
         completed = complete_character_bindings(db, project.id, shot_visible_characters(spec), current)
         if completed == current:
             continue
-        revise_shot_record(db, project, shot, spec=spec, bindings=completed, actor=actor)
+        revise_shot_record(db, project, shot, spec=spec, bindings=completed, actor=actor, mark_explicit=False)
         db.flush()
         db.expire(shot, ["bindings"])
 
@@ -1361,6 +1362,62 @@ def _prop_is_active_in_shot(
     return any(_prop_term_in_text(term, lowered_text, raw_text) for term in terms)
 
 
+def _has_structured_character_scope(shot_spec: ShotSpec | Mapping[str, Any] | None) -> bool:
+    """Whether ``shot_spec`` declares explicit structured on-screen visibility facts."""
+    if shot_spec is None:
+        return False
+
+    def val(obj: Any, key: str, default: Any = None) -> Any:
+        return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
+
+    if val(shot_spec, "blocking") is not None:
+        return True
+    cuts = val(shot_spec, "internal_cuts", []) or []
+    if any(val(cut, "characters") is not None for cut in cuts):
+        return True
+    timeline = val(shot_spec, "timeline", []) or []
+    return bool(timeline) and all(val(beat, "subjects") is not None for beat in timeline)
+
+
+def scope_spec_characters_for_manifest(
+    spec: ShotSpec,
+    manifest: Sequence[ReferenceManifestItem],
+) -> ShotSpec:
+    """Align compile-time ``spec.characters`` with structured on-screen visibility.
+
+    Leaves DB rows and historical frozen requests untouched. Keeps narrators,
+    visible on-screen characters, and any explicitly bound subjects in ``manifest``
+    so the immutable 2.23.0 compiler never rejects an un-frozen legacy shot whose
+    redundant off-screen character binding was pruned by ``build_reference_manifest``.
+    """
+    if not spec.characters or not _has_structured_character_scope(spec):
+        return spec
+    from shine.asset_identity import character_reference_matches, shot_visible_characters, split_character_names
+    from shine.h3.narrator import is_narrator_speaker
+
+    visible = shot_visible_characters(spec)
+    explicit_ids = set(spec.explicit_reference_asset_ids or [])
+    explicit_subject_refs = [
+        ref
+        for item in manifest
+        if item.use_as == ReferenceUse.SUBJECT and item.asset_id in explicit_ids
+        for ref in (str(item.entity_id or "").strip(), str(item.role or "").strip())
+        if ref
+    ]
+    declared = list(dict.fromkeys(
+        name for entry in spec.characters for name in split_character_names(entry)
+    ))
+    scoped = [
+        name for name in declared
+        if is_narrator_speaker(name)
+        or any(character_reference_matches(name, vis) for vis in visible)
+        or any(character_reference_matches(name, ref) for ref in explicit_subject_refs)
+    ]
+    if len(scoped) == len(declared):
+        return spec
+    return spec.model_copy(update={"characters": scoped})
+
+
 def build_reference_manifest(
     bindings: list[ShotBindingInput],
     assets: dict[str, Asset],
@@ -1396,6 +1453,31 @@ def build_reference_manifest(
         set(shot_spec.explicit_reference_asset_ids) if isinstance(shot_spec, ShotSpec)
         else set(shot_spec.get("explicit_reference_asset_ids") or []) if isinstance(shot_spec, Mapping) else set()
     )
+    from shine.asset_identity import character_reference_matches, shot_visible_characters
+
+    has_structured_scope = _has_structured_character_scope(shot_spec)
+    visible_characters = shot_visible_characters(shot_spec) if shot_spec is not None else []
+
+    def _binding_char_refs(item: ShotBindingInput, item_asset: Asset) -> tuple[str, ...]:
+        refs: list[str] = []
+        for raw in (getattr(item_asset, "entity_id", None), item.role):
+            text = str(raw or "").strip()
+            if text and text not in refs:
+                refs.append(text)
+        return tuple(refs)
+
+    prune_offscreen_subjects = has_structured_scope or (
+        bool(visible_characters)
+        and all(
+            any(
+                b.use_as.value == "subject"
+                and getattr(assets[b.asset_id], "role", None) == "character"
+                and any(character_reference_matches(name, ref) for ref in _binding_char_refs(b, assets[b.asset_id]))
+                for b in ordered
+            )
+            for name in visible_characters
+        )
+    )
     filtered: list[ShotBindingInput] = []
     for binding in ordered:
         asset = assets[binding.asset_id]
@@ -1408,6 +1490,19 @@ def build_reference_manifest(
             and not _prop_is_active_in_shot(asset, binding, shot_spec)
         ):
             continue
+        if (
+            prune_offscreen_subjects
+            and binding.use_as.value == "subject"
+            and getattr(asset, "role", None) == "character"
+            and binding.role != "continuity_derivative"
+            and binding.frame_role is None
+            and binding.asset_id not in explicit_ids
+        ):
+            char_refs = _binding_char_refs(binding, asset)
+            if char_refs and not any(
+                character_reference_matches(name, ref) for name in visible_characters for ref in char_refs
+            ):
+                continue
         filtered.append(binding)
     ordered = filtered
     max_images = MAX_REFERENCE_COUNTS["image"]
@@ -1497,11 +1592,6 @@ def build_reference_manifest(
         from shine.materialprep.catalog import normalize_layout_regions
 
         asset_regions = normalize_layout_regions(getattr(asset, "provenance", None))
-        from shine.foundation.h3_references import video_reference_purpose
-
-        reference_role = binding.role
-        if use_as == "video" and not reference_role:
-            reference_role = video_reference_purpose(provenance=asset.provenance, tags=asset.tags or [])
         manifest.append(
             ReferenceManifestItem(
                 label=label,
@@ -1510,7 +1600,7 @@ def build_reference_manifest(
                 storage_key=asset.storage_path,
                 content_type=asset.content_type,
                 use_as=binding.use_as,
-                role=reference_role,
+                role=binding.role,
                 frame_role=binding.frame_role,
                 ordinal=binding.ordinal,
                 duration_s=asset.duration_s,
@@ -1634,8 +1724,7 @@ def extract_shot_mode_inputs(
     Shared by ``services.make_render_request`` and ``director/package.py`` so
     package-time freezing and single-shot request creation inspect identical facts.
     """
-    from shine.asset_identity import shot_visible_characters, split_character_names
-    from shine.h3.narrator import is_narrator_speaker
+    from shine.asset_identity import shot_visible_characters
 
     visible_characters = shot_visible_characters(spec)
     pictures_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.PICTURE]
@@ -1695,12 +1784,7 @@ def extract_shot_mode_inputs(
             if prev_job_obj is not None:
                 prev_shot_obj = db.get(Shot, prev_job_obj.shot_id)
         if prev_shot_obj is not None and isinstance(prev_shot_obj.spec, dict):
-            prev_visible_chars = [
-                name
-                for entry in (prev_shot_obj.spec.get("characters") or [])
-                for name in split_character_names(entry)
-                if not is_narrator_speaker(name)
-            ]
+            prev_visible_chars = shot_visible_characters(prev_shot_obj.spec)
 
     next_first_job = None
     next_first_info: dict[str, Any] = {
@@ -2448,6 +2532,7 @@ def make_render_request(
         from shine.director_styles.service import default_english_style_bible
 
         spec = spec.model_copy(update={"prompt_style": default_english_style_bible(style_model)})
+    spec = scope_spec_characters_for_manifest(spec, manifest)
     compiler = H3PromptCompiler()
     try:
         compiled: CompiledPrompt = compiler.compile(
@@ -3490,6 +3575,7 @@ def revise_shot_record(
     spec: ShotSpec,
     bindings: list[ShotBindingInput] | None = None,
     actor: str = "user",
+    mark_explicit: bool | None = None,
 ) -> dict[str, Any]:
     # Older editors and automatic acting revisions do not know this optional
     # intent key. They must not turn an explicit binding back into a candidate.
@@ -3517,7 +3603,7 @@ def revise_shot_record(
     shot.spec = spec.model_dump(mode="json")
     bumped = bump_shot_revision(db, project, shot, actor=actor, event_type="SHOT_REVISED")
     if bindings is not None:
-        set_shot_bindings(db, project, shot, bindings, actor=actor, bump_revision=False)
+        set_shot_bindings(db, project, shot, bindings, actor=actor, bump_revision=False, mark_explicit=mark_explicit)
     return {
         "id": shot.id,
         "revision": bumped["revision"],

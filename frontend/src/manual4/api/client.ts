@@ -667,6 +667,7 @@ export type M4PromptRevision = {
     reference_purpose?: string;
     duration_s?: number;
     entity_name?: string;
+    is_continuity_slot?: boolean;
     sha256: string;
   }>;
   reference_manifest_sha256: string;

@@ -174,6 +174,7 @@ def _build_shot_generation_snapshot(
     the exact reference manifest and continuity dependency facts of this shot.
     Never fabricates predecessor media bytes during package build.
     """
+    from shine.asset_identity import shot_visible_characters
     from shine.comfyops.loras import has_specialized_motion_lora_intent, project_h3_motion_loras
     from shine.director.contracts import shot_continuity_dependency_ids
     from shine.h3.mode_policy import ModePolicyError, ModeResolution, resolve_shot_generation_mode
@@ -202,7 +203,7 @@ def _build_shot_generation_snapshot(
             frame_role=link.frame_role,
             ordinal=link.ordinal,
         ))
-    ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
+    ordered = order_bindings_for_cast(bindings, shot_visible_characters(spec), assets)
     reference_manifest = []
     try:
         reference_manifest = build_reference_manifest(
@@ -1051,9 +1052,11 @@ def _compiled_shot_blockers(
                 ))
             if len(assets) != len(entry.get("bindings", [])):
                 continue  # ASSET_MISSING already reported
+            from shine.asset_identity import shot_visible_characters
             from shine.director.prompt_revisions import resolve_manual_prompt
+            from shine.services import scope_spec_characters_for_manifest
 
-            ordered = order_bindings_for_cast(bindings, list(spec.characters), assets)
+            ordered = order_bindings_for_cast(bindings, shot_visible_characters(spec), assets)
             try:
                 reference_manifest = build_reference_manifest(
                     ordered, assets, shot_spec=spec, asset_root=effective_asset_root,
@@ -1112,8 +1115,9 @@ def _compiled_shot_blockers(
                     continue
 
             try:
+                compile_spec = scope_spec_characters_for_manifest(spec, compile_manifest)
                 compiled = compiler.compile(
-                    spec=spec, style=bible, manifest=compile_manifest,
+                    spec=compile_spec, style=bible, manifest=compile_manifest,
                     project_language=project.language, mode_hint=shot_mode_hint,
                 )
             except PromptCompilationError as exc:
