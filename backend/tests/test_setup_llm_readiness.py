@@ -69,3 +69,53 @@ def test_failed_retest_clears_previous_success(api, monkeypatch):
     monkeypatch.setattr(LLMGateway, 'test_profile', unavailable)
     assert client.post(f"/api/v1/provider-profiles/{profile['id']}/test").json()['ok'] is False
     assert client.get('/api/v1/setup/llm-readiness').json()['status'] == 'BLOCKED'
+
+
+def _generation_proof(ok: bool):
+    return {
+        'generation_ok': ok,
+        'structured_output_ok': ok,
+        'model': 'fixture-model' if ok else None,
+        'model_matches_config': True if ok else None,
+        'latency_ms': 12,
+        'error_code': None if ok else 'LLM_MODEL_NOT_FOUND',
+        'mock': False,
+    }
+
+
+def test_a_generation_probe_accepts_a_model_the_provider_does_not_list(api, monkeypatch):
+    """服务商目录没列这个 Model ID，但结构化生成探测真的跑通了：
+    那就是可用。目录缺失只作提示，不再把配置挡在门外。"""
+    client, profile = configured(api, monkeypatch)
+    monkeypatch.setattr(LLMGateway, 'test_profile', lambda *args, **kwargs: {
+        'available': True, 'model_listed': False, 'json_mode': True})
+    assert client.post(f"/api/v1/provider-profiles/{profile['id']}/test").json()['ok'] is False
+    # 只连上、没做生成探测：目录没列，仍然挡住（Model ID 可能是错的）。
+    report = client.get('/api/v1/setup/llm-readiness').json()
+    assert report['status'] == 'BLOCKED'
+    assert all(row['code'] == 'LLM_CONNECTION_TEST_REQUIRED' for row in report['roles'])
+
+    monkeypatch.setattr(LLMGateway, 'test_generation', lambda *args, **kwargs: _generation_proof(True))
+    assert client.post(f"/api/v1/provider-profiles/{profile['id']}/test-generation").json()['ok'] is True
+    report = client.get('/api/v1/setup/llm-readiness').json()
+    assert report['status'] == 'READY'
+    assert report['generation_status'] == 'GENERATION_READY'
+    assert report['text_agent_ready'] is True
+    assert all(row['code'] is None for row in report['roles'])
+    assert all(row['readiness_status'] == 'GENERATION_READY' for row in report['roles'])
+    # 证据如实：目录仍然如实报「未列出」，只是不再挡路。
+    assert all(row['catalog_status'] == 'NOT_LISTED' for row in report['roles'])
+    assert all(row['generation_status'] == 'PASSED' for row in report['roles'])
+
+
+def test_a_failed_generation_probe_still_blocks_an_unlisted_model(api, monkeypatch):
+    """探测没跑通就没有「可用」：Model ID 写错时仍然拦住。"""
+    client, profile = configured(api, monkeypatch)
+    monkeypatch.setattr(LLMGateway, 'test_profile', lambda *args, **kwargs: {
+        'available': True, 'model_listed': False, 'json_mode': True})
+    client.post(f"/api/v1/provider-profiles/{profile['id']}/test")
+    monkeypatch.setattr(LLMGateway, 'test_generation', lambda *args, **kwargs: _generation_proof(False))
+    assert client.post(f"/api/v1/provider-profiles/{profile['id']}/test-generation").json()['ok'] is False
+    report = client.get('/api/v1/setup/llm-readiness').json()
+    assert report['status'] == 'BLOCKED'
+    assert all(row['code'] == 'LLM_CONNECTION_TEST_REQUIRED' for row in report['roles'])

@@ -222,6 +222,15 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     })), { successMessage: `已保存 ${preview.changed_role_count} 项 Agent 模型分配。` });
   }
 
+  // 就绪摘要只说真话：区分「还没分配」和「已分配但没通过就绪检查」。
+  const unassignedCount = (readiness?.roles ?? []).filter((role) => !role.profile_id).length;
+  const blockedCount = (readiness?.roles ?? []).filter((role) => role.code).length;
+  const readinessSummary = readiness?.status === 'READY'
+    ? '全部创作环节已配好并通过测试'
+    : unassignedCount > 0
+      ? `还有 ${unassignedCount} 个环节未分配模型`
+      : `还有 ${blockedCount} 个环节未通过就绪检查`;
+
   return <div data-testid="llm-setup" className="llm-setup-panel">
     {notice && <p role="alert" className="llm-notice">{notice}</p>}
     {autoNote && <p className="llm-auto-note" role="status">{autoNote}</p>}
@@ -244,7 +253,7 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     <section className="setup-section-card llm-routing-card">
       <div className="llm-readiness-summary" aria-label="LLM 就绪状态">
         <span>
-          {readiness?.status === 'READY' ? '全部创作环节已配好并通过测试' : '还有创作环节等待分配模型'}
+          {readinessSummary}
           {' · '}共 {profiles.length} 个模型{readiness?.text_agent_ready ? ' · 生成测试通过' : ''}
         </span>
         <div className="llm-write-state" role="status">
@@ -260,8 +269,8 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
           }, { successMessage: '已刷新模型与分配状态。' })}>重新读取</button>
         </div>
       </div>
-      {(readiness?.roles.filter(role => role.code).length ?? 0) > 0 && <p className="llm-compact-hint">
-        还有 {readiness?.roles.filter(role => role.code).length} 个环节没有分配模型，展开下方列表可一键批量分配。
+      {blockedCount > 0 && <p className="llm-compact-hint">
+        还有 {blockedCount} 个环节未通过就绪检查，展开下方列表可查看原因并一键批量分配。
       </p>}
 
       <details className="llm-routing-fold" open={routingOpen} onToggle={(event) => setRoutingOpen((event.target as HTMLDetailsElement).open)}>

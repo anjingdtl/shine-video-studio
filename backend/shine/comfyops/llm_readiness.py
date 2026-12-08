@@ -29,6 +29,12 @@ READINESS_GENERATION_READY = 'GENERATION_READY'
 READINESS_BLOCKED = 'BLOCKED'
 READINESS_STALE = 'STALE'
 
+#: The structured generation probe proved THIS configuration works.  Once it
+#: has, a provider catalog that omits the configured model id is advisory
+#: evidence rather than a blocker: the model card and the role verdict then
+#: read the same fact instead of disagreeing about the same profile.
+GENERATION_PROVEN = ('PASSED', 'PASSED_CATALOG_UNAVAILABLE')
+
 
 def profile_identity(profile):
     return graph_hash({key: getattr(profile, key) for key in
@@ -124,11 +130,13 @@ def profile_evidence(profile, secret_status: str = 'unknown') -> dict:
 def llm_readiness(db, *, workflow: str | None = None, secrets=None):
     """Report what the text roles have actually proved.
 
-    A successful connection/catalog check proves an exact model listing when
-    the provider exposes one. If the catalog endpoint is unsupported, the
-    service can be reachable while authentication remains unverified until
-    the structured generation probe succeeds. A connection check alone is
-    always CONNECTION_READY, never GENERATION_READY.
+    One verdict per profile, read from the same evidence the model card
+    shows.  A successful connection/catalog check proves an exact model
+    listing when the provider exposes one.  When the provider exposes a
+    catalog that omits the configured id, the structured generation probe
+    decides: it ran against this exact configuration and returned a valid
+    structured answer, which is stronger evidence than a listing.  A
+    connection check alone is always CONNECTION_READY, never GENERATION_READY.
     """
     role_ids = workflow_roles(workflow)
     routes = {row.role: row for row in db.scalars(select(AgentRoute))}
@@ -163,8 +171,23 @@ def llm_readiness(db, *, workflow: str | None = None, secrets=None):
                 or (profile.capabilities or {}).get('reachable') is True
             )
             or (profile.capabilities or {}).get('auth_ok') is False
-            or (profile.capabilities or {}).get('model_listed') is False
         ):
+            # The service did not answer for this configuration.  No other
+            # signal can stand in for that proof.
+            code = 'LLM_CONNECTION_TEST_REQUIRED'
+            readiness = READINESS_BLOCKED
+        elif evidence_status['generation_status'] in GENERATION_PROVEN:
+            # The structured generation probe ran against THIS configuration and
+            # returned a valid structured answer.  It is the strongest proof a
+            # provider can give, and it is the very verdict the model card
+            # shows.  A provider whose /models list omits the configured id (an
+            # alias it serves but does not list) must not keep the workbench
+            # from accepting a configuration that demonstrably works.
+            code = None
+            readiness = READINESS_GENERATION_READY
+        elif (profile.capabilities or {}).get('model_listed') is False:
+            # No generation proof and the provider does not list the model id:
+            # the id may simply be wrong.  Block until the probe runs.
             code = 'LLM_CONNECTION_TEST_REQUIRED'
             readiness = READINESS_BLOCKED
         elif (profile.capabilities or {}).get('setup_config_sha256') != profile_identity(profile):
@@ -172,17 +195,8 @@ def llm_readiness(db, *, workflow: str | None = None, secrets=None):
             code = 'LLM_CONNECTION_TEST_REQUIRED'
             readiness = READINESS_STALE
         else:
-            evidence = generation_evidence(profile)
-            if (
-                evidence.get('generation_ok')
-                and evidence.get('structured_output_ok')
-                and evidence.get('model_matches_config') is True
-                and evidence.get('config_sha256') == profile_identity(profile)
-            ):
-                readiness = READINESS_GENERATION_READY
-            else:
-                readiness = READINESS_CONNECTION_READY
-                generation_code = 'LLM_GENERATION_TEST_REQUIRED'
+            readiness = READINESS_CONNECTION_READY
+            generation_code = 'LLM_GENERATION_TEST_REQUIRED'
         rows.append({
             **role_payload(definition),
             'role': role,
@@ -228,7 +242,11 @@ def llm_readiness(db, *, workflow: str | None = None, secrets=None):
             for row in optional_rows
         ],
         'optional_missing': [row['role'] for row in optional_rows if row['code']],
-        'verification': 'CONNECTION_ONLY_NOT_GENERATION',
+        # 与 generation_status 同一件事，不允许自相矛盾：做过生成探测就如实说做过。
+        'verification': (
+            'GENERATION_TESTED' if generation_status == 'GENERATION_READY'
+            else 'CONNECTION_ONLY_NOT_GENERATION'
+        ),
         'generation_verification': (
             'GENERATION_TESTED_NOT_QUALITY_ACCEPTANCE'
             if generation_status == 'GENERATION_READY'

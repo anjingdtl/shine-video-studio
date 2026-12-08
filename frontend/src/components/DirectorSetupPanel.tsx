@@ -100,7 +100,7 @@ export default function DirectorSetupPanel({
   const llmSummary = llmReady
     ? (optionalMissing.length ? '已就绪（AI 管家辅助模型未配，不影响创作）' : '已就绪，可用于剧本与分镜')
     : missingRoles.length
-      ? `还有 ${missingRoles.length} 个环节未配模型`
+      ? `还有 ${missingRoles.length} 个环节未通过就绪检查`
       : '尚未配置文本模型';
 
   return <div className="director-page director-setup" id="director-setup">

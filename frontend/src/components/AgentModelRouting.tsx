@@ -19,11 +19,21 @@ const workflows: Array<{ id: string; label: string; roles: string[] | null }> = 
   { id: 'all_text', label: '全部文本 Agent', roles: null },
 ];
 
+/** 每个工种只读服务端同一份就绪判定：卡片说通了，这里就不能说没配上。
+ *  挡住的原因写清楚，别只丢一个「待测试」。 */
+const ROLE_BLOCK_REASON: Record<string, string> = {
+  LLM_ROUTE_REQUIRED: '未分配模型',
+  REAL_LLM_PROVIDER_REQUIRED: '需要真实模型',
+  LLM_PROFILE_DISABLED_OR_MODEL_MISSING: '模型已停用或缺 Model ID',
+  LLM_CREDENTIAL_UNAVAILABLE: '密钥不可用',
+  LLM_CONNECTION_TEST_REQUIRED: '待连接与生成测试',
+};
+
 function roleStatus(role: LlmRole): string {
   if (!role.profile_id) return '未分配';
-  if (role.code) return '待测试';
   if (role.readiness_status === 'GENERATION_READY') return '已就绪';
-  if (role.readiness_status === 'CONNECTION_READY') return '连接正常';
+  if (role.readiness_status === 'CONNECTION_READY') return '连接正常，待生成测试';
+  if (role.code) return ROLE_BLOCK_REASON[role.code] ?? '未通过就绪检查';
   return role.readiness_status === 'STALE' ? '需重新测试' : '已分配';
 }
 
