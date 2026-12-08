@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -46,11 +47,20 @@ from shine.manual4.materials.prompt_compiler import (
     m4_prompt_evidence,
     reparse_m4_prompt,
 )
+from shine.manual4.materials.video_clip import (
+    VIDEO_CLIP_TOOL_VERSION,
+    resolve_video_clip_window,
+    run_video_clip_derivation,
+    verify_video_clip_output,
+    video_clip_needs_derivation,
+    video_clip_variant_label,
+)
 from shine.manual4.prompts.service import (
     build_shot_reference_manifest,
     label_ordered_m4_bindings,
     manifest_digest,
     order_m4_shot_bindings,
+    shot_continuity_virtual_slot_counts,
 )
 from shine.manual4.status.readiness import evaluate_m4_readiness, evaluate_shot_ref2va_bindings
 from shine.manual4.storage.db import begin_m4_write
@@ -58,12 +68,14 @@ from shine.manual4.storage.files import (
     ALLOWED_M4_EXTENSIONS,
     safe_m4_filename,
     safe_m4_path,
+    sha256_bytes,
     store_m4_bytes,
     verify_m4_media_bytes,
 )
 from shine.manual4.storage.models import (
     M4AssetVersion,
     M4AuditEvent,
+    M4Job,
     M4ManualPromptRevision,
     M4MaterialRequirement,
     M4Project,
@@ -288,38 +300,48 @@ def _count_slot_usage(links: list[M4ShotAssetBinding]) -> dict[str, int]:
     return counts
 
 
-def _enforce_slot_caps(counts: dict[str, int]) -> None:
-    if counts["image"] > MAX_IMAGE_SLOTS:
+def _enforce_slot_caps(
+    counts: dict[str, int],
+    *,
+    virtual_slots: dict[str, int] | None = None,
+) -> None:
+    extra_img = int((virtual_slots or {}).get("image") or 0)
+    extra_vid = int((virtual_slots or {}).get("video") or 0)
+    eff_img = counts["image"] + extra_img
+    eff_vid = counts["video"] + extra_vid
+    eff_aud = counts["audio"]
+    cont_note = "（含同场景连续性虚拟槽位）" if (extra_img or extra_vid) else ""
+    if eff_img > MAX_IMAGE_SLOTS:
         raise HTTPException(
             422,
             {
                 "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
-                "message": f"单镜图片参考槽位超过 H3 上限（{counts['image']}/{MAX_IMAGE_SLOTS}）。",
+                "message": f"单镜图片参考槽位超过 H3 上限{cont_note}（{eff_img}/{MAX_IMAGE_SLOTS}）。",
             },
         )
-    if counts["video"] > MAX_VIDEO_SLOTS:
+    if eff_vid > MAX_VIDEO_SLOTS:
         raise HTTPException(
             422,
             {
                 "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
-                "message": f"单镜视频参考槽位超过 H3 上限（{counts['video']}/{MAX_VIDEO_SLOTS}）。",
+                "message": f"单镜视频参考槽位超过 H3 上限{cont_note}（{eff_vid}/{MAX_VIDEO_SLOTS}）。",
             },
         )
-    if counts["audio"] > MAX_AUDIO_SLOTS:
+    if eff_aud > MAX_AUDIO_SLOTS:
         raise HTTPException(
             422,
             {
                 "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
-                "message": f"单镜音频参考槽位超过 H3 上限（{counts['audio']}/{MAX_AUDIO_SLOTS}）。",
+                "message": f"单镜音频参考槽位超过 H3 上限（{eff_aud}/{MAX_AUDIO_SLOTS}）。",
             },
         )
-    total = counts["image"] + counts["video"] + counts["audio"]
+    total = eff_img + eff_vid + eff_aud
     if total > MAX_TOTAL_SLOTS:
         raise HTTPException(
             422,
             {
                 "code": "M4_REF2VA_SLOT_LIMIT_EXCEEDED",
-                "message": f"单镜总参考槽位超过 H3 上限（{total}/{MAX_TOTAL_SLOTS}）。",
+                "message": f"单镜总参考槽位超过 H3 上限{cont_note}（{total}/{MAX_TOTAL_SLOTS}）。",
             },
         )
 
@@ -352,7 +374,10 @@ def _bind_asset_to_shots(
             continue
         counts = _count_slot_usage(existing)
         counts[use_as] = counts.get(use_as, 0) + 1
-        _enforce_slot_caps(counts)
+        _enforce_slot_caps(
+            counts,
+            virtual_slots=shot_continuity_virtual_slot_counts(m4_db, valid_shots[shot_id]),
+        )
         next_ord = (max((link.ordinal for link in existing), default=-1) + 1)
         new_link = M4ShotAssetBinding(
             project_id=project.id,
@@ -883,10 +908,14 @@ def get_materials_state(
         raw_asset_by_id = {a.id: a for a in assets}
         for sh in shots:
             sh_links = order_m4_shot_bindings(links_by_shot.get(sh.id, []), raw_asset_by_id, sh)
-            ok_ref, ref_code, ref_msg = evaluate_shot_ref2va_bindings(sh_links, raw_asset_by_id)
+            ok_ref, ref_code, ref_msg = evaluate_shot_ref2va_bindings(
+                sh_links,
+                raw_asset_by_id,
+                virtual_slots=shot_continuity_virtual_slot_counts(m4_db, sh),
+            )
             label_by_link_id = {
                 lnk.id: h3_label
-                for lnk, _ast, h3_label, _slot in label_ordered_m4_bindings(sh_links, raw_asset_by_id)
+                for lnk, _ast, h3_label, _slot, _audio_label in label_ordered_m4_bindings(sh_links, raw_asset_by_id)
             }
             serialized_links = [
                 {
@@ -912,6 +941,7 @@ def get_materials_state(
                     "summary": sh.summary,
                     "requested_assets": sh.requested_assets,
                     "bindings": serialized_links,
+                    "reference_manifest_sha256": manifest_digest(build_shot_reference_manifest(m4_db, sh)),
                     "ref2va_ready": ok_ref,
                     "ref2va_blocker": {"code": ref_code, "message": ref_msg} if not ok_ref else None,
                 }
@@ -1177,9 +1207,25 @@ def upload_m4_asset(
     safe_name = safe_m4_filename(filename)
     media_kind = _media_kind_for(fam, safe_name, kind)
     content_type = verify_m4_media_bytes(media_kind, safe_name, content)
-    rel_path, digest, target = store_m4_bytes(m4_db_project_root := m4_root, project.id, "assets", safe_name, content)
-    _ = m4_db_project_root
-    info = probe_file(target, content_type=content_type)
+    video_info = None
+    if media_kind == "video":
+        # Probe the incoming bytes before any storage or library write, so a file
+        # without a decodable picture track fails without leaving bytes behind.
+        m4_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="m4-upload-probe-", dir=m4_root) as probe_dir:
+            probe_target = Path(probe_dir) / safe_name
+            probe_target.write_bytes(content)
+            video_info = probe_file(probe_target, content_type=content_type)
+        if video_info.has_video is False:
+            raise HTTPException(
+                422,
+                {
+                    "code": "M4_VIDEO_STREAM_MISSING",
+                    "message": "该文件不包含可解码的视频画面轨，无法作为视频参考。",
+                },
+            )
+    rel_path, digest, target = store_m4_bytes(m4_root, project.id, "assets", safe_name, content)
+    info = video_info if video_info is not None else probe_file(target, content_type=content_type)
 
     lib_asset_id: str | None = None
     lib_version_id: str | None = None
@@ -1228,6 +1274,7 @@ def upload_m4_asset(
             "media_kind": media_kind,
             "probe_tool": info.tool,
             "decoded": info.decoded,
+            **({"has_audio": bool(info.has_audio)} if media_kind == "video" and info.has_audio is not None else {}),
             **({"library_version_id": lib_version_id} if lib_version_id else {}),
         },
     )
@@ -2103,6 +2150,7 @@ def put_shot_bindings(
     *,
     actor: str,
     bindings: list[dict[str, Any]],
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     confirmed = m4_db.scalar(
         select(M4StoryboardRevision)
@@ -2118,6 +2166,17 @@ def put_shot_bindings(
         or shot.storyboard_revision_id != confirmed.id
     ):
         raise HTTPException(404, {"code": "M4_SHOT_NOT_FOUND", "message": "当前已确认分镜中未找到该镜头。"})
+    if expected_manifest_sha256:
+        current_sha = manifest_digest(build_shot_reference_manifest(m4_db, shot))
+        if current_sha != expected_manifest_sha256.strip().lower():
+            raise HTTPException(
+                409,
+                {
+                    "code": "M4_BINDINGS_CONFLICT",
+                    "message": "该镜头的参考绑定已被其他操作更新，请刷新核对后重试。",
+                    "current_manifest_sha256": current_sha,
+                },
+            )
 
     seen_assets: set[str] = set()
     normalized: list[tuple[M4AssetVersion, str, str]] = []
@@ -2153,7 +2212,7 @@ def put_shot_bindings(
         role_label = str(item.get("role_label") or default_label).strip()
         normalized.append((asset, use_as, role_label))
 
-    _enforce_slot_caps(counts)
+    _enforce_slot_caps(counts, virtual_slots=shot_continuity_virtual_slot_counts(m4_db, shot))
 
     assets_by_id = {a.id: a for a, _u, _r in normalized}
     draft_links = [
@@ -2284,6 +2343,15 @@ def adopt_library_version_for_m4(
         eff_family = {"audio": "voice", "video": "reference_video"}.get(lib_ref.media_kind, "prop")
     eff_name = (req.entity_name if req else "") or Path(lib_ref.filename).stem or "library-asset"
     purpose = video_reference_purpose(provenance=lib_ref.provenance) if lib_ref.media_kind == "video" else None
+    adopted_has_audio: bool | None = None
+    if lib_ref.media_kind == "video":
+        raw_has_audio = (lib_ref.provenance or {}).get("has_audio")
+        if isinstance(raw_has_audio, bool):
+            adopted_has_audio = raw_has_audio
+        else:
+            probed = probe_file(resolved_path, content_type=content_type, **_probe_settings(settings))
+            if probed.has_audio is not None:
+                adopted_has_audio = bool(probed.has_audio)
 
     asset = m4_db.scalar(
         select(M4AssetVersion)
@@ -2320,6 +2388,7 @@ def adopt_library_version_for_m4(
             provenance={
                 "adopted_from_library": True,
                 **({"reference_purpose": purpose} if purpose else {}),
+                **({"has_audio": adopted_has_audio} if adopted_has_audio is not None else {}),
                 "library_asset_id": lib_ref.library_asset_id,
                 "library_version_id": lib_ref.library_version_id,
                 "rights_snapshot_hash": lib_ref.rights_snapshot_hash,
@@ -2332,6 +2401,8 @@ def adopt_library_version_for_m4(
         asset.library_rights_id = lib_ref.rights_id
         asset.rights_status = lib_ref.rights_status
         asset.status = "promoted"
+        if adopted_has_audio is not None:
+            asset.provenance = {**(asset.provenance or {}), "has_audio": adopted_has_audio}
         if not asset.promoted_by:
             asset.promoted_by = actor
             asset.promoted_at = m4_utcnow()
@@ -2397,6 +2468,341 @@ def adopt_library_version_for_m4(
         "requirement_id": req.id if req else None,
         "bound_shots": bound_shots,
     }
+
+
+def _is_video_asset(asset: M4AssetVersion) -> bool:
+    return asset.family == "reference_video" or str(asset.content_type or "").startswith("video/")
+
+
+def _probe_settings(settings: Any) -> dict[str, str]:
+    return {
+        "ffprobe_path": str(getattr(settings, "ffprobe_path", "ffprobe") or "ffprobe"),
+        "ffmpeg_path": str(getattr(settings, "ffmpeg_path", "ffmpeg") or "ffmpeg"),
+    }
+
+
+def _register_video_asset_version(
+    m4_db: Session,
+    project: M4Project,
+    m4_root: Path,
+    *,
+    actor: str,
+    entity_name: str,
+    variant_name: str,
+    requirement_id: str | None,
+    filename: str,
+    content: bytes,
+    source_kind: str,
+    provenance: dict[str, Any],
+    platform_db: Session | None,
+    settings: Any,
+    derived_from_version_id: str | None = None,
+) -> M4AssetVersion:
+    """Store immutable video bytes, register them in the public library, and add one M4 version."""
+    safe_name = safe_m4_filename(filename)
+    content_type = verify_m4_media_bytes("video", safe_name, content)
+    rel_path, digest, target = store_m4_bytes(m4_root, project.id, "assets", safe_name, content)
+    info = probe_file(target, content_type=content_type, **_probe_settings(settings))
+    if info.has_video is False:
+        raise HTTPException(
+            422,
+            {
+                "code": "M4_VIDEO_STREAM_MISSING",
+                "message": "该文件不包含可解码的视频画面轨，无法作为视频参考。",
+            },
+        )
+    lib_asset_id: str | None = None
+    lib_version_id: str | None = None
+    lib_rights_id: str | None = None
+    rights_status = "local_unlinked"
+    if platform_db is not None and settings is not None:
+        lib_ref = register_uploaded_media_to_library(
+            platform_db,
+            settings,
+            project_id=project.id,
+            actor=actor,
+            content=content,
+            filename=safe_name,
+            media_kind="video",
+            family="reference_video",
+            title=f"{entity_name}" + (f" ({variant_name})" if variant_name else ""),
+            derived_from_version_id=derived_from_version_id,
+            derivation=provenance.get("video_clip") if derived_from_version_id else None,
+        )
+        lib_asset_id = lib_ref.library_asset_id
+        lib_version_id = lib_ref.library_version_id
+        lib_rights_id = lib_ref.rights_id
+        rights_status = lib_ref.rights_status
+    asset = M4AssetVersion(
+        project_id=project.id,
+        requirement_id=requirement_id,
+        family="reference_video",
+        entity_name=entity_name,
+        variant_name=variant_name,
+        source_kind=source_kind,
+        filename=safe_name,
+        content_type=content_type,
+        sha256=digest,
+        byte_size=len(content),
+        storage_path=rel_path,
+        width=info.width,
+        height=info.height,
+        duration_s=info.duration_s,
+        status="candidate",
+        is_mock=False,
+        library_asset_id=lib_asset_id,
+        library_version_id=lib_version_id,
+        library_rights_id=lib_rights_id,
+        rights_status=rights_status,
+        provenance={
+            **provenance,
+            "media_kind": "video",
+            "probe_tool": info.tool,
+            "decoded": info.decoded,
+            **({"has_audio": bool(info.has_audio)} if info.has_audio is not None else {}),
+            **({"library_version_id": lib_version_id} if lib_version_id else {}),
+        },
+    )
+    m4_db.add(asset)
+    m4_db.flush()
+    return asset
+
+
+def derive_m4_video_clip(
+    m4_db: Session,
+    platform_db: Session | None,
+    settings: Any,
+    m4_root: Path,
+    project: M4Project,
+    asset_id: str,
+    *,
+    actor: str,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    keep_audio: bool = False,
+) -> dict[str, Any]:
+    """Produce one immutable video-reference version from an existing video asset.
+
+    The source file is never modified. A source without an audio track that is
+    used whole is returned as-is (no copied bytes); an identical earlier
+    derivation of the same source/window/audio policy is reused.
+    """
+    source = m4_db.get(M4AssetVersion, asset_id)
+    if source is None or source.project_id != project.id:
+        raise HTTPException(404, {"code": "M4_ASSET_NOT_FOUND", "message": "待裁剪的视频素材不存在。"})
+    if not _is_video_asset(source):
+        raise HTTPException(
+            422,
+            {"code": "M4_VIDEO_CLIP_SOURCE_INVALID", "message": "只有视频素材可以裁剪片段。"},
+        )
+    if source.is_mock:
+        raise HTTPException(
+            409,
+            {"code": "M4_VIDEO_CLIP_SOURCE_MOCK", "message": "Mock 素材不得派生视频参考。"},
+        )
+    source_path, _source_ct = resolve_m4_asset_file(
+        m4_db, m4_root, project, source.id, platform_db=platform_db, settings=settings
+    )
+    probe_kwargs = _probe_settings(settings)
+    source_info = probe_file(source_path, content_type=source.content_type, **probe_kwargs)
+    duration = source_info.duration_s if source_info.duration_s is not None else source.duration_s
+    has_audio = bool(source_info.has_audio)
+    window = resolve_video_clip_window(duration, start_s, end_s)
+    if not video_clip_needs_derivation(
+        duration_s=duration, has_audio=has_audio, window=window
+    ):
+        return {"asset": _serialize_asset(source), "reused_source": True, "reused_existing": False}
+
+    kept_soundtrack = bool(keep_audio and has_audio)
+    for row in m4_db.scalars(
+        select(M4AssetVersion).where(
+            M4AssetVersion.project_id == project.id,
+            M4AssetVersion.source_kind == "video_clip",
+        )
+    ).all():
+        clip = (row.provenance or {}).get("video_clip") if isinstance(row.provenance, dict) else None
+        if not isinstance(clip, dict):
+            continue
+        if (
+            clip.get("tool") == VIDEO_CLIP_TOOL_VERSION
+            and clip.get("source_sha256") == source.sha256
+            and clip.get("start_s") == window.start_s
+            and clip.get("end_s") == window.end_s
+            and bool(clip.get("keep_audio")) == kept_soundtrack
+        ):
+            return {"asset": _serialize_asset(row), "reused_source": False, "reused_existing": True}
+
+    m4_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="m4-video-clip-", dir=m4_root) as tmp_dir:
+        out_path = Path(tmp_dir) / "derived.mp4"
+        clip_result = run_video_clip_derivation(
+            src=source_path,
+            dst=out_path,
+            window=window,
+            duration_s=float(duration or 0.0),
+            has_audio=has_audio,
+            keep_audio=keep_audio,
+            ffmpeg_path=probe_kwargs["ffmpeg_path"],
+        )
+        out_info = probe_file(out_path, content_type="video/mp4", **probe_kwargs)
+        verify_video_clip_output(
+            window=window,
+            expect_audio=kept_soundtrack,
+            measured_duration_s=out_info.duration_s,
+            measured_has_audio=out_info.has_audio,
+        )
+        content = out_path.read_bytes()
+
+    stem = PurePosixPath(source.filename.replace("\\", "/")).stem or "video"
+    tag = f"{int(round(window.start_s * 1000)):06d}-{int(round(window.end_s * 1000)):06d}"
+    audio_tag = "sound" if kept_soundtrack else "mute"
+    asset = _register_video_asset_version(
+        m4_db,
+        project,
+        m4_root,
+        actor=actor,
+        entity_name=source.entity_name,
+        variant_name=video_clip_variant_label(window, keep_audio=kept_soundtrack)[:120],
+        requirement_id=source.requirement_id,
+        filename=f"{stem[:80]}-clip-{tag}-{audio_tag}.mp4",
+        content=content,
+        source_kind="video_clip",
+        provenance={
+            "video_clip": {
+                **clip_result,
+                "source_asset_version_id": source.id,
+                "source_sha256": source.sha256,
+                **(
+                    {"source_library_version_id": source.library_version_id}
+                    if source.library_version_id
+                    else {}
+                ),
+            }
+        },
+        platform_db=platform_db,
+        settings=settings,
+        derived_from_version_id=source.library_version_id,
+    )
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="materials",
+            event_type="M4_VIDEO_CLIP_DERIVED",
+            entity_type="m4_asset_version",
+            entity_id=asset.id,
+            payload={
+                "source_asset_version_id": source.id,
+                "source_sha256": source.sha256,
+                "sha256": asset.sha256,
+                "start_s": window.start_s,
+                "end_s": window.end_s,
+                "keep_audio": kept_soundtrack,
+            },
+        )
+    )
+    return {"asset": _serialize_asset(asset), "reused_source": False, "reused_existing": False}
+
+
+def adopt_m4_job_output_as_reference(
+    m4_db: Session,
+    platform_db: Session | None,
+    settings: Any,
+    m4_root: Path,
+    project: M4Project,
+    job_id: str,
+    *,
+    actor: str,
+) -> dict[str, Any]:
+    """Adopt one real passed shot output as a reusable video-reference version.
+
+    The original render artifact stays where it is; the adopted bytes are a new
+    immutable version with the job/shot/SHA provenance that produced them.
+    """
+    job = m4_db.get(M4Job, job_id)
+    if job is None or job.project_id != project.id:
+        raise HTTPException(404, {"code": "M4_JOB_NOT_FOUND", "message": "目标镜头任务不存在。"})
+    if job.status != "PASSED" or not job.output_storage_path or not job.output_sha256:
+        raise HTTPException(
+            409,
+            {
+                "code": "M4_JOB_OUTPUT_NOT_PASSED",
+                "message": "只有已通过质检并落盘的成片才能作为视频参考。",
+            },
+        )
+    if str(job.provider or "").strip().lower() == "mock":
+        raise HTTPException(
+            409,
+            {"code": "M4_JOB_OUTPUT_MOCK_FORBIDDEN", "message": "Mock 产物不得作为视频参考。"},
+        )
+    out_path = safe_m4_path(m4_root, job.output_storage_path)
+    if not out_path.is_file():
+        raise HTTPException(409, {"code": "M4_JOB_OUTPUT_FILE_MISSING", "message": "成片文件缺失，无法采用。"})
+    content = out_path.read_bytes()
+    digest = sha256_bytes(content)
+    if digest != job.output_sha256:
+        raise HTTPException(
+            409,
+            {"code": "M4_JOB_OUTPUT_SHA_MISMATCH", "message": "成片字节校验不一致，拒绝采用。"},
+        )
+    shot = m4_db.get(M4Shot, job.shot_id)
+    shot_code = str(shot.shot_code) if shot is not None else "shot"
+
+    for row in m4_db.scalars(
+        select(M4AssetVersion).where(
+            M4AssetVersion.project_id == project.id,
+            M4AssetVersion.source_kind == "job_output_reuse",
+        )
+    ).all():
+        if isinstance(row.provenance, dict) and row.provenance.get("reused_job_id") == job.id:
+            if row.status != "promoted":
+                promote_m4_asset(
+                    m4_db, project, row.id, actor=actor, platform_db=platform_db, settings=settings
+                )
+            return {"asset": _serialize_asset(row), "reused_existing": True}
+
+    suffix = PurePosixPath(out_path.name.replace("\\", "/")).suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm"}:
+        suffix = ".mp4"
+    asset = _register_video_asset_version(
+        m4_db,
+        project,
+        m4_root,
+        actor=actor,
+        entity_name=f"{shot_code} 成片",
+        variant_name="复用已生成镜头",
+        requirement_id=None,
+        filename=f"{shot_code}-job-{job.id[:8]}{suffix}",
+        content=content,
+        source_kind="job_output_reuse",
+        provenance={
+            "reused_job_id": job.id,
+            "reused_shot_id": job.shot_id,
+            "reused_shot_code": shot_code,
+            "reused_output_sha256": job.output_sha256,
+        },
+        platform_db=platform_db,
+        settings=settings,
+    )
+    promote_m4_asset(m4_db, project, asset.id, actor=actor, platform_db=platform_db, settings=settings)
+    m4_db.add(
+        M4AuditEvent(
+            project_id=project.id,
+            actor=actor,
+            stage="materials",
+            event_type="M4_JOB_OUTPUT_ADOPTED_AS_REFERENCE",
+            entity_type="m4_asset_version",
+            entity_id=asset.id,
+            payload={
+                "job_id": job.id,
+                "shot_id": job.shot_id,
+                "shot_code": shot_code,
+                "output_sha256": job.output_sha256,
+                "sha256": asset.sha256,
+            },
+        )
+    )
+    return {"asset": _serialize_asset(asset), "reused_existing": False}
 
 
 def backfill_m4_project_assets(

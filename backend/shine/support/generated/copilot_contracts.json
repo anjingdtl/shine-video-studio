@@ -9382,7 +9382,7 @@
   ],
   "digests": {
     "api_contract": "ec405cd3ac63f6ee20e70380db1c3b12b5e1823e2802f36e4324d8b3157d26e3",
-    "api_schema": "9d551be005d46975a6552dfb073a452c9903bfaad6d672c5647b3795bdddac4f",
+    "api_schema": "8e761cd6e67c7f4aec4e3f28e4ab7491a290160847995b3908664f5bb48a0ec9",
     "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [
@@ -10907,6 +10907,12 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/assets/{}/derive-video",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/assets/{}/promote",
       "status": "DISCOVERED"
     },
@@ -10926,6 +10932,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/episodes/{}/deliveries/assemble",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/jobs/{}/adopt-as-video-reference",
       "status": "DISCOVERED"
     },
     {

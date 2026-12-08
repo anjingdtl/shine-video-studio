@@ -823,6 +823,7 @@ def compile_ref2va_workflow(
     image_count: int,
     audio_count: int = 0,
     video_count: int = 0,
+    video_soundtracks: Sequence[int] = (),
     first_frame_guide_slot: int | None = None,
     object_info: dict[str, Any] | None = None,
     low_vram_attention: bool | None = None,
@@ -850,10 +851,10 @@ def compile_ref2va_workflow(
             "这个加速配方还没有真机验收，不能用于生产编译。",
             {"accelerator_id": accelerator_id},
         )
-    if image_count < 1:
+    if image_count < 1 and video_count < 1:
         raise GraphCompileError(
             "REF2VA_IMAGE_REFERENCE_REQUIRED",
-            "Ref2VA 模式至少需要一张图片参考；纯音频参考不被官方模式允许。",
+            "Ref2VA 模式至少需要一张图片参考或一段视频参考；无视觉参考或纯音频参考不被官方模式允许。",
             {},
         )
     if image_count > IMAGE_REFERENCE_LIMIT:
@@ -879,6 +880,13 @@ def compile_ref2va_workflow(
             "TOTAL_REFERENCE_LIMIT_EXCEEDED",
             f"参考素材总数超过官方上限 {TOTAL_REFERENCE_LIMIT}。",
             {"total": image_count + audio_count + video_count, "limit": TOTAL_REFERENCE_LIMIT},
+        )
+    soundtrack_slots = tuple(sorted({int(slot) for slot in video_soundtracks}))
+    if any(slot < 0 or slot >= video_count for slot in soundtrack_slots):
+        raise GraphCompileError(
+            "VIDEO_SOUNDTRACK_SLOT_INVALID",
+            "保留原声的视频槽位超出已声明的视频参考数量。",
+            {"video_soundtracks": list(soundtrack_slots), "video_count": video_count},
         )
     guide_slot: int | None = None
     if first_frame_guide_slot is not None:
@@ -988,8 +996,9 @@ def compile_ref2va_workflow(
         parameter_map[f"reference_audio_{index + 1}"] = f"{node_id}.inputs.audio"
     for index in range(video_count):
         node_id = str(26 + index)
-        # Visual frames only at 24 fps; ref_video_audio_N is intentionally not
-        # wired so unauthorized soundtracks never leak or shift <Audio j> tags.
+        # Visual frames only at 24 fps. ref_video_audio_N is wired ONLY for video
+        # slots the operator explicitly kept the original sound for; every other
+        # soundtrack stays unwired so it can never leak into the generated audio.
         graph[node_id] = {
             "class_type": "VHS_LoadVideo",
             "inputs": {
@@ -1005,6 +1014,8 @@ def compile_ref2va_workflow(
         }
         reference_inputs[f"ref_videos.ref_video_{index}"] = [node_id, 0]
         parameter_map[f"reference_video_{index + 1}"] = f"{node_id}.inputs.video"
+        if index in soundtrack_slots:
+            reference_inputs[f"ref_video_audios.ref_video_audio_{index}"] = [node_id, 2]
 
     graph["31"] = {
         "class_type": "MiniMaxH3ReferenceToVideo",
@@ -1162,7 +1173,9 @@ def compile_ref2va_workflow(
         })
         graph["60"]["inputs"]["any_input"] = ["53", 0]
 
-    media_transfers: dict[str, Any] = {"image": dict(IMAGE_TRANSFER)}
+    media_transfers: dict[str, Any] = {}
+    if image_count:
+        media_transfers["image"] = dict(IMAGE_TRANSFER)
     if audio_count:
         media_transfers["audio"] = dict(AUDIO_TRANSFER)
     if video_count:
@@ -1204,6 +1217,8 @@ def compile_ref2va_workflow(
             ]
     if video_count:
         recipe_payload["video_count"] = video_count
+    if soundtrack_slots:
+        recipe_payload["video_soundtracks"] = list(soundtrack_slots)
     if guide_slot is not None:
         recipe_payload["first_frame_guide_slot"] = guide_slot
     if candidate_digest:
@@ -1239,6 +1254,7 @@ def compile_ref2va_workflow(
         "continuity_modes": continuity_modes,
         **({"first_frame_guide_slot": guide_slot} if guide_slot is not None else {}),
         "reference_slots": sorted(k for k in parameter_map if k.startswith("reference_")),
+        **({"video_soundtracks": list(soundtrack_slots)} if soundtrack_slots else {}),
         "media_transfer_families": sorted(media_transfers),
         "dynamic_autogrow": True,
         "recipe_sha256": recipe_sha256,

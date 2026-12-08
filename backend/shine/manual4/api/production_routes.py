@@ -457,6 +457,39 @@ def m4_reconcile_job(
     return {"job": job, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}
 
 
+@production_router.post("/projects/{project_id}/jobs/{job_id}/adopt-as-video-reference")
+def m4_adopt_job_output_as_video_reference(
+    project_id: str,
+    job_id: str,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    """Adopt one real passed shot output as a reusable video-reference asset version."""
+    from shine.manual4.materials.service import (
+        adopt_m4_job_output_as_reference,
+        get_materials_state,
+    )
+
+    project = _project(project_id, platform_db, m4_db)
+    result = adopt_m4_job_output_as_reference(
+        m4_db,
+        platform_db,
+        request.app.state.settings,
+        request.app.state.m4_root,
+        project,
+        job_id,
+        actor=actor,
+    )
+    platform_db.commit()
+    m4_db.commit()
+    return {
+        **result,
+        "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings),
+    }
+
+
 @production_router.get("/projects/{project_id}/jobs/{job_id}/media")
 def m4_job_media(
     project_id: str,

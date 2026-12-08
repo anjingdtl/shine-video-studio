@@ -141,6 +141,9 @@ def evaluate_prompt_reference_alignment(
         lbl = str(item.get("h3_label") or "")
         if lbl:
             by_label[lbl] = item
+        soundtrack_lbl = str(item.get("audio_label") or "")
+        if soundtrack_lbl:
+            by_label.setdefault(soundtrack_lbl, item)
         slot = item.get("image_slot")
         if slot:
             pic_lbl = f"<Picture {slot}>"

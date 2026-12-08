@@ -116,7 +116,8 @@ def test_p2_combination_matrix_minimal_closure(accelerator_id, second_pass_on, i
 
 
 @pytest.mark.parametrize("shape,expected_code", [
-    (dict(image_count=0, video_count=1, audio_count=1), "PROJECT_REQUIRES_REF2VA"),
+    (dict(image_count=0, video_count=0, audio_count=1), "PROJECT_REQUIRES_REF2VA"),
+    (dict(image_count=0, video_count=0, audio_count=0), "PROJECT_REQUIRES_REF2VA"),
     (dict(image_count=10, video_count=0, audio_count=0), "IMAGE_REFERENCE_LIMIT_EXCEEDED"),
     (dict(image_count=1, video_count=4, audio_count=0), "VIDEO_REFERENCE_LIMIT_EXCEEDED"),
     (dict(image_count=1, video_count=0, audio_count=4), "AUDIO_REFERENCE_LIMIT_EXCEEDED"),

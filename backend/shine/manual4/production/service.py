@@ -11,7 +11,14 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
+from shine.foundation.h3 import (
+    LMS_SECOND_PASS_RECIPE,
+    MAX_AUDIO_SLOTS,
+    MAX_IMAGE_SLOTS,
+    MAX_TOTAL_SLOTS,
+    MAX_VIDEO_SLOTS,
+    SecondPassConfig,
+)
 from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
     GenerationStrategy,
@@ -458,6 +465,7 @@ def get_production_state(
                         seed_origin if seed_origin in {"source_prompt", "storyboard_summary"} else None
                     ),
                     "reference_manifest": manifest,
+                    "reference_manifest_sha256": manifest_digest(manifest),
                     "prompt_reference_alignment": live_alignment,
                     "frozen_prompt": _with_live_warnings(frozen),
                     "draft_prompt": _with_live_warnings(draft),
@@ -563,6 +571,12 @@ def get_production_state(
             "reference_loaders": opts.get("reference_loaders"),
             "optional_capabilities": opts.get("optional_capabilities"),
             "frames": frame_options(),
+        },
+        "slot_limits": {
+            "image": MAX_IMAGE_SLOTS,
+            "audio": MAX_AUDIO_SLOTS,
+            "video": MAX_VIDEO_SLOTS,
+            "total": MAX_TOTAL_SLOTS,
         },
         "readiness": verdict.model_dump(),
     }
@@ -1234,6 +1248,18 @@ def _build_snapshot_payload(
         )
         extra_last_frame = 1 if (has_continuity_source and not is_fl2va_shot) else 0
         guide_slot = (img_count + 1) if (has_continuity_source and not is_fl2va_shot) else None
+        user_video_slots = [
+            idx
+            for idx, item in enumerate(
+                [m for m in manifest if m["use_as"] == "video" and not m.get("is_continuity_slot")]
+            )
+            if item.get("soundtrack")
+        ]
+        # The worker hands the executor user videos first, then continuity segments;
+        # the compiler wires ref_video_audio_N for exactly these user-video slots.
+        video_soundtracks = (
+            () if is_fl2va_shot else tuple(user_video_slots)
+        )
         try:
             compiled = compile_m4_h3_workflow(
                 generation_mode=shot_mode,
@@ -1245,6 +1271,7 @@ def _build_snapshot_payload(
                 image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
                 audio_count=0 if is_fl2va_shot else aud_count,
                 video_count=0 if is_fl2va_shot else vid_count,
+                video_soundtracks=video_soundtracks,
                 first_frame_guide_slot=guide_slot,
                 style_loras=shot_resolved_loras,
                 motion_loras=motion_loras,

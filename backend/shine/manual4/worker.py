@@ -930,6 +930,7 @@ def _execute_single_job(
                     content_type=str(item.get("content_type") or "video/mp4"), sha256=str(item["sha256"]),
                     role_label=str(item.get("role_label") or ""),
                     duration_s=item.get("duration_s"),
+                    soundtrack=bool(item.get("soundtrack")),
                 )
             )
             ref_files_to_upload.append(
@@ -1104,6 +1105,9 @@ def _execute_single_job(
             )
         )
         total_vid_count = len(vid_items) + len(continuity_video_items)
+        user_video_soundtracks = tuple(
+            idx for idx, item in enumerate(vid_items) if item.get("soundtrack")
+        )
         if video_stub is not None:
             stub_img_count = (
                 (2 if shot_generation_mode == "FL2VA" else 1)
@@ -1115,7 +1119,7 @@ def _execute_single_job(
                 height=height,
                 duration_s=target_seconds,
                 image_count=stub_img_count,
-                audio_count=0 if is_fl2va_shot else len(aud_items),
+                audio_count=0 if is_fl2va_shot else len(aud_items) + len(user_video_soundtracks),
                 video_count=0 if is_fl2va_shot else total_vid_count,
                 guide_frame_count=stub_img_count if is_fl2va_shot else (1 if guide_slot is not None else 0),
                 threshold=low_vram_threshold,
@@ -1128,6 +1132,7 @@ def _execute_single_job(
                 image_count=stub_img_count,
                 audio_count=0 if is_fl2va_shot else len(aud_items),
                 video_count=0 if is_fl2va_shot else total_vid_count,
+                video_soundtracks=() if is_fl2va_shot else user_video_soundtracks,
                 first_frame_guide_slot=guide_slot,
                 object_info=object_info,
                 low_vram_attention=stub_decision.enabled,

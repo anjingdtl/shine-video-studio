@@ -13,6 +13,7 @@ import {
   type M4StageSummary,
   type M4StoryboardPayload,
   type M4StoryboardState,
+  type M4VideoReferenceHint,
 } from '../api/client';
 
 type Props = {
@@ -216,6 +217,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
   const [sourceSha, setSourceSha] = useState('');
   const [prefillPromptDrafts, setPrefillPromptDrafts] = useState(true);
   const [prefillFeedback, setPrefillFeedback] = useState('');
+  const [videoHints, setVideoHints] = useState<M4VideoReferenceHint[]>([]);
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [selectedMaterialKeys, setSelectedMaterialKeys] = useState<string[]>([]);
   const [mergeTargetName, setMergeTargetName] = useState('');
@@ -256,6 +258,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         fetchM4LlmOptions(overview.project.id).catch(() => [] as M4LlmOption[]),
       ]);
       showDraft(state.draft);
+      setVideoHints(state.video_reference_hints ?? []);
       setLlmOptions(options);
       if (options.length > 0) {
         setLlmProfileId((prev) => prev || options[0].id);
@@ -595,6 +598,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
         prefillPromptDrafts: hasSourcePrompts ? prefillPromptDrafts : true,
       });
       showDraft(res.confirmed);
+      setVideoHints(res.video_reference_hints ?? []);
       await onRefresh();
       const prefilledCount = res.prefilled_prompts?.length ?? 0;
       const skippedExisting = (res.prefill_skipped ?? []).filter((item) => item.reason === 'existing_prompt_preserved');
@@ -655,6 +659,14 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
       {prefillFeedback && (
         <div className="m4-badge ok" role="status">
           {prefillFeedback}
+        </div>
+      )}
+
+      {videoHints.length > 0 && (
+        <div className="m4-footer-note" role="status" aria-label="分镜文本中的视频参考标签">
+          分镜文本已写到视频参考标签（仅提示，不自动绑定）：
+          {videoHints.map((hint) => ` ${hint.shot_code} → ${hint.labels.join('、')}`).join('；')}
+          。请在②素材生成上传/选用视频并绑定到对应镜头。
         </div>
       )}
 

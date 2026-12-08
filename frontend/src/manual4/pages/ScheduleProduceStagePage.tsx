@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 import {
+  adoptM4JobOutputAsReference,
   adoptM4LibraryVersion,
   applyM4BulkPrompts,
   batchFreezeM4Prompts,
@@ -41,6 +42,7 @@ import { ImagePreview } from '../../shared/ImagePreview';
 import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
 import { MotionLoraBadge, MotionLoraPresetPanel } from '../../shared/MotionLoraPresetPanel';
+import { VideoClipDialog, type M4VideoClipResult } from './VideoClipDialog';
 
 type Props = {
   overview: M4Overview;
@@ -198,6 +200,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   } | null>(null);
   const [retakeConfirmShotId, setRetakeConfirmShotId] = useState<string | null>(null);
   const [centerPickerShot, setCenterPickerShot] = useState<M4ProductionShot | null>(null);
+  const [videoCenterPickerShot, setVideoCenterPickerShot] = useState<M4ProductionShot | null>(null);
+  const [clipTarget, setClipTarget] = useState<{ shotId: string; asset: M4AssetVersion } | null>(null);
   const promptTextareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const bulkPanelRef = useRef<HTMLDivElement | null>(null);
   const [batchNotice, setBatchNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -888,7 +892,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
         })),
         { asset_version_id: assetId },
       ];
-      await putM4ShotBindings(projectId, shot.id, next);
+      await putM4ShotBindings(projectId, shot.id, next, shot.reference_manifest_sha256);
       await refreshAfterShotBinding();
       onMessage?.(`已为镜头 ${shot.shot_code} 绑定参考素材。`, 'success');
     } catch (err) {
@@ -910,7 +914,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           use_as: m.use_as,
           role_label: m.role_label,
         }));
-      await putM4ShotBindings(projectId, shot.id, next);
+      await putM4ShotBindings(projectId, shot.id, next, shot.reference_manifest_sha256);
       await refreshAfterShotBinding();
       onMessage?.(`已从镜头 ${shot.shot_code} 移除参考素材。`, 'success');
     } catch (err) {
@@ -928,7 +932,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       await putM4ShotBindings(projectId, shot.id, realBoundRefs(shot).map((m) => ({
         asset_version_id: m.asset_version_id, use_as: m.use_as,
         role_label: m.asset_version_id === assetVersionId ? purpose || m.entity_name || m.role_label : m.role_label,
-      })));
+      })), shot.reference_manifest_sha256);
       await refreshAfterShotBinding();
       onMessage?.('视频用途标注已保存（仅作整理标注，H3 仍会整体参考原视频画面与运动）；人工提示词原文保留。', 'success');
     } catch (err) {
@@ -957,7 +961,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             }
           : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
       );
-      await putM4ShotBindings(projectId, shot.id, next);
+      await putM4ShotBindings(projectId, shot.id, next, shot.reference_manifest_sha256);
       await refreshAfterShotBinding();
       onMessage?.(`已替换镜头 ${shot.shot_code} 的参考素材。`, 'success');
     } catch (err) {
@@ -1010,7 +1014,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             })),
             { asset_version_id: promoted.asset.id },
           ];
-      await putM4ShotBindings(projectId, shot.id, next);
+      await putM4ShotBindings(projectId, shot.id, next, shot.reference_manifest_sha256);
       await refreshAfterShotBinding();
       onMessage?.(
         effectiveReplaceId
@@ -1020,6 +1024,133 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       );
     } catch (err) {
       onMessage?.(`上传参考素材失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePickCenterVideoForShot = async (item: M4LibraryItem) => {
+    const shot = videoCenterPickerShot;
+    setVideoCenterPickerShot(null);
+    if (!shot) return;
+    setBusyKey(`adopt-video:${shot.id}`);
+    try {
+      await adoptM4LibraryVersion(projectId, {
+        version_id: item.library_version_id,
+        shot_ids: [shot.id],
+        family: 'reference_video',
+      });
+      await refreshAfterShotBinding();
+      onMessage?.(`已从素材中心导入视频参考「${item.title}」并绑定至镜头 ${shot.shot_code}。`, 'success');
+    } catch (err) {
+      onMessage?.(`导入视频参考失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAdoptGeneratedShotAsReference = async (shot: M4ProductionShot, jobId: string) => {
+    if (!jobId) return;
+    setBusyKey(`adopt-job:${shot.id}`);
+    try {
+      const adopted = await adoptM4JobOutputAsReference(projectId, jobId);
+      const next = [
+        ...realBoundRefs(shot).map((m) => ({
+          asset_version_id: m.asset_version_id,
+          use_as: m.use_as,
+          role_label: m.role_label,
+        })),
+        { asset_version_id: adopted.asset.id },
+      ];
+      await putM4ShotBindings(projectId, shot.id, next, shot.reference_manifest_sha256);
+      await refreshAfterShotBinding();
+      onMessage?.(
+        adopted.reused_existing
+          ? `已复用已有的成片参考版本并绑定至镜头 ${shot.shot_code}。`
+          : `已把已生成镜头采纳为视频参考并绑定至镜头 ${shot.shot_code}。`,
+        'success',
+      );
+    } catch (err) {
+      onMessage?.(`复用已生成镜头失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleMoveVideoRef = async (shot: M4ProductionShot, assetVersionId: string, delta: -1 | 1) => {
+    const refs = realBoundRefs(shot);
+    const videoIndices = refs
+      .map((m, idx) => (m.use_as === 'video' ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const pos = videoIndices.findIndex((idx) => refs[idx].asset_version_id === assetVersionId);
+    const swapPos = pos + delta;
+    if (pos < 0 || swapPos < 0 || swapPos >= videoIndices.length) return;
+    const reordered = [...refs];
+    const a = videoIndices[pos];
+    const b = videoIndices[swapPos];
+    [reordered[a], reordered[b]] = [reordered[b], reordered[a]];
+    setBusyKey(`reorder-ref:${shot.id}:${assetVersionId}`);
+    try {
+      await putM4ShotBindings(
+        projectId,
+        shot.id,
+        reordered.map((m) => ({
+          asset_version_id: m.asset_version_id,
+          use_as: m.use_as,
+          role_label: m.role_label,
+        })),
+        shot.reference_manifest_sha256,
+      );
+      await refreshAfterShotBinding();
+      onMessage?.(`已调整镜头 ${shot.shot_code} 的视频参考顺序并刷新标签；若已冻结请重新冻结。`, 'success');
+    } catch (err) {
+      onMessage?.(`调整视频参考顺序失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVideoClipDone = async (result: M4VideoClipResult) => {
+    const currentTarget = clipTarget;
+    setClipTarget(null);
+    if (!currentTarget || result.reused_source) {
+      await refreshAfterShotBinding();
+      onMessage?.(
+        result.reused_source
+          ? '该视频没有音轨且使用整段，无需派生新版本，保持当前绑定。'
+          : `已生成新的视频参考版本「${result.asset.variant_name || result.asset.filename}」。`,
+        'success',
+      );
+      return;
+    }
+    const targetShot = allStateShots.find((s) => s.id === currentTarget.shotId);
+    if (!targetShot) {
+      await refreshAfterShotBinding();
+      return;
+    }
+    setBusyKey(`apply-clip:${targetShot.id}:${result.asset.id}`);
+    try {
+      const readyAsset = result.asset.status === 'promoted'
+        ? result.asset
+        : (await promoteM4Asset(projectId, result.asset.id)).asset;
+      const next = realBoundRefs(targetShot).map((m) =>
+        m.asset_version_id === currentTarget.asset.id
+          ? {
+              asset_version_id: readyAsset.id,
+              use_as: 'video',
+              role_label: m.reference_purpose || readyAsset.entity_name || m.role_label,
+            }
+          : { asset_version_id: m.asset_version_id, use_as: m.use_as, role_label: m.role_label },
+      );
+      await putM4ShotBindings(projectId, targetShot.id, next, targetShot.reference_manifest_sha256);
+      await refreshAfterShotBinding();
+      onMessage?.(
+        `已为镜头 ${targetShot.shot_code} 应用新视频片段「${readyAsset.variant_name || readyAsset.filename}」（源视频未改动）。`,
+        'success',
+      );
+    } catch (err) {
+      await refreshAfterShotBinding();
+      onMessage?.(`应用裁剪片段失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setBusyKey(null);
     }
@@ -1045,6 +1176,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   };
 
   const promotedAssets: M4AssetVersion[] = state?.promoted_assets ?? [];
+  const videoSlotLimit = state?.slot_limits?.video ?? 3;
+  const passedJobsForReuse: M4Job[] = (state?.runs ?? [])
+    .filter((run) => String(run.provider || '').toLowerCase() !== 'mock')
+    .flatMap((run) => run.jobs ?? [])
+    .filter((job) => job.status === 'PASSED' && Boolean(job.media_url));
 
   const facts = stage?.facts ?? {};
   const selectedEp = scopeKind === 'episode'
@@ -2122,6 +2258,24 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                   )}
 
                   <div className="m4-shot-ref-panel" aria-label={`${sh.shot_code} 参考素材管理`}>
+                    {(() => {
+                      const userVideoRefs = realBoundRefs(sh).filter((m) => m.use_as === 'video');
+                      const continuityVideoCount = sh.reference_manifest.filter(
+                        (m) => m.use_as === 'video' && isVirtualContinuityRef(m),
+                      ).length;
+                      const totalVideoRefs = userVideoRefs.length + continuityVideoCount;
+                      return (
+                        <div className="m4-toolbar">
+                          <strong>
+                            视频参考 {totalVideoRefs}/{videoSlotLimit}
+                            {continuityVideoCount > 0 ? `（含连续性尾段 ${continuityVideoCount}）` : ''}
+                          </strong>
+                          <span className="m4-footer-note">
+                            单条 2–15 秒；默认静音，只有「保留原声」的片段才把原声送入 H3。
+                          </span>
+                        </div>
+                      );
+                    })()}
                     <div className="m4-bound-preview" aria-label={`${sh.shot_code} 参考素材核对`}>
                       {sh.reference_manifest.length === 0 ? (
                         <span className="m4-badge warn">缺少参考素材（Ref2VA 必填，请在此绑定或上传）</span>
@@ -2134,6 +2288,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                               && !sh.reference_manifest.some((other) => other.asset_version_id === a.id),
                           );
                           const isUnusedRef = unreferencedAssetIds.has(m.asset_version_id);
+                          const clipAsset = m.use_as === 'video' && !isVirtualContinuity
+                            ? promotedAssets.find((a) => a.id === m.asset_version_id) ?? null
+                            : null;
                           return (
                             <span
                               key={`${sh.id}-${m.asset_version_id}`}
@@ -2151,6 +2308,17 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                               <span>
                                 {m.h3_label} = {m.role_label}
                                 {isUnusedRef ? '（提示词未引用）' : ''}
+                                {m.use_as === 'video' && !isVirtualContinuity && (
+                                  <>
+                                    {' · '}
+                                    {m.soundtrack
+                                      ? `原声已送入 H3（${m.audio_label ?? '音频参考'}）`
+                                      : m.has_audio === false
+                                        ? '静音（仅参考画面）'
+                                        : '仅参考画面（原声未送入 H3）'}
+                                    {typeof m.duration_s === 'number' ? ` · ${m.duration_s.toFixed(2)} 秒` : ''}
+                                  </>
+                                )}
                               </span>
                               {m.use_as === 'video' && m.media_url && <video controls preload="metadata" src={m.media_url}
                                 style={{ width: 160, maxWidth: '100%' }} aria-label={`${sh.shot_code} ${m.h3_label} 视频预览`} />}
@@ -2216,7 +2384,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                   className="m4-link-btn m4-file-btn"
                                   title="上传本地文件替换该参考素材"
                                 >
-                                  换图
+                                  {m.use_as === 'video' ? '替换视频' : m.use_as === 'audio' ? '替换音频' : '换图'}
                                   <input
                                     type="file"
                                     accept="image/*,audio/*,video/*"
@@ -2230,6 +2398,44 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                   />
                                 </label>
                               )}
+                              {clipAsset && (
+                                <button
+                                  type="button"
+                                  className="m4-link-btn"
+                                  disabled={busyKey !== null}
+                                  aria-label={`裁剪或静音 ${sh.shot_code} ${m.h3_label}`}
+                                  onClick={() => setClipTarget({ shotId: sh.id, asset: clipAsset })}
+                                >
+                                  裁剪/静音
+                                </button>
+                              )}
+                              {m.use_as === 'video' && !isVirtualContinuity && (() => {
+                                const userVideos = realBoundRefs(sh).filter((v) => v.use_as === 'video');
+                                if (userVideos.length < 2) return null;
+                                const vIdx = userVideos.findIndex((v) => v.asset_version_id === m.asset_version_id);
+                                return (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="m4-link-btn"
+                                      disabled={busyKey !== null || vIdx <= 0}
+                                      aria-label={`上移 ${sh.shot_code} ${m.h3_label}`}
+                                      onClick={() => void handleMoveVideoRef(sh, m.asset_version_id, -1)}
+                                    >
+                                      上移
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="m4-link-btn"
+                                      disabled={busyKey !== null || vIdx < 0 || vIdx >= userVideos.length - 1}
+                                      aria-label={`下移 ${sh.shot_code} ${m.h3_label}`}
+                                      onClick={() => void handleMoveVideoRef(sh, m.asset_version_id, 1)}
+                                    >
+                                      下移
+                                    </button>
+                                  </>
+                                );
+                              })()}
                               {!isVirtualContinuity && (
                                 <button
                                   type="button"
@@ -2290,6 +2496,50 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       >
                         从素材中心导入
                       </button>
+                    </div>
+                    <div className="m4-toolbar">
+                      <label className="btn-secondary m4-file-btn">
+                        上传视频参考
+                        <input
+                          type="file"
+                          accept="video/*"
+                          aria-label={`为 ${sh.shot_code} 上传视频参考`}
+                          hidden
+                          disabled={busyKey !== null}
+                          onChange={(e) => {
+                            void handleUploadAndBindForShot(sh, e.target.files?.[0] ?? null);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={busyKey !== null}
+                        onClick={() => setVideoCenterPickerShot(sh)}
+                      >
+                        从素材中心选视频
+                      </button>
+                      <select
+                        className="m4-input"
+                        style={{ maxWidth: 260 }}
+                        aria-label={`复用已生成镜头作为 ${sh.shot_code} 的视频参考`}
+                        value=""
+                        disabled={busyKey !== null || passedJobsForReuse.length === 0}
+                        onChange={(e) => {
+                          if (e.target.value) void handleAdoptGeneratedShotAsReference(sh, e.target.value);
+                        }}
+                      >
+                        <option value="">
+                          {passedJobsForReuse.length === 0 ? '暂无已通过成片可复用' : '复用已生成镜头…'}
+                        </option>
+                        {passedJobsForReuse.map((job) => (
+                          <option key={job.id} value={job.id}>
+                            {shotCodeById.get(job.shot_id) ?? job.shot_id.slice(0, 8)} ·{' '}
+                            {job.measured_duration_s !== null ? `${Number(job.measured_duration_s).toFixed(1)} 秒` : '成片'}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   </div>
 
@@ -2669,6 +2919,33 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
           })}
           onPick={(item) => void handlePickCenterAssetForShot(item)}
           onClose={() => setCenterPickerShot(null)}
+        />
+      )}
+      {videoCenterPickerShot && (
+        <AssetCenterPicker
+          title={`从素材中心选视频参考 · ${videoCenterPickerShot.shot_code}`}
+          kicker="逐镜视频参考"
+          emptyHint="素材中心还没有可用的视频素材。"
+          fetchItems={async (q) => (await searchM4Library(projectId, { kind: 'video', query: q })).items}
+          display={(item) => ({
+            key: item.library_version_id,
+            title: item.title,
+            subtitle: `${item.content_sha256.slice(0, 8)} · ${item.category}`,
+            mediaUrl: item.media_url,
+            mediaKind: 'video',
+          })}
+          onPick={(item) => void handlePickCenterVideoForShot(item)}
+          onClose={() => setVideoCenterPickerShot(null)}
+        />
+      )}
+      {clipTarget && (
+        <VideoClipDialog
+          projectId={projectId}
+          asset={clipTarget.asset}
+          submitLabel="生成并应用到本镜"
+          onClose={() => setClipTarget(null)}
+          onDone={(result) => void handleVideoClipDone(result)}
+          onMessage={(text, kind) => onMessage?.(text, kind === 'info' ? 'success' : kind)}
         />
       )}
     </section>

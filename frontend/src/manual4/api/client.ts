@@ -174,6 +174,12 @@ export type M4StoryboardPayload = {
   extractor: string;
 };
 
+export type M4VideoReferenceHint = {
+  shot_id: string;
+  shot_code: string;
+  labels: string[];
+};
+
 export type M4StoryboardState = {
   project_id: string;
   max_shot_seconds: number;
@@ -191,6 +197,7 @@ export type M4StoryboardState = {
   source_documents: Array<{ id: string; filename: string; source_format: string; sha256: string; byte_size: number }>;
   confirmed_episodes: Array<Record<string, unknown>>;
   confirmed_shots: Array<Record<string, unknown>>;
+  video_reference_hints?: M4VideoReferenceHint[];
 };
 
 export function fetchM4StoryboardDraft(projectId: string): Promise<M4StoryboardState> {
@@ -246,6 +253,7 @@ export function confirmM4Storyboard(
   prefilled_prompts?: string[];
   prefill_skipped?: Array<{ shot_code: string; reason: string }>;
   requirements_count: number;
+  video_reference_hints?: M4VideoReferenceHint[];
 }> {
   return m4Request(`/manual4/projects/${projectId}/storyboard/confirm`, {
     method: 'POST',
@@ -383,6 +391,7 @@ export type M4MaterialShot = {
   summary: string;
   requested_assets?: M4RequestedAsset[];
   bindings: M4ShotBinding[];
+  reference_manifest_sha256?: string;
   ref2va_ready: boolean;
   ref2va_blocker?: { code: string; message: string } | null;
 };
@@ -638,11 +647,46 @@ export function putM4ShotBindings(
   projectId: string,
   shotId: string,
   bindings: Array<{ asset_version_id: string; use_as?: string; role_label?: string }>,
+  expectedManifestSha256?: string,
 ): Promise<{ shot_id: string; state: M4MaterialsState }> {
   return m4Request(`/manual4/projects/${projectId}/shots/${shotId}/bindings`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bindings }),
+    body: JSON.stringify({
+      bindings,
+      ...(expectedManifestSha256 ? { expected_manifest_sha256: expectedManifestSha256 } : {}),
+    }),
+  });
+}
+
+export function deriveM4VideoClip(
+  projectId: string,
+  assetId: string,
+  body: { start_s?: number | null; end_s?: number | null; keep_audio?: boolean },
+): Promise<{
+  asset: M4AssetVersion;
+  reused_source: boolean;
+  reused_existing: boolean;
+  state: M4MaterialsState;
+}> {
+  return m4Request(`/manual4/projects/${projectId}/assets/${assetId}/derive-video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      start_s: body.start_s ?? null,
+      end_s: body.end_s ?? null,
+      keep_audio: Boolean(body.keep_audio),
+    }),
+  });
+}
+
+export function adoptM4JobOutputAsReference(
+  projectId: string,
+  jobId: string,
+): Promise<{ asset: M4AssetVersion; reused_existing: boolean; state: M4MaterialsState }> {
+  return m4Request(`/manual4/projects/${projectId}/jobs/${jobId}/adopt-as-video-reference`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
   });
 }
 
@@ -668,6 +712,16 @@ export type M4PromptRevision = {
     duration_s?: number;
     entity_name?: string;
     is_continuity_slot?: boolean;
+    has_audio?: boolean;
+    soundtrack?: boolean;
+    audio_label?: string | null;
+    video_clip?: {
+      source_asset_version_id?: string;
+      start_s?: number;
+      end_s?: number;
+      keep_audio?: boolean;
+      trimmed?: boolean;
+    } | null;
     sha256: string;
   }>;
   reference_manifest_sha256: string;
@@ -835,6 +889,7 @@ export type M4ProductionShot = {
   stage1_source_prompt?: string | null;
   stage1_prompt_origin?: 'source_prompt' | 'storyboard_summary' | null;
   reference_manifest: M4PromptRevision['reference_manifest'];
+  reference_manifest_sha256?: string;
   prompt_reference_alignment?: M4PromptReferenceAlignment;
   frozen_prompt: M4PromptRevision | null;
   draft_prompt: M4PromptRevision | null;
@@ -856,6 +911,7 @@ export type M4ProductionState = {
     shots: M4ProductionShot[];
   }>;
   runs: M4ProductionRun[];
+  slot_limits?: { image: number; audio: number; video: number; total?: number };
   options: {
     fl2va?: StrategyOptions['fl2va'];
     variants: Array<{ variant_id: string; label: string; verified: boolean; lora_supported?: boolean; accelerators: string[] }>;

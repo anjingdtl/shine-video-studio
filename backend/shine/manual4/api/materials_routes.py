@@ -25,6 +25,7 @@ from shine.manual4.materials.service import (
     compile_m4_material_prompts,
     create_m4_material_requirement,
     decline_m4_requirement,
+    derive_m4_video_clip,
     edit_m4_compiled_prompt,
     get_materials_state,
     promote_m4_asset,
@@ -93,6 +94,7 @@ class M4ShotBindingsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     bindings: list[M4ShotBindingItem] = Field(default_factory=list)
+    expected_manifest_sha256: str | None = None
 
 
 class M4AdoptLibraryBody(BaseModel):
@@ -445,6 +447,45 @@ async def m4_upload_asset(
     }
 
 
+class M4DeriveVideoBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start_s: float | None = None
+    end_s: float | None = None
+    keep_audio: bool = False
+
+
+@materials_router.post("/projects/{project_id}/assets/{asset_id}/derive-video")
+def m4_derive_video_clip(
+    project_id: str,
+    asset_id: str,
+    body: M4DeriveVideoBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = derive_m4_video_clip(
+        m4_db,
+        platform_db,
+        request.app.state.settings,
+        request.app.state.m4_root,
+        project,
+        asset_id,
+        actor=actor,
+        start_s=body.start_s,
+        end_s=body.end_s,
+        keep_audio=body.keep_audio,
+    )
+    platform_db.commit()
+    m4_db.commit()
+    return {
+        **result,
+        "state": get_materials_state(m4_db, project, platform_db=platform_db, settings=request.app.state.settings),
+    }
+
+
 @materials_router.post("/projects/{project_id}/assets/{asset_id}/promote")
 def m4_promote_asset(
     project_id: str,
@@ -603,6 +644,7 @@ def m4_put_shot_bindings(
         shot_id,
         actor=actor,
         bindings=[item.model_dump() for item in body.bindings],
+        expected_manifest_sha256=body.expected_manifest_sha256,
     )
     m4_db.commit()
     return {

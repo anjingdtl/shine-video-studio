@@ -147,12 +147,40 @@ def register_uploaded_media_to_library(
     media_kind: str,
     family: str,
     title: str,
+    derived_from_version_id: str | None = None,
+    derivation: dict[str, Any] | None = None,
 ) -> AssetVersionRef:
-    """Register user-uploaded media through the public Asset Center's existing lifecycle."""
+    """Register user-uploaded media through the public Asset Center's existing lifecycle.
+
+    ``derived_from_version_id`` marks bytes derived from an existing library version
+    (e.g. a trimmed/muted video clip). Its rights may never be widened: the derived
+    media inherits the source's permitted uses and expiry, restricted to this project.
+    """
     if media_kind not in {"image", "audio", "video"}:
         raise ValueError(f"Unsupported library media kind: {media_kind}")
     category = FAMILY_TO_CATEGORY.get(family, "other")
     purpose = {"audio": "audio_import", "video": "video_import"}.get(media_kind, "reference")
+    permitted_uses = ["research", "personal", "non_commercial"]
+    commercial_allowed = False
+    expires_at = None
+    source_rights: LibraryRights | None = None
+    if derived_from_version_id:
+        source_version = platform_db.get(LibraryVersion, derived_from_version_id)
+        if source_version is not None:
+            source_rights = platform_db.get(LibraryRights, source_version.rights_id)
+    if source_rights is not None:
+        source_uses = [str(use) for use in (source_rights.permitted_uses or [])]
+        if not source_uses:
+            raise HTTPException(
+                409,
+                {
+                    "code": "LIBRARY_DERIVED_RIGHTS_EMPTY",
+                    "message": "源素材没有可沿用的授权用途，已拒绝派生。",
+                },
+            )
+        permitted_uses = source_uses
+        commercial_allowed = bool(source_rights.commercial_allowed)
+        expires_at = source_rights.expires_at
     media = ac_service.create_media(
         platform_db,
         settings,
@@ -167,9 +195,9 @@ def register_uploaded_media_to_library(
         statement="User uploaded reference material",
         subject=title,
         allowed_project_ids=[project_id],
-        permitted_uses=["research", "personal", "non_commercial"],
-        commercial_allowed=False,
-        expires_at=None,
+        permitted_uses=permitted_uses,
+        commercial_allowed=commercial_allowed,
+        expires_at=expires_at,
     )
     asset = LibraryAsset(
         title=title[:200],
@@ -188,7 +216,12 @@ def register_uploaded_media_to_library(
         media=media,
         actor=actor,
         source_mode="UPLOAD",
-        provenance={"requesting_line": "manual4", "requesting_project_id": project_id},
+        provenance={
+            "requesting_line": "manual4",
+            "requesting_project_id": project_id,
+            **({"derived_from_library_version_id": derived_from_version_id} if derived_from_version_id else {}),
+            **({"derivation": dict(derivation)} if derivation else {}),
+        },
         is_mock=False,
     )
     version.qc = {

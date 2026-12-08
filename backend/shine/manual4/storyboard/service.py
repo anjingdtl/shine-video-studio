@@ -226,6 +226,34 @@ def _revision_public(row: M4StoryboardRevision | None, project: M4Project) -> di
     }
 
 
+def _video_reference_hints(db: Session, confirmed: M4StoryboardRevision | None) -> list[dict[str, Any]]:
+    """Read-only projection of ``<Video N>`` labels already present in Stage 1 prompt text.
+
+    Label numbers are per-shot indexes, never global asset names, and nothing is
+    created or inferred from them; binding happens later per shot.
+    """
+    if confirmed is None:
+        return []
+    from shine.manual4.h3.spec_review import LABEL_PATTERN
+    from shine.manual4.prompts.service import resolve_stage1_seed_prompt, stage1_shot_payload_map
+
+    payload_map = stage1_shot_payload_map(confirmed)
+    hints: list[dict[str, Any]] = []
+    for shot in db.scalars(
+        select(M4Shot)
+        .where(M4Shot.storyboard_revision_id == confirmed.id)
+        .order_by(M4Shot.episode_id, M4Shot.shot_no)
+    ).all():
+        text, _origin = resolve_stage1_seed_prompt(payload_map.get(shot.shot_code), shot)
+        labels = sorted(
+            {m.group(0) for m in LABEL_PATTERN.finditer(text or "") if m.group(1) == "Video"},
+            key=lambda label: int(label.rsplit(" ", 1)[-1].rstrip(">")),
+        )
+        if labels:
+            hints.append({"shot_id": shot.id, "shot_code": shot.shot_code, "labels": labels})
+    return hints
+
+
 def get_storyboard_state(db: Session, project: M4Project) -> dict[str, Any]:
     draft = db.scalar(
         select(M4StoryboardRevision)
@@ -301,6 +329,7 @@ def get_storyboard_state(db: Session, project: M4Project) -> dict[str, Any]:
             }
             for sh in shots
         ],
+        "video_reference_hints": _video_reference_hints(db, confirmed),
     }
 
 
@@ -1043,4 +1072,5 @@ def confirm_storyboard_plan(
         "prefilled_prompts": prefilled_prompts,
         "prefill_skipped": prefill_skipped,
         "requirements_count": len(merged_reqs),
+        "video_reference_hints": _video_reference_hints(db, draft),
     }

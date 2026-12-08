@@ -22,6 +22,7 @@ import {
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
 import { MaterialPromptLocks, summarizePromptCompilation } from '../../shared/MaterialPromptLocks';
+import { VideoClipDialog, type M4VideoClipResult } from './VideoClipDialog';
 import {
   adoptM4LibraryVersion,
   batchM4Requirements,
@@ -364,6 +365,10 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
   // Single public Asset Center picker modal
   const [centerPickerReq, setCenterPickerReq] = useState<M4MaterialRequirement | null>(null);
   const uploadInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  // Video references (always available, independent of requirement cards)
+  const [clipAsset, setClipAsset] = useState<M4AssetVersion | null>(null);
+  const [videoCenterPickerOpen, setVideoCenterPickerOpen] = useState(false);
 
   const syncStyleControlsFromState = useCallback((data: M4MaterialsState) => {
     setStyleProfileId(data.director_style?.profile_id ?? '');
@@ -762,6 +767,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     shotId: string,
     existing: Array<{ asset_version_id: string; use_as: string; role_label: string }>,
     assetId: string,
+    expectedManifestSha256?: string,
   ) => {
     if (!assetId) return;
     setBusyKey(`bind:${shotId}`);
@@ -770,7 +776,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         ...existing.map((b) => ({ asset_version_id: b.asset_version_id, use_as: b.use_as, role_label: b.role_label })),
         { asset_version_id: assetId },
       ];
-      const res = await putM4ShotBindings(projectId, shotId, next);
+      const res = await putM4ShotBindings(projectId, shotId, next, expectedManifestSha256);
       await applyNewState(res.state);
       onMessage?.('已绑定参考素材到镜头。', 'success');
     } catch (err) {
@@ -784,19 +790,71 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     shotId: string,
     existing: Array<{ asset_version_id: string; use_as: string; role_label: string }>,
     removeAssetId: string,
+    expectedManifestSha256?: string,
   ) => {
     setBusyKey(`unbind:${shotId}:${removeAssetId}`);
     try {
       const next = existing
         .filter((b) => b.asset_version_id !== removeAssetId)
         .map((b) => ({ asset_version_id: b.asset_version_id, use_as: b.use_as, role_label: b.role_label }));
-      const res = await putM4ShotBindings(projectId, shotId, next);
+      const res = await putM4ShotBindings(projectId, shotId, next, expectedManifestSha256);
       await applyNewState(res.state);
       onMessage?.('已解除镜头素材绑定。', 'success');
     } catch (err) {
       onMessage?.(`解绑失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const handleUploadVideoReference = async (file: File | null) => {
+    if (!file) return;
+    const baseName = file.name.replace(/\.[^.]+$/, '').trim() || '视频参考';
+    setBusyKey('upload-video-ref');
+    try {
+      const res = await uploadM4Asset(projectId, {
+        family: 'reference_video',
+        entity_name: baseName,
+        file,
+      });
+      await applyNewState(res.state);
+      onMessage?.(
+        `已上传视频参考「${res.asset.filename}」，可先裁剪片段或直接「确认采用」后绑定到镜头。`,
+        'success',
+      );
+    } catch (err) {
+      onMessage?.(`上传视频参考失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePickVideoFromCenter = async (item: M4LibraryItem) => {
+    setVideoCenterPickerOpen(false);
+    setBusyKey(`adopt-video:${item.library_version_id}`);
+    try {
+      const res = await adoptM4LibraryVersion(projectId, {
+        version_id: item.library_version_id,
+        family: 'reference_video',
+      });
+      await applyNewState(res.state);
+      onMessage?.(`已从素材中心选用视频参考「${item.title}」。`, 'success');
+    } catch (err) {
+      onMessage?.(`选用视频参考失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVideoClipDone = async (result: M4VideoClipResult) => {
+    setClipAsset(null);
+    await applyNewState(result.state);
+    if (result.reused_source) {
+      onMessage?.('该视频没有音轨且使用整段，无需派生新版本，已直接沿用原视频。', 'success');
+    } else if (result.reused_existing) {
+      onMessage?.('已存在完全相同的片段版本，直接复用，未重复生成。', 'success');
+    } else {
+      onMessage?.(`已生成新的视频参考版本「${result.asset.variant_name || result.asset.filename}」。`, 'success');
     }
   };
 
@@ -921,7 +979,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
     .join(' · ');
 
   const promotedAssets: M4AssetVersion[] = (state?.assets ?? []).filter((a) => a.status === 'promoted');
-  const orphanUnpromotedAssets = (state?.assets ?? []).filter((a) => !a.requirement_id && a.status !== 'promoted');
+  const orphanUnpromotedAssets = (state?.assets ?? []).filter(
+    (a) => !a.requirement_id && a.status !== 'promoted' && a.family !== 'reference_video',
+  );
   const shots = state?.shots ?? [];
   const shotCodeMap = new Map(shots.map((s) => [s.id, s.shot_code]));
   const shotsTotal = Number(facts.shots_total ?? shots.length ?? 0);
@@ -940,6 +1000,15 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
 
   const step3Expanded = shotsTableExpandedOverride !== null ? shotsTableExpandedOverride : !allShotsReady;
   const displayedStep3Shots = showAllShotsInStep3 || unreadyShots.length === 0 ? shots : unreadyShots;
+
+  const videoAssets = (state?.assets ?? []).filter((a) => a.family === 'reference_video');
+  const videoSlotLimit = state?.slot_limits?.video ?? 3;
+  const videoSourceLabels: Record<string, string> = {
+    upload: '本地上传',
+    video_clip: '裁剪片段',
+    job_output_reuse: '复用已生成镜头',
+    library_adopt: '素材中心',
+  };
 
   const toneSummaryText = (() => {
     const parts: string[] = [];
@@ -1108,6 +1177,15 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                 imgClassName="m4-thumb-lg"
               />
             )}
+            {req.bound_asset.content_type.startsWith('video/') && req.bound_asset.media_url && (
+              <video
+                controls
+                preload="metadata"
+                src={req.bound_asset.media_url}
+                style={{ width: 160, maxWidth: '100%' }}
+                aria-label={`${req.entity_name} 视频预览`}
+              />
+            )}
             <div className="m4-bound-meta">
               <div className="m4-bound-title">
                 <CheckCircle2 size={14} aria-hidden="true" /> 已定稿 · 已自动绑定至 {req.shot_ids.length} 镜
@@ -1142,6 +1220,15 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                       label={`${req.entity_name} · ${cand.filename}`}
                       buttonClassName="m4-thumb-btn"
                       imgClassName="m4-thumb-lg"
+                    />
+                  )}
+                  {cand.content_type.startsWith('video/') && cand.media_url && (
+                    <video
+                      controls
+                      preload="metadata"
+                      src={cand.media_url}
+                      style={{ width: 160, maxWidth: '100%' }}
+                      aria-label={`${req.entity_name} 候选视频预览`}
                     />
                   )}
                   <div className="m4-cand-tile-meta">
@@ -1573,7 +1660,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                     ['scene', `场景 (${familyCounts.scene})`],
                     ['prop', `道具 (${familyCounts.prop})`],
                     ...(familyCounts.voice > 0 ? [['voice', `音色 (${familyCounts.voice})`]] : []),
-                    ...(familyCounts.reference_video > 0 ? [['reference_video', `视频 (${familyCounts.reference_video})`]] : []),
+                    ['reference_video', `视频 (${familyCounts.reference_video})`],
                   ] as Array<[FamilyFilter, string]>
                 ).map(([key, label]) => (
                   <button
@@ -1736,6 +1823,130 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
               <div className="m4-mat-grid">{visibleRequirements.map((req) => renderRequirementCard(req))}</div>
             )}
 
+            {/* Video references: always available, independent of requirement cards */}
+            <div className="m4-shot-ref-panel" role="region" aria-label="视频参考">
+              <div className="m4-toolbar">
+                <strong>视频参考（{videoAssets.length} 条）</strong>
+                <span className="m4-footer-note">
+                  单镜最多 {videoSlotLimit} 条，单条 2–15 秒；默认整段、默认静音，只有勾选「保留原声」的片段才把原声送入 H3。
+                </span>
+              </div>
+              <div className="m4-toolbar">
+                <label className="btn-secondary m4-btn-sm m4-file-btn">
+                  <Upload size={12} aria-hidden="true" /> 上传视频参考
+                  <input
+                    type="file"
+                    accept="video/*"
+                    aria-label="上传视频参考"
+                    hidden
+                    disabled={busyKey !== null || !state?.confirmed_revision}
+                    onChange={(e) => {
+                      void handleUploadVideoReference(e.target.files?.[0] ?? null);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn-secondary m4-btn-sm"
+                  disabled={busyKey !== null || !state?.confirmed_revision}
+                  onClick={() => setVideoCenterPickerOpen(true)}
+                >
+                  <FolderSearch size={12} aria-hidden="true" /> 从素材中心选用视频
+                </button>
+              </div>
+              {videoAssets.length === 0 ? (
+                <div className="m4-footer-note">
+                  还没有视频参考。上传或从素材中心选用后，可在此预览、裁剪片段、确认采用并绑定到镜头。
+                </div>
+              ) : (
+                <div className="m4-cand-list">
+                  {videoAssets.map((asset) => {
+                    const hasAudio = asset.provenance?.has_audio === true;
+                    const clipInfo = (asset.provenance?.video_clip ?? null) as
+                      | { start_s?: number; end_s?: number; keep_audio?: boolean; trimmed?: boolean }
+                      | null;
+                    return (
+                      <div key={asset.id} className="m4-cand-row">
+                        {asset.media_url && (
+                          <video
+                            controls
+                            preload="metadata"
+                            src={asset.media_url}
+                            style={{ width: 180, maxWidth: '100%' }}
+                            aria-label={`${asset.entity_name} 视频预览`}
+                          />
+                        )}
+                        <span className="m4-footer-note">
+                          {asset.entity_name}
+                          {asset.variant_name ? ` · ${asset.variant_name}` : ''}
+                          {asset.filename ? ` · ${asset.filename}` : ''}
+                          {' · '}
+                          {asset.duration_s !== null ? `${Number(asset.duration_s).toFixed(2)} 秒` : '时长未探测'}
+                          {asset.width && asset.height ? ` · ${asset.width}×${asset.height}` : ''}
+                          {' · '}
+                          原声：{hasAudio ? '有' : '无'}
+                          {' · '}
+                          来源：{videoSourceLabels[asset.source_kind] ?? asset.source_kind}
+                          {clipInfo?.keep_audio ? ' · 已保留原声（会送入 H3）' : ''}
+                          {' · '}
+                          {asset.status === 'promoted' ? '已定稿' : '待确认'}
+                        </span>
+                        <div className="m4-toolbar">
+                          <button
+                            type="button"
+                            className="btn-secondary m4-btn-sm"
+                            disabled={busyKey !== null}
+                            onClick={() => setClipAsset(asset)}
+                          >
+                            裁剪片段
+                          </button>
+                          {asset.status !== 'promoted' && (
+                            <button
+                              type="button"
+                              className="btn-primary m4-btn-sm"
+                              disabled={busyKey !== null}
+                              onClick={() => void handlePromote(asset.id)}
+                            >
+                              确认采用
+                            </button>
+                          )}
+                          {asset.status === 'promoted' && (
+                            <select
+                              className="m4-input"
+                              style={{ maxWidth: 220 }}
+                              aria-label={`把视频参考 ${asset.entity_name} 绑定到镜头`}
+                              value=""
+                              disabled={busyKey !== null || shots.length === 0}
+                              onChange={(e) => {
+                                const shotId = e.target.value;
+                                if (!shotId) return;
+                                const shot = shots.find((s) => s.id === shotId);
+                                if (!shot) return;
+                                void handleAddShotBinding(
+                                  shot.id,
+                                  shot.bindings,
+                                  asset.id,
+                                  shot.reference_manifest_sha256,
+                                );
+                              }}
+                            >
+                              <option value="">绑定到镜头…</option>
+                              {shots.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.shot_code}（已绑 {s.bindings.length} 项）
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Legacy orphan unpromoted uploads (shown only if present) */}
             {orphanUnpromotedAssets.length > 0 && (
               <div className="m4-cand-list">
@@ -1895,7 +2106,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                                           className="btn-secondary m4-btn-sm"
                                           disabled={busyKey !== null}
                                           onClick={() =>
-                                            void handleAddShotBinding(sh.id, sh.bindings, need.readyAssetId!)
+                                            void handleAddShotBinding(
+                                              sh.id,
+                                              sh.bindings,
+                                              need.readyAssetId!,
+                                              sh.reference_manifest_sha256,
+                                            )
                                           }
                                         >
                                           一键绑定
@@ -1938,7 +2154,12 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                                           className="m4-chip-x"
                                           aria-label={`移除 ${b.role_label}`}
                                           onClick={() =>
-                                            void handleRemoveShotBinding(sh.id, sh.bindings, b.asset_version_id)
+                                            void handleRemoveShotBinding(
+                                              sh.id,
+                                              sh.bindings,
+                                              b.asset_version_id,
+                                              sh.reference_manifest_sha256,
+                                            )
                                           }
                                         >
                                           ×
@@ -1955,7 +2176,14 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
                                     value=""
                                     disabled={busyKey !== null || promotedAssets.length === 0}
                                     onChange={(e) => {
-                                      if (e.target.value) void handleAddShotBinding(sh.id, sh.bindings, e.target.value);
+                                      if (e.target.value) {
+                                        void handleAddShotBinding(
+                                          sh.id,
+                                          sh.bindings,
+                                          e.target.value,
+                                          sh.reference_manifest_sha256,
+                                        );
+                                      }
                                     }}
                                   >
                                     <option value="">＋ 绑定已定稿主素材…</option>
@@ -2044,6 +2272,36 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
           })}
           onPick={(item) => void handlePickFromCenter(item)}
           onClose={() => setCenterPickerReq(null)}
+        />
+      )}
+
+      {/* Video reference: pick an existing video from the public Asset Center */}
+      {videoCenterPickerOpen && (
+        <AssetCenterPicker
+          title="从素材中心选用视频参考"
+          kicker="视频参考"
+          emptyHint="素材中心还没有可用的视频素材。"
+          fetchItems={async (q) => (await searchM4Library(projectId, { kind: 'video', query: q })).items}
+          display={(item) => ({
+            key: item.library_version_id,
+            title: item.title,
+            subtitle: `${item.content_sha256.slice(0, 8)} · ${item.category}`,
+            mediaUrl: item.media_url,
+            mediaKind: 'video',
+          })}
+          onPick={(item) => void handlePickVideoFromCenter(item)}
+          onClose={() => setVideoCenterPickerOpen(false)}
+        />
+      )}
+
+      {/* Immutable video clip derivation */}
+      {clipAsset && (
+        <VideoClipDialog
+          projectId={projectId}
+          asset={clipAsset}
+          onClose={() => setClipAsset(null)}
+          onDone={(result) => void handleVideoClipDone(result)}
+          onMessage={(text, kind) => onMessage?.(text, kind === 'info' ? 'success' : kind)}
         />
       )}
 

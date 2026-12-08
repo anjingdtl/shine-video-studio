@@ -17,7 +17,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from shine.foundation.h3 import MAX_AUDIO_SLOTS, MAX_IMAGE_SLOTS, MAX_TOTAL_SLOTS, MAX_VIDEO_SLOTS
+from shine.foundation.h3_references import (
+    MAX_REFERENCE_DURATION_S,
+    MIN_REFERENCE_DURATION_S,
+    ReferenceDurationError,
+    validate_reference_media_durations,
+)
 from shine.manual4.contracts.schemas import M4ReadinessVerdict, M4StageKey, M4StageSummary
+from shine.manual4.contracts.video_reference import video_reference_soundtrack_enabled
 from shine.manual4.storage.migrations import MANUAL4_RUNTIME_VERSION, MANUAL4_SCHEMA_VERSION
 from shine.manual4.storage.models import (
     M4_ACTIVE_RUN_STATUSES,
@@ -102,9 +109,42 @@ def _describe_shot_missing_materials(shot: M4Shot) -> str:
     return "分镜未标明人物/场景/道具，请按画面绑定或新增至少 1 张参考图"
 
 
+_REFERENCE_DURATION_FAMILY_ZH = {"video": "视频参考", "audio": "音频参考"}
+
+
+def _describe_reference_duration(
+    exc: ReferenceDurationError,
+    measured: list[tuple[str, str, float | None]],
+) -> str:
+    if exc.code == "H3_REFERENCE_DURATION_UNKNOWN":
+        return "视频/音频参考缺少可探测时长，请重新绑定已探测的素材。"
+    for label, family, duration in measured:
+        if duration is not None and not (
+            MIN_REFERENCE_DURATION_S <= float(duration) <= MAX_REFERENCE_DURATION_S
+        ):
+            zh = _REFERENCE_DURATION_FAMILY_ZH.get(family, "参考")
+            return (
+                f"{zh}「{label}」时长 {float(duration):.1f} 秒超出 H3 单条范围"
+                f"（{MIN_REFERENCE_DURATION_S:g}–{MAX_REFERENCE_DURATION_S:g} 秒），请裁剪片段后重新绑定。"
+            )
+    totals: dict[str, float] = {}
+    for _label, family, duration in measured:
+        totals[family] = totals.get(family, 0.0) + float(duration or 0.0)
+    for family, zh in _REFERENCE_DURATION_FAMILY_ZH.items():
+        total = totals.get(family)
+        if total is not None and total > MAX_REFERENCE_DURATION_S:
+            return (
+                f"{zh}总时长 {total:.1f} 秒超过 H3 上限（{MAX_REFERENCE_DURATION_S:g} 秒），"
+                "请减少条数或裁剪片段后重新绑定。"
+            )
+    return "视频/音频参考时长不符合 H3 的 2–15 秒要求，请裁剪片段后重新绑定。"
+
+
 def evaluate_shot_ref2va_bindings(
     links: list[M4ShotAssetBinding],
     assets_by_id: dict[str, M4AssetVersion],
+    *,
+    virtual_slots: dict[str, int] | None = None,
 ) -> tuple[bool, str | None, str]:
     """Single authoritative Ref2VA verdict for one shot's bound references."""
     if not links:
@@ -113,6 +153,7 @@ def evaluate_shot_ref2va_bindings(
     img_count = 0
     aud_count = 0
     vid_count = 0
+    measured: list[tuple[str, str, float | None]] = []
     for link in links:
         asset = assets_by_id.get(link.asset_version_id)
         if asset is None or asset.status != "promoted":
@@ -123,28 +164,46 @@ def evaluate_shot_ref2va_bindings(
             img_count += 1
         elif link.use_as == "audio":
             aud_count += 1
+            if asset.duration_s is not None:
+                measured.append((asset.entity_name, "audio", asset.duration_s))
         elif link.use_as == "video":
             vid_count += 1
+            if asset.duration_s is not None:
+                measured.append((asset.entity_name, "video", asset.duration_s))
+                if video_reference_soundtrack_enabled(asset):
+                    measured.append((f"{asset.entity_name} 原声", "audio", asset.duration_s))
 
-    if img_count < 1:
+    if img_count < 1 and vid_count < 1:
         return (
             False,
             "PROJECT_REQUIRES_REF2VA",
-            "Ref2VA 生产要求至少绑定 1 张有效图片参考；仅有音频或视频参考不能通过。",
+            "Ref2VA 生产要求至少绑定 1 张有效图片参考或 1 段有效视频参考；仅有音频参考不能通过。",
         )
-    total = img_count + aud_count + vid_count
+    extra_img = int((virtual_slots or {}).get("image") or 0)
+    extra_vid = int((virtual_slots or {}).get("video") or 0)
+    eff_img = img_count + extra_img
+    eff_vid = vid_count + extra_vid
+    total = eff_img + aud_count + eff_vid
     if (
-        img_count > MAX_IMAGE_SLOTS
+        eff_img > MAX_IMAGE_SLOTS
         or aud_count > MAX_AUDIO_SLOTS
-        or vid_count > MAX_VIDEO_SLOTS
+        or eff_vid > MAX_VIDEO_SLOTS
         or total > MAX_TOTAL_SLOTS
     ):
+        cont_note = "（含同场景连续性虚拟槽位）" if (extra_img or extra_vid) else ""
         return (
             False,
             "M4_SHOT_REF2VA_SLOT_LIMIT_EXCEEDED",
-            f"参考数量超出 H3 上限（图 {img_count}/{MAX_IMAGE_SLOTS}、音 {aud_count}/{MAX_AUDIO_SLOTS}、"
+            f"参考数量超出 H3 上限{cont_note}（图 {eff_img}/{MAX_IMAGE_SLOTS}、"
+            f"视 {eff_vid}/{MAX_VIDEO_SLOTS}、音 {aud_count}/{MAX_AUDIO_SLOTS}、"
             f"总 {total}/{MAX_TOTAL_SLOTS}）。",
         )
+    # The same final-reference duration rule the executor enforces, reported
+    # here so an over-long video is caught before freezing rather than at render.
+    try:
+        validate_reference_media_durations(measured)
+    except ReferenceDurationError as exc:
+        return False, "M4_SHOT_REFERENCE_DURATION_INVALID", _describe_reference_duration(exc, measured)
     return True, None, ""
 
 
@@ -286,10 +345,13 @@ def evaluate_m4_readiness(db: Session, project: M4Project) -> M4ReadinessVerdict
             if asset_ids
             else {}
         )
+        from shine.manual4.prompts.service import shot_continuity_virtual_slot_counts
+
         for shot in shots:
             ok_ref, ref_code, ref_msg = evaluate_shot_ref2va_bindings(
                 bindings_by_shot.get(shot.id, []),
                 assets_by_id,
+                virtual_slots=shot_continuity_virtual_slot_counts(db, shot),
             )
             if ok_ref:
                 shots_ready_count += 1

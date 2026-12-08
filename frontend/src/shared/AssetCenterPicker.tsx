@@ -15,6 +15,7 @@ export type AssetPickDisplay = {
   title: string;
   subtitle: string;
   mediaUrl: string | null;
+  mediaKind?: 'image' | 'video' | 'audio';
 };
 
 export function AssetCenterPicker<T>({ title, kicker, emptyHint, fetchItems, display, onPick, onClose }: {
@@ -82,7 +83,9 @@ export function AssetCenterPicker<T>({ title, kicker, emptyHint, fetchItems, dis
             return <button type="button" role="option" aria-selected="false" className="asset-picker-card"
               key={view.key} onClick={() => onPick(item)} title={`选择 ${view.title}`}>
               {view.mediaUrl
-                ? <img src={view.mediaUrl} alt={view.title} loading="lazy" />
+                ? view.mediaKind === 'video'
+                  ? <video src={view.mediaUrl} preload="metadata" muted style={{ width: '100%', maxHeight: 140 }} />
+                  : <img src={view.mediaUrl} alt={view.title} loading="lazy" />
                 : <span className="asset-picker-noimg"><ImageOff size={20} /></span>}
               <b>{view.title}</b>
               <small>{view.subtitle}</small>

@@ -224,6 +224,9 @@ class H3ReferenceInput:
     sha256: str
     role_label: str = ""
     duration_s: float | None = None
+    #: Only for video references the operator explicitly kept the original sound
+    #: for; every other video's embedded audio is never handed to H3.
+    soundtrack: bool = False
 
 
 @dataclass(frozen=True)
@@ -356,6 +359,7 @@ def compile_h3_ref2va_graph(
     image_count: int,
     audio_count: int = 0,
     video_count: int = 0,
+    video_soundtracks: Sequence[int] = (),
     first_frame_guide_slot: int | None = None,
     variant_id: str = INT8_VARIANT_ID,
     accelerator_id: str = "pdd8",
@@ -376,6 +380,7 @@ def compile_h3_ref2va_graph(
             image_count=image_count,
             audio_count=audio_count,
             video_count=video_count,
+            video_soundtracks=video_soundtracks,
             first_frame_guide_slot=first_frame_guide_slot,
             object_info=object_info,
             low_vram_attention=low_vram_attention,
@@ -388,8 +393,8 @@ def compile_h3_ref2va_graph(
         if exc.code == "REF2VA_IMAGE_REFERENCE_REQUIRED":
             raise H3ExecutionError(
                 "PROJECT_REQUIRES_REF2VA",
-                "Ref2VA 生产要求每个镜头至少绑定 1 张有效图片参考。",
-                {"image_count": image_count},
+                "Ref2VA 生产要求每个镜头至少绑定 1 张有效图片参考或 1 段有效视频参考。",
+                {"image_count": image_count, "video_count": video_count},
             ) from exc
         raise
 
@@ -426,6 +431,7 @@ def compile_h3_graph(
     image_count: int = 1,
     audio_count: int = 0,
     video_count: int = 0,
+    video_soundtracks: Sequence[int] = (),
     first_frame_guide_slot: int | None = None,
     variant_id: str | None = None,
     accelerator_id: str | None = None,
@@ -455,6 +461,7 @@ def compile_h3_graph(
         image_count=image_count,
         audio_count=audio_count,
         video_count=video_count,
+        video_soundtracks=video_soundtracks,
         first_frame_guide_slot=first_frame_guide_slot,
         variant_id=variant_id or INT8_VARIANT_ID,
         accelerator_id=accelerator_id or "pdd8",
@@ -746,6 +753,7 @@ class ComfyH3Executor:
         images = [r for r in request.references if r.family == "image"]
         audios = [] if is_fl2va else [r for r in request.references if r.family == "audio"]
         videos = [] if is_fl2va else [r for r in request.references if r.family == "video"]
+        video_soundtracks = tuple(idx for idx, ref in enumerate(videos) if ref.soundtrack)
         if is_fl2va:
             if request.last_frame_reference is not None:
                 if not images:
@@ -787,6 +795,8 @@ class ComfyH3Executor:
 
                     duration = parse_bytes(raw, ref.content_type).duration_s
                 measured_durations.append((ref.filename, ref.family, duration))
+                if ref.family == "video" and ref.soundtrack:
+                    measured_durations.append((f"{ref.filename} soundtrack", "audio", duration))
         try:
             validate_reference_media_durations(measured_durations)
         except ReferenceDurationError as exc:
@@ -815,7 +825,7 @@ class ComfyH3Executor:
             height=request.height,
             duration_s=request.duration_s,
             image_count=len(images),
-            audio_count=len(audios),
+            audio_count=len(audios) + len(video_soundtracks),
             video_count=len(videos),
             guide_frame_count=(
                 len(images) if is_fl2va else (1 if request.first_frame_guide_slot is not None else 0)
@@ -829,6 +839,7 @@ class ComfyH3Executor:
             image_count=len(images),
             audio_count=len(audios),
             video_count=len(videos),
+            video_soundtracks=video_soundtracks,
             first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
             variant_id=request.variant_id,
             accelerator_id=request.accelerator_id,
@@ -987,7 +998,7 @@ class ComfyH3Executor:
                             height=request.height,
                             duration_s=request.duration_s,
                             image_count=len(images),
-                            audio_count=len(audios),
+                            audio_count=len(audios) + len(video_soundtracks),
                             video_count=len(videos),
                             guide_frame_count=1 if request.first_frame_guide_slot is not None else 0,
                             threshold=request.low_vram_attention_token_threshold,
@@ -999,6 +1010,7 @@ class ComfyH3Executor:
                             image_count=len(images),
                             audio_count=len(audios),
                             video_count=len(videos),
+                            video_soundtracks=video_soundtracks,
                             first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
                             variant_id=request.variant_id,
                             accelerator_id=request.accelerator_id,

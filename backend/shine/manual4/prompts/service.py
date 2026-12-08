@@ -14,6 +14,12 @@ from sqlalchemy.orm import Session
 from shine.foundation.h3_audio import sanitize_h3_camera_and_motion_text, strip_h3_markdown_formatting
 from shine.foundation.h3_references import video_reference_purpose
 from shine.manual4.contracts.schemas import canonical_digest
+from shine.manual4.contracts.video_reference import (
+    video_reference_has_audio as _video_reference_has_audio,
+)
+from shine.manual4.contracts.video_reference import (
+    video_reference_soundtrack_enabled as _video_reference_soundtrack_enabled,
+)
 from shine.manual4.h3.spec_review import (
     REF_SECTION_ORDER,
     evaluate_prompt_reference_alignment,
@@ -76,6 +82,10 @@ def _asset_requested_rank(shot: M4Shot | None, asset: M4AssetVersion, role_label
     base_key = (fam, canonical_entity_key(asset.entity_name, ""))
     if base_key in name_rank:
         return name_rank[base_key]
+    # A video reference must never be reordered by an unrelated character/prop
+    # name that happens to match its label; its order is the binding order.
+    if fam == "reference_video":
+        return len(req_assets)
     role_base = canonical_entity_key(role_label or asset.entity_name, "")
     if role_base in bare_rank:
         return bare_rank[role_base]
@@ -107,26 +117,57 @@ def order_m4_shot_bindings(
     return sorted(links, key=_sort_key)
 
 
+def video_reference_soundtrack_enabled(asset: M4AssetVersion) -> bool:
+    """Whether this video version's own soundtrack is fed to H3 as an audio reference.
+
+    Only an explicit "keep the original sound" derivation counts. Uploaded,
+    library-adopted and reused-shot videos never feed their embedded audio.
+    """
+    return _video_reference_soundtrack_enabled(asset)
+
+
+def video_reference_has_audio(asset: M4AssetVersion) -> bool | None:
+    return _video_reference_has_audio(asset)
+
+
 def label_ordered_m4_bindings(
     ordered_links: list[M4ShotAssetBinding],
     assets_by_id: dict[str, M4AssetVersion],
-) -> list[tuple[M4ShotAssetBinding, M4AssetVersion, str, int | None]]:
-    """Assign deterministic H3 labels (<Subject 1..>, <Picture k>, <Video k>, <Audio k>)."""
-    labeled: list[tuple[M4ShotAssetBinding, M4AssetVersion, str, int | None]] = []
+) -> list[tuple[M4ShotAssetBinding, M4AssetVersion, str, int | None, str | None]]:
+    """Assign deterministic H3 labels (<Subject 1..>, <Picture k>, <Video k>, <Audio k>).
+
+    The native H3 node presents references as images, then each video (its own
+    soundtrack labelled right before the video), then standalone audio. A kept
+    soundtrack therefore takes an ``<Audio j>`` label and every standalone audio
+    label after it shifts by the number of kept soundtracks.
+    """
+    labeled: list[tuple[M4ShotAssetBinding, M4AssetVersion, str, int | None, str | None]] = []
     subject_idx = 0
     img_idx = 0
     aud_idx = 0
     vid_idx = 0
+    soundtrack_total = 0
+    soundtrack_idx = 0
+    for link in ordered_links:
+        asset = assets_by_id.get(link.asset_version_id)
+        if asset is None or asset.status != "promoted":
+            continue
+        if link.use_as == "video" and video_reference_soundtrack_enabled(asset):
+            soundtrack_total += 1
     for link in ordered_links:
         asset = assets_by_id.get(link.asset_version_id)
         if asset is None or asset.status != "promoted":
             continue
         if link.use_as == "audio":
             aud_idx += 1
-            labeled.append((link, asset, f"<Audio {aud_idx}>", None))
+            labeled.append((link, asset, f"<Audio {soundtrack_total + aud_idx}>", None, None))
         elif link.use_as == "video":
             vid_idx += 1
-            labeled.append((link, asset, f"<Video {vid_idx}>", None))
+            audio_label: str | None = None
+            if video_reference_soundtrack_enabled(asset):
+                soundtrack_idx += 1
+                audio_label = f"<Audio {soundtrack_idx}>"
+            labeled.append((link, asset, f"<Video {vid_idx}>", None, audio_label))
         else:
             img_idx += 1
             if asset.family == "character":
@@ -134,7 +175,7 @@ def label_ordered_m4_bindings(
                 h3_label = f"<Subject {subject_idx}>"
             else:
                 h3_label = f"<Picture {img_idx}>"
-            labeled.append((link, asset, h3_label, img_idx))
+            labeled.append((link, asset, h3_label, img_idx, None))
     return labeled
 
 
@@ -180,6 +221,17 @@ def _resolve_m4_same_scene_source_shots(
     return sources
 
 
+def shot_continuity_virtual_slot_counts(m4_db: Session, shot: M4Shot) -> dict[str, int]:
+    """Virtual image/video slots reserved by ``same_scene_cut`` on this shot."""
+    counts = {"image": 0, "video": 0, "audio": 0}
+    for role_slot, _src in _resolve_m4_same_scene_source_shots(m4_db, shot):
+        if role_slot == "scene_anchor":
+            counts["image"] += 1
+        else:
+            counts["video"] += 1
+    return counts
+
+
 def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str, Any]]:
     links = m4_db.scalars(
         select(M4ShotAssetBinding)
@@ -198,29 +250,44 @@ def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str
     )
     ordered_links = order_m4_shot_bindings(links, assets, shot) if links else []
     manifest: list[dict[str, Any]] = []
-    for link, asset, h3_label, image_slot in label_ordered_m4_bindings(ordered_links, assets):
-        manifest.append(
-            {
-                "asset_version_id": asset.id,
-                "sha256": asset.sha256,
-                "content_type": asset.content_type,
-                "family": asset.family,
-                "entity_name": asset.entity_name,
-                "use_as": link.use_as,
-                "role_label": link.role_label or asset.entity_name,
-                "ordinal": link.ordinal,
-                "h3_label": h3_label,
-                "image_slot": image_slot,
-                "storage_path": asset.storage_path,
-                "media_url": f"/api/v1/manual4/projects/{shot.project_id}/assets/{asset.id}/media",
-                "is_mock": bool(asset.is_mock),
-                **({"duration_s": asset.duration_s} if asset.duration_s is not None else {}),
-                **({"reference_purpose": purpose} if asset.family == "reference_video"
-                   and (purpose := video_reference_purpose(
-                       None if link.role_label == asset.entity_name else link.role_label, asset.provenance,
-                   )) else {}),
-            }
-        )
+    for link, asset, h3_label, image_slot, audio_label in label_ordered_m4_bindings(ordered_links, assets):
+        entry: dict[str, Any] = {
+            "asset_version_id": asset.id,
+            "sha256": asset.sha256,
+            "content_type": asset.content_type,
+            "family": asset.family,
+            "entity_name": asset.entity_name,
+            "use_as": link.use_as,
+            "role_label": link.role_label or asset.entity_name,
+            "ordinal": link.ordinal,
+            "h3_label": h3_label,
+            "image_slot": image_slot,
+            "storage_path": asset.storage_path,
+            "media_url": f"/api/v1/manual4/projects/{shot.project_id}/assets/{asset.id}/media",
+            "is_mock": bool(asset.is_mock),
+        }
+        if asset.duration_s is not None:
+            entry["duration_s"] = asset.duration_s
+        if asset.family == "reference_video":
+            purpose = video_reference_purpose(
+                None if link.role_label == asset.entity_name else link.role_label, asset.provenance,
+            )
+            if purpose:
+                entry["reference_purpose"] = purpose
+            has_audio = video_reference_has_audio(asset)
+            if has_audio is not None:
+                entry["has_audio"] = has_audio
+            if audio_label:
+                entry["soundtrack"] = True
+                entry["audio_label"] = audio_label
+            clip = asset.provenance.get("video_clip") if isinstance(asset.provenance, dict) else None
+            if isinstance(clip, dict):
+                entry["video_clip"] = {
+                    key: clip.get(key)
+                    for key in ("source_asset_version_id", "start_s", "end_s", "keep_audio", "trimmed")
+                    if clip.get(key) is not None
+                }
+        manifest.append(entry)
     if shot.continuity_mode == "same_scene_cut":
         img_idx = sum(1 for item in manifest if item.get("use_as") == "image")
         vid_idx = sum(1 for item in manifest if item.get("use_as") == "video")
@@ -349,7 +416,11 @@ def validate_frozen_prompt_for_shot(
     )
     from shine.manual4.status.readiness import evaluate_shot_ref2va_bindings
 
-    ok_ref, ref_code, _ = evaluate_shot_ref2va_bindings(links, assets_by_id)
+    ok_ref, ref_code, _ = evaluate_shot_ref2va_bindings(
+        links,
+        assets_by_id,
+        virtual_slots=shot_continuity_virtual_slot_counts(m4_db, shot),
+    )
     if not ok_ref:
         return False, (
             "M4_PROJECT_REQUIRES_REF2VA"
@@ -583,15 +654,41 @@ def freeze_prompt(
     prompt_text: str | None = None,
 ) -> dict[str, Any]:
     _confirmed, shot = _get_confirmed_shot(m4_db, project, shot_id)
-    manifest = build_shot_reference_manifest(m4_db, shot)
-    if not any(m["use_as"] == "image" for m in manifest):
+    links = m4_db.scalars(
+        select(M4ShotAssetBinding)
+        .where(M4ShotAssetBinding.shot_id == shot.id)
+        .order_by(M4ShotAssetBinding.ordinal)
+    ).all()
+    asset_ids = [link.asset_version_id for link in links]
+    assets_by_id = (
+        {
+            a.id: a
+            for a in m4_db.scalars(select(M4AssetVersion).where(M4AssetVersion.id.in_(asset_ids))).all()
+        }
+        if asset_ids
+        else {}
+    )
+    from shine.manual4.status.readiness import evaluate_shot_ref2va_bindings
+
+    ok_ref, ref_code, ref_msg = evaluate_shot_ref2va_bindings(
+        links,
+        assets_by_id,
+        virtual_slots=shot_continuity_virtual_slot_counts(m4_db, shot),
+    )
+    if not ok_ref:
+        err_code = (
+            "M4_PROJECT_REQUIRES_REF2VA"
+            if ref_code in {"PROJECT_REQUIRES_REF2VA", "M4_SHOT_REQUIRES_REF2VA_REFERENCE"}
+            else (ref_code or "M4_PROJECT_REQUIRES_REF2VA")
+        )
         raise HTTPException(
             409,
             {
-                "code": "M4_PROJECT_REQUIRES_REF2VA",
-                "message": f"镜头 {shot.shot_code} 至少需要 1 张已晋升绑定的参考图，严禁纯文本冻结。",
+                "code": err_code,
+                "message": f"镜头 {shot.shot_code}：{ref_msg}",
             },
         )
+    manifest = build_shot_reference_manifest(m4_db, shot)
 
     if prompt_text is not None:
         text = prompt_text
