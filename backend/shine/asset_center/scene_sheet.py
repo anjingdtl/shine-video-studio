@@ -48,7 +48,7 @@ SCENE_SHEET_LAYOUT_VERSION = "scene-sheet-16x9-quad-v1"
 SCENE_ANGLE_KEYS: tuple[str, ...] = ("front", "left", "right", "reverse")
 
 SCENE_SHEET_SETUP_HINT = (
-    "请前往「设置 → 制作环境 → 角色五视图定妆照」勾选下载并完成纳管"
+    "请在「LoRA 管理」中导入 Qwen 多视角镜头 LoRA"
     "（场景四视图复用同一 Qwen 多视角镜头 LoRA）；"
     "场景四视图不会静默降级为无 LoRA 生图。"
 )

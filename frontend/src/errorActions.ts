@@ -21,8 +21,8 @@ export type ErrorAction = {
 export const ERROR_ACTIONS: Record<string, ErrorAction> = {
   PENDING_WORKFLOW_MAPPING: { reason: '本作品还没登记生成方案', action: { label: '去基础配置登记', target: 'setup-models' } },
   CHARACTER_SHEET_LORA_REQUIRED: {
-    reason: '缺少「角色五视图定妆照」所需的 Qwen 多视角镜头 LoRA 权重',
-    why: '角色定妆照不会静默降级为无 LoRA 生图；请先下载并纳管该权重，或关闭「人物生成 16:9 五视图定妆照」开关。',
+    reason: '历史多视角任务缺少 Qwen 多视角镜头 LoRA 权重',
+    why: '新建角色二视图无需此 LoRA；历史多视角任务仍使用原冻结权重，可在 LoRA 管理中导入。',
     action: { label: '去制作环境下载', target: 'setup-env' },
   },
   SCENE_SHEET_LORA_REQUIRED: {

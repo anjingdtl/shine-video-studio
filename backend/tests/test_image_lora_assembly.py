@@ -37,7 +37,7 @@ def test_optional_pack_is_separate_from_required_install_plans():
     assert _steps_for(["image_loras"], verify_runtime=True, deep_scan=False, adopt=True) == ["RECONCILE", "DOWNLOAD"]
     assert _steps_for(
         ["character_sheet"], verify_runtime=True, deep_scan=False, adopt=True
-    ) == ["RECONCILE", "DOWNLOAD"]
+    ) == _steps_for(["image"], verify_runtime=True, deep_scan=False, adopt=True)
 
 
 def test_optional_pack_does_not_hold_worker_tick_or_claim_twice(tmp_path, monkeypatch):

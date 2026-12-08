@@ -409,7 +409,7 @@ def _run_local_attempt(factory, worker_id: str, attempt_id: str, plan: Installat
             _update(factory, attempt_id, worker_id, stage=DOWNLOADING, status=DOWNLOADING,
                     current_component=spec.name)
             recorder.report(component=spec.name, confirmed=sum(progress_files.values()),
-                            total=plan.payload.get("download_bytes"), force=True)
+                            total=plan.payload.get("download_bytes"), force=True, resumed=True)
             result = installer.install(spec)
             for item in missing:
                 progress_files[(spec.name, item.relative_path)] = item.size
@@ -417,6 +417,22 @@ def _run_local_attempt(factory, worker_id: str, attempt_id: str, plan: Installat
                             total=plan.payload.get("download_bytes"), force=True)
             logger.info("installation_package_installed attempt_id=%s package=%s status=%s",
                         attempt_id, spec.name, result.get("status"))
+        from shine.comfyops.deployment import review_only_plan
+
+        if review_only_plan(plan.payload):
+            from shine.comfyops.deployment import load_default_catalog
+            from shine.comfyops.models import ComfyInstance
+            from shine.comfyops.review_runtime import ensure_review_runtime_wheels, prepare_review_runtime
+            from shine.comfyops.setup_summary import resolve_installation
+
+            with factory() as db:
+                selected = resolve_installation(db, settings, discovered=[]).get("selected") or {}
+                instance = db.get(ComfyInstance, selected["instance_id"]) if selected.get("instance_id") else None
+                python = (instance.payload or {}).get("python") if instance else None
+            catalog = load_default_catalog()
+            ensure_review_runtime_wheels(settings, catalog, python_executable=python,
+                                         downloader=installer.downloader)
+            prepare_review_runtime(settings, catalog, python_executable=python)
     except InstallationInterrupted as exc:
         reason = str(exc)
         if reason == "INSTALL_LEASE_LOST":

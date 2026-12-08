@@ -67,7 +67,7 @@ def _ac_image_preflight(db, settings, params: dict[str, Any], common: dict[str, 
     return {
         **common,
         "summary": (
-            "提交 16:9 五视图定妆照生图任务到素材中心队列（自动绑定多视角 LoRA）。"
+            "提交 16:9 二视图定妆照生图任务到素材中心队列（脸部与无头全身分步生成后合成一张主图）。"
             if is_sheet
             else f"提交素材中心生图任务（{params.get('mode')}，分类 {params.get('category', 'other')}）。"
         ),

@@ -52,12 +52,11 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
     await user.click(checkbox);
     await user.click(screen.getByRole('button', { name: '确认整备所选能力' }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1));
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)[0].body).toMatchObject({ capabilities: ['image_loras'] });
   });
 
-  it('独立展示角色五视图定妆照复选框并通过同一整备入口下发 capabilities: ["character_sheet"]', async () => {
+  it('独立展示角色二视图定妆照复选框并通过同一整备入口下发 capabilities: ["character_sheet"]', async () => {
     stub.add({ method: 'POST', pattern: /setup\/prepare\/execute$/, respond: () => jsonResponse({
       status: 'QUEUED', task_id: 'character-sheet-pack', steps: ['RECONCILE', 'DOWNLOAD'],
     }) });
@@ -65,16 +64,15 @@ describe('制作环境：检测快照与候选下载', () => {
     render(<SetupCenter projectId="proj-1" />);
     await detect();
     expect(screen.getByText(/生图风格 LoRA 包（写实 \/ 奇幻，约 436 MiB）/)).toBeInTheDocument();
-    const csCheckbox = screen.getByRole('checkbox', { name: /角色五视图定妆照（约 304 MiB）/ });
+    const csCheckbox = screen.getByRole('checkbox', { name: '角色二视图定妆照' });
     expect(csCheckbox).not.toBeChecked();
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
     await user.click(csCheckbox);
-    await user.click(screen.getByRole('button', { name: '确认整备所选能力' }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
+    await user.click(screen.getByRole('button', { name: /确认下载素材出图权重/ }));
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1));
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)[0].body).toMatchObject({
       capabilities: ['character_sheet'],
-      deep_scan: false,
+      deep_scan: true,
     });
   });
 
@@ -129,7 +127,7 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(screen.getByRole('radio', { name: /第三方未核实槽位/ })).toBeDisabled();
   });
 
-  it('勾选已有权重时直接选中，提交前仍有一次整备确认', async () => {
+  it('勾选已有权重后一次点击直接整备，不再二次确认', async () => {
     const current = setupSummary();
     current.capabilities.image.facts.FILES_FOUND = true;
     stub.add({ method: 'GET', pattern: /setup\/summary/, respond: () => jsonResponse(current) });
@@ -152,8 +150,8 @@ describe('制作环境：检测快照与候选下载', () => {
     expect(checkbox).toBeChecked();
     expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
     await user.click(screen.getByRole('button', { name: '确认并完成配置（不下载）' }));
-    expect(screen.getByRole('group', { name: '确认准备制作环境' })).toHaveTextContent('本机权重已齐');
-    expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(0);
+    await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1));
+    expect(screen.queryByRole('group', { name: '确认准备制作环境' })).toBeNull();
   });
 
   it('可自动补装的基础工具不阻断准备入口，并显示具体软件与端口', async () => {

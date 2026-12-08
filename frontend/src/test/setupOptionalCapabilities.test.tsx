@@ -84,11 +84,11 @@ describe('V3 P3 制作环境可选能力与外部 ComfyUI 复用显示', () => {
         run: { state: 'BLOCKED', label: '跑不通', reason: '已核验字节尚未放入受管目录，点击整备即可复用落位（无需重新下载）' } },
     };
     const pendingSheet = {
-      key: 'character_sheet', label: '角色五视图定妆照', optional: true, state: 'VERIFIED',
+      key: 'character_sheet', label: '角色二视图定妆照', optional: true, state: 'VERIFIED',
       facts: { FILES_FOUND: true, FILES_VERIFIED: true, RESOURCE_REGISTERED: false },
       missing_files: [], missing_bytes: 0,
-      summary: '角色五视图定妆照权重已核验，待放入受管目录。',
-      next_step: { code: 'FILES_PENDING_PLACEMENT', label: '整备角色五视图定妆照',
+      summary: '角色二视图定妆照权重已核验，待放入受管目录。',
+      next_step: { code: 'FILES_PENDING_PLACEMENT', label: '整备角色二视图定妆照',
         reason: '复用已核验字节完成落位。', action: 'PREPARE_ENVIRONMENT' },
       two_step: { files: { state: 'READY', label: '文件已就绪并核验' },
         run: { state: 'BLOCKED', label: '跑不通', reason: '已核验字节尚未放入受管目录，点击整备即可复用落位（无需重新下载）' } },
@@ -105,7 +105,7 @@ describe('V3 P3 制作环境可选能力与外部 ComfyUI 复用显示', () => {
     const prepare = vi.fn();
     render(<SetupEnvironmentStatus projectId="proj-1" onPrepare={prepare} />);
     const loraBtn = await screen.findByRole('button', { name: '整备生图风格 LoRA' });
-    const sheetBtn = await screen.findByRole('button', { name: '整备角色五视图定妆照' });
+    const sheetBtn = await screen.findByRole('button', { name: '整备角色二视图定妆照' });
     expect((loraBtn as HTMLButtonElement).disabled).toBe(true);
     expect((sheetBtn as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(loraBtn);

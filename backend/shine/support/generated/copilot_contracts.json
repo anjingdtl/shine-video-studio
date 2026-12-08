@@ -4827,7 +4827,7 @@
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
       "contract_digest": "40bcfa8be804ef4290d711e75833a9c59c28c69519cce9fb85b678799e711a5b",
       "contract_revision": 8,
-      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色五视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
+      "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色二视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
         "把 H3 需要的模型文件补齐"
@@ -7196,23 +7196,21 @@
       "authority": "GET /api/v1/projects/{project_id}/material-preparation",
       "availability": "AVAILABLE",
       "confirmation_policy": "展示布尔切换前/后状态。",
-      "contract_digest": "03b4129059f5ef971e0749396ee7c9bf5a0990ab4dae26eab59af767a07727e8",
-      "contract_revision": 2,
-      "description": "开启或关闭当前项目的 character_sheet_mode（16:9 五视图定妆照模式）。",
+      "contract_digest": "30940524e71af2e9d91ce6c13c0ea3012afb270ec477ec4079b938741f0ff0be",
+      "contract_revision": 3,
+      "description": "开启或关闭当前项目的 character_sheet_mode（16:9 二视图定妆照模式）。",
       "dispatch": "material_preferences_update",
       "examples": [
-        "开启角色五视图定妆照模式"
+        "开启角色二视图定妆照模式"
       ],
       "executor": "shine.materialprep.service.set_material_preferences",
       "executor_bound": true,
       "feature_id": "asset-center",
-      "gates": [
-        "CHARACTER_SHEET_LORA_GATE"
-      ],
+      "gates": [],
       "gpu": false,
       "idempotency_policy": "写入布尔值，可随时切回。",
       "introduced_version": "2.2.0",
-      "label": "切换项目五视图与素材偏好",
+      "label": "切换项目二视图与素材偏好",
       "module": "materialprep",
       "note": "沿用 set_material_preferences。",
       "occupancy_gate": "NONE",
@@ -7276,7 +7274,7 @@
       "confirmation_policy": "展示选中需求数量与画风配置，确认后排队生图。",
       "contract_digest": "76432892bedd7706881feb13587af95faf7cae3c06dae3f910f67b819f315ce0",
       "contract_revision": 2,
-      "description": "按已确认的素材需求排队真实生图批次，支持 style_preset、style_loras 与五视图模式。",
+      "description": "按已确认的素材需求排队真实生图批次，支持 style_preset、style_loras 与二视图模式。",
       "dispatch": "material_generate",
       "examples": [
         "帮我把圣殿场景底图生成出来"
@@ -8166,26 +8164,24 @@
       "api_route": "POST /api/v1/asset-center/image-jobs",
       "authority": "GET /api/v1/asset-center/image-jobs/{task_id}",
       "availability": "AVAILABLE",
-      "confirmation_policy": "确认参考图与补充描述后生成五视图定妆照。",
-      "contract_digest": "0194aab6fb47183f5c58a239836fe2de60be11eef06c9a6fc60ea93119cff09b",
-      "contract_revision": 2,
-      "description": "从正面参考图通过 I2I 提交 16:9 角色三视图/五视图定妆照（自动挂载多视角 LoRA）。",
+      "confirmation_policy": "确认参考图与补充描述后生成二视图定妆照。",
+      "contract_digest": "7cef754951257fe9c73bdda4309e61c24da3f0df97b09c6f03334bc8f1745a57",
+      "contract_revision": 3,
+      "description": "从正面参考图通过 I2I 提交 16:9 角色二视图定妆照（复用已绑定生图环境，无额外 LoRA）。",
       "dispatch": "asset_center_character_sheet_generate",
       "examples": [
-        "给这个主角生成一张五视图定妆照"
+        "给这个主角生成一张二视图定妆照"
       ],
       "executor": "shine.services.queue_asset_center_character_sheet",
       "executor_bound": true,
       "feature_id": "asset-center",
-      "gates": [
-        "CHARACTER_SHEET_LORA_READY"
-      ],
+      "gates": [],
       "gpu": true,
       "idempotency_policy": "按 action_id 幂等。",
       "introduced_version": "2.2.0",
-      "label": "素材中心生成五视图定妆照",
+      "label": "素材中心生成二视图定妆照",
       "module": "asset_center",
-      "note": "自动绑定多视角 LoRA。",
+      "note": "人物脸部与无头全身分步生成后合成一张二视图主图。",
       "occupancy_gate": "GPU",
       "page": "素材中心",
       "paid": false,
@@ -8290,14 +8286,14 @@
       ],
       "preconditions": [
         "至少有一张参考图",
-        "多视角 LoRA 就绪"
+        "生图后端实例已绑定"
       ],
       "readback": "GET /api/v1/asset-center/image-jobs/{task_id}",
       "readback_contract": "GET /api/v1/asset-center/image-jobs/{task_id}。",
       "request_schema": "shine.api_asset_center:ImageJobRequest",
       "resource_cost": {
         "gpu": true,
-        "note": "GPU 图像渲染（16:9 五视图）。",
+        "note": "GPU 图像渲染（16:9 二视图）。",
         "paid": false
       },
       "response_schema": null,
@@ -9387,7 +9383,7 @@
   "digests": {
     "api_contract": "ec405cd3ac63f6ee20e70380db1c3b12b5e1823e2802f36e4324d8b3157d26e3",
     "api_schema": "9d551be005d46975a6552dfb073a452c9903bfaad6d672c5647b3795bdddac4f",
-    "contracts": "9d23cb781a444e48ad3ef3368cee2f43c6b9e67a13dc228e7adf5c90610c1785"
+    "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [
     {

@@ -115,7 +115,7 @@ const CAP_LABELS: Record<CapabilityKey, string> = {
   moss_fast_lora: 'MOSS 4步加速 LoRA', moss_base: 'MOSS Base 底座模式',
   vlm: '画面审片', asr: '语音核对', relayvsr: 'RelayVSR 2X 精修',
   h3_lms: 'H3 LMS 细节精修',
-  image_loras: '生图风格 LoRA 包', character_sheet: '角色五视图定妆照', h3_motion_loras: 'H3 专用 Motion LoRA',
+  image_loras: '生图风格 LoRA 包', character_sheet: '角色二视图定妆照', h3_motion_loras: 'H3 专用 Motion LoRA',
 };
 
 /**
@@ -237,8 +237,6 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const [outcomes, setOutcomes] = useState<CapabilityOutcome[]>([]);
   /** 服务端唯一事实视图；界面的资格判定只读它。 */
   const [summary, setSummary] = useState<SetupSummary | null>(null);
-  /** 二次确认就在卡片里完成，不弹系统对话框：看到体积与目录，再点一次开始。 */
-  const [confirming, setConfirming] = useState(false);
   const mounted = useRef(true);
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -363,7 +361,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const mossFastPresent = !!capFacts('moss_fast_lora')?.FILES_FOUND;
   const mossBasePresent = !!capFacts('moss_base')?.FILES_FOUND;
   const h3Want = caps.h3 && !h3Complete;
-  const imageWant = caps.image && !imagePresent;
+  const imageWant = (caps.image || caps.character_sheet) && !imagePresent;
   const mossWant = caps.moss_krea2 && !mossPresent;
   const mossFastWant = caps.moss_fast_lora && !mossFastPresent;
   const mossBaseWant = caps.moss_base && !mossBasePresent;
@@ -378,8 +376,6 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const imageLorasWant = caps.image_loras && !imageLoraPack?.facts?.RESOURCE_REGISTERED;
   const imageLoraBytes = imageLoraPack?.missing_bytes ?? null;
   const characterSheetPack = summary?.capabilities?.character_sheet;
-  const characterSheetWant = caps.character_sheet && !characterSheetPack?.facts?.RESOURCE_REGISTERED;
-  const characterSheetBytes = characterSheetPack?.missing_bytes ?? null;
   const motionPack = summary?.capabilities?.h3_motion_loras;
   const motionWant = caps.h3_motion_loras && !motionPack?.facts?.RESOURCE_REGISTERED;
   const motionBytes = motionPack?.missing_bytes ?? null;
@@ -400,7 +396,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
     + (lmsWant ? lmsBytes ?? 0 : 0)
     + (imageLorasWant ? imageLoraBytes ?? 0 : 0)
-    + (characterSheetWant ? characterSheetBytes ?? 0 : 0);
+    + (motionWant ? motionBytes ?? 0 : 0);
 
   /** 这次真正要准备的能力，按各自的分项体积列出（未知体积为 null，显示 —）。 */
   const capabilityRows = useMemo(() => {
@@ -415,10 +411,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 精修权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
     if (lmsWant) rows.push({ key: 'h3_lms', label: CAP_LABELS.h3_lms, bytes: lmsBytes });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
-    if (characterSheetWant) rows.push({ key: 'character_sheet', label: CAP_LABELS.character_sheet, bytes: characterSheetBytes });
     if (motionWant) rows.push({ key: 'h3_motion_loras', label: CAP_LABELS.h3_motion_loras, bytes: motionBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, characterSheetWant, characterSheetBytes, motionWant, motionBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, motionWant, motionBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   /**
    * The button says what will actually happen.
@@ -431,7 +426,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const selectedCaps = CAPABILITY_ORDER.filter((key) => caps[key]);
   const anyCapSelected = selectedCaps.length > 0;
   const onlyLoraPacks = selectedCaps.length > 0
-    && selectedCaps.every((key) => key === 'image_loras' || key === 'character_sheet' || key === 'h3_motion_loras');
+    && selectedCaps.every((key) => key === 'image_loras' || key === 'h3_motion_loras');
 
   const actionLabel = useMemo(() => {
     if (!anyCapSelected) {
@@ -483,8 +478,8 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       setProblem('请至少勾选一项要准备的能力。');
       return;
     }
-    setConfirming(false);
-    setRunning({ label: '交给后台整备…', note: '一次确认，后台连续完成' });
+    if (running) return;
+    setRunning({ label: '交给后台整备…', note: '后台将连续完成所选能力' });
     setResult('');
     setProblem('');
     setOutcomes([]);
@@ -498,7 +493,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
           port: installation?.port ?? env?.port?.selected ?? env?.port?.port ?? undefined,
           variant_id: capabilities.includes('h3') ? selectedVariant?.variant_id : undefined,
           verify_runtime: true,
-          deep_scan: !capabilities.every((key) => key === 'image_loras' || key === 'character_sheet' || key === 'h3_motion_loras')
+          deep_scan: !capabilities.every((key) => key === 'image_loras' || key === 'h3_motion_loras')
             && (capabilities.length !== 1 || capabilities[0] !== 'relayvsr' || !relayvsrPresent),
         }));
       setResult(capabilities.length === 1 && capabilities[0] === 'relayvsr'
@@ -511,6 +506,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       if (capabilities.includes('image')) await loadImage();
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
+      if (requested) throw error;
     } finally {
       if (mounted.current) setRunning(null);
     }
@@ -745,9 +741,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             <em>{imageLoraPack?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
-          <input type="checkbox" checked={caps.character_sheet} disabled={!!running}
+          <input type="checkbox" aria-label="角色二视图定妆照" checked={caps.character_sheet} disabled={!!running}
             onChange={(event) => toggleCap('character_sheet', event.target.checked)} />
-          <Sparkles size={14} /><span><b>角色五视图定妆照（约 304 MiB）</b>
+          <Sparkles size={14} /><span><b>角色二视图定妆照（复用素材出图，无额外 LoRA）</b>
             <em>{characterSheetPack?.summary ?? '正在读取本机文件状态'}</em></span>
         </label>
         <label className="setup-cap">
@@ -755,13 +751,13 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
             onChange={(event) => toggleCap('h3_motion_loras', event.target.checked)} />
           <Sparkles size={14} /><span><b>H3 专用 Motion LoRA（5 组预设 / 6 个权重，可选）</b>
             <em>{motionPack?.summary ?? '正在读取本机文件状态'}</em>
-            <em>可下载缺件：{gib(motionBytes)}；急推与荷兰角支持本地导入。缺件时使用原生 H3。</em></span>
+            <em>可下载缺件：{gib(motionBytes)}；包含急推与荷兰角，均可直接下载整备。缺件时使用原生 H3。</em></span>
         </label>
       </div>
 
       <div className="setup-actions">
-        <button type="button" className="btn-primary" disabled={!canPrepare || confirming}
-          onClick={() => setConfirming(true)}>
+        <button type="button" className="btn-primary" disabled={!canPrepare}
+          onClick={() => void prepare()}>
           {running ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
           {running ? running.label : actionLabel}
         </button>
@@ -781,26 +777,6 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
         </li>)}
         <li className="setup-breakdown-total"><b>合计</b><span>{gib(downloadBytes)}</span></li>
       </ul>}
-
-      {confirming && !running && <div className="setup-confirm" role="group" aria-label="确认准备制作环境">
-        <div>
-          <b>{downloadBytes > 0 ? `将下载约 ${gib(downloadBytes)}，并自动完成配置` : '本机权重已齐，将自动完成配置'}</b>
-          {capabilityRows.length > 0 && <span>
-            {capabilityRows.map((row) => `${row.label} ${gib(row.bytes)}`).join(' · ')}
-          </span>}
-          <span>目录 {storage?.root} · 不会改动你原有的 ComfyUI，也不会删除已核验的模型</span>
-          <span>{onlyLoraPacks
-            ? '复用或下载所缺权重，核验后加入素材生图与角色定妆照的 LoRA 列表。'
-            : caps.relayvsr
-            ? '复用已核验的权重，按需补齐 RelayVSR 核心组件并核对运行合同。'
-            : '核验已有资源或补齐缺件 → 生成受管配置 → 核对 Ref2VA 运行合同 → 激活'}</span>
-          {selectedVariant && !selectedVariant.auto_download_allowed && selectedVariant.acceptance_status !== 'BLOCKED' && (
-            <span className="setup-warn"><AlertTriangle size={12} /> 候选方案：下载权重不等于验收，用于生产前必须先在本机真机跑通。点「开始准备」即确认下载候选权重。</span>
-          )}
-        </div>
-        <button type="button" className="btn-primary" onClick={() => void prepare()}>开始准备</button>
-        <button type="button" className="btn-text" onClick={() => setConfirming(false)}>取消</button>
-      </div>}
 
       {outcomes.length > 0 && <ul className="setup-outcomes" aria-label="各项能力的准备结论">
         {outcomes.map((row) => <li key={row.key} className={`setup-outcome-${row.status.toLowerCase()}`}>

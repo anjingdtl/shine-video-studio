@@ -128,6 +128,7 @@ export type SetupSummary = {
     status: string; task_id: string | null; current: string | null;
     steps: PreparationStep[]; done?: number; total?: number;
     message?: string | null; error?: string | null;
+    capabilities?: CapabilityKey[];
   };
   /** 与 /setup/verdict 同一份裁决（summary 内计算一次，各处只读）。 */
   verdict?: SetupVerdict;
@@ -188,6 +189,8 @@ export function SetupEnvironmentStatus({
   const [summary, setSummary] = useState<SetupSummary | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
+  const [actionError, setActionError] = useState<{ capability: CapabilityKey; message: string } | null>(null);
+  const submitting = useRef(false);
   const [openFiles, setOpenFiles] = useState<CapabilityKey | null>(null);
   const mounted = useRef(true);
 
@@ -227,6 +230,22 @@ export function SetupEnvironmentStatus({
 
   const chosen = summary?.installation?.selected ?? null;
 
+  async function prepareCapability(capability: CapabilityKey) {
+    if (!onPrepare || !summary || submitting.current) return;
+    submitting.current = true;
+    setBusy(capability);
+    setActionError(null);
+    try {
+      await onPrepare(capability, summary);
+      await load();
+    } catch (problem) {
+      setActionError({ capability, message: problem instanceof Error ? problem.message : String(problem) });
+    } finally {
+      submitting.current = false;
+      if (mounted.current) setBusy('');
+    }
+  }
+
   async function handleAction() {
     const action = summary?.action_required;
     if (!action) return;
@@ -243,7 +262,7 @@ export function SetupEnvironmentStatus({
                 || action.capability === 'moss_base'))) {
       // 只有一个执行入口：核验、登记、下载、绑定、运行核验都是同一个「一键准备」
       // 后台任务的步骤。H3 真实出片属于作品「⑥ 视频生产」，不在基础配置伪造试镜按钮。
-      if (onPrepare && action.capability) await onPrepare(action.capability, summary as SetupSummary);
+      if (action.capability) await prepareCapability(action.capability);
       return;
     }
     if (action.action === 'SELECT_PROJECT') {
@@ -307,13 +326,28 @@ export function SetupEnvironmentStatus({
           const preparingCard = cap.two_step?.run.state === 'PREPARING';
           const cardStateClass = preparingCard ? 'bound' : cap.state.toLowerCase();
           const stateBadgeLabel = setupCapabilityBadge(key, cap);
-          return <article key={key} className={`setup-cap-card setup-cap-${cardStateClass}`}>
+          const ownsTask = preparation?.capabilities?.includes(key)
+            || (key === 'character_sheet' && preparation?.capabilities?.includes('image'));
+          const ownsUnfinishedTask = ownsTask && !!cap.next_step;
+          const submittingCard = busy === key;
+          return <article key={key} aria-label={cap.label} aria-busy={submittingCard || preparingCard}
+            className={`setup-cap-card setup-cap-${cardStateClass}`}>
             <header>
               <b>{cap.label}</b>
               {cap.optional && <span className="setup-cap-optional">可选增强</span>}
               <span className="setup-cap-state">{stateBadgeLabel}</span>
             </header>
             <p>{cap.summary}</p>
+            {submittingCard && <p className="run-hint" role="status">
+              <Loader2 size={13} className="spin" /> 正在提交{cap.label}整备请求…
+            </p>}
+            {ownsUnfinishedTask && prepActive && <p className="run-hint" role="status">
+              <Loader2 size={13} className="spin" /> {summary.machine_progress?.detail || preparation?.message || '已排队，等待后台开始整备。'}
+            </p>}
+            {actionError?.capability === key && <p className="form-error" role="alert">{actionError.message}</p>}
+            {ownsUnfinishedTask && preparation?.status === 'FAILED' && <p className="form-error" role="alert">
+              {preparation.message || describeBlocker(preparation.error ?? undefined, '').reason} 已完成的步骤会保留，点击下方按钮继续。
+            </p>}
             {(cap.advisories ?? []).filter((row) => row.message).length > 0 && <ul className="setup-cap-advisories">
               {(cap.advisories ?? []).filter((row) => row.message).map((row, index) => <li key={row.code ?? index}>
                 <AlertTriangle size={11} /> {row.message}
@@ -347,63 +381,29 @@ export function SetupEnvironmentStatus({
               if (action?.action === 'TRIAL' && key === 'h3') {
                 return <p className="run-hint">运行合同已核对，可在作品的「⑥ 视频生产」开始真实试镜。</p>;
               }
+              let label = '一键整备并启用';
               if (cap.two_step.files.state === 'MISSING') {
-                const sizeSuffix = cap.missing_bytes ? `（约 ${gib(cap.missing_bytes)}）` : '';
-                return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Download size={12} /> 下载安装缺文件{sizeSuffix}
-                </button>;
+                label = `下载安装缺文件${cap.missing_bytes ? `（约 ${gib(cap.missing_bytes)}）` : ''}`;
+              } else if (cap.two_step.files.state === 'UNKNOWN' || action?.action === 'SCAN') {
+                label = '重新检索并整备';
+              } else if (key === 'image_loras') {
+                label = '整备生图风格 LoRA';
+              } else if (key === 'relayvsr') {
+                label = '一键整备 RelayVSR';
+              } else if (key === 'character_sheet') {
+                label = '整备角色二视图定妆照';
+              } else if (key === 'moss_fast_lora') {
+                label = '一键整备 MOSS 4步加速 LoRA';
+              } else if (key === 'moss_base') {
+                label = '一键整备 MOSS Base 底座';
+              } else if (key === 'moss_krea2') {
+                label = '一键整备 MOSS + Krea 2';
               }
-              if (cap.two_step.files.state === 'UNKNOWN' || action?.action === 'SCAN') {
-                return <button type="button" className="btn-secondary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <RefreshCw size={12} /> 重新检索并整备
-                </button>;
-              }
-              if (key === 'relayvsr') {
-                if (!action) return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Download size={12} /> 一键整备 RelayVSR
-                </button>;
-              }
-              if (key === 'image_loras') {
-                if (!action) return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Download size={12} /> 整备生图风格 LoRA
-                </button>;
-              }
-              if (key === 'character_sheet') {
-                if (!action) return null;
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Download size={12} /> 整备角色五视图定妆照
-                </button>;
-              }
-              if (key === 'moss_krea2' || key === 'moss_fast_lora' || key === 'moss_base') {
-                if (!action) return null;
-                const mossBtnLabel = key === 'moss_fast_lora'
-                  ? '一键整备 MOSS 4步加速 LoRA'
-                  : key === 'moss_base'
-                    ? '一键整备 MOSS Base 底座'
-                    : '一键整备 MOSS + Krea 2';
-                return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
-                  title={prepWaitHint}
-                  onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                  <Check size={12} /> {mossBtnLabel}
-                </button>;
-              }
-              // 文件已齐但尚未绑定或核对节点：一键完成配置与核对，不再堆工程黑话。
-              return <button type="button" className="btn-primary setup-cap-fix" disabled={!!busy || prepActive}
-                title={prepWaitHint}
-                onClick={() => onPrepare?.(key, summary as SetupSummary)}>
-                <Check size={12} /> 一键整备并启用
+              return <button type="button" className="btn-primary setup-cap-fix"
+                disabled={!!busy || prepActive || !onPrepare} aria-busy={submittingCard}
+                title={prepWaitHint} onClick={() => void prepareCapability(key)}>
+                {submittingCard ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                {submittingCard ? '正在提交整备…' : label}
               </button>;
             })()}
             {cap.missing_files.length > 0 && <button type="button" className="btn-text"

@@ -143,14 +143,14 @@ def _prefs_preflight(db, settings, params: dict[str, Any], common: dict[str, Any
         **common,
         "summary": (
             "切换项目素材生成模式：character_sheet_mode -> "
-            f"{'开启（16:9 五视图定妆照）' if next_mode else '关闭（标准角色生成）'}。"
+            f"{'开启（16:9 二视图定妆照）' if next_mode else '关闭（标准角色生成）'}。"
         ),
         "parameter_diff": [
             {"key": "character_sheet_mode", "before": bool(current.get("character_sheet_mode")), "after": next_mode}
         ],
         "will_start_gpu": False,
         "will_modify_user_comfyui": False,
-        "authorization_summary": "只修改当前项目素材偏好配置；开启五视图仍受本地多角度 LoRA 门禁约束。",
+        "authorization_summary": "只修改当前项目素材偏好配置；角色二视图复用已绑定的生图环境，无需额外的多角度 LoRA。",
     }
 
 

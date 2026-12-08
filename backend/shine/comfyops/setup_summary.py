@@ -69,7 +69,7 @@ CAPABILITY_LABELS = {
     CAPABILITY_H3_LMS: "H3 LMS 细节精修（实验性）",
     CAPABILITY_H3_FL2VA: "H3 FL2VA（首帧 / 首尾帧）",
     "image_loras": "生图风格 LoRA 包",
-    "character_sheet": "角色五视图定妆照",
+    "character_sheet": "角色二视图定妆照",
     "h3_motion_loras": "H3 专用 Motion LoRA（5 组预设 / 6 个权重）",
 }
 
@@ -79,6 +79,11 @@ OPTIONAL_CAPABILITIES = frozenset({
     "image_loras", "character_sheet", "h3_motion_loras",
 })
 IMAGE_LORA_PACK_CAPABILITIES = deployment.FILES_ONLY_CAPABILITIES
+
+
+def preparation_capabilities(capabilities: list[str]) -> list[str]:
+    """Two-view sheets use the image executor and have no separate LoRA install."""
+    return sorted({"image" if key == "character_sheet" else key for key in capabilities})
 
 
 # --- installation selection -------------------------------------------------
@@ -886,6 +891,10 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             "advisories": list(readiness.get("blockers") or []),
             "accelerators": readiness.get("accelerators") or {},
         }
+    if capability == "character_sheet":
+        return _character_sheet_capability(capability_report(
+            db, settings, "image", installation=installation, project_id=project_id, preparing=preparing,
+        ))
     binding = None
     if capability == "h3":
         from shine.comfyops.variant_binding import load_binding
@@ -1243,14 +1252,30 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         "two_step": _two_step_projection(capability, facts, missing_bytes=missing_bytes,
                                          missing_files=missing, advisories=advisories,
                                          unknown_files=unknown_files,
-                                         unknown_bytes=unknown_bytes, preparing=preparing),
+                                         unknown_bytes=unknown_bytes, preparing=preparing,
+                                         capability_state=state),
+    }
+
+
+def _character_sheet_capability(image: dict[str, Any]) -> dict[str, Any]:
+    ready = image["state"] in {"READY", "VERIFIED_RENDER"}
+    return {
+        **image, "key": "character_sheet", "label": CAPABILITY_LABELS["character_sheet"],
+        "optional": True,
+        "state": "READY" if ready else image["state"],
+        # A generic image sample proves the shared renderer, not a two-view
+        # output. Reuse its environment facts without borrowing render evidence.
+        "facts": {**image["facts"], "RENDER_VERIFIED": False},
+        "summary": "角色二视图定妆照复用素材出图环境，无需额外的多视角 LoRA。"
+        + ("可在人物素材生成中使用。" if ready else image["summary"]),
     }
 
 
 def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
                          missing_files: list, advisories: list,
                          unknown_files: list | None = None,
-                         unknown_bytes: int = 0, preparing: bool = False) -> dict[str, Any]:
+                         unknown_bytes: int = 0, preparing: bool = False,
+                         capability_state: str | None = None) -> dict[str, Any]:
     """The user-facing model: two questions, not a dozen engineering steps.
 
     ① 文件齐不齐（缺就去下载）；② 跑不跑得通（不通就给出原因，整备任务自动
@@ -1296,25 +1321,21 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
         if missing_names:
             advisory_reason = f"缺少模型文件：{'、'.join(missing_names[:3])}"
     reason = advisory_reason
-    image_or_moss = capability in {"image", *moss_krea2.SETUP_CAPABILITIES}
-    if capability in IMAGE_LORA_PACK_CAPABILITIES and facts.get("RESOURCE_REGISTERED"):
+    if capability_state is None:
+        capability_state = _capability_verdict(
+            capability, facts, missing_bytes=missing_bytes, has_installation=bool(facts.get("INSTANCE_BOUND")),
+            missing_files=missing_files, unknown_files=unknown_files,
+        )[0]
+    if capability_state in {"READY", "VERIFIED_RENDER"} and capability in IMAGE_LORA_PACK_CAPABILITIES:
         run = {
             "state": "READY",
-            "label": "权重已核验，可生成 16:9 角色五视图定妆照"
+            "label": "权重已核验，可供场景多视角生成使用"
             if capability == "character_sheet"
             else "权重已核验，由 H3 单镜预设按需加载" if capability == "h3_motion_loras"
             else "权重已核验，由素材生图加载",
         }
-    elif (
-        facts.get("RENDER_VERIFIED")
-        or facts.get("PRODUCTION_READY")
-        or facts.get("RUNTIME_SERVICES_VERIFIED")
-        or (image_or_moss and facts.get("FILES_VERIFIED") and facts.get("INSTANCE_BOUND")
-            and facts.get("WORKFLOW_VALIDATED"))
-    ):
+    elif capability_state in {"READY", "VERIFIED_RENDER"}:
         run = {"state": "READY", "label": "已验证可运行"}
-    elif facts.get("WORKFLOW_VALIDATED"):
-        run = {"state": "UNVERIFIED", "label": "运行合同已核对，待真实试镜"}
     else:
         if files["state"] == "MISSING":
             reason = "文件未就绪，先补齐文件"
@@ -1398,9 +1419,9 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
         }
     if capability == "character_sheet":
         if facts.get("RESOURCE_REGISTERED"):
-            return "READY", "角色五视图定妆照权重已核验，可在人物素材生成中开启。", None
-        return "VERIFIED", "角色五视图定妆照权重已核验，待放入受管目录。", {
-            "code": "FILES_PENDING_PLACEMENT", "label": "整备角色五视图定妆照",
+            return "READY", "场景多视角 LoRA 已核验，可供场景四视图使用。", None
+        return "VERIFIED", "场景多视角 LoRA 已核验，待放入受管目录。", {
+            "code": "FILES_PENDING_PLACEMENT", "label": "整备场景多视角 LoRA",
             "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if not (facts.get("INSTANCE_BOUND") or facts.get("RUNTIME_SERVICES_VERIFIED")):
@@ -1570,8 +1591,9 @@ def summary(db, settings, *, project_id: str | None = None,
                                variant_id=variant_id if key == "h3" else None,
                                runtime_verified=runtime_verified if key == "h3" else False,
                                preparing=key in preparing_caps)
-        for key in CAPABILITIES
+        for key in CAPABILITIES if key != "character_sheet"
     }
+    capabilities["character_sheet"] = _character_sheet_capability(capabilities["image"])
     from shine.strategy import optional_capabilities_overview
 
     progress = _progress(capabilities)
@@ -1627,10 +1649,16 @@ def _scan_fraction(db) -> float:
 
 
 def _active_install_attempt(db):
+    from sqlalchemy import case, or_
+
+    from shine.comfyops.installation import QUEUED, TARGET_HOLDING_STAGES, WAITING_FOR_TARGET
     from shine.comfyops.models import InstallationAttempt
 
+    live = set(TARGET_HOLDING_STAGES) | {WAITING_FOR_TARGET, "SUBMIT_INTENT"}
     return db.scalars(select(InstallationAttempt).where(
-        InstallationAttempt.status.in_(["QUEUED", "SUBMIT_INTENT", "INSTALLING"]))).first()
+        or_(InstallationAttempt.status.in_(live), InstallationAttempt.stage.in_(live)),
+    ).order_by(case((InstallationAttempt.stage.in_([QUEUED, WAITING_FOR_TARGET]), 1), else_=0),
+               InstallationAttempt.created_at, InstallationAttempt.id)).first()
 
 
 def _download_fraction(db) -> float:
@@ -1653,6 +1681,9 @@ def _download_detail(db, prefix: str) -> str:
     attempt = _active_install_attempt(db)
     if attempt is None or not attempt.total_bytes:
         return prefix
+    current = attempt.current_file or attempt.current_component
+    if current:
+        prefix += f" · {current}"
     text = f"{prefix} · 已下载 {_bytes_label(attempt.confirmed_bytes or 0)} / {_bytes_label(attempt.total_bytes)}"
     if attempt.speed_bps:
         text += f" · {_bytes_label(attempt.speed_bps)}/s"
@@ -1831,7 +1862,7 @@ def missing_files(db, settings, *, capabilities: list[str] | None = None) -> dic
     """Exactly the files that are absent, with the fixed source for each."""
     manual_root = Path(settings.comfyops_dir) / "manual-downloads"
     groups = []
-    for capability in capabilities or CAPABILITIES:
+    for capability in preparation_capabilities(list(capabilities or CAPABILITIES)):
         catalog = _catalog_for(capability)
         if catalog is None:
             continue

@@ -574,15 +574,18 @@ class ProgressRecorder:
         self.interval = interval
         self._last_write = 0.0
         self._last_bytes = 0
+        self._resumed_bytes = 0
         self._started = time.monotonic()
 
-    def report(self, *, component=None, file=None, confirmed=None, total=None, force=False) -> None:
+    def report(self, *, component=None, file=None, confirmed=None, total=None, force=False, resumed=False) -> None:
         now = time.monotonic()
         confirmed = int(confirmed or 0)
         if not force and (now - self._last_write) < self.interval:
             return
+        if resumed:
+            self._resumed_bytes += max(0, confirmed - self._last_bytes)
         elapsed = max(now - self._started, 1e-6)
-        speed = int(confirmed / elapsed) if confirmed else 0
+        speed = int(max(0, confirmed - self._resumed_bytes) / elapsed)
         fields = {
             "confirmed_bytes": confirmed,
             "speed_bps": speed,

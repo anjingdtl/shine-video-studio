@@ -1,8 +1,8 @@
 {
   "catalog_id": "shine-h3-motion-loras-windows-x64",
-  "catalog_version": "2026.12.07.1",
+  "catalog_version": "2026.12.08.1",
   "schema_version": 1,
-  "generated": "2026-12-07",
+  "generated": "2026-12-08",
   "platform": {
     "os": "windows-x64"
   },
@@ -114,7 +114,61 @@
           ]
         }
       ]
+    },
+    {
+      "component_id": "h3-motion-crash-zoom",
+      "kind": "model",
+      "revision": "07b79f96579028828a829f6d52923385a93bff72",
+      "license_id": "civitai-crash-zoom-author-permissions",
+      "license_url": "https://huggingface.co/Alex995647/loras-minimax-h3/blob/07b79f96579028828a829f6d52923385a93bff72/crash-zoom/info.txt",
+      "usage": "research",
+      "origin_repo": "Alex995647/loras-minimax-h3",
+      "origin_revision": "07b79f96579028828a829f6d52923385a93bff72",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "Crash_Zoom_MinimaxH3_v1.safetensors",
+          "sha256": "e02937650c695e803f0952a03ecb9d86605074e9e7c7139b2611295b89ac991c",
+          "size": 310170000,
+          "url": "https://huggingface.co/Alex995647/loras-minimax-h3/resolve/07b79f96579028828a829f6d52923385a93bff72/crash-zoom/Crash_Zoom_MinimaxH3_v1.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    },
+    {
+      "component_id": "h3-motion-dutch-angle",
+      "kind": "model",
+      "revision": "07b79f96579028828a829f6d52923385a93bff72",
+      "license_id": "civitai-dutch-angle-author-permissions",
+      "license_url": "https://huggingface.co/Alex995647/loras-minimax-h3/blob/07b79f96579028828a829f6d52923385a93bff72/h3-dutch-angle-slider/info.txt",
+      "usage": "research",
+      "origin_repo": "Alex995647/loras-minimax-h3",
+      "origin_revision": "07b79f96579028828a829f6d52923385a93bff72",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "H3_Dutch_Angle_Slider_v1.safetensors",
+          "sha256": "ea8024575c0912df39b139eb9dba5fe52f1a4d5aa4a77f0beb1221eb2d881c3a",
+          "size": 310168728,
+          "url": "https://huggingface.co/Alex995647/loras-minimax-h3/resolve/07b79f96579028828a829f6d52923385a93bff72/h3-dutch-angle-slider/H3_Dutch_Angle_Slider_v1.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
     }
   ],
-  "total_bytes": 620442248
+  "total_bytes": 1240780976
 }

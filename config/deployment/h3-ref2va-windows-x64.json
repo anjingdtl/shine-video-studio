@@ -1,6 +1,6 @@
 {
   "catalog_id": "shine-h3-ref2va-windows-x64",
-  "catalog_version": "1.3.1",
+  "catalog_version": "1.3.2",
   "components": [
     {
       "component_id": "comfyui",
@@ -1696,10 +1696,8 @@
         "VLM_REVIEW"
       ],
       "component_id": "qwen3-vl-8b-fp8",
-      "dependencies": [
-        "comfy-runtime-wheels"
-      ],
-      "depends_on_wheels": true,
+      "dependencies": [],
+      "depends_on_wheels": false,
       "destination_family": null,
       "files": [
         {
@@ -1852,7 +1850,7 @@
       ],
       "component_id": "qwen3-asr-0.6b",
       "dependencies": [],
-      "depends_on_wheels": true,
+      "depends_on_wheels": false,
       "destination_family": null,
       "files": [
         {

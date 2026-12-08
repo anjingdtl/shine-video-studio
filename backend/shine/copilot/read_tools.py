@@ -85,7 +85,7 @@ READ_TOOL_DEFINITIONS: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "inspect_materials_and_loras": (
         "只读读取项目素材需求清单（每项的族/实体/绑定主素材/缺失原因）、D12 冻结镜回绑投影、"
-        "本机已安装的 H3/Qwen LoRA 台账与画风配方、角色五视图定妆照就绪状态。",
+        "本机已安装的 H3/Qwen LoRA 台账与画风配方、角色二视图定妆照就绪状态。",
         {"type": "object", "additionalProperties": False,
          "properties": {"project_id": {"type": "string", "maxLength": 36}}},
     ),

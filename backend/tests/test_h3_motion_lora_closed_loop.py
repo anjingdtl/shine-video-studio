@@ -33,7 +33,7 @@ def test_optional_motion_setup_is_files_only_and_never_enters_h3_core(api):
     catalog = deployment.load_deployment_catalog(deployment.H3_MOTION_LORA_CATALOG)
     ids = {row["component_id"] for row in catalog["components"]}
     assert ids == set(deployment.H3_MOTION_LORA_COMPONENTS)
-    assert len(ids) == 4  # Two weights have no complete upstream download pin.
+    assert len(ids) == 6
     assert ids.isdisjoint(row["component_id"] for row in deployment.load_default_catalog()["components"])
     assert _steps_for(["h3_motion_loras"], verify_runtime=True) == ["RECONCILE", "DOWNLOAD"]
     assert deployment.optional_only_plan({"packages": [{"id": cid} for cid in ids]})
@@ -62,7 +62,7 @@ def test_motion_api_discovers_imports_without_a_parallel_registry(api, tmp_path)
         assert response.status_code == 200, response.text
         presets = {row["id"]: row for row in response.json()["motion_presets"]}
         assert len(presets) == 5 and presets["crash_zoom"]["status"] == "READY"
-        assert presets["crash_zoom"]["loras"][0]["download_managed"] is False
+        assert presets["crash_zoom"]["loras"][0]["download_managed"] is True
         assert presets["dutch_angle"]["status"] == "NATIVE_FALLBACK"
     with factory() as db:
         specs = loras.resolve_h3_motion_loras(None, explicit_preset="crash_zoom", db=db, settings=settings)

@@ -5,7 +5,7 @@
   "app_version": "2.2.0",
   "capability_count": 40,
   "content_sha256": "58e139f576e2ca210f10cd04ecc3326149b7b03e859351d055ac7c3442a1778c",
-  "contracts_digest": "9d23cb781a444e48ad3ef3368cee2f43c6b9e67a13dc228e7adf5c90610c1785",
+  "contracts_digest": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d",
   "entry_count": 22,
   "generator": "backend/scripts/generate_shine_copilot_contracts.py",
   "knowledge_version": "shine-project-kb-2.2.0",

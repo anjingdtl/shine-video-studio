@@ -143,6 +143,43 @@ def test_machine_progress_follows_the_resource_scan_coverage(tmp_path, api):
     assert progress["label"] == "深搜本机已有资源"
 
 
+def test_downloading_attempt_is_visible_ahead_of_queued_installs(api):
+    _, factory, _ = api
+    _seed_attempt(factory, confirmed=0, total=800)
+    _seed_attempt(factory, confirmed=50, total=200)
+    with factory.begin() as db:
+        from sqlalchemy import select
+
+        attempts = db.scalars(select(InstallationAttempt).order_by(InstallationAttempt.created_at)).all()
+        attempts[0].stage = attempts[0].status = "QUEUED"
+        attempts[1].stage = attempts[1].status = "DOWNLOADING"
+        attempts[1].current_file = "active-download.safetensors"
+    with factory() as db:
+        progress = setup_summary.machine_progress(db, progress=[], verdict={"mode": "BLOCKED"})
+    assert progress["active"] is True and progress["source"] == "download"
+    assert progress["percent"] == 25
+    assert "active-download.safetensors" in progress["detail"]
+
+
+def test_download_speed_does_not_count_resumed_bytes_as_new_network_transfer(monkeypatch):
+    from shine.comfyops import installation
+
+    now = [0.0]
+    writes = []
+    monkeypatch.setattr(installation.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(installation, "_update", lambda *a, **kw: writes.append(kw))
+    recorder = installation.ProgressRecorder(None, "attempt", "worker")
+    now[0] = 1
+    recorder.report(confirmed=0, force=True)
+    now[0] = 5
+    recorder.report(confirmed=100 * 1024**2, resumed=True, force=True)
+    assert writes[-1]["speed_bps"] == 0
+    now[0] = 10
+    recorder.report(confirmed=101 * 1024**2)
+    assert writes[-1]["speed_bps"] == int(1024**2 / 10)
+    assert writes[-1]["confirmed_bytes"] == 101 * 1024**2
+
+
 def test_summary_exposes_the_single_verdict_and_progress(tmp_path, api):
     client, factory, settings = api
     response = client.get("/api/v1/setup/summary")

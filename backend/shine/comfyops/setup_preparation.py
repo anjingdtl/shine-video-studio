@@ -73,6 +73,9 @@ MOSS_ALL_CAPS = moss_krea2.SETUP_CAPABILITIES
 def _steps_for(capabilities: list[str], *, verify_runtime: bool,
                deep_scan: bool = False, adopt: bool = True,
                reconcile_only: bool = False, run_samples: bool = False) -> list[str]:
+    from shine.comfyops.setup_summary import preparation_capabilities
+
+    capabilities = preparation_capabilities(capabilities)
     if reconcile_only or not adopt:
         return ["SCAN", "RECONCILE"] if deep_scan else ["RECONCILE"]
     steps = []
@@ -127,9 +130,9 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
     from shine.services import add_audit
 
     reconcile_mode = bool(reconcile_only or not adopt)
-    from shine.comfyops.setup_summary import CAPABILITIES
+    from shine.comfyops.setup_summary import CAPABILITIES, preparation_capabilities
 
-    capabilities = sorted(set(capabilities).intersection(CAPABILITIES))
+    capabilities = preparation_capabilities(list(set(capabilities).intersection(CAPABILITIES)))
     if "h3" in capabilities:
         from shine.comfyops.variants import default_variant_id
 
@@ -794,10 +797,12 @@ def plan_prepare_downloads(
     from shine.comfyops import deployment
     from shine.comfyops.setup_summary import (
         capability_report,
+        preparation_capabilities,
         resolve_installation,
         runtime_closure_gap,
     )
 
+    capabilities = preparation_capabilities(capabilities)
     resolved_kw = (
         {"discovered": discovered}
         if discovered is not None and _accepts_kwarg(resolve_installation, "discovered")

@@ -347,7 +347,7 @@ def _declaration_delta(previous: dict, current: dict) -> list[str]:
     """The declaration keys that changed while the pinned files stayed the same."""
     return sorted(
         key for key in set(previous) | set(current)
-        if key in DECLARATION_FIELDS and previous.get(key) != current.get(key)
+        if (key in DECLARATION_FIELDS or key == "dependencies") and previous.get(key) != current.get(key)
     )
 
 
@@ -355,10 +355,18 @@ def _declaration_only_change(previous: dict, current: dict) -> bool:
     """True when the change is a declaration, not a content change."""
     if _pinned_files(previous) != _pinned_files(current):
         return False
+    declaration_fields = set(DECLARATION_FIELDS)
+    # Review executors consume the shared review overlay, not the renderer's
+    # full wheel bundle. Retire that obsolete dependency without changing any
+    # model bytes or rewriting the snapshots in historical installation plans.
+    if (current.get("name") in REVIEW_COMPONENTS.values()
+            and set(previous.get("dependencies") or {}) == {WHEEL_COMPONENT_ID}
+            and not current.get("dependencies")):
+        declaration_fields.add("dependencies")
     return all(
         previous.get(key) == current.get(key)
         for key in set(previous) | set(current)
-        if key not in DECLARATION_FIELDS
+        if key not in declaration_fields
     )
 
 

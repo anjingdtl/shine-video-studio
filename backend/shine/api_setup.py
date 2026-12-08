@@ -2029,7 +2029,7 @@ def setup_prepare_execute(body: PrepareRequest, actor: Operator, settings: Setti
     closed tab, a restart or a reboot resumes instead of restarting.
     """
     from shine.comfyops.setup_preparation import enqueue
-    from shine.comfyops.setup_summary import resolve_installation, resolve_setup_port
+    from shine.comfyops.setup_summary import preparation_capabilities, resolve_installation, resolve_setup_port
     from shine.services import require_project
 
     if body.project_id:
@@ -2037,12 +2037,13 @@ def setup_prepare_execute(body: PrepareRequest, actor: Operator, settings: Setti
     resolved = resolve_installation(db, settings, path=body.installation_path)
     from shine.comfyops.deployment import FILES_ONLY_CAPABILITIES
 
-    files_only = set(body.capabilities).issubset(FILES_ONLY_CAPABILITIES)
+    capabilities = preparation_capabilities(list(body.capabilities))
+    files_only = set(capabilities).issubset(FILES_ONLY_CAPABILITIES)
     if resolved["choice_required"] and not files_only:
         raise HTTPException(409, "INSTALLATION_SELECTION_REQUIRED")
     selected = resolved["selected"] or {}
     port = None if files_only else resolve_setup_port(db, settings, selected, body.port)
-    value = enqueue(db, project_id=body.project_id, capabilities=list(body.capabilities),
+    value = enqueue(db, project_id=body.project_id, capabilities=capabilities,
                     installation_path=selected.get("root"), port=port,
                     variant_id=body.variant_id, verify_runtime=body.verify_runtime, actor=actor,
                     settings=settings, deep_scan=body.deep_scan)

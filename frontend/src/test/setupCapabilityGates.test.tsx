@@ -129,7 +129,6 @@ describe('CASE-01：4070 只下载素材出图权重', () => {
     expect(screen.getByRole('checkbox', { name: /素材出图/ })).toBeChecked();
 
     await user.click(screen.getByRole('button', { name: /确认(下载|准备|整备)/ }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
 
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[] };
@@ -154,7 +153,6 @@ describe('CASE-01：4070 只下载素材出图权重', () => {
     await detect();
     await user.click(screen.getByRole('checkbox', { name: /素材出图/ }));
     await user.click(screen.getByRole('button', { name: /确认(下载|准备|整备)/ }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
 
     await waitFor(() => expect(screen.getByText(/已交给后台准备/)).toBeTruthy(), { timeout: 20000 });
     expect(screen.getByText(/可以离开这个页面/)).toBeTruthy();
@@ -180,7 +178,6 @@ describe('CASE-07：一项能力被自己的条件挡住，不影响其它合法
     expect(screen.getByRole('checkbox', { name: /H3 视频生成/ })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: /素材出图/ })).toBeChecked();
     await user.click(screen.getByRole('button', { name: /确认(下载|准备|整备)/ }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
 
     await waitFor(() => expect(screen.getByText(/已交给后台准备/)).toBeTruthy(), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[] };
@@ -213,7 +210,6 @@ describe('CASE-07：一项能力被自己的条件挡住，不影响其它合法
     await detect();
     await user.click(screen.getByRole('checkbox', { name: /素材出图/ }));
     await user.click(screen.getByRole('button', { name: /确认(下载|准备|整备)/ }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
 
     await waitFor(() => expect(screen.getByText(/已交给后台准备/)).toBeTruthy(), { timeout: 20000 });
     // 核验与「要不要下载」都由后台任务决定;浏览器没有提交任何安装计划,

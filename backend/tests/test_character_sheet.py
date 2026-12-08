@@ -1340,30 +1340,30 @@ def test_character_sheet_capability_discovery_plan_and_legacy_sha256_reuse(tmp_p
     app, factory, settings = make_studio(tmp_path)
     client = TestClient(app)
 
-    # 1. Fresh machine: character_sheet is an independent optional capability (1 file, ~304 MiB)
-    #    and never blocks zero-LoRA image or H3 readiness.
+    # New two-view sheets have the image environment's exact facts and install plan.
+    # The old multiview LoRA remains reusable by historical and scene tasks.
     with factory() as db:
         cap = setup_summary.capability_report(db, settings, "character_sheet", installation=None, project_id=None)
+        image = setup_summary.capability_report(db, settings, "image", installation=None, project_id=None)
+        assert cap["label"] == "角色二视图定妆照"
         assert cap["optional"] is True
-        assert cap["state"] == "MISSING"
-        assert cap["missing_bytes"] == 318_819_792
-        assert len(cap["missing_files"]) == 1
-        assert cap["missing_files"][0]["component_id"] == cs.MULTIPLE_ANGLES_LORA_ID
-
-        plan_bundle = setup_preparation.plan_prepare_downloads(
-            db, settings, capabilities=["character_sheet"], verify_runtime=True
-        )
-        assert plan_bundle["download_bytes"] == 318_819_792
-        assert plan_bundle["plans"][0]["capability"] == "character_sheet"
-        assert plan_bundle["plans"][0]["components"] == [cs.MULTIPLE_ANGLES_LORA_ID]
+        assert cap["facts"] == {**image["facts"], "RENDER_VERIFIED": False}
+        assert cap["missing_files"] == image["missing_files"]
+        assert cs.MULTIPLE_ANGLES_LORA_ID not in cap["required_components"]
+        sheet_plan = setup_preparation.plan_prepare_downloads(db, settings, capabilities=["character_sheet"])
+        image_plan = setup_preparation.plan_prepare_downloads(db, settings, capabilities=["image"])
+        assert sheet_plan["plans"] == image_plan["plans"]
+        assert sheet_plan["download_bytes"] == image_plan["download_bytes"]
 
     exec_resp = client.post(
-        "/api/v1/setup/prepare/execute",
-        headers={"X-Shine-Local-Action": "1"},
+        "/api/v1/setup/prepare/execute", headers={"X-Shine-Local-Action": "1"},
         json={"capabilities": ["character_sheet"], "verify_runtime": True, "deep_scan": False},
     )
     assert exec_resp.status_code == 200
-    assert exec_resp.json()["steps"] == ["RECONCILE", "DOWNLOAD"]
+    assert "IMAGE_BIND" in exec_resp.json()["steps"]
+    assert "IMAGE_SAMPLES" not in exec_resp.json()["steps"]
+    with factory() as db:
+        assert setup_preparation.read_task(db)["request"]["capabilities"] == ["image"]
 
     # 2. Legacy machine scenario A: file already installed in isolated-packages under the former
     #    ``shine-qwen-image-loras-windows-x64`` receipt must immediately project READY with 0 download bytes.
@@ -1404,18 +1404,11 @@ def test_character_sheet_capability_discovery_plan_and_legacy_sha256_reuse(tmp_p
             directory=pkg_dir,
         )
     with factory() as db:
-        legacy_cap = setup_summary.capability_report(
-            db, settings, "character_sheet", installation=None, project_id=None
+        legacy_evidence = setup_summary._verified_components(
+            db, settings, patched_catalog, [comp["component_id"]], served_roots=[str(pkg_dir)],
         )
-        assert legacy_cap["state"] == "READY"
-        assert legacy_cap["facts"]["FILES_VERIFIED"] is True
-        assert legacy_cap["facts"]["RESOURCE_REGISTERED"] is True
-        assert legacy_cap["missing_bytes"] == 0
-        legacy_plan = setup_preparation.plan_prepare_downloads(
-            db, settings, capabilities=["character_sheet"], verify_runtime=True
-        )
-        assert legacy_plan["download_bytes"] == 0
-        assert legacy_plan["plans"][0]["needs_download"] is False
+        assert comp["component_id"] in legacy_evidence["verified"]
+        assert comp["component_id"] in legacy_evidence["in_place"]
 
     # 3. Legacy machine scenario B: file only exists on disk (no receipt) in isolated-packages;
     #    resource_discovery + setup_reconcile verify by SHA-256 and register without re-downloading.
@@ -1437,15 +1430,11 @@ def test_character_sheet_capability_discovery_plan_and_legacy_sha256_reuse(tmp_p
         assert comp["component_id"] in rec["registered"]
 
     with factory2() as db:
-        cap2 = setup_summary.capability_report(
-            db, settings2, "character_sheet", installation=None, project_id=None
+        evidence2 = setup_summary._verified_components(
+            db, settings2, patched_catalog, [comp["component_id"]], served_roots=[str(pkg_dir2)],
         )
-        assert cap2["state"] == "READY"
-        assert cap2["missing_bytes"] == 0
-        plan2 = setup_preparation.plan_prepare_downloads(
-            db, settings2, capabilities=["character_sheet"], verify_runtime=True
-        )
-        assert plan2["download_bytes"] == 0
+        assert comp["component_id"] in evidence2["verified"]
+        assert comp["component_id"] in evidence2["in_place"]
 
     loras_resp = client2.get("/api/v1/loras?base_model=qwen_image_21")
     assert loras_resp.status_code == 200

@@ -92,7 +92,6 @@ describe('C-01：一次提交后台任务，浏览器不做全局一刀切', () 
     expect(screen.getByRole('checkbox', { name: /H3 视频生成/ })).not.toBeChecked();
     await user.click(screen.getByRole('checkbox', { name: /素材出图/ }));
     await user.click(screen.getByRole('button', { name: /确认(下载|准备|整备|并完成配置)/ }));
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
 
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[] };
@@ -116,7 +115,6 @@ describe('C-02：H3 方案只约束 H3 能力', () => {
     const confirm = screen.getByRole('button', { name: /确认(下载|准备|整备|并完成配置)/ });
     expect(confirm).toBeEnabled();
     await user.click(confirm);
-    await user.click(screen.getByRole('button', { name: '开始准备' }));
     await waitFor(() => expect(stub.callsOf('POST', /setup\/prepare\/execute/)).toHaveLength(1), { timeout: 20000 });
     const body = stub.callsOf('POST', /setup\/prepare\/execute/)[0].body as { capabilities: string[] };
     expect(body.capabilities).toContain('image');

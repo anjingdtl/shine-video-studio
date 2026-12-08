@@ -20,9 +20,9 @@ const apiMock = vi.hoisted(() => {
   const defaultSetupCapabilities = async (): Promise<Record<string, unknown>> => ({
     image: qwenSetup,
     character_sheet: {
-      key: 'character_sheet', label: '角色五视图定妆照', state: 'READY', optional: true,
-      summary: '角色五视图定妆照权重已核验，可在人物素材生成中开启。', next_step: null,
-      two_step: { files: { state: 'READY', label: '文件已就绪并核验' }, run: { state: 'READY', label: '权重已核验，可生成 16:9 角色五视图定妆照' } },
+      key: 'character_sheet', label: '角色二视图定妆照', state: 'READY', optional: true,
+      summary: '角色二视图定妆照权重已核验，可在人物素材生成中开启。', next_step: null,
+      two_step: { files: { state: 'READY', label: '文件已就绪并核验' }, run: { state: 'READY', label: '权重已核验，可生成 16:9 角色二视图定妆照' } },
     },
     moss_krea2: mossSetup,
     moss_fast_lora: {
