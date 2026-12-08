@@ -8,3 +8,7 @@
 - Specify **which hand** holds, sets down, or slides a core prop (`the sealed envelope`, `the brass key`, `the porcelain cup`).
 - Keep ordinary background dressing in prose description rather than promoting incidental items into required `asset_ids`.
 - When a character enters or exits a chair/doorway, explicitly state weight transfer and contact with the floor or frame so video generation avoids floating or ground penetration.
+
+## Character Design Fingerprint & Multi-Cast Differentiation
+- Anchor each character with 2 to 5 visible signature traits, one occupation, subculture, or lifestyle anchor, one narrative prop, and one personality-consistent micro-action.
+- In multi-character scenes, separate performers clearly across material texture, silhouette, age cues, and outline contour so each character reads distinctly without contradicting approved masters.

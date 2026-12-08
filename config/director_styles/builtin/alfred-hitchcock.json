@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "alfred-hitchcock",
   "name_zh": "希区柯克参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "几何空间、信息控制、明确视线与逐步建立的悬念。",
   "categories": ["suspense", "geometry", "drama"],
   "style_bible": {
@@ -18,10 +18,16 @@
     {"id": "geometric-depth-composition", "target": "camera", "priority": 92, "when": {"scene_tags_any": []}, "instruction_en": "Organize the frame with clear geometric depth and preserve the visible relationship between people and story objects.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "measured-information-push", "target": "camera", "priority": 68, "when": {"scene_tags_any": []}, "instruction_en": "Use a measured camera approach only when it clarifies a visible story detail, keeping the action and axis intact.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "directional-shadow-control", "target": "lighting", "priority": 83, "when": {"scene_tags_any": []}, "instruction_en": "Shape the scene with directional contrast while keeping faces and plot-critical details legible.", "requires_capabilities": [], "conflicts_with": []},
-    {"id": "selective-color-hierarchy", "target": "color", "priority": 70, "when": {"scene_tags_any": []}, "instruction_en": "Use a restrained palette with one clear visual emphasis and natural, readable skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "selective-color-hierarchy", "target": "color", "priority": 70, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in quiet slate-gray and muted taupe, deep charcoal shadows with clear detail, crisp ivory key highlights, at most one small scarlet or ochre accent on an existing cue object or lamp; ambient hue guides light without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "precise-optical-clarity", "target": "texture", "priority": 59, "when": {"scene_tags_any": []}, "instruction_en": "Favor stable optical clarity so spatial clues and character identity remain easy to read.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "staged-reveal-rhythm", "target": "editing", "priority": 88, "when": {"scene_tags_any": []}, "instruction_en": "Reveal visual information in deliberate beats without changing locked shot duration or dialogue timing.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "focused-silence", "target": "sound", "priority": 51, "when": {"scene_tags_any": []}, "instruction_en": "Use restrained ambience and intentional silence to focus attention while preserving the original spoken track.", "requires_capabilities": [], "conflicts_with": []}
   ],
-  "source_notes": ["Generalized suspense, staging, and visual-information principles; not a reproduction of a specific film shot."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象几何悬疑、视线组织与逐步揭示方法论，不复刻任何具体电影镜头或桥段。",
+    "它不是什么：不是跳吓式恐怖片或极暗黑屏风格，关键空间线索与人物表情必须清楚可见。",
+    "它不是什么：不是碎片化快剪或炫技运镜，每次镜头移动都必须服务于具体信息揭示。",
+    "它不是什么：不是高饱和杂色拼贴，色彩层级必须克制收敛。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

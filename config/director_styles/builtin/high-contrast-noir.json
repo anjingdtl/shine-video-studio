@@ -1,0 +1,33 @@
+{
+  "schema_version": "director-style/1",
+  "id": "high-contrast-noir",
+  "name_zh": "高反差黑白悬疑参考风格",
+  "version": "1.0.0",
+  "summary_zh": "强明暗切割、斜向构图、纯粹黑白灰阶层次与紧绷悬疑节奏。",
+  "categories": ["mystery", "urban", "monochrome", "noir"],
+  "style_bible": {
+    "photography_language": "以锐利的斜向线条、门窗框架与略微压低的机位建立压迫感与空间张力。",
+    "shot_blocking": "利用明暗分界线安排人物进出光区，保持空间方位、视线与关键证物清晰可辨。",
+    "color_palette": "采用纯粹无彩色黑白影调，拉开深炭黑阴影与银白高光层次，把人物肤色深浅忠实保留为对应中灰明度。",
+    "lighting_tone": "以方向明确的硬质侧光与格栅投影切割墙面和地面，在暗部留住轮廓而不丢失人物表情。",
+    "lens_texture": "保持经典银盐黑白胶片的细腻颗粒与通透灰阶过渡，避免发灰发闷或生硬数字噪点。",
+    "editing_rhythm": "在关键线索与对白停顿处精准硬切，以克制蓄势维持悬疑张力，遵守既定时长与顺序。",
+    "sound_performance": "保留原定对白，配合低克制的雨声、脚步声与静默空间凸显悬疑氛围。"
+  },
+  "techniques": [
+    {"id": "diagonal-shadow-framing", "target": "camera", "priority": 95, "when": {"scene_tags_any": []}, "instruction_en": "Organize compositions around strong architectural diagonals, doorways, and deep foreground frames while keeping subject orientation unmistakable.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "stalking-low-angle-observation", "target": "camera", "priority": 72, "when": {"scene_tags_any": ["night", "mystery", "urban", "interior"]}, "instruction_en": "Use restrained low-angle static frames or slow creeping advances as a figure crosses from shadow into a narrow pool of light.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "hard-slatted-chiaroscuro-key", "target": "lighting", "priority": 90, "when": {"scene_tags_any": []}, "instruction_en": "Use crisp directional hard key light and architectural window shadows to carve steep luminance contrast while keeping eye-lines readable.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "monochrome-tonal-zone-roles", "target": "color", "priority": 80, "when": {"scene_tags_any": []}, "instruction_en": "Use a pure monochrome range: mid-dark slate backgrounds, deep charcoal shadows holding edge detail, bright silver-white key highlights, zero color accents anywhere, and accurate tonal mapping preserving natural skin tones as faithful midtone grays.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "silver-halide-monochrome-grain", "target": "texture", "priority": 66, "when": {"scene_tags_any": []}, "instruction_en": "Preserve crisp silver-halide monochrome grain, wet-surface specular gleam, and clean tonal micro-contrast across faces and coats.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "taut-reveal-and-silence-cuts", "target": "editing", "priority": 86, "when": {"scene_tags_any": []}, "instruction_en": "Cut crisply on revealing glances, halted footsteps, and terse dialogue beats while strictly honoring locked clip order and timing.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "sparse-noir-ambience", "target": "sound", "priority": 50, "when": {"scene_tags_any": []}, "instruction_en": "Hold sparse rain, distant footsteps, and tense room silence beneath clear foreground dialogue without adding unscripted voiceover.", "requires_capabilities": [], "conflicts_with": []}
+  ],
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象经典黑白悬疑片的明暗切割、灰阶分层与斜向构图方法论，不复刻任何具体影片或角色。",
+    "它不是什么：不是简单的后期一键去色灰片，暗部黑位与高光银阶必须具有清晰反差和空间层次。",
+    "它不是什么：不是保留局部彩色的抽色滤镜，画面保持纯粹无彩色黑白灰阶。",
+    "它不是什么：不是把人物面部完全吞没在死黑阴影里的恐怖片打光，关键神情与肤色明度须清楚可读。",
+    "色彩纪律：黑白灰阶角色与占比均属人工建议，不是官方调色表或全片统计；若补充具体亮度或色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
+}

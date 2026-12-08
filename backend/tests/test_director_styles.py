@@ -50,6 +50,8 @@ def test_builtin_catalog_hashes_and_protocol_are_stable():
     assert {item.profile.id for item in entries} == {
         "wong-kar-wai", "alfred-hitchcock", "john-woo", "christopher-nolan",
         "hayao-miyazaki", "mamoru-oshii",
+        "classic-wuxia-color", "high-contrast-noir", "symmetrical-storybook",
+        "golden-hour-poetic", "eastern-ink-animation",
     }
     assert all(item.source == "builtin" and len(item.sha256) == 64 for item in entries)
     assert [item.sha256 for item in entries] == [
@@ -167,7 +169,7 @@ def test_resolver_is_deterministic_strength_sensitive_and_fail_closed_for_locks(
     assert any(item["reason"] == "STYLE_RESOLUTION_CONFLICT:strict-no-pause" for item in conflict_result.rejected)
 
 
-def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_official_sections():
+def test_eleven_profiles_produce_different_camera_and_edit_constraints_and_compile_official_sections():
     entries = DirectorStyleCatalog().list_latest()
     style = StyleBible(
         photography_language="Use grounded camera language.", shot_blocking="Keep screen direction clear.",
@@ -218,11 +220,11 @@ def test_six_profiles_produce_different_camera_and_edit_constraints_and_compile_
         )
         compiled_legacy.append(legacy_result)
         compiled_current.append(current_result)
-    assert len(camera_texts) == 6
-    assert len(editing_texts) == 6
+    assert len(camera_texts) == 11
+    assert len(editing_texts) == 11
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_legacy)
     assert all("director style" in item.sections["detailed_description"].lower() for item in compiled_legacy)
-    assert len({item.prompt_sha256 for item in compiled_legacy}) == 6
+    assert len({item.prompt_sha256 for item in compiled_legacy}) == 11
     assert all(item.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.23.0" for item in compiled_current)
     assert all(tuple(item.sections) == REF_SECTION_ORDER for item in compiled_current)
     assert all("director style:" not in item.sections["detailed_description"].lower() for item in compiled_current)
@@ -236,6 +238,8 @@ def test_project_api_preview_apply_cas_freeze_and_legacy_style_compatibility(stu
     assert {row["id"] for row in catalog_response.json()} == {
         "wong-kar-wai", "alfred-hitchcock", "john-woo", "christopher-nolan",
         "hayao-miyazaki", "mamoru-oshii",
+        "classic-wuxia-color", "high-contrast-noir", "symmetrical-storybook",
+        "golden-hour-poetic", "eastern-ink-animation",
     }
     entry = DirectorStyleCatalog().get("wong-kar-wai")
     state = client.get(f"/api/v1/projects/{project_id}/director-style").json()

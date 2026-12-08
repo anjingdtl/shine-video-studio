@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "wong-kar-wai",
   "name_zh": "王家卫参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "城市情绪、前景遮挡、实景混合色光与克制留白。",
   "categories": ["urban", "emotion", "drama"],
   "style_bible": {
@@ -18,10 +18,16 @@
     {"id": "foreground-layering", "target": "camera", "priority": 90, "when": {"scene_tags_any": []}, "instruction_en": "Frame the subject through a layered foreground while keeping screen direction and facial visibility clear.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "restrained-lateral-observation", "target": "camera", "priority": 65, "when": {"scene_tags_any": []}, "instruction_en": "Use a restrained lateral camera move that observes the character without changing the established action.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "motivated-practical-light", "target": "lighting", "priority": 82, "when": {"scene_tags_any": []}, "instruction_en": "Use a warm practical source with a controlled cool ambient edge and preserve readable facial detail.", "requires_capabilities": [], "conflicts_with": []},
-    {"id": "amber-green-color-separation", "target": "color", "priority": 72, "when": {"scene_tags_any": []}, "instruction_en": "Separate warm amber practical highlights from subdued green shadows without clipping skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "amber-green-color-separation", "target": "color", "priority": 72, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in muted jade-green and aged wood, cool moss-teal shadows with detail, warm amber practical highlights, at most one small crimson accent on an existing prop or lamp; ambient hue guides light direction without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "soft-natural-texture", "target": "texture", "priority": 58, "when": {"scene_tags_any": []}, "instruction_en": "Keep a gentle optical softness while retaining natural skin texture and stable facial identity.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "reaction-space", "target": "editing", "priority": 78, "when": {"scene_tags_any": []}, "instruction_en": "Leave a short reaction space after a completed action without trimming or retiming dialogue.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "quiet-city-ambience", "target": "sound", "priority": 42, "when": {"scene_tags_any": []}, "instruction_en": "Keep diegetic city ambience restrained beneath the original dialogue and preserve intentional silence.", "requires_capabilities": [], "conflicts_with": []}
   ],
-  "source_notes": ["Generalized cinematography and editing principles; not a reproduction of a specific film shot."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象城市情绪、前景层次与实景光色方法论，不复刻任何具体电影镜头、人物或桥段。",
+    "它不是什么：不是高饱和霓虹赛博朋克，不把全画面淹没在荧光紫青色污染里。",
+    "它不是什么：不是无动机剧烈摇晃或刻意失焦，人物身份、视线与空间方位必须保持清晰可读。",
+    "它不是什么：不是用强彩色环境光直接染色皮肤，环境色只负责光向与暗部层次。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

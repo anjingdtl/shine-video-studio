@@ -1,0 +1,33 @@
+{
+  "schema_version": "director-style/1",
+  "id": "symmetrical-storybook",
+  "name_zh": "对称构图绘本参考风格",
+  "version": "1.0.0",
+  "summary_zh": "严格正中对称、平面横移调度、柔和粉彩与干净冷幽默节奏。",
+  "categories": ["drama", "architecture", "whimsical", "pastel"],
+  "style_bible": {
+    "photography_language": "采用严谨的一点透视正中对称构图与水平垂直平面机位，运镜以精准横移或直线推拉为主。",
+    "shot_blocking": "人物与陈设沿画面中轴或对称位置整齐排布，视线与动作利落清晰，保持戏剧舞台感。",
+    "color_palette": "以暖奶油色与柔和粉彩墙面为主底色，浅暖灰阴影通透明亮，柔和日光高光干净均匀，至多用一个明快暖色点缀剧本已有道具，肤色自然不受粉彩污染。",
+    "lighting_tone": "使用柔和均匀的高调散射光，降低生硬暗影，让服装、陈设与对称建筑细节一览无余。",
+    "lens_texture": "保持干净锐利的深景深与精致微缩模型般的材质清晰度，避免脏污暗角或模糊晃动。",
+    "editing_rhythm": "以工整利落的几何匹配硬切推进叙事，为冷幽默停顿留出半拍，不打破既定顺序与对白。",
+    "sound_performance": "保留项目原定对白，配合清脆精准的开关、脚步等细节动效，保持干净克制的声场。"
+  },
+  "techniques": [
+    {"id": "centered-one-point-symmetry", "target": "camera", "priority": 96, "when": {"scene_tags_any": []}, "instruction_en": "Center subjects and architectural backdrops on a strict one-point frontal axis with level horizons and balanced left-right geometry.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "planar-lateral-dolly-and-whip", "target": "camera", "priority": 74, "when": {"scene_tags_any": ["interior", "architecture", "dialogue", "exterior"]}, "instruction_en": "Move the camera strictly parallel to flat wall planes via crisp linear tracking or measured horizontal pans without handheld sway.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "even-high-key-storybook-light", "target": "lighting", "priority": 84, "when": {"scene_tags_any": []}, "instruction_en": "Use soft, high-key diffused daylight or balanced interior practical fill with gentle open shadows and clear frontal readability.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "curated-pastel-storybook-roles", "target": "color", "priority": 77, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in warm cream and muted pastel sage or dusty rose, soft open warm-taupe shadows, clean ivory daylight highlights, at most one small coral or ochre accent on an existing prop or trim; pastel ambient tones stay off natural skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "crisp-deep-focus-miniature-clarity", "target": "texture", "priority": 63, "when": {"scene_tags_any": []}, "instruction_en": "Maintain crisp deep-focus clarity across wallpaper, props, and tailored fabrics with subtle fine film grain and clean edges.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "deadpan-geometric-match-cuts", "target": "editing", "priority": 87, "when": {"scene_tags_any": []}, "instruction_en": "Use crisp rhythmic hard cuts aligned to symmetrical visual reveals and deadpan pauses while keeping locked shot order and spoken lines intact.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "crisp-tactile-storybook-foley", "target": "sound", "priority": 48, "when": {"scene_tags_any": []}, "instruction_en": "Keep crisp tactile foley details like latches, footsteps, and paper crisp beneath original dialogue with restrained room tone.", "requires_capabilities": [], "conflicts_with": []}
+  ],
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象正中对称构图、平面横移调度与柔和粉彩配色方法论，不复刻任何具体电影场景或角色。",
+    "它不是什么：不是晃动粗糙的纪实手持风，也不是高反差阴暗压抑的低调阴影风格。",
+    "它不是什么：不是杂乱无章的彩虹色堆砌，每场画面的粉彩底色与单一强调色必须保持克制统一。",
+    "它不是什么：不是用粉红或淡黄色直接染色人物面部，人物肤色须在明亮光线下保持自然真实。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
+}

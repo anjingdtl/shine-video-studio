@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "hayao-miyazaki",
   "name_zh": "宫崎骏动画电影参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "自然环境、清晰动作、温暖光线与富有手绘感的表面质地。",
   "categories": ["animation", "nature", "adventure", "emotion"],
   "style_bible": {
@@ -46,8 +46,8 @@
       "id": "fresh-natural-color",
       "target": "color",
       "priority": 78,
-      "when": {"scene_tags_any": ["day", "exterior"]},
-      "instruction_en": "Use fresh natural colors with controlled saturation and distinct but calm landscape planes.",
+      "when": {"scene_tags_any": []},
+      "instruction_en": "Base backgrounds in fresh meadow green, sky cerulean, and warm earth, airy cool blue-violet shadows, soft cream-gold daylight highlights, at most one small vermilion accent on an existing garment or lamp; ambient hue guides shading without tinting skin tones.",
       "requires_capabilities": [],
       "conflicts_with": []
     },
@@ -79,5 +79,13 @@
       "conflicts_with": []
     }
   ],
-  "source_notes": ["Generalized visual principles for animated cinema; not a reproduction of a specific film scene."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象手绘自然光感、开阔空气层次与清晰动作叙事原则，不复刻任何具体动画电影画面。",
+    "它不是什么：不是写实三维渲染或厚重油画堆叠，轮廓线与手绘色面保持清透自然。",
+    "它不是什么：不是高饱和荧光糖果色或刺眼高反差，自然色相与阴影保持通透柔和。",
+    "它不是什么：不是急促碎片化剪辑，动作舒展与自然呼吸感优先于高频切换。",
+    "原创边界清单：不得复刻可识别角色、标志性服装、特定载具、具体地点、宗教建筑、商标标识、文字标识或经典构图。",
+    "原创重建原则：当用户表达直接模仿意愿时，仅保留其中的光线氛围、自然质感与情绪意图，并以全新原创人物、载具与空间重新构建画面。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

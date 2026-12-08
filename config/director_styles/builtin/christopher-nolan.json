@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "christopher-nolan",
   "name_zh": "诺兰参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "建筑尺度、明确空间坐标、克制色彩与层次化叙事节奏。",
   "categories": ["architecture", "scale", "drama"],
   "style_bible": {
@@ -18,10 +18,16 @@
     {"id": "architectural-scale-composition", "target": "camera", "priority": 94, "when": {"scene_tags_any": []}, "instruction_en": "Use architectural lines and human scale to establish a stable, readable sense of place.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "deliberate-axial-movement", "target": "camera", "priority": 71, "when": {"scene_tags_any": []}, "instruction_en": "Choose deliberate axial camera movement that clarifies depth without changing the established geography.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "motivated-hard-source", "target": "lighting", "priority": 85, "when": {"scene_tags_any": []}, "instruction_en": "Use motivated directional light and layered shadows while keeping important faces and objects visible.", "requires_capabilities": [], "conflicts_with": []},
-    {"id": "restrained-low-saturation", "target": "color", "priority": 73, "when": {"scene_tags_any": []}, "instruction_en": "Keep color restrained and slightly desaturated without losing subject separation or natural skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "restrained-low-saturation", "target": "color", "priority": 73, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in steel-blue and concrete gray, cool dark graphite shadows with clear depth, neutral daylight or tungsten highlights, at most one small amber accent on an existing prop or practical light; ambient hue guides contrast without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "crisp-spatial-texture", "target": "texture", "priority": 61, "when": {"scene_tags_any": []}, "instruction_en": "Maintain crisp spatial detail and natural texture so foreground and background remain distinct.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "layered-information-rhythm", "target": "editing", "priority": 89, "when": {"scene_tags_any": []}, "instruction_en": "Let each cut add a clear piece of story information without changing locked order, duration, or dialogue.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "layered-ambient-perspective", "target": "sound", "priority": 47, "when": {"scene_tags_any": []}, "instruction_en": "Keep environmental sound layered by distance beneath the original dialogue and preserve required silence.", "requires_capabilities": [], "conflicts_with": []}
   ],
-  "source_notes": ["Generalized spatial, lighting, and information-rhythm principles; not a reproduction of a specific film shot."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象建筑尺度、实景硬光与层次化叙事节奏，不复刻任何具体电影镜头或桥段。",
+    "它不是什么：不是过饱和特效炫光风格，建筑体量与实景材质优先于装饰性滤镜。",
+    "它不是什么：不是凌乱失焦的手持晃动，空间坐标与轴线必须稳定可辨。",
+    "它不是什么：不是温暖柔焦甜美影调，整体明暗与色彩保持冷静克制。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

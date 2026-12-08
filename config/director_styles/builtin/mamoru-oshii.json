@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "mamoru-oshii",
   "name_zh": "押井守动画电影参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "建筑空间、克制运镜、冷静色调、信息留白与低调环境声。",
   "categories": ["animation", "urban", "mystery", "contemplative"],
   "style_bible": {
@@ -47,7 +47,7 @@
       "target": "color",
       "priority": 79,
       "when": {"scene_tags_any": []},
-      "instruction_en": "Favor cool muted tones and restrained contrast while keeping skin and focal subjects readable.",
+      "instruction_en": "Base backgrounds in pale concrete gray and muted blue-green, deep wet-slate teal shadows with depth, overcast silver highlights, at most one small amber accent on an existing terminal or lamp; ambient hue guides directional contrast without tinting skin tones.",
       "requires_capabilities": [],
       "conflicts_with": []
     },
@@ -79,5 +79,11 @@
       "conflicts_with": []
     }
   ],
-  "source_notes": ["Generalized visual principles for animated cinema; not a reproduction of a specific film scene."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象建筑几何留白、冷静低饱和色调与克制节奏原则，不复刻任何具体动画电影画面。",
+    "它不是什么：不是明快热血卡通或高饱和霓虹炫光风格，整体保持冷静、稀疏与节制。",
+    "它不是什么：不是高频快速切换或夸张肢体表演，静置观察与空间纵深是核心表达。",
+    "它不是什么：不是写实相机实拍纹理，画面保持二维动画清晰线条与结构化光影平面。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

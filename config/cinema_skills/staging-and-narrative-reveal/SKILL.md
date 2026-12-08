@@ -37,6 +37,7 @@ source: shine-original
    - Choose `continuity.mode=cut` for a real break: new location, time jump, insert, or deliberate counter-angle reaction.
    - Record the concrete action-match or gaze-match handoff in `continuity.note`.
 4. **Silent Reaction Discipline**: Outside timed `dialogue` blocks, keep performers with closed mouths expressing intent through posture, gaze, and physical action.
+5. **Reference Division (Advisory)**: Look refs govern tone and light/color only (never framing, angle, cast, or set); character refs govern identity/wardrobe only (not scene palette); scene refs govern layout/composition only (not cast); shot plans govern motion/cutting only (not color).
 
 ## Guardrails
 - Copy `editorial_timing_plan` segment durations and `cuts[].start_s` offsets verbatim.

@@ -1,0 +1,33 @@
+{
+  "schema_version": "director-style/1",
+  "id": "golden-hour-poetic",
+  "name_zh": "黄金时刻诗意写实参考风格",
+  "version": "1.0.0",
+  "summary_zh": "低角度自然逆光、宽阔天地呼吸感、温和大地色调与舒缓抒情节奏。",
+  "categories": ["emotion", "nature", "drama", "poetic"],
+  "style_bible": {
+    "photography_language": "以贴近视线的自然广角与流畅跟拍观察人物置身天地与光影之间的细腻状态。",
+    "shot_blocking": "给人物行动留出自然的环境纵深与空气余量，保持走位流畅、方向清楚而不刻意摆拍。",
+    "color_palette": "以柔和大地赭石、灰绿草木与暖沙色为底，温和冷棕阴影通透不死黑，低角度暖金逆光勾勒高光，仅在剧本已有物件或霞光处保留一点微暖点缀，肤色自然真实。",
+    "lighting_tone": "依赖清晨或黄昏低角度自然光与温和侧逆光，在逆光轮廓中保持人物面部清晰柔和。",
+    "lens_texture": "呈现温润通透的自然光学质感、柔和浅景深与细腻空气透视，保留皮肤和衣料纹理。",
+    "editing_rhythm": "允许情绪与自然环境动作舒展延续，切点柔和顺畅，严格尊重既定镜头顺序与对白。",
+    "sound_performance": "保留原定对白，让风声、草木、远景环境声与温和静默共同托起抒情氛围。"
+  },
+  "techniques": [
+    {"id": "natural-horizon-breathing-frame", "target": "camera", "priority": 92, "when": {"scene_tags_any": []}, "instruction_en": "Compose open natural-horizon frames that balance intimate human gestures against sky, trees, or architectural light with steady geography.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "floating-lyrical-follow", "target": "camera", "priority": 71, "when": {"scene_tags_any": ["emotion", "exterior", "day", "interior"]}, "instruction_en": "Glide beside the subject with a gentle, unhurried drifting follow that responds to natural walking pace without jarring swings.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "low-angle-golden-backlight", "target": "lighting", "priority": 87, "when": {"scene_tags_any": []}, "instruction_en": "Use low-angle golden-hour sunlight and soft practical bounce to halo hair and shoulders while keeping facial expression gently lit.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "earth-and-gold-natural-color-roles", "target": "color", "priority": 75, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in muted sage, warm sandstone, and sky slate, airy cool-umber shadows with detail, honey-gold low-angle highlights, at most one subtle rust accent on an existing garment or lantern; warm ambient light shapes edges without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "organic-optical-airiness", "target": "texture", "priority": 60, "when": {"scene_tags_any": []}, "instruction_en": "Keep natural optical airiness, soft shallow depth falloff, and honest fabric and skin texture without artificial orange filters.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "lingering-lyrical-cut-flow", "target": "editing", "priority": 84, "when": {"scene_tags_any": []}, "instruction_en": "Let emotional gestures and natural wind or light transitions linger before cutting cleanly while preserving locked shot order and dialogue.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "natural-breeze-and-breath-bed", "target": "sound", "priority": 53, "when": {"scene_tags_any": []}, "instruction_en": "Support natural spoken delivery with soft wind, foliage, and gentle room tone while preserving quiet reflective pauses.", "requires_capabilities": [], "conflicts_with": []}
+  ],
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象自然黄金时刻光影、抒情跟拍与大地色系方法论，不复刻任何具体电影镜头或人物。",
+    "它不是什么：不是重度橙黄日落滤镜或过度磨皮柔焦商业广告风，光线与空气感必须来自真实自然方向。",
+    "它不是什么：不是冷峻硬朗的工业科幻或高反差暗黑风格，整体影调保持温润通透。",
+    "它不是什么：不是急促密集的快节奏剪辑，镜头呼吸感与完整情绪延续优先。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
+}

@@ -2,7 +2,7 @@
   "schema_version": "director-style/1",
   "id": "john-woo",
   "name_zh": "吴宇森参考风格",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary_zh": "清晰动作轴线、双人空间关系、逆光轮廓与庄重动作节奏。",
   "categories": ["action", "duality", "drama"],
   "style_bible": {
@@ -18,10 +18,16 @@
     {"id": "balanced-two-plane-staging", "target": "camera", "priority": 93, "when": {"scene_tags_any": []}, "instruction_en": "Stage opposing subjects on readable planes and preserve the established action axis and screen direction.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "grounded-tracking-composition", "target": "camera", "priority": 69, "when": {"scene_tags_any": []}, "instruction_en": "Use grounded tracking composition to follow visible movement without inventing new actions or changing timing.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "motivated-rim-light", "target": "lighting", "priority": 84, "when": {"scene_tags_any": []}, "instruction_en": "Use motivated rim light to separate moving figures while keeping faces and action details readable.", "requires_capabilities": [], "conflicts_with": []},
-    {"id": "cool-neutral-action-palette", "target": "color", "priority": 67, "when": {"scene_tags_any": []}, "instruction_en": "Keep a controlled cool-neutral palette with clear subject separation and natural skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "cool-neutral-action-palette", "target": "color", "priority": 67, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in cool stone-gray and dark indigo, deep slate shadows preserving silhouettes, crisp pale-silver rim highlights, at most one small warm flame or crimson accent on an existing prop or light; ambient hue guides contrast without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "clear-motion-texture", "target": "texture", "priority": 57, "when": {"scene_tags_any": []}, "instruction_en": "Keep motion contours legible and avoid texture that obscures identity, hands, or action direction.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "complete-action-phrases", "target": "editing", "priority": 87, "when": {"scene_tags_any": []}, "instruction_en": "Prefer cuts at complete action phrases while preserving locked shot durations and every dialogue boundary.", "requires_capabilities": [], "conflicts_with": []},
     {"id": "preserved-diegetic-impact", "target": "sound", "priority": 49, "when": {"scene_tags_any": []}, "instruction_en": "Preserve source dialogue and diegetic action sound; do not invent music, voices, or sound effects.", "requires_capabilities": [], "conflicts_with": []}
   ],
-  "source_notes": ["Generalized action staging and editing principles; not a reproduction of a specific film shot."]
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象双人对位、动作轴线与庄重动势剪辑原则，不复刻任何具体电影镜头或桥段。",
+    "它不是什么：不是零碎乱剪或近景盲打，动作起止、方向与双人相对位置必须始终清晰。",
+    "它不是什么：不是油腻高饱和商业滤镜，冷中性底色只用于衬托轮廓光与动作主体。",
+    "它不是什么：不是脱离剧情凭空堆砌慢动作与多余特效，动作节奏服从既定分镜时长。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
 }

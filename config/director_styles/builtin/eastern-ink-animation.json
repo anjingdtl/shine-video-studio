@@ -1,0 +1,33 @@
+{
+  "schema_version": "director-style/1",
+  "id": "eastern-ink-animation",
+  "name_zh": "东方水墨写意动画参考风格",
+  "version": "1.0.0",
+  "summary_zh": "二维手绘水墨留白、长卷横移构图、石青朱砂克制点色与呼吸感剪辑。",
+  "categories": ["animation", "nature", "poetic", "ink-wash"],
+  "style_bible": {
+    "photography_language": "以画卷式平视全景与留白构图展现山水建筑与人物气韵，运镜偏舒缓平推与长卷横移。",
+    "shot_blocking": "善用远近层次、云雾留白与清晰剪影安排人物位置，保持动作起落和画面方向一目了然。",
+    "color_palette": "以暖宣纸素底与淡青灰远景为主色，浓淡墨灰塑造阴影层次，柔润云白高光留出呼吸感，至多以一小处石青或朱砂点缀剧本已有衣饰或印灯，肤色保持清透自然画感不染墨灰。",
+    "lighting_tone": "采用柔和散射天光与层次分明的墨色晕染明暗，轮廓线条清楚，人物神情可读。",
+    "lens_texture": "呈现细腻纸纹与二维手绘水墨笔触层次，保持干净动画线条与色面，不混入写实相机噪点。",
+    "editing_rhythm": "按呼吸与动作起落留出从容余韵，切点流畅克制，不破坏既定镜头顺序与对白时长。",
+    "sound_performance": "保留原定对白，以清疏风声、水声、竹木环境声与留白静默营造意境。"
+  },
+  "techniques": [
+    {"id": "scroll-negative-space-composition", "target": "camera", "priority": 93, "when": {"scene_tags_any": []}, "instruction_en": "Compose hand-drawn horizontal scroll frames with generous mist negative space, layered ink depth, and unmistakable figure silhouettes.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "unhurried-scroll-pan-motion", "target": "camera", "priority": 70, "when": {"scene_tags_any": ["exterior", "architecture", "emotion", "action"]}, "instruction_en": "Unfold the setting with unhurried lateral scroll glides or steady contemplative holds that preserve screen direction and pose clarity.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "diffused-ink-wash-lighting", "target": "lighting", "priority": 83, "when": {"scene_tags_any": []}, "instruction_en": "Render diffused atmospheric daylight through graded ink-wash tonal planes and crisp contour lines while keeping expressions legible.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "parchment-ink-and-mineral-color-roles", "target": "color", "priority": 79, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in warm rice-paper ivory and misty celadon-gray, layered sumi-ink charcoal shadows, clean parchment-white mist highlights, at most one small mineral-cyan or cinnabar accent on an existing ribbon or lantern; ink ambient tones never tint skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "hand-painted-paper-and-brush-texture", "target": "texture", "priority": 69, "when": {"scene_tags_any": []}, "instruction_en": "Preserve delicate hand-painted paper grain, expressive brush-ink line weight, and clean 2D painted color planes without 3D glossy shading.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "breath-paced-scroll-editing", "target": "editing", "priority": 82, "when": {"scene_tags_any": []}, "instruction_en": "Pace cuts to the breath of completed brush-like gestures and settled pauses while preserving locked shot order and spoken boundaries.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "sparse-mountain-and-water-ambience", "target": "sound", "priority": 51, "when": {"scene_tags_any": []}, "instruction_en": "Layer sparse wind, flowing water, and quiet bamboo or hall resonance beneath original dialogue while honoring tranquil silence.", "requires_capabilities": [], "conflicts_with": []}
+  ],
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象东方水墨写意二维动画的留白构图、墨韵分层与矿物点色方法论，不复刻任何具体动画影片或美术作品。",
+    "它不是什么：不是三维写实渲染、金属光泽或厚重油画涂抹风格，必须保持清透二维笔触与纸面呼吸感。",
+    "它不是什么：不是全画面大面积浓墨涂黑导致人物糊成一团的噪点效果，人物剪影与五官须保持清晰利落。",
+    "它不是什么：不是高饱和赛博霓虹或糖果卡通配色，矿物强调色仅小面积落在剧本已有物件上。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
+}

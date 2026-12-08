@@ -1,0 +1,33 @@
+{
+  "schema_version": "director-style/1",
+  "id": "classic-wuxia-color",
+  "name_zh": "经典武侠胶片参考风格",
+  "version": "1.0.0",
+  "summary_zh": "中全景招式舒展、饱满彩色胶片质感、暖灯与浓影层次、干脆武打切点。",
+  "categories": ["action", "drama", "period", "color-film"],
+  "style_bible": {
+    "photography_language": "以平视中景与开阔全景展现完整招式与空间格局，必要时顺势横移或低仰托起气势。",
+    "shot_blocking": "保持对峙双方的攻防轴线、身法起落与兵器轨迹完整清晰，避免遮挡关键出手动作。",
+    "color_palette": "以温润木石与墨绿为底色，浓重暖棕阴影衬托亮暖主光，仅在剧本已有服饰或灯火处点缀朱红或玉色。",
+    "lighting_tone": "采用层次分明的有源戏剧光与硬朗侧逆光，在深阴影中保留织物、兵器与面部立体轮廓。",
+    "lens_texture": "呈现温润而扎实的彩色胶片颗粒感与清晰中景景深，保留衣料纹理与真实肤质。",
+    "editing_rhythm": "按发力、接招与收势的完整节拍利落硬切，不破坏既有镜头顺序与对白节奏。",
+    "sound_performance": "保留项目既定对白与清脆兵器、衣袂、脚步等实景动效，配乐只在情绪节点克制衬托。"
+  },
+  "techniques": [
+    {"id": "wide-martial-axis-framing", "target": "camera", "priority": 94, "when": {"scene_tags_any": []}, "instruction_en": "Frame martial exchanges in legible medium-wide and wide compositions that display full footwork, posture lines, and clear opposing axis geometry.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "decisive-whip-or-glide-follow", "target": "camera", "priority": 73, "when": {"scene_tags_any": ["action", "exterior", "interior"]}, "instruction_en": "Track sudden lunges or turns with a firm, controlled lateral glide that settles squarely on the final stance without shaky drift.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "dramatic-lantern-key-and-rim", "target": "lighting", "priority": 86, "when": {"scene_tags_any": []}, "instruction_en": "Sculpt faces, robes, and blades with strong motivated key light and crisp rim separation while preserving rich shadow depth.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "rich-period-color-film-roles", "target": "color", "priority": 76, "when": {"scene_tags_any": []}, "instruction_en": "Base backgrounds in warm cedar, weathered stone, and forest slate, rich mahogany shadows with texture, warm golden-amber lantern highlights, at most one small vermilion or jade accent on an existing sash or flame; ambient hue guides shading without tinting skin tones.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "tactile-color-film-grain", "target": "texture", "priority": 64, "when": {"scene_tags_any": []}, "instruction_en": "Maintain fine classic color-film grain and crisp fabric, wood, and steel tactile fidelity without waxy smoothing or digital oversharpening.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "impact-and-stance-hard-cuts", "target": "editing", "priority": 88, "when": {"scene_tags_any": []}, "instruction_en": "Place crisp hard cuts on completed strikes, parries, and settled martial stances while honoring locked shot order and spoken boundaries.", "requires_capabilities": [], "conflicts_with": []},
+    {"id": "crisp-weapon-and-cloth-foley", "target": "sound", "priority": 52, "when": {"scene_tags_any": []}, "instruction_en": "Keep diegetic footsteps, rustling fabric, and steel impact clear beneath original dialogue without adding unscripted narration or invasive score.", "requires_capabilities": [], "conflicts_with": []}
+  ],
+  "source_notes": [
+    "非复刻具体作品：本风格仅抽象古典武侠银幕的招式构图、彩色胶片质感与光色分层原则，不复刻任何具体影片、厂牌或角色造型。",
+    "它不是什么：不是灰蒙蒙的低对比现代写实滤镜，也不是刺眼荧光仙侠光效堆砌。",
+    "它不是什么：不是贴脸碎片化乱剪导致看不清动作轨迹的快切风格，招式起落必须完整可读。",
+    "它不是什么：不是用浓烈暖色或红光直接染黄染红皮肤，环境光色只负责立体明暗与背景层次。",
+    "色彩纪律：色彩角色与面积比例均属人工建议，不是官方调色表或全片统计；若补充具体色值，须标注四类来源之一（用户截图取色但方法未核实、用户设计建议、单帧取样、人工建议），不得把人工建议值说成从既有影片提取。"
+  ]
+}

@@ -44,7 +44,7 @@
             "single_character",
             "multi_character"
           ],
-          "sha256": "db149cd8cd0ecea92765a33dc4e8b78c14c5016af5ab8c03e66055742461b2b7"
+          "sha256": "5b60406f8a201c7b50cdf91f3601589025a567076b802a51c095e2d76a4b980b"
         },
         {
           "path": "observable-action-performance/references/action-causality-and-choreography.md",
@@ -105,7 +105,7 @@
           "sha256": "91ce3bed258c2b0d9e11c7861fb98165e40e8366852cd0995956616e2819bfa0"
         }
       ],
-      "sha256": "4a66013381ae832cb4ee124d09950b99afd7c27f7cce5ae29adb5255033a31c8"
+      "sha256": "e19f24a6003820d42c30e21be3865f1063ed22443e2ef50857c409f0250175c6"
     },
     {
       "id": "motivated-camera-and-composition",
@@ -296,7 +296,7 @@
             "multi_character",
             "dialogue"
           ],
-          "sha256": "e8f1b266f49ac0f8d2038db5b918fd28df5e7b360e2399be46b81c006b481923"
+          "sha256": "8b376414efbdf1c96b6de1e4e045c17aeeb3a5be0f6a82c0013af8e6165da101"
         }
       ],
       "sha256": "15d9bcab543bdbb7235adb9b2c82aee281f69b38e7e6c4345b65a955b33e2498"
