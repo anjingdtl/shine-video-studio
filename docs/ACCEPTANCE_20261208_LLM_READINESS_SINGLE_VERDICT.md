@@ -101,7 +101,7 @@ profile_evidence() 对五个配置的裁决（身份哈希与存储证据逐条�
   comfy/client.py、quality/*、comfyops/handoff_* 等），故无需重做校准，也未冻结新的制片计划。
 - **服务商目录缺失仍是提示而非错误**：若服务商确实下线了某个 Model ID，生成探测会失败并重新挡住，
   不会因为「曾经通过过」而放行（探测证据与配置身份哈希绑定，改配置即失效）。
-- **未提交**：改动留在工作区（git status 可见 6 个文件 + 2 个新文件），未自行 commit / push。
+- **已提交并推送**：903dac73 — fix(llm): 文本模型就绪判定收敛为单一裁决，生成探测压过目录未列出（7 files changed, 287 insertions, 24 deletions）；推送 755fb082..903dac73 main -> main，push-exit=0，本地与 origin/main 0/0。（本行在提交发生前写下，现补记。）
 - **写入了日常库**：诊断时调用 POST /api/v1/provider-profiles/488fe69a…/test-generation，
   其探测证据写进了 D:\Shine\data\shine.db 的 provider_profiles.capabilities（generation 段）；
   这是「服务商确实能跑通 deepseek-v4-flash」的唯一一手证据，也是改动后 Deepseek 能通过门禁的依据。
@@ -110,5 +110,11 @@ profile_evidence() 对五个配置的裁决（身份哈希与存储证据逐条�
   未能复现该画面——改派到 Minimax 后后端一直返回 READY / GENERATION_READY；
   当时看到的「待测试」应属 Deepseek 时代的裁决或改派前那份旧读投影。
   两者现在共用同一份判定，界面不会再出现「卡片说通了、工种行说没配上」。
+- **栈的两次重启与随后的停机**：本轮为加载新判定重启了日常栈（启动器按记录身份换栈，
+  每次约 40 秒 API 短暂不可用）；用户随后要求「关闭所有后台和工作栈」，已按工作台停止口
+  POST /stop-stack（先停两条生产线的 Worker → 再经 release_managed_processes_guarded 停受管渲染器
+  → 再走身份核验停栈 → 再清理残留）执行，并另行用 stop_shine.py --supervisor-only 收掉监督进程。
+  结果：36/36 受管后台登记释放（审计 refused 为空）、端口 8000/5173/8790/8188/8116/8117 全空、
+  无本机归属残留进程、13068 条 GPU 租约全部 RELEASED。
 - 证据截图与日志未落盘为本机 <测试根>\acceptance\<轮次>\evidence\ 文件；
   本次分析用的库快照与查询脚本留在 F:\ShineTest\snapshots\（可丢弃，不入库）。
