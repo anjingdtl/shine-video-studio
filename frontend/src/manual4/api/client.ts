@@ -664,6 +664,9 @@ export type M4PromptRevision = {
     family?: string;
     image_slot?: number | null;
     media_url?: string;
+    reference_purpose?: string;
+    duration_s?: number;
+    entity_name?: string;
     sha256: string;
   }>;
   reference_manifest_sha256: string;

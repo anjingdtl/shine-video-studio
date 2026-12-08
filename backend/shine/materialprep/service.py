@@ -29,7 +29,6 @@ from sqlalchemy.exc import IntegrityError
 from shine.asset_identity import (
     character_reference_key,
     character_reference_matches,
-    split_character_names,
 )
 from shine.comfy.workflow import graph_hash
 from shine.comfyops.assets import require_rights
@@ -1663,11 +1662,9 @@ def adopt_masters_to_shots(
                         "reason": reason,
                     })
             continue
-        declared_characters = [
-            name
-            for entry in ((shot.spec or {}).get("characters") or [])
-            for name in split_character_names(entry)
-        ]
+        from shine.asset_identity import shot_visible_characters
+
+        declared_characters = shot_visible_characters(shot.spec or {})
         wanted = {
             key: asset_id
             for key, asset_id in decisions.get(shot_id, {}).items()

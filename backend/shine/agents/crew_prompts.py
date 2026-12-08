@@ -785,12 +785,14 @@ def crew_prompt(
         parts.append(
             "List ONLY the character masters visibly appearing in a shot, in the exact order they "
             "first appear in visual prose (so the first described person is always the first listed "
-            "character). Never include an off-screen observer or point-of-view reference in asset_ids "
-            "unless that character delivers a spoken dialogue line in the segment, and never describe "
+            "character). Keep off-screen observers and off-screen speakers out of character-image asset_ids; "
+            "their world positions and scripted lines remain facts. Never describe "
             "a hood, mask or costume change that conflicts with an approved character master image. "
-            "A dialogue speaker owns its line even when it never appears on screen: the approved "
-            "character master of EVERY speaker whose line a segment contains must be in that "
-            "segment's asset_ids, exactly as for a visible character."
+            "A dialogue speaker owns its line even when it never appears on screen. A voice master is "
+            "optional and belongs only to a speaker whose scripted line this segment contains. "
+            "Describe one clear action with its cause and ending state; let reference images carry "
+            "static appearance. Motion or camera reference videos are optional: use only existing approved "
+            "asset IDs relevant to this shot; never invent or download a reference."
         )
         parts.append(
             "Give each render segment ONE clear action or emotional centre — the single thing the "

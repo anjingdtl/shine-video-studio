@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from shine.foundation.h3_audio import sanitize_h3_camera_and_motion_text, strip_h3_markdown_formatting
+from shine.foundation.h3_references import video_reference_purpose
 from shine.manual4.contracts.schemas import canonical_digest
 from shine.manual4.h3.spec_review import (
     REF_SECTION_ORDER,
@@ -213,6 +214,11 @@ def build_shot_reference_manifest(m4_db: Session, shot: M4Shot) -> list[dict[str
                 "storage_path": asset.storage_path,
                 "media_url": f"/api/v1/manual4/projects/{shot.project_id}/assets/{asset.id}/media",
                 "is_mock": bool(asset.is_mock),
+                **({"duration_s": asset.duration_s} if asset.duration_s is not None else {}),
+                **({"reference_purpose": purpose} if asset.family == "reference_video"
+                   and (purpose := video_reference_purpose(
+                       None if link.role_label == asset.entity_name else link.role_label, asset.provenance,
+                   )) else {}),
             }
         )
     if shot.continuity_mode == "same_scene_cut":

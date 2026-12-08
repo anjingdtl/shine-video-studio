@@ -309,7 +309,8 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
                   </select>
                   <input
                     value={editBindings[asset.id]?.role ?? ''}
-                    placeholder="角色 / 实体"
+                    placeholder={asset.kind === 'video' ? '参考用途' : '角色 / 实体'}
+                    list={asset.kind === 'video' ? 'h3-video-reference-purposes' : undefined}
                     onChange={(event) => setEditBindings((rows) => ({ ...rows, [asset.id]: { ...rows[asset.id], role: event.target.value } }))}
                   />
                   {editBindings[asset.id]?.use_as === 'picture' && <select
@@ -321,6 +322,7 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
                 </div>
               ))}
               <div className="editor-actions">
+                <datalist id="h3-video-reference-purposes"><option value="motion_reference">动作与步态</option><option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option></datalist>
                 <button className="btn-secondary" disabled={bindingSaving} onClick={() => saveBindings(shot.id)}><Save size={13} /> {bindingSaving ? '正在保存…' : '保存绑定'}</button>
                 <button className="btn-secondary" disabled={bindingSaving} onClick={() => setEditingShot('')}>取消</button>
               </div>

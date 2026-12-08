@@ -108,7 +108,7 @@ class Strict(BaseModel):
 
 class CreateAsset(Strict):
     title: str = Field(min_length=1, max_length=200)
-    kind: Literal["image", "audio"]
+    kind: Literal["image", "audio", "video"]
     category: Literal["character", "scene", "prop", "costume", "voice", "dialogue", "sfx", "music", "other"]
     tags: list[str] = Field(default_factory=list, max_length=40)
     collection: str | None = Field(default=None, max_length=120)
@@ -505,8 +505,8 @@ def capabilities(
 @router.post("/asset-center/uploads", status_code=201)
 async def upload_media(
     file: Annotated[UploadFile, File()],
-    asset_kind: Annotated[Literal["image", "audio"], Form()],
-    purpose: Annotated[Literal["source", "reference", "mask", "audio_import", "voice_sample"], Form()],
+    asset_kind: Annotated[Literal["image", "audio", "video"], Form()],
+    purpose: Annotated[Literal["source", "reference", "mask", "audio_import", "voice_sample", "video_import"], Form()],
     settings: SettingsDep,
     db: DBSession,
     source_type: Annotated[str, Form()] = "local_upload",
@@ -522,6 +522,8 @@ async def upload_media(
         raise HTTPException(422, {"code": "UPLOAD_KIND_PURPOSE_MISMATCH", "message": "此入口需要图片文件"})
     if purpose in {"audio_import", "voice_sample"} and asset_kind != "audio":
         raise HTTPException(422, {"code": "UPLOAD_KIND_PURPOSE_MISMATCH", "message": "此入口需要音频文件"})
+    if purpose == "video_import" and asset_kind != "video":
+        raise HTTPException(422, {"code": "UPLOAD_KIND_PURPOSE_MISMATCH", "message": "此入口需要视频文件。"})
     filename = safe_filename(file.filename)
     content = await file.read(settings.max_upload_bytes + 1)
     if purpose == "mask" and Path(filename).suffix.lower() != ".png":

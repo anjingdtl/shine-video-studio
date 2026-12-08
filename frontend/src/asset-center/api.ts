@@ -162,10 +162,10 @@ export function patchLibraryAsset(id: string, body: Record<string, unknown>) {
 export function archiveLibraryAsset(id: string) {
   return api<LibraryAsset>(`/asset-center/assets/${id}/archive`, json('POST', {}));
 }
-export function uploadLibraryMedia(file: File, purpose: 'source' | 'reference' | 'mask' | 'audio_import' | 'voice_sample') {
+export function uploadLibraryMedia(file: File, purpose: 'source' | 'reference' | 'mask' | 'audio_import' | 'voice_sample' | 'video_import') {
   const form = new FormData();
   form.set('file', file);
-  form.set('asset_kind', purpose === 'audio_import' || purpose === 'voice_sample' ? 'audio' : 'image');
+  form.set('asset_kind', purpose === 'video_import' ? 'video' : purpose === 'audio_import' || purpose === 'voice_sample' ? 'audio' : 'image');
   form.set('purpose', purpose);
   return api<Record<string, any>>('/asset-center/uploads', { method: 'POST', body: form });
 }

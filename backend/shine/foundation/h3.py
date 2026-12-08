@@ -96,6 +96,12 @@ from shine.foundation.h3_audio import (
     has_authorized_h3_speech,
     sanitize_h3_dialogue_text,
 )
+from shine.foundation.h3_references import (
+    MAX_REFERENCE_DURATION_S,
+    MIN_REFERENCE_DURATION_S,
+    ReferenceDurationError,
+    validate_reference_media_durations,
+)
 from shine.h3.mode_policy import (
     ALLOWED_GENERATION_MODES,
     ModePolicyError,
@@ -119,8 +125,9 @@ MAX_AUDIO_SLOTS = AUDIO_REFERENCE_LIMIT
 MAX_VIDEO_SLOTS = VIDEO_REFERENCE_LIMIT
 MAX_TOTAL_SLOTS = TOTAL_REFERENCE_LIMIT
 
-DEFAULT_AUDIO_DURATION_MIN_S = 1.0
-DEFAULT_AUDIO_DURATION_MAX_S = 30.0
+# Compatibility names for the final H3 reference contract, not source voice assets.
+DEFAULT_AUDIO_DURATION_MIN_S = MIN_REFERENCE_DURATION_S
+DEFAULT_AUDIO_DURATION_MAX_S = MAX_REFERENCE_DURATION_S
 
 _logger = logging.getLogger(__name__)
 _ACTIVE_UNET_FAMILY_LOCK = threading.Lock()
@@ -756,16 +763,9 @@ class ComfyH3Executor:
                 )
             images = images[:expected_images]
 
-        for aud in audios:
-            if aud.duration_s is not None and aud.duration_s > DEFAULT_AUDIO_DURATION_MAX_S:
-                raise H3ExecutionError(
-                    "AUDIO_DURATION_EXCEEDED",
-                    f"参考音频「{aud.filename}」时长 {aud.duration_s:.1f}s "
-                    f"超过上限 {DEFAULT_AUDIO_DURATION_MAX_S:.0f}s。",
-                )
-
         # Read and verify all reference bytes BEFORE touching ComfyUI or transactions.
         loaded_refs: list[tuple[H3ReferenceInput, bytes]] = []
+        measured_durations: list[tuple[str, str, float | None]] = []
         for ref in [*images, *audios, *videos]:
             if not ref.path.is_file():
                 raise H3ExecutionError("REFERENCE_FILE_MISSING", f"参考素材文件缺失：{ref.filename}")
@@ -777,6 +777,20 @@ class ComfyH3Executor:
                     f"参考素材校验和变化，拒绝执行：{ref.filename}",
                 )
             loaded_refs.append((ref, raw))
+            if ref.family in {"audio", "video"}:
+                duration = ref.duration_s
+                if duration is None:
+                    # Historical M4 manifests omitted the measured duration.
+                    # Read it from the already hash-verified bytes, not live asset
+                    # metadata; do not rewrite the frozen snapshot or original file.
+                    from shine.media.probe import parse_bytes
+
+                    duration = parse_bytes(raw, ref.content_type).duration_s
+                measured_durations.append((ref.filename, ref.family, duration))
+        try:
+            validate_reference_media_durations(measured_durations)
+        except ReferenceDurationError as exc:
+            raise H3ExecutionError(exc.code, str(exc)) from exc
 
         if object_info is None:
             object_info = client.object_info()
@@ -789,6 +803,9 @@ class ComfyH3Executor:
                     f"ComfyUI 当前未扫描到风格 LoRA：{', '.join(missing_loras)}",
                     {"missing_loras": missing_loras},
                 )
+        # Keep historical graph sizing when an old frozen manifest omitted the
+        # duration. The measured bytes above validate transport, not a rewrite
+        # of its frozen graph inputs. New manifests carry their probed duration.
         video_ref_durations = [v.duration_s for v in videos if v.duration_s is not None and v.duration_s > 0]
         avg_video_ref_duration = (
             sum(video_ref_durations) / len(video_ref_durations) if video_ref_durations else 3.0

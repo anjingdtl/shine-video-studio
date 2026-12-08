@@ -379,6 +379,9 @@ def create_version_from_media(
     ) + 1
     snapshot = rights_snapshot(db.get(LibraryRights, media.rights_id))
     refs = references_manifest or []
+    from shine.foundation.h3_references import video_reference_purpose
+
+    purpose = video_reference_purpose(provenance=provenance, tags=asset.tags or []) if media.kind == "video" else None
     row = LibraryVersion(
         library_asset_id=asset.id,
         ordinal=ordinal,
@@ -401,6 +404,7 @@ def create_version_from_media(
         rights_id=media.rights_id,
         provenance={
             **(provenance or {}),
+            **({"reference_purpose": purpose} if purpose else {}),
             "source_media_id": media.id,
             "media_purpose": media.purpose,
             "rights_snapshot": snapshot,
@@ -886,6 +890,8 @@ def assign_to_project(
         locked_at=utcnow(),
         provenance={
             "source": "shine_assets_library",
+            **({"reference_purpose": version.provenance["reference_purpose"]}
+               if (version.provenance or {}).get("reference_purpose") else {}),
             "library_asset_id": version.library_asset_id,
             "library_version_id": version.id,
             "library_sha256": digest,

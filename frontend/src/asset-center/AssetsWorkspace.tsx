@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive, ArrowLeft, ArrowRight, AudioLines, BadgeCheck, Brush, Check, ChevronDown,
-  Copy, Eraser, FileAudio2, FileImage, ImagePlus, LibraryBig, LoaderCircle, Mic2,
+  Copy, Eraser, FileAudio2, FileImage, ImagePlus, LibraryBig, LoaderCircle, Mic2, Play,
   RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Trash2, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { ApiError } from '../api';
@@ -1202,6 +1202,8 @@ function LibraryPage() {
   const [busy, setBusy] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const imageInput = useRef<HTMLInputElement>(null);
+  const videoInput = useRef<HTMLInputElement>(null);
+  const [videoPurpose, setVideoPurpose] = useState('motion_reference');
   useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -1217,12 +1219,13 @@ function LibraryPage() {
     setEditCollection(selected?.collection ?? '');
   }, [selected?.id, selected?.state_version]);
 
-  async function importImage(file: File) {
+  async function importImage(file: File, video = false) {
     setBusy(true); setError('');
     try {
-      const media = await uploadLibraryMedia(file, 'source');
+      const media = await uploadLibraryMedia(file, video ? 'video_import' : 'source');
       const asset = await createLibraryAsset({
-        title: file.name.replace(/\.[^.]+$/, '') || file.name, kind: 'image', category: 'other', media_id: media.id,
+        title: file.name.replace(/\.[^.]+$/, '') || file.name, kind: video ? 'video' : 'image',
+        category: 'other', media_id: media.id, ...(video ? { tags: [`h3:${videoPurpose}`] } : {}),
       });
       setSelected(asset);
       setQ('');
@@ -1280,6 +1283,13 @@ function LibraryPage() {
     <section className="asset-library-main">
       <div className="asset-card"><div className="asset-library-toolbar"><div><div className="asset-eyebrow">全局素材库</div><h2>所有素材和版本都在这里</h2></div>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => imageInput.current?.click()}><Upload size={15} />导入图片</button>
+        <select aria-label="导入视频用途" value={videoPurpose} onChange={(event) => setVideoPurpose(event.target.value)}>
+          <option value="motion_reference">动作与步态</option><option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option>
+        </select>
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => videoInput.current?.click()}><Upload size={15} />导入参考视频</button>
+        <input ref={videoInput} aria-label="参考视频文件" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" hidden onChange={(event) => {
+          const file = event.target.files?.[0]; event.target.value = ''; if (file) void importImage(file, true);
+        }} />
         <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = '';
@@ -1296,7 +1306,7 @@ function LibraryPage() {
           return <button key={asset.id} type="button" className={`asset-library-item ${selected?.id === asset.id ? 'selected' : ''}`} onClick={() => { setSelected(asset); void getLibraryAsset(asset.id).then(setSelected); }}>
             <AssetPreview asset={asset} /><span className="asset-library-item-copy"><b>{asset.title}</b><small>{asset.category} · {asset.version_count} 个版本</small><em>{LABELS[cover?.status ?? ''] ?? cover?.status ?? '还没有版本'}</em></span><Star size={15} fill={asset.favorite ? 'currentColor' : 'none'} />
           </button>;
-        })}</div> : <div className="asset-empty"><LibraryBig size={28} /><b>还没有全局素材</b><span>导入图片或音频后，就能在没有影视项目的情况下整理和复用。</span></div>}
+        })}</div> : <div className="asset-empty"><LibraryBig size={28} /><b>还没有全局素材</b><span>导入图片、音频或参考视频后，就能整理和复用。</span></div>}
       </div>
     </section>
     <aside className="asset-library-detail">
@@ -1330,6 +1340,7 @@ function LibraryPage() {
           )}
           {version.prompt && <p className="asset-prompt-preview">{version.prompt}</p>}
           {version.kind === 'audio' && <audio className="asset-version-audio" controls preload="none" src={version.media_url}>当前浏览器不支持音频播放。</audio>}
+          {version.kind === 'video' && version.id !== cover?.id && <video className="asset-preview-image large" controls preload="metadata" src={version.media_url} aria-label={`${selected.title} V${version.ordinal} 视频预览`} />}
           {version.qc && <details className="asset-diagnostics"><summary>技术检查详情</summary><pre>{JSON.stringify(version.qc, null, 2)}</pre></details>}
           {version.status !== 'PROMOTED' && !version.is_mock && <button className="btn-secondary btn-wide" disabled={busy} title="技术检查通过后人工晋升为正式版本，与图片工坊结果卡是同一条链路" onClick={() => void reviewVersion(version)}><BadgeCheck size={14} />检查并确认入库</button>}
           {version.status === 'PROMOTED' && <div className="asset-promoted-note"><Check size={13} />已人工晋升；项目版本引用不会随全局升级而改变。</div>}
@@ -1561,6 +1572,9 @@ function AssetPreview({ asset, large = false }: { asset: LibraryAsset; large?: b
     return <img className="asset-preview-image" src={version.media_url} alt={asset.title} loading="lazy" />;
   }
   if (version?.kind === 'audio') return <div className={`asset-preview-audio ${large ? 'large' : ''}`}><AudioLines size={large ? 28 : 20} /><span>音频素材</span></div>;
+  if (version?.kind === 'video') return large
+    ? <video className="asset-preview-image large" controls preload="metadata" src={version.media_url} aria-label={`${asset.title} 视频预览`} />
+    : <div className="asset-preview-empty"><Play size={26} /><span>参考视频</span></div>;
   return <div className={`asset-preview-empty ${large ? 'large' : ''}`}><FileImage size={large ? 26 : 19} /><span>还没有版本</span></div>;
 }
 

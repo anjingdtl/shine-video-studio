@@ -300,11 +300,12 @@ def test_intentional_axis_cross_allowed_while_unmotivated_axis_flip_remains_hard
 def test_h3_compiler_221_version_registration_and_historical_replay():
     assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
     assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION == "shine-h3-compiler/2.20.0"
-    assert KNOWN_COMPILER_VERSIONS[-4:] == (
+    assert KNOWN_COMPILER_VERSIONS[-5:] == (
         LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
         "shine-h3-compiler/2.21.0",
         "shine-h3-compiler/2.22.0",
         COMPILER_VERSION,
+        "shine-h3-compiler/2.24.0",
     )
     assert LEGACY_2200_VERSIONS[-1] == LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION
     assert COMPILER_VERSION not in LEGACY_2200_VERSIONS

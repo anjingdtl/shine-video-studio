@@ -284,6 +284,46 @@ def test_strategy_hash_backcompat_and_variant_lora_flag():
 # ---------------------------------------------------------------------------
 
 
+def test_simultaneous_first_discovery_reuses_one_content_identity(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from shine.comfyops.loras import sync_discovered_loras
+    from shine.comfyops.models import StyleLoraAsset
+
+    _, factory, settings = make_studio(tmp_path)
+    realism_path = (
+        settings.comfyops_dir / "models" / "loras" / "MiniMax-H3" / "h3-realism-people-t2v-i2v-r2v.safetensors"
+    )
+    expected_sha, _ = _make_valid_safetensors(realism_path, seed_tag=b"R")
+    both_read_missing = Barrier(2)
+    original_get = Session.get
+
+    def get_before_either_writer(db, model, identity, *args, **kwargs):
+        row = original_get(db, model, identity, *args, **kwargs)
+        if model is StyleLoraAsset and identity == REALISM_LORA_ID and row is None:
+            both_read_missing.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(Session, "get", get_before_either_writer)
+
+    def discover(_):
+        with factory() as db:
+            rows = sync_discovered_loras(db, settings)
+            db.commit()
+            return [(row.id, row.sha256) for row in rows]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(discover, range(2)))
+
+    assert results == [[(REALISM_LORA_ID, expected_sha)]] * 2
+    with factory() as db:
+        assert len(list(db.scalars(select(StyleLoraAsset)))) == 1
+
+
 def test_lora_registry_discovery_import_dedup_adjudicate_patch_and_delete(tmp_path, monkeypatch):
     monkeypatch.setattr(deployment, "PROFILE_DIR", tmp_path / "profiles")
     app, factory, settings = make_studio(tmp_path)

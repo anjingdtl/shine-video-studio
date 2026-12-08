@@ -25,6 +25,58 @@ def split_character_names(value: str | None) -> list[str]:
     parts = [part.strip() for part in _NAME_SEPARATORS.split(str(value))]
     return [part for part in parts if part]
 
+
+def shot_visible_characters(spec: Any, seconds: float | None = None) -> list[str]:
+    """Project the shot's existing visibility facts; never infer cast from prose/world actors.
+
+    ``None`` returns the union across internal pictures. Missing visibility on an
+    old shot inherits its declared cast; an explicit empty blocking/cut stays
+    empty. Windows add entering performers, not off-screen physical state changes.
+    This is a read projection, not another director decision or persisted state.
+    """
+    from shine.h3.narrator import is_narrator_speaker
+
+    def value(row, key, default=None):
+        return row.get(key, default) if isinstance(row, dict) else getattr(row, key, default)
+
+    tokens = value(spec, "character_tokens", {}) or {}
+
+    def names(entries):
+        return list(dict.fromkeys(
+            tokens.get(name, name) for entry in entries for name in split_character_names(entry)
+            if not is_narrator_speaker(tokens.get(name, name))
+        ))
+
+    blocking = value(spec, "blocking")
+    cuts = value(spec, "internal_cuts", []) or []
+    timeline = value(spec, "timeline", []) or []
+    opening = names(
+        [value(pl, "character", "") for pl in (value(blocking, "placements", []) or [])]
+        if blocking is not None else (value(spec, "characters", []) or [])
+    )
+    opening_end = value(cuts[0], "start_s") if cuts else float("inf")
+    for beat in timeline:
+        if value(beat, "start_s", 0) < opening_end:
+            opening = list(dict.fromkeys([*opening, *names(value(beat, "subjects", []) or [])]))
+
+    def picture(index):
+        if index == 0:
+            return list(opening)
+        cut = cuts[index - 1]
+        declared = value(cut, "characters")
+        if declared is not None:
+            return names(declared)
+        inherited = list(opening)
+        end = value(cuts[index], "start_s") if index < len(cuts) else float("inf")
+        for beat in timeline:
+            if value(cut, "start_s") <= value(beat, "start_s", 0) < end:
+                inherited = list(dict.fromkeys([*inherited, *names(value(beat, "subjects", []) or [])]))
+        return inherited
+
+    if seconds is not None:
+        return picture(sum(1 for cut in cuts if value(cut, "start_s") <= seconds))
+    return list(dict.fromkeys(name for index in range(len(cuts) + 1) for name in picture(index)))
+
 _VIEW_SUFFIXES = (
     "角色参考图",
     "人物参考图",

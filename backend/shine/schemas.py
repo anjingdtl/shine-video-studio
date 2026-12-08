@@ -707,6 +707,10 @@ class ShotSpec(APIModel):
     camera: dict[str, str] = Field(default_factory=dict)
     characters: list[str] = Field(default_factory=list, max_length=20)
     required_asset_ids: list[str] = Field(default_factory=list, max_length=12)
+    #: User-selected references must survive automatic scope pruning. This is
+    #: intent provenance on the existing shot contract, not another binding
+    #: ledger or production state. Omitted on historical specs.
+    explicit_reference_asset_ids: list[str] = Field(default_factory=list, max_length=12)
     dialogue: list[DialogueLine] = Field(default_factory=list, max_length=30)
     sound: dict[str, str] = Field(default_factory=dict)
     continuity: ContinuitySettings = Field(default_factory=ContinuitySettings)
@@ -750,6 +754,8 @@ class ShotSpec(APIModel):
         if isinstance(data, dict):
             if not data.get("requested_assets"):
                 data.pop("requested_assets", None)
+            if not data.get("explicit_reference_asset_ids"):
+                data.pop("explicit_reference_asset_ids", None)
             if not data.get("internal_cuts"):
                 data.pop("internal_cuts", None)
             for optional in ("location_id", "transition_motivation", "blocking", "environment"):

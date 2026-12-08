@@ -148,11 +148,11 @@ def register_uploaded_media_to_library(
     family: str,
     title: str,
 ) -> AssetVersionRef:
-    """Register user-uploaded image/audio into the public Asset Center as READY_FOR_REVIEW."""
-    if media_kind not in {"image", "audio"}:
-        raise ValueError(f"Library registration only supports image/audio, got {media_kind}")
+    """Register user-uploaded media through the public Asset Center's existing lifecycle."""
+    if media_kind not in {"image", "audio", "video"}:
+        raise ValueError(f"Unsupported library media kind: {media_kind}")
     category = FAMILY_TO_CATEGORY.get(family, "other")
-    purpose = "audio_import" if media_kind == "audio" else "reference"
+    purpose = {"audio": "audio_import", "video": "video_import"}.get(media_kind, "reference")
     media = ac_service.create_media(
         platform_db,
         settings,
@@ -192,11 +192,12 @@ def register_uploaded_media_to_library(
         is_mock=False,
     )
     version.qc = {
-        "result": "passed",
+        "result": "unavailable" if media_kind == "video" else "passed",
         "tool": "upload_probe",
         "width": version.width,
         "height": version.height,
         "duration_s": version.duration_s,
+        **({"decode": "NOT_RUN", "container": "probed"} if media_kind == "video" else {}),
     }
     version.status = "READY_FOR_REVIEW"
     platform_db.flush()
@@ -737,9 +738,10 @@ def backfill_m4_asset_to_library(
     if actual_sha != sha256:
         raise HTTPException(409, {"code": "M4_ASSET_SHA_MISMATCH", "message": f"历史素材校验和不一致：{filename}"})
 
-    media_kind = "audio" if (content_type.startswith("audio/") or family == "voice") else "image"
+    media_kind = ("video" if content_type.startswith("video/") or family == "reference_video"
+                  else "audio" if content_type.startswith("audio/") or family == "voice" else "image")
     category = FAMILY_TO_CATEGORY.get(family, "other")
-    purpose = "audio_import" if media_kind == "audio" else "reference"
+    purpose = {"audio": "audio_import", "video": "video_import"}.get(media_kind, "reference")
 
     ensure_storage_writable(platform_db)
     storage_path, _stored = store_library_asset(

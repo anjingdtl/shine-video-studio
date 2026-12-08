@@ -21,6 +21,7 @@ from shine.foundation.director_styles import (
     summarize_director_style,
 )
 from shine.foundation.h3 import MAX_AUDIO_SLOTS, MAX_IMAGE_SLOTS, MAX_TOTAL_SLOTS, MAX_VIDEO_SLOTS
+from shine.foundation.h3_references import video_reference_purpose
 from shine.foundation.material_prompt_reparser import prompt_anchors, reparser_metadata, valid_reparsed_prose
 from shine.foundation.materials import (
     LIBRARY_IMAGE_RETRYABLE_STATUSES,
@@ -1184,7 +1185,7 @@ def upload_m4_asset(
     lib_version_id: str | None = None
     lib_rights_id: str | None = None
     rights_status = "local_unlinked"
-    if platform_db is not None and settings is not None and media_kind in {"image", "audio"}:
+    if platform_db is not None and settings is not None:
         lib_ref = register_uploaded_media_to_library(
             platform_db,
             settings,
@@ -2280,8 +2281,9 @@ def adopt_library_version_for_m4(
 
     eff_family = (family or (req.family if req else None) or lib_ref.category or "character").strip().lower()
     if eff_family not in VALID_FAMILIES:
-        eff_family = "voice" if lib_ref.media_kind == "audio" else "prop"
+        eff_family = {"audio": "voice", "video": "reference_video"}.get(lib_ref.media_kind, "prop")
     eff_name = (req.entity_name if req else "") or Path(lib_ref.filename).stem or "library-asset"
+    purpose = video_reference_purpose(provenance=lib_ref.provenance) if lib_ref.media_kind == "video" else None
 
     asset = m4_db.scalar(
         select(M4AssetVersion)
@@ -2317,6 +2319,7 @@ def adopt_library_version_for_m4(
             promoted_at=m4_utcnow(),
             provenance={
                 "adopted_from_library": True,
+                **({"reference_purpose": purpose} if purpose else {}),
                 "library_asset_id": lib_ref.library_asset_id,
                 "library_version_id": lib_ref.library_version_id,
                 "rights_snapshot_hash": lib_ref.rights_snapshot_hash,
@@ -2416,9 +2419,6 @@ def backfill_m4_project_assets(
     items: list[dict[str, Any]] = []
     for asset in assets:
         if asset.storage_path.startswith("library:"):
-            continue
-        if asset.content_type.startswith("video/") or asset.family == "reference_video":
-            skipped_video += 1
             continue
         abs_path = safe_m4_path(m4_root, asset.storage_path)
         ref = backfill_m4_asset_to_library(

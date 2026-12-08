@@ -343,7 +343,7 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
     assert LEGACY_FL2VA_V222_COMPILER_VERSION == "shine-h3-compiler/2.22.0"
     assert len(LEGACY_2210_VERSIONS) == 29
     assert len(LEGACY_2220_VERSIONS) == 30
-    assert len(KNOWN_COMPILER_VERSIONS) == 31
+    assert len(KNOWN_COMPILER_VERSIONS) == 32
 
     # 1. Pure empty environment I2VA (2.23.0 clean + 2.22.0 exact historical replay)
     empty_spec = ShotSpec(

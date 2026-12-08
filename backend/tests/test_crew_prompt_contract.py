@@ -273,9 +273,9 @@ def test_the_director_prompt_states_the_official_reference_rules():
     assert "Leave ordinary set dressing in the visual description" in prompt
     assert "shots[].cuts[].visual_description" in prompt
     assert "never list style or last-frame reference images as shot references" in prompt
-    # The server treats a dialogue speaker as a required bound character even
-    # when it never appears on screen; the prompt must say the same thing.
-    assert "master of EVERY speaker whose line a segment contains" in prompt
+    assert "Keep off-screen observers and off-screen speakers out of character-image asset_ids" in prompt
+    assert "A voice master is optional" in prompt
+    assert "master of EVERY speaker" not in prompt
 
 
 # --- the chain --------------------------------------------------------------------

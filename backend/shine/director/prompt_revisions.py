@@ -95,7 +95,12 @@ def reference_signature(manifest) -> list[dict[str, str]]:
     not change under a frozen prompt, so it is read off the real manifest rather
     than from a second, approximate copy of it.
     """
-    return [{"label": item.label, "asset_id": item.asset_id} for item in manifest]
+    from shine.foundation.h3_references import video_reference_purpose
+
+    return [{"label": item.label, "asset_id": item.asset_id,
+             **({"reference_purpose": purpose}
+                if item.use_as == ReferenceUse.VIDEO and (purpose := video_reference_purpose(item.role)) else {})}
+            for item in manifest]
 
 
 def content_signature(spec) -> dict[str, Any]:
@@ -249,6 +254,10 @@ def _reference_purpose(item: Any) -> str:
             return "场景与环境参考"
         return "构图/画面参考"
     if use_as == "video":
+        from shine.foundation.h3_references import VIDEO_REFERENCE_PURPOSES, video_reference_purpose
+
+        if purpose := video_reference_purpose(role):
+            return VIDEO_REFERENCE_PURPOSES[purpose] + "参考（外观与场景仍按本镜素材）"
         return "运动/同场连续性参考"
     if use_as == "audio":
         return "音色/环境声参考"
@@ -286,30 +295,14 @@ def derive_shot_inspection(
     placements = list(getattr(blocking, "placements", None) or []) if blocking is not None else []
     state_changes = list(getattr(blocking, "state_changes", None) or []) if blocking is not None else []
     cuts = list(getattr(spec, "internal_cuts", None) or [])
-    timeline = list(getattr(spec, "timeline", None) or [])
     dialogue = list(getattr(spec, "dialogue", None) or [])
     camera = dict(getattr(spec, "camera", None) or {})
     world = getattr(spec, "world", None)
 
     # 1. Per-subshot visibility (exact same M1 tri-state semantics as continuity_engine & H3PromptCompiler).
-    if blocking is not None:
-        opening_visible: list[str] = list(dict.fromkeys(
-            name for pl in placements if (name := norm_name(getattr(pl, "character", "")))
-        ))
-    else:
-        opening_visible = list(dict.fromkeys(
-            norm_name(name)
-            for entry in (getattr(spec, "characters", None) or [])
-            for name in split_character_names(entry)
-            if name and not is_narrator_speaker(name)
-        ))
-    opening_end = cuts[0].start_s if cuts else float("inf")
-    for beat in timeline:
-        if float(beat.start_s) < opening_end and beat.subjects:
-            for subj in beat.subjects:
-                n = norm_name(subj)
-                if n and n not in opening_visible:
-                    opening_visible.append(n)
+    from shine.asset_identity import shot_visible_characters
+
+    opening_visible = shot_visible_characters(spec, 0.0)
 
     sub_shots: list[dict[str, Any]] = [{
         "index": 1,
@@ -321,11 +314,11 @@ def derive_shot_inspection(
     for idx, cut in enumerate(cuts, start=2):
         raw_chars = getattr(cut, "characters", None)
         if raw_chars is None:
-            sub_vis = list(opening_visible)
+            sub_vis = shot_visible_characters(spec, float(cut.start_s))
             inherited = True
             explicit_empty = False
         else:
-            sub_vis = list(dict.fromkeys(n for c in raw_chars if (n := norm_name(c))))
+            sub_vis = shot_visible_characters(spec, float(cut.start_s))
             inherited = False
             explicit_empty = len(sub_vis) == 0
         sub_shots.append({

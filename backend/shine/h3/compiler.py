@@ -15,6 +15,11 @@ from shine.foundation.h3_audio import (
     sanitize_positive_performance_text,
     strip_h3_markdown_formatting,
 )
+from shine.foundation.h3_references import (
+    ReferenceDurationError,
+    validate_reference_media_durations,
+    video_reference_purpose,
+)
 from shine.h3.film_type import empty_shot_film_type_sentence, film_type_sentence
 from shine.h3.narrator import is_narrator_speaker, narrator_sentence
 from shine.h3.spoken_language import (
@@ -203,6 +208,9 @@ LEGACY_FL2VA_V222_COMPILER_VERSION = "shine-h3-compiler/2.22.0"
 # Ref2VA stays byte-identical to 2.21.0/2.22.0, and all 30 historical versions (1.2.1..2.22.0)
 # replay byte-for-byte unchanged.
 COMPILER_VERSION = "shine-h3-compiler/2.23.0"
+# Candidate until paired real renders establish a quality benefit. Registering
+# it permits exact previews/replay without silently changing existing defaults.
+NATIVE_MULTIMODAL_COMPILER_VERSION = "shine-h3-compiler/2.24.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -235,6 +243,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
     LEGACY_FL2VA_V222_COMPILER_VERSION,
     COMPILER_VERSION,
+    NATIVE_MULTIMODAL_COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
 LEGACY_SEMANTIC_VERSIONS = (
@@ -492,6 +501,7 @@ class _Context:
     #: 2.23.0+: clean unpopulated I2VA/FL2VA empty-environment shots (no performer acting
     #: prose, no global color/lighting/blocking overrides, pure atmospheric soundscape).
     fl2va_empty_clean_v223: bool = False
+    native_multimodal_v224: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -509,6 +519,22 @@ def _clause(text: str) -> str:
     return stripped + "." if stripped else ""
 
 
+def _prose_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip(" .;").casefold()
+
+
+def _unique_prose(parts: list[str]) -> list[str]:
+    """Remove exact repeated prose only; never score or paraphrase director facts."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for part in parts:
+        key = _prose_key(part)
+        if key and key not in seen:
+            seen.add(key)
+            result.append(part)
+    return result
+
+
 def _style_sentences(
     style: StyleBible,
     style_version_id: str,
@@ -521,6 +547,8 @@ def _style_sentences(
     immersion_foley: bool = False,
     shot_scoped_staging: bool = False,
     empty_scene_plate: bool = False,
+    native_multimodal: bool = False,
+    local_camera: dict[str, str] | None = None,
 ) -> str:
     if include_sound:
         sound_clause = f"Performance and sound: {style.sound_performance}."
@@ -548,6 +576,19 @@ def _style_sentences(
         else film_type_sentence(style.film_type)
     )
     film_prefix = f"{film_clause} " if film_clause else ""
+    if native_multimodal:
+        # The frozen style remains in the request. Its global camera preferences
+        # guide shot planning; the actual shot's camera owns movement/framing.
+        camera = local_camera or {}
+        parts = [film_clause]
+        if not any(camera.get(key) for key in ("composition", "shot_size", "movement", "move", "camera_setup")):
+            parts.append(_clause(style.photography_language))
+        if not empty_scene_plate:
+            parts.append(_clause(style.color_palette))
+            if not camera.get("lighting"):
+                parts.append(_clause(style.lighting_tone))
+        parts.append(_clause(style.lens_texture))
+        return " ".join(_unique_prose(parts))
     if thin_shell:
         # The request pins the full frozen style. Starting with 2.19, blocking
         # and pacing guide the storyboard, whose shot-level choices carry the
@@ -692,7 +733,6 @@ def _validate_manifest(manifest: list[ReferenceManifestItem]) -> None:
     labels = [item.label for item in manifest]
     if len(set(labels)) != len(labels):
         raise PromptCompilationError("H3_DUPLICATE_LABEL", "Each reference label must be unique within a request")
-    totals = {"video": 0.0, "audio": 0.0}
     for item in manifest:
         expected_family = {
             ReferenceUse.SUBJECT: "Subject",
@@ -711,25 +751,10 @@ def _validate_manifest(manifest: list[ReferenceManifestItem]) -> None:
             raise PromptCompilationError("H3_REFERENCE_TYPE", f"{item.label} must be a video")
         if item.use_as == ReferenceUse.AUDIO and not item.content_type.startswith("audio/"):
             raise PromptCompilationError("H3_REFERENCE_TYPE", f"{item.label} must be audio")
-        if item.use_as in {ReferenceUse.VIDEO, ReferenceUse.AUDIO}:
-            if item.duration_s is None:
-                raise PromptCompilationError(
-                    "H3_REFERENCE_DURATION_UNKNOWN",
-                    f"{item.label} has no probed duration; H3 video/audio references must be measured "
-                    "before submission",
-                )
-            if item.duration_s < 2 or item.duration_s > MAX_MEDIA_DURATION_S:
-                raise PromptCompilationError(
-                    "H3_REFERENCE_DURATION",
-                    f"{item.label} must be between 2 and 15 seconds",
-                )
-            totals[item.use_as.value] += item.duration_s
-    for kind, total in totals.items():
-        if total > MAX_MEDIA_DURATION_S:
-            raise PromptCompilationError(
-                "H3_REFERENCE_DURATION",
-                f"Total {kind} reference duration exceeds the official 15 second limit",
-            )
+    try:
+        validate_reference_media_durations((item.label, item.use_as.value, item.duration_s) for item in manifest)
+    except ReferenceDurationError as exc:
+        raise PromptCompilationError(exc.code, str(exc)) from exc
 
 
 def _infer_mode(manifest: list[ReferenceManifestItem], hint: GenerationMode | None) -> GenerationMode:
@@ -859,6 +884,10 @@ def _label_for_character(character: str, ctx: _Context) -> str | None:
 
 def _visible_characters_at(ctx: _Context, seconds: float) -> set[str]:
     """Characters visible on screen at ``seconds`` in 2.21.0+ (never expanded by off-screen speakers)."""
+    if ctx.native_multimodal_v224:
+        from shine.asset_identity import shot_visible_characters
+
+        return set(shot_visible_characters(ctx.spec, seconds))
     from shine.asset_identity import split_character_names
 
     spec = ctx.spec
@@ -917,6 +946,8 @@ def _shot_explicitly_empty(ctx: _Context) -> bool:
     if _shot_visible_characters(ctx):
         return False
     spec = ctx.spec
+    if ctx.native_multimodal_v224 and not spec.characters:
+        return True
     if spec.blocking is not None and len(_blocking_placements(spec.blocking)) == 0:
         return True
     if spec.timeline and all(beat.subjects is not None and len(beat.subjects) == 0 for beat in spec.timeline):
@@ -970,6 +1001,8 @@ def _validate_dialogue(ctx: _Context, mode: GenerationMode) -> None:
         characters = (ctx.spec.characters if ctx.legacy_style else list(dict.fromkeys(
             name for entry in ctx.spec.characters for name in split_character_names(entry)
         )))
+        if ctx.native_multimodal_v224:
+            characters = [name for name in characters if _character_in_set(name, _shot_visible_characters(ctx))]
         used: set[str] = set()
         for character in characters:
             if is_narrator_speaker(character):
@@ -1041,6 +1074,12 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
         else:
             subject = "The speaker"
     speaker = ", ".join(ctx.speaker_labels[name] for name in speakers)
+    if ctx.native_multimodal_v224:
+        voices = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.AUDIO
+                  and item.asset_role not in {"sfx", "music", "dialogue"}
+                  and any(character_reference_matches(sp, item.entity_id) for sp in speakers)]
+        if voices:
+            speaker += "; voice timbre from " + ", ".join(voices)
     spoken_line = (
         line.text if (ctx.legacy_semantics or ctx.pre_sanitize)
         else (sanitize_h3_dialogue_text(line.text) or line.text)
@@ -1393,6 +1432,8 @@ def _camera_narrative(
             prose.append(f"Director style: {style}")
     if not prose:
         return ""
+    if ctx is not None and ctx.native_multimodal_v224:
+        prose = _unique_prose(prose)
     result = ". ".join(prose) + "."
     return sanitize_h3_camera_and_motion_text(result) if antipitfall_v214 else result
 
@@ -1676,6 +1717,12 @@ def _performance_sentence(ctx: _Context) -> str:
     """The positive performance contract of the shot (never a list of forbidden acts)."""
     if ctx.legacy_audio:
         return ""
+    if ctx.native_multimodal_v224:
+        if _shot_explicitly_empty(ctx):
+            return "The setting stays unpopulated as its environment moves naturally."
+        if ctx.spec.dialogue:
+            return "Perform the timed dialogue and silent reactions below."
+        return "Visible performers keep their lips closed and react through gaze and movement."
     if ctx.director_convergence_v221 and _shot_explicitly_empty(ctx):
         if ctx.spec.dialogue:
             return (
@@ -1828,6 +1875,22 @@ def _world_sentences(ctx: _Context) -> list[str]:
         # Naming an off-screen formation's appearance gives the renderer a
         # second composition to produce. The visible actor's position still
         # comes through the placement line; the gap stays outside this frame.
+        if ctx.native_multimodal_v224:
+            kept = []
+            if scale := _world_text(world.scale, ctx):
+                kept.append(f"World scale: {scale}.")
+            gaps = []
+            for formation in world.formations:
+                for gap in formation.gaps:
+                    if gap.band not in {DistanceBand.FAR, DistanceBand.VERY_FAR}:
+                        continue
+                    phrase = _DISTANCE_PHRASE[gap.band] + " the visible side"
+                    if note := _qualitative_gap_note(gap.note, phrase, ctx):
+                        phrase += f" ({note})"
+                    gaps.append(phrase)
+            kept.append("The opposition stays off-screen, " + "; ".join(_unique_prose(gaps)) + ".")
+            kept.append("Hold the stated framing; camera distance leaves this world separation unchanged.")
+            return kept
         return ["Hold the stated framing on the visible subject through the last frame. "
                 "The distant opposition stays in off-screen space at its established distance."]
     sentences: list[str] = []
@@ -2056,7 +2119,12 @@ def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
                 if ctx is not None and ctx.antipitfall_v214
                 else camera
             )
-            sentences.append(cleaned_cam.rstrip("."))
+            repeated_camera = (
+                ctx is not None and ctx.native_multimodal_v224
+                and _prose_key(cleaned_cam) == _prose_key(str(ctx.spec.camera.get("movement") or ""))
+            )
+            if not repeated_camera:
+                sentences.append(cleaned_cam.rstrip("."))
         if sentences:
             body = ". ".join(sentences)
             opening = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, "
@@ -2123,6 +2191,8 @@ def _normalize_descriptive_environment_text(text: str) -> str:
 
 def _solo_lateral_track_anchor(ctx: _Context) -> str:
     if not ctx.antipitfall_v214:
+        return ""
+    if ctx.native_multimodal_v224 and ctx.spec.internal_cuts:
         return ""
     subjects = [item.label for item in _subjects(ctx)]
     if len(subjects) != 1:
@@ -2306,8 +2376,10 @@ def _scoped_story_facts(ctx: _Context, zh_facts: list[str], en_facts: list[str])
         for name in (ctx.spec.characters or [])
         if isinstance(name, str) and name.strip()
     }
+    if ctx.native_multimodal_v224:
+        cast_names = _shot_visible_characters(ctx)
     for ref in ctx.manifest:
-        if ref.use_as == ReferenceUse.SUBJECT:
+        if ref.use_as == ReferenceUse.SUBJECT and not ctx.native_multimodal_v224:
             for candidate in (ref.entity_id, ref.role):
                 if isinstance(candidate, str) and candidate.strip():
                     cast_names.add(candidate.strip())
@@ -2469,6 +2541,8 @@ def _shot_text_thin(ctx: _Context) -> str:
         immersion_foley=ctx.immersion_foley_v29,
         shot_scoped_staging=ctx.shot_scoped_staging_v219 or ctx.fl2va_empty_clean_v223,
         empty_scene_plate=empty_env_v223,
+        native_multimodal=ctx.native_multimodal_v224,
+        local_camera=spec.camera,
     )
     blocks[0].append("[Shot 1] " + style_prose)
     if ctx.fl2va_v222:
@@ -2650,6 +2724,8 @@ def _shot_text_thin(ctx: _Context) -> str:
         blocks[0].extend(_continuity_sentences(ctx))
     if spec.exit_state.strip():
         blocks[-1].append(f"The shot settles on {_clause(_resolve_character_tokens(spec.exit_state, ctx))}")
+    if ctx.native_multimodal_v224:
+        blocks = [_unique_prose(block) for block in blocks]
     return "\n".join(" ".join(part.strip() for part in block if part.strip()) for block in blocks)
 
 
@@ -3352,12 +3428,28 @@ def _subject_definitions(ctx: _Context) -> str:
                     f"{item.label} is the preceding-shot spatial update showing the latest "
                     "performer positions and held props."
                 )
+            elif ctx.native_multimodal_v224 and (purpose := video_reference_purpose(item.role)):
+                kind = {
+                    "motion_reference": "action and gait",
+                    "camera_reference": "camera trajectory and rhythm",
+                    "group_motion_reference": "formation movement and direction",
+                }[purpose]
+                lines.append(f"{item.label} is the {kind} reference.")
             elif ctx.thin_shell:
                 lines.append(f"{item.label} is a reference for motion, framing or continuation.")
             else:
                 lines.append(f"{item.label} is an approved video reference for motion, framing, or continuation.")
         else:
-            if ctx.legacy_audio:
+            if ctx.native_multimodal_v224 and item.asset_role in {"sfx", "music", "dialogue"}:
+                lines.append(f"{item.label} is a reference for this shot's specified sounds and rhythm.")
+            elif ctx.native_multimodal_v224 and ctx.spec.dialogue and item.entity_id:
+                speaker_ids = [ctx.speaker_labels[name] for name in ctx.speaker_order
+                               if character_reference_matches(name, item.entity_id)]
+                if speaker_ids:
+                    lines.append(f"{item.label} is the voice-timbre reference for {', '.join(speaker_ids)}.")
+                else:
+                    lines.append(f"{item.label} is a reference for non-vocal ambience only.")
+            elif ctx.legacy_audio:
                 lines.append(f"{item.label} is an approved audio reference.")
             elif ctx.legacy_sound:
                 purpose = "non-vocal ambience"
@@ -3381,6 +3473,10 @@ def _cast_order(ctx: _Context) -> str:
     order.  Saying so is what stops the model from handing one performer's face
     to another when several subjects appear together.
     """
+    if ctx.native_multimodal_v224:
+        # Identity belongs to subject_definitions; opening/cut/window prose
+        # specifies who is actually on screen, rather than the whole cast.
+        return ""
     subjects = _subjects(ctx)
     if len(subjects) < 2:
         return ""
@@ -3433,7 +3529,7 @@ def _summary(ctx: _Context) -> str:
         task_types.append("audio reference")
     labels = ", ".join(item.label for item in ctx.manifest if item.label not in ctx.subject_aliases)
     medium = ""
-    if not ctx.legacy_style and ctx.style.film_type is not None:
+    if not ctx.legacy_style and ctx.style.film_type is not None and not ctx.native_multimodal_v224:
         if ctx.thin_shell:
             medium = f"{film_type_sentence(ctx.style.film_type)} Keep this medium through every frame and internal cut."
             if not any(item.frame_role for item in ctx.manifest):
@@ -3617,6 +3713,17 @@ def _retention(ctx: _Context) -> str:
                     f"{item.label} (continuation structure): fully_preserved - "
                     "the approved motion and framing are retained." + visual_track
                 )
+            elif ctx.native_multimodal_v224 and (purpose := video_reference_purpose(item.role)):
+                instruction = {
+                    "motion_reference": "transfer the action timing, grounded gait and weight shifts",
+                    "camera_reference": "borrow camera trajectory and rhythm within this shot's camera intention",
+                    "group_motion_reference": "transfer formation movement; keep the storyboard's numbers, "
+                                              "sides, terrain and distances",
+                }[purpose]
+                lines.append(
+                    f"{item.label}: attribute_transfer - {instruction}; performers, outfits and setting "
+                    "follow the image references and this shot's story facts." + visual_track
+                )
             elif ctx.thin_shell:
                 lines.append(
                     f"{item.label} (motion and pacing reference): attribute_transfer - "
@@ -3628,7 +3735,9 @@ def _retention(ctx: _Context) -> str:
                     "the referenced camera motion and rhythm are transferred to the new subjects." + visual_track
                 )
         else:
-            if ctx.legacy_audio:
+            if ctx.native_multimodal_v224 and item.asset_role in {"sfx", "music", "dialogue"}:
+                lines.append(f"{item.label}: reference - use only the specified sound characteristics.")
+            elif ctx.legacy_audio:
                 lines.append(f"{item.label}: {marker} - the approved audio signal or timbre is referenced.")
             elif ctx.legacy_sound:
                 lines.append(f"{item.label}: {marker} - never carry over any words or vocals.")
@@ -3754,6 +3863,10 @@ class H3PromptCompiler:
                 mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
                 and compiler_version not in LEGACY_2220_VERSIONS
             ),
+            native_multimodal_v224=(
+                compiler_version == NATIVE_MULTIMODAL_COMPILER_VERSION
+                and mode == GenerationMode.REF2VA
+            ),
         )
         if language_fallback:
             ctx.warnings.append(
@@ -3799,6 +3912,7 @@ class H3PromptCompiler:
             sections["overall_soundscape"] = _soundscape(
                 spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor,
                 immersion_foley=immersion_foley_v29,
+                empty_scene_env=ctx.native_multimodal_v224 and _shot_explicitly_empty(ctx),
             )
             sections["non_diegetic_music"] = _music(
                 spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,

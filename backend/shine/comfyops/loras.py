@@ -33,6 +33,7 @@ from typing import Any, BinaryIO, Literal
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from shine.comfy.graph_compiler import (
@@ -836,6 +837,21 @@ def _find_realism_lora_on_disk(db: Session | None, settings: Any | None) -> Path
     return None
 
 
+def _insert_discovered_lora_idempotent(
+    db: Session,
+    values: Mapping[str, Any],
+    *,
+    sha256: str,
+    fallback_id: str,
+) -> StyleLoraAsset | None:
+    """Insert a discovered LoRA row idempotently under SQLite id/sha256 unique constraints."""
+    db.execute(sqlite_insert(StyleLoraAsset).values(**values).on_conflict_do_nothing())
+    return (
+        db.scalar(select(StyleLoraAsset).where(StyleLoraAsset.sha256 == sha256))
+        or db.get(StyleLoraAsset, fallback_id)
+    )
+
+
 def sync_discovered_loras(
     db: Session, settings: Any | None, *, base_model: StyleLoraBase = H3_LORA_BASE,
 ) -> list[StyleLoraAsset]:
@@ -860,20 +876,23 @@ def sync_discovered_loras(
     if by_id is not None:
         return [by_id]
 
-    row = StyleLoraAsset(
-        id=REALISM_LORA_ID,
-        display_name=REALISM_LORA_DISPLAY_NAME,
-        filename=found.name,
-        storage_path=str(found.resolve()),
+    row = _insert_discovered_lora_idempotent(
+        db,
+        {
+            "id": REALISM_LORA_ID,
+            "display_name": REALISM_LORA_DISPLAY_NAME,
+            "filename": found.name,
+            "storage_path": str(found.resolve()),
+            "sha256": sha256,
+            "file_size_bytes": size_bytes,
+            "default_strength": 0.65,
+            "trigger_word": "",
+            "origin": "discovered",
+        },
         sha256=sha256,
-        file_size_bytes=size_bytes,
-        default_strength=0.65,
-        trigger_word="",
-        origin="discovered",
+        fallback_id=REALISM_LORA_ID,
     )
-    db.add(row)
-    db.flush()
-    return [row]
+    return [row] if row is not None else []
 
 
 def _sync_image_package_loras(db: Session, settings: Any | None) -> list[StyleLoraAsset]:
@@ -907,13 +926,23 @@ def _sync_image_package_loras(db: Session, settings: Any | None) -> list[StyleLo
             if not proof["verified"]:
                 continue
             if row is None:
-                row = StyleLoraAsset(
-                    id=component_id, base_model=IMAGE_LORA_BASE, filename=path.name,
-                    storage_path=str(path.resolve()), sha256=sha256, file_size_bytes=size, origin="discovered",
-                    **image_lora_presets()["loras"][component_id],
+                row = _insert_discovered_lora_idempotent(
+                    db,
+                    {
+                        "id": component_id,
+                        "base_model": IMAGE_LORA_BASE,
+                        "filename": path.name,
+                        "storage_path": str(path.resolve()),
+                        "sha256": sha256,
+                        "file_size_bytes": size,
+                        "origin": "discovered",
+                        **image_lora_presets()["loras"][component_id],
+                    },
+                    sha256=sha256,
+                    fallback_id=component_id,
                 )
-                db.add(row)
-                rows.append(row)
+                if row is not None:
+                    rows.append(row)
             else:
                 row.storage_path = str(path.resolve())
                 row.filename = path.name

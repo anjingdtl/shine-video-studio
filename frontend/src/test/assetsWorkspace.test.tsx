@@ -74,6 +74,11 @@ const apiMock = vi.hoisted(() => {
   })),
   saveProjectAssetToLibrary: vi.fn(async () => ({ id: 'library-1', title: 'locked' })),
   listLibraryAssets: vi.fn(async () => ({ items: [] as unknown[], limit: 100, offset: 0 })),
+  uploadLibraryMedia: vi.fn(async (_file: File, _purpose: string) => ({ id: 'imported-media' })),
+  createLibraryAsset: vi.fn(async (_body: Record<string, unknown>): Promise<any> => ({
+    id: 'imported-library', title: '导入素材', kind: 'video', category: 'other', tags: [],
+    state_version: 1, status: 'ACTIVE', version_count: 0, current_version: null, versions: [],
+  })),
   listLibraryImageTasks: vi.fn(async (limit = 4, offset = 0) => ({ items: [] as unknown[], limit, offset, total: 0, has_more: false })),
   deleteLibraryTaskCandidate: vi.fn(async (_id: string) => ({ deleted: true })),
   listLibraryVoices: vi.fn(async () => ({ items: [] as unknown[] })),
@@ -106,6 +111,8 @@ vi.mock('../asset-center/api', () => ({
   createVoiceJob: apiMock.createVoiceJob,
   saveProjectAssetToLibrary: apiMock.saveProjectAssetToLibrary,
   listLibraryAssets: apiMock.listLibraryAssets,
+  uploadLibraryMedia: apiMock.uploadLibraryMedia,
+  createLibraryAsset: apiMock.createLibraryAsset,
   listLibraryImageTasks: apiMock.listLibraryImageTasks,
   deleteLibraryTaskCandidate: apiMock.deleteLibraryTaskCandidate,
   listLibraryVoices: apiMock.listLibraryVoices,
@@ -120,6 +127,20 @@ vi.mock('../asset-center/api', () => ({
   listAssignments: vi.fn(async () => ({ items: [] })),
   getLibraryTask: apiMock.getLibraryTask,
 }));
+
+it('参考视频沿原素材库入口导入并保留用途，候选不会自动晋升', async () => {
+  const user = userEvent.setup();
+  render(<AssetsWorkspace page="library" onNavigate={vi.fn()} onWorkspace={vi.fn()}
+    projects={[]} projectId="" projectAssets={[]} />);
+  await user.selectOptions(screen.getByRole('combobox', { name: '导入视频用途' }), 'camera_reference');
+  const video = new File(['local video fixture'], '横移.mp4', { type: 'video/mp4' });
+  await user.upload(screen.getByLabelText('参考视频文件'), video);
+  await waitFor(() => expect(apiMock.uploadLibraryMedia).toHaveBeenCalledWith(video, 'video_import'));
+  await waitFor(() => expect(apiMock.createLibraryAsset).toHaveBeenCalledWith({
+    title: '横移', kind: 'video', category: 'other', media_id: 'imported-media', tags: ['h3:camera_reference'],
+  }));
+  expect(apiMock.reviewAndPromoteVersion).not.toHaveBeenCalled();
+});
 
 it('切换到 MOSS 后限制创作模式，并提交所选引擎参数', async () => {
   const user = userEvent.setup();

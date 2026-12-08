@@ -202,7 +202,10 @@
 .asset-upload-line { display: flex; gap: 8px; align-items: center; }
 .asset-upload-line input { min-width: 0; max-width: 100%; color: var(--lib-muted); font-size:var(--fs-caption); }
 .asset-library-main { min-width: 0; }
-.asset-library-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.asset-library-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 14px; }
+.asset-library-toolbar > div:first-child { flex: 1 0 100%; min-width: 0; }
+.asset-library-toolbar .asset-search { flex: 1 1 150px; min-width: 0; }
+.asset-library-toolbar select { max-width: 100%; }
 .asset-library-toolbar h2 { margin: 5px 0 0; }
 .asset-search { display: flex; align-items: center; gap: 6px; width: min(260px, 45%); color: var(--lib-muted); }
 .asset-search input { border-radius: 99px; }

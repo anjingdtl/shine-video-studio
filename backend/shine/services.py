@@ -56,7 +56,6 @@ from shine.schemas import (
 )
 from shine.security import (
     MAX_REFERENCE_COUNTS,
-    MAX_REFERENCE_DURATION_S,
     MAX_TOTAL_REFERENCES,
     sanitize_payload,
     sha256_bytes,
@@ -613,9 +612,19 @@ def set_shot_bindings(
     # refused the shot at production time - long after everything looked fine.
     # Binding IS the request: exactly these assets, nothing from another shot.
     spec_payload = dict(shot.spec or {})
+    explicit_ids = set(spec_payload.get("explicit_reference_asset_ids") or [])
+    if actor in {"user", "local-user"}:
+        explicit_ids = set(assets)
+    explicit_ids.intersection_update(assets)
+    explicit = [row.asset_id for row in rows if row.asset_id in explicit_ids]
+    explicit_changed = explicit != list(spec_payload.get("explicit_reference_asset_ids") or [])
+    if explicit:
+        spec_payload["explicit_reference_asset_ids"] = explicit
+    else:
+        spec_payload.pop("explicit_reference_asset_ids", None)
     declared = list(spec_payload.get("required_asset_ids") or [])
     merged = list(dict.fromkeys([*declared, *[asset_id for asset_id in assets]]))
-    if merged != declared:
+    if merged != declared or explicit_changed:
         spec_payload["required_asset_ids"] = merged
         shot.spec = spec_payload
         if bump_revision:
@@ -970,7 +979,9 @@ def apply_missing_character_bindings(db: Session, project: Project, shots: list[
         current = [ShotBindingInput(asset_id=row.asset_id, use_as=row.use_as, role=row.role,
                                     frame_role=row.frame_role, ordinal=row.ordinal)
                    for row in _binding_rows(db, shot)]
-        completed = complete_character_bindings(db, project.id, spec.characters, current)
+        from shine.asset_identity import shot_visible_characters
+
+        completed = complete_character_bindings(db, project.id, shot_visible_characters(spec), current)
         if completed == current:
             continue
         revise_shot_record(db, project, shot, spec=spec, bindings=completed, actor=actor)
@@ -1381,6 +1392,10 @@ def build_reference_manifest(
         bindings,
         key=lambda item: (REFERENCE_FAMILY_ORDER.get(item.use_as.value, 9), item.ordinal, item.asset_id),
     )
+    explicit_ids = (
+        set(shot_spec.explicit_reference_asset_ids) if isinstance(shot_spec, ShotSpec)
+        else set(shot_spec.get("explicit_reference_asset_ids") or []) if isinstance(shot_spec, Mapping) else set()
+    )
     filtered: list[ShotBindingInput] = []
     for binding in ordered:
         asset = assets[binding.asset_id]
@@ -1389,6 +1404,7 @@ def build_reference_manifest(
             and getattr(asset, "role", None) == "prop"
             and binding.role != "continuity_derivative"
             and binding.frame_role is None
+            and binding.asset_id not in explicit_ids
             and not _prop_is_active_in_shot(asset, binding, shot_spec)
         ):
             continue
@@ -1481,6 +1497,11 @@ def build_reference_manifest(
         from shine.materialprep.catalog import normalize_layout_regions
 
         asset_regions = normalize_layout_regions(getattr(asset, "provenance", None))
+        from shine.foundation.h3_references import video_reference_purpose
+
+        reference_role = binding.role
+        if use_as == "video" and not reference_role:
+            reference_role = video_reference_purpose(provenance=asset.provenance, tags=asset.tags or [])
         manifest.append(
             ReferenceManifestItem(
                 label=label,
@@ -1489,7 +1510,7 @@ def build_reference_manifest(
                 storage_key=asset.storage_path,
                 content_type=asset.content_type,
                 use_as=binding.use_as,
-                role=binding.role,
+                role=reference_role,
                 frame_role=binding.frame_role,
                 ordinal=binding.ordinal,
                 duration_s=asset.duration_s,
@@ -1613,13 +1634,10 @@ def extract_shot_mode_inputs(
     Shared by ``services.make_render_request`` and ``director/package.py`` so
     package-time freezing and single-shot request creation inspect identical facts.
     """
-    from shine.asset_identity import split_character_names
+    from shine.asset_identity import shot_visible_characters, split_character_names
     from shine.h3.narrator import is_narrator_speaker
 
-    visible_characters = [
-        name for entry in spec.characters for name in split_character_names(entry)
-        if not is_narrator_speaker(name)
-    ]
+    visible_characters = shot_visible_characters(spec)
     pictures_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.PICTURE]
     subjects_in_manifest = [item for item in manifest if item.use_as == ReferenceUse.SUBJECT]
     has_audio_ref = any(item.use_as == ReferenceUse.AUDIO for item in manifest)
@@ -3335,22 +3353,12 @@ def mark_stale_descendants(db: Session, starting_job_ids: list[str], *, project_
 
 
 def validate_reference_durations(manifest: list[ReferenceManifestItem]) -> None:
-    totals = {"video": 0.0, "audio": 0.0}
-    for item in manifest:
-        if item.use_as.value not in totals:
-            continue
-        duration = item.duration_s
-        if duration is None:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Reference {item.label} has unknown duration; probe the media before production",
-            )
-        if duration < 2 or duration > MAX_REFERENCE_DURATION_S:
-            raise HTTPException(status_code=422, detail=f"Reference {item.label} must be between 2 and 15 seconds")
-        totals[item.use_as.value] += duration
-    for kind, total in totals.items():
-        if total > MAX_REFERENCE_DURATION_S:
-            raise HTTPException(status_code=422, detail=f"Total {kind} reference duration exceeds 15 seconds")
+    from shine.foundation.h3_references import ReferenceDurationError, validate_reference_media_durations
+
+    try:
+        validate_reference_media_durations((item.label, item.use_as.value, item.duration_s) for item in manifest)
+    except ReferenceDurationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def create_shot_record(
@@ -3408,7 +3416,9 @@ def create_shot_record(
     db.add(shot)
     db.flush()
     if binding_inputs:
-        set_shot_bindings(db, project, shot, binding_inputs, actor=actor)
+        # Initial bindings and their intent belong to revision 1. They are not
+        # an edit of an already existing shot or a reason to retire a take.
+        set_shot_bindings(db, project, shot, binding_inputs, actor=actor, bump_revision=False)
     add_audit(
         db,
         actor,
@@ -3481,6 +3491,12 @@ def revise_shot_record(
     bindings: list[ShotBindingInput] | None = None,
     actor: str = "user",
 ) -> dict[str, Any]:
+    # Older editors and automatic acting revisions do not know this optional
+    # intent key. They must not turn an explicit binding back into a candidate.
+    if "explicit_reference_asset_ids" not in spec.model_fields_set:
+        explicit = (shot.spec or {}).get("explicit_reference_asset_ids")
+        if explicit:
+            spec = spec.model_copy(update={"explicit_reference_asset_ids": list(explicit)})
     previous_style_id = ShotSpec.model_validate(shot.spec).style_version_id
     if not spec.style_version_id:
         spec = spec.model_copy(update={"style_version_id": previous_style_id or project.frozen_style_version_id})

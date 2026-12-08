@@ -580,9 +580,12 @@ def _land_shot(
     style_warnings: list[dict],
 ) -> str:
     """Land one directed shot into the authoritative Shot + ShotBinding ledger."""
-    from shine.asset_identity import character_reference_matches
+    from shine.asset_identity import character_reference_matches, shot_visible_characters
     from shine.services import complete_character_bindings, complete_prop_bindings
 
+    # This is automatic landing, before any user-edited bindings or frozen
+    # request exists. Off-screen world actors are not reference candidates.
+    cast = shot_visible_characters({"characters": cast, "internal_cuts": internal_cuts, **extra_spec_fields})
     bindings: list[ShotBindingInput] = []
     shot_notices: list[dict] = []
     for identity in dict.fromkeys(asset_ids):
@@ -597,11 +600,22 @@ def _land_shot(
         if (
             asset.kind == "image"
             and asset.role == "character"
-            and cast
             and asset.entity_id
             and not any(character_reference_matches(name, asset.entity_id) for name in cast)
         ):
             # Never bind an off-camera character just because the director copied extra UUIDs into asset_ids.
+            shot_notices.append({"code": "AUTO_REFERENCE_OUT_OF_FRAME", "asset_id": identity,
+                                 "message": "未自动选用画外人物参考；其世界状态保留。"})
+            continue
+        if asset.kind == "audio" and asset.role == "voice" and not any(
+            character_reference_matches(
+                line.get("speaker_id") if isinstance(line, dict) else line.speaker_id, asset.entity_id,
+            ) for line in dialogue
+        ):
+            # Native H3 speech needs no voice master. Only actual scripted
+            # speakers receive automatically suggested voice references.
+            shot_notices.append({"code": "AUTO_VOICE_NOT_SPEAKING", "asset_id": identity,
+                                 "message": "本镜未使用这位角色的对白，未自动加入其音色参考。"})
             continue
         use_as = {
             "image": "subject" if asset.role == "character" else "picture",
@@ -647,7 +661,7 @@ def _land_shot(
     )
     ordered_assets = {binding.asset_id: db.get(Asset, binding.asset_id) for binding in bindings}
     bindings = order_bindings_for_cast(bindings, cast, ordered_assets)
-    shot = create_shot_record(db, project, name=shot_name, spec=spec, bindings=bindings)
+    shot = create_shot_record(db, project, name=shot_name, spec=spec, bindings=bindings, actor="director")
     db.flush()
     try:
         make_render_request(db, project, shot, CreateJob(shot_id=shot.id))

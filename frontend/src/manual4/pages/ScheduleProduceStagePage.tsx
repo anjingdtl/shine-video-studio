@@ -912,6 +912,20 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     }
   };
 
+  const handleVideoPurpose = async (shot: M4ProductionShot, assetVersionId: string, purpose: string) => {
+    setBusyKey(`purpose:${shot.id}`);
+    try {
+      await putM4ShotBindings(projectId, shot.id, shot.reference_manifest.map((m) => ({
+        asset_version_id: m.asset_version_id, use_as: m.use_as,
+        role_label: m.asset_version_id === assetVersionId ? purpose || m.entity_name || m.role_label : m.role_label,
+      })));
+      await refreshAfterShotBinding();
+      onMessage?.('参考用途已保存；人工提示词原文保留，请在原编辑区核对并冻结。', 'success');
+    } catch (err) {
+      onMessage?.(`保存参考用途失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally { setBusyKey(null); }
+  };
+
   const handleReplaceRefOnShot = async (
     shot: M4ProductionShot,
     oldAssetVersionId: string,
@@ -2120,6 +2134,17 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                 {m.h3_label} = {m.role_label}
                                 {isUnusedRef ? '（提示词未引用）' : ''}
                               </span>
+                              {m.use_as === 'video' && m.media_url && <video controls preload="metadata" src={m.media_url}
+                                style={{ width: 160, maxWidth: '100%' }} aria-label={`${sh.shot_code} ${m.h3_label} 视频预览`} />}
+                              {m.use_as === 'audio' && m.media_url && <audio controls preload="none" src={m.media_url}
+                                aria-label={`${sh.shot_code} ${m.h3_label} 音频预览`} />}
+                              {m.use_as === 'video' && m.family !== 'continuity' && <select
+                                className="m4-input m4-ref-replace-select" aria-label={`${sh.shot_code} ${m.h3_label} 视频用途`}
+                                disabled={busyKey !== null} value={m.reference_purpose || ''}
+                                onChange={(event) => void handleVideoPurpose(sh, m.asset_version_id, event.target.value)}>
+                                <option value="">原参考用途</option><option value="motion_reference">动作与步态</option>
+                                <option value="camera_reference">运镜与节奏</option><option value="group_motion_reference">群体运动</option>
+                              </select>}
                               {m.use_as === 'image' && (
                                 <select
                                   className="m4-input m4-ref-replace-select"

@@ -929,6 +929,7 @@ def _execute_single_job(
                     family="video", path=p, filename=vid_upload_name,
                     content_type=str(item.get("content_type") or "video/mp4"), sha256=str(item["sha256"]),
                     role_label=str(item.get("role_label") or ""),
+                    duration_s=item.get("duration_s"),
                 )
             )
             ref_files_to_upload.append(
