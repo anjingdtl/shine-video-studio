@@ -398,14 +398,11 @@ def _run_local_attempt(factory, worker_id: str, attempt_id: str, plan: Installat
             checked = cache_candidates(cache, {"files": entries})["files"]
             missing = [item for item, evidence in zip(spec.files, checked, strict=True)
                        if not evidence.get("verified")]
+            from shine.comfyops.installer import ControlledDownloader
+
             for item in missing:
                 key = (spec.name, item.relative_path)
-                partial = cache / (item.sha256 + ".part")
-                try:
-                    partial_size = partial.stat().st_size
-                    progress_files[key] = partial_size if partial_size < item.size else 0
-                except OSError:
-                    progress_files[key] = 0
+                progress_files[key] = ControlledDownloader.partial_bytes(cache, item)
             _update(factory, attempt_id, worker_id, stage=DOWNLOADING, status=DOWNLOADING,
                     current_component=spec.name)
             recorder.report(component=spec.name, confirmed=sum(progress_files.values()),

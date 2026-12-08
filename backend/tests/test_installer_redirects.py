@@ -655,3 +655,296 @@ def test_mirror_bounce_back_still_refuses_hosts_outside_both_sets(monkeypatch, t
     with pytest.raises(ValueError, match="UNTRUSTED_DOWNLOAD_URL"):
         ControlledDownloader(hosts, HTTPTransport()).download(file, tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_parallel_download_fetches_ranges_concurrently_and_verifies_whole_object(monkeypatch, tmp_path):
+    import threading
+
+    data = bytes(range(256))[:160]
+    file = spec(["us.aws.cdn.hf.co"]).model_copy(update={
+        "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+    })
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    seen_ranges = []
+    # Delay segment 0 slightly so later segments finish out of order and exercise
+    # sliding-window commit into ``.part``.
+    peers_entered = threading.Event()
+
+    class SlowSegmentStream(httpx.SyncByteStream):
+        def __init__(self, payload: bytes, *, wait_for_peer: bool):
+            self.payload = payload
+            self.wait_for_peer = wait_for_peer
+
+        def __iter__(self):
+            nonlocal active, peak_active
+            with lock:
+                active += 1
+                peak_active = max(peak_active, active)
+                if active >= 2:
+                    peers_entered.set()
+            try:
+                if self.wait_for_peer:
+                    peers_entered.wait(timeout=2.0)
+                mid = max(1, len(self.payload) // 2)
+                yield self.payload[:mid]
+                yield self.payload[mid:]
+            finally:
+                with lock:
+                    active -= 1
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        headers = kwargs["headers"]
+        assert headers["Accept-Encoding"] == "identity"
+        start, end = map(int, headers["Range"][6:].split("-"))
+        if url == file.url:
+            yield httpx.Response(302, headers={"location": "https://us.aws.cdn.hf.co/obj?Signature=transient"})
+            return
+        with lock:
+            seen_ranges.append((start, end))
+        yield httpx.Response(
+            206,
+            stream=SlowSegmentStream(data[start:end + 1], wait_for_peer=(start == 0)),
+            headers={"content-range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    progress_points = []
+    downloader = ControlledDownloader(
+        {"huggingface.co"}, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=32,
+    )
+    result = downloader.download(file, tmp_path, progress=progress_points.append)
+    assert result.read_bytes() == data
+    assert peak_active >= 2
+    assert sorted(seen_ranges) == [(i, min(i + 15, len(data) - 1)) for i in range(0, len(data), 16)]
+    assert progress_points and progress_points[-1] == len(data)
+    assert progress_points == sorted(progress_points)
+    assert not (tmp_path / (file.sha256 + ".parts")).exists()
+    assert not (tmp_path / (file.sha256 + ".part")).exists()
+
+
+def test_parallel_download_resumes_existing_single_part_and_uncommitted_segments(monkeypatch, tmp_path):
+    data = bytes((i * 17) % 251 for i in range(96))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    # Pre-existing unaligned single-threaded prefix [0..9] (10 bytes),
+    # complete segment [16..31], and half-downloaded segment [32..39] of [32..47].
+    (tmp_path / (file.sha256 + ".part")).write_bytes(data[:10])
+    parts_dir = tmp_path / (file.sha256 + ".parts")
+    parts_dir.mkdir()
+    (parts_dir / f"{16:016d}-{31:016d}.part").write_bytes(data[16:32])
+    (parts_dir / f"{32:016d}-{47:016d}.part").write_bytes(data[32:40])
+    # Stale/corrupt file inside parts_dir must be ignored and cleaned.
+    (parts_dir / "junk.part").write_bytes(b"corrupt")
+
+    assert ControlledDownloader.partial_bytes(tmp_path, file) == 10 + 16 + 8
+
+    requested = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+        requested.append((start, end))
+        yield httpx.Response(
+            206,
+            content=data[start:end + 1],
+            headers={"content-range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        {"huggingface.co"}, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+    assert downloader.download(file, tmp_path).read_bytes() == data
+    # [0..9] and [16..31] were never re-requested; [32..47] resumed at 40.
+    assert sorted(requested) == [(10, 15), (40, 47), (48, 63), (64, 79), (80, 95)]
+    assert not parts_dir.exists()
+
+
+def test_parallel_download_pause_preserves_parts_and_resumes_cleanly(monkeypatch, tmp_path):
+    from shine.comfyops.installer import InstallationInterrupted
+
+    data = bytes((i * 29) % 253 for i in range(96))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    requested_first = []
+    requested_second = []
+    phase = {"run": 1}
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+        (requested_first if phase["run"] == 1 else requested_second).append((start, end))
+        yield httpx.Response(
+            206,
+            content=data[start:end + 1],
+            headers={"content-range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        {"huggingface.co"}, HTTPTransport(),
+        max_workers=3, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+
+    def pause_immediately(_confirmed):
+        raise InstallationInterrupted("PAUSED")
+
+    with pytest.raises(InstallationInterrupted, match="PAUSED"):
+        downloader.download(file, tmp_path, progress=pause_immediately)
+
+    saved = ControlledDownloader.partial_bytes(tmp_path, file)
+    assert 0 < saved < len(data)
+
+    phase["run"] = 2
+    assert downloader.download(file, tmp_path).read_bytes() == data
+    # Second run only fetched bytes not already saved on disk.
+    total_second_bytes = sum(end - start + 1 for start, end in requested_second)
+    assert total_second_bytes == len(data) - saved
+
+
+def test_parallel_download_falls_back_to_single_stream_when_server_ignores_range(monkeypatch, tmp_path):
+    data = bytes(range(64))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    requests = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        requests.append(kwargs["headers"])
+        yield httpx.Response(200, content=data)
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        {"huggingface.co"}, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+    assert downloader.download(file, tmp_path).read_bytes() == data
+    assert len(requests) == 1
+    assert not (tmp_path / (file.sha256 + ".parts")).exists()
+
+
+def test_parallel_download_segment_interruption_rotates_to_mirror_and_resumes(monkeypatch, tmp_path):
+    import threading
+
+    data = bytes((i * 13) % 251 for i in range(64))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    lock = threading.Lock()
+    dropped_once = {"done": False}
+    mirror_calls = []
+
+    class DropHalf(httpx.SyncByteStream):
+        def __init__(self, chunk: bytes):
+            self.chunk = chunk
+
+        def __iter__(self):
+            yield self.chunk
+            raise httpx.ReadError("mid-segment disconnect")
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+        headers = {"content-range": f"bytes {start}-{end}/{len(data)}"}
+        if url.startswith("https://hf-mirror.com/"):
+            with lock:
+                mirror_calls.append((start, end))
+            yield httpx.Response(206, content=data[start:end + 1], headers=headers)
+            return
+        with lock:
+            should_drop = (start == 16 and not dropped_once["done"])
+            if should_drop:
+                dropped_once["done"] = True
+        if should_drop:
+            yield httpx.Response(206, stream=DropHalf(data[16:22]), headers=headers)
+        else:
+            yield httpx.Response(206, content=data[start:end + 1], headers=headers)
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        MIRROR_HOSTS, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+    assert downloader.download(file, tmp_path).read_bytes() == data
+    assert (22, 31) in mirror_calls
+
+
+def test_parallel_download_unreachable_primary_falls_back_to_mirror_without_peer_storm(monkeypatch, tmp_path):
+    import threading
+
+    data = bytes((i * 7) % 251 for i in range(64))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    lock = threading.Lock()
+    primary_calls = []
+    mirror_ranges = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+        if url == file.url:
+            with lock:
+                primary_calls.append((start, end))
+            raise httpx.ConnectError("blocked")
+        with lock:
+            mirror_ranges.append((start, end))
+        yield httpx.Response(
+            206,
+            content=data[start:end + 1],
+            headers={"content-range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        MIRROR_HOSTS, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+    assert downloader.download(file, tmp_path).read_bytes() == data
+    assert downloader.primary_unreachable is True
+    # Only segment 0 probed primary; peers went straight to mirror.
+    assert primary_calls == [(0, 15), (0, 15), (0, 15)]
+    assert sorted(mirror_ranges) == [(0, 15), (16, 31), (32, 47), (48, 63)]
+
+
+@pytest.mark.parametrize("workers", [0, True, 17])
+def test_parallel_concurrency_budget_is_bounded(tmp_path, workers):
+    with pytest.raises(ValueError, match="DOWNLOAD_CONCURRENCY_BUDGET_INVALID"):
+        ControlledDownloader({"huggingface.co"}, HTTPTransport(), max_workers=workers).download(spec(), tmp_path)
+
+
+@pytest.mark.parametrize("mode,expected_error", [
+    ("overflow", "DOWNLOAD_SIZE_EXCEEDED"),
+    ("wrong-range", "INVALID_RESUME_RANGE"),
+    ("tampered", "FILE_CHECKSUM_FAILED"),
+])
+def test_parallel_download_rejects_corrupt_responses_and_cleans_up(monkeypatch, tmp_path, mode, expected_error):
+    data = bytes(range(64))
+    file = spec().model_copy(update={"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+        payload = data[start:end + 1]
+        actual_end = end
+        if mode == "overflow" and start == 16:
+            payload += b"X"
+        elif mode == "wrong-range" and start == 16:
+            actual_end = end + 1
+        elif mode == "tampered" and start == 16:
+            payload = bytes([payload[0] ^ 0xFF]) + payload[1:]
+        yield httpx.Response(
+            206,
+            content=payload,
+            headers={"content-range": f"bytes {start}-{actual_end}/{len(data)}"},
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    downloader = ControlledDownloader(
+        {"huggingface.co"}, HTTPTransport(),
+        max_workers=4, parallel_chunk_bytes=16, parallel_min_bytes=16,
+    )
+    with pytest.raises(ValueError, match=expected_error):
+        downloader.download(file, tmp_path)
+    assert not (tmp_path / file.sha256).exists()
+    if mode == "tampered":
+        assert not (tmp_path / (file.sha256 + ".part")).exists()
+        assert not (tmp_path / (file.sha256 + ".parts")).exists()

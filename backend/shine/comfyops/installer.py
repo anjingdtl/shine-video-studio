@@ -14,9 +14,11 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPException as HTTPBodyError
@@ -35,6 +37,8 @@ REDIRECT_POLICY_BY_ORIGIN = {
 }
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_HTTPX_STREAM = httpx.stream
+_PART_NAME_RE = re.compile(r"^(\d{16})-(\d{16})\.part$")
 
 
 class PackageFile(BaseModel):
@@ -307,6 +311,38 @@ def _stream_github_archive(url, headers):
 
 
 class HTTPTransport:
+    def __init__(self):
+        self._session_lock = threading.Lock()
+        self._session_client: httpx.Client | None = None
+        self._session_depth = 0
+
+    @contextmanager
+    def open_session(self, *, max_connections: int = 16):
+        """Share a thread-safe keep-alive connection pool for real downloads."""
+        if httpx.stream is not _ORIGINAL_HTTPX_STREAM:
+            yield
+            return
+        with self._session_lock:
+            if self._session_client is None:
+                pool = max(int(max_connections), 8)
+                self._session_client = httpx.Client(
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(30, read=120),
+                    limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool),
+                )
+            self._session_depth += 1
+        try:
+            yield
+        finally:
+            client_to_close = None
+            with self._session_lock:
+                self._session_depth -= 1
+                if self._session_depth == 0:
+                    client_to_close = self._session_client
+                    self._session_client = None
+            if client_to_close is not None:
+                client_to_close.close()
+
     def probe(self, url: str) -> float | None:
         """Bounded source timing; redirects are observed, never followed here."""
         started = time.monotonic()
@@ -331,13 +367,17 @@ class HTTPTransport:
             with _stream_github_archive(url, headers) as response:
                 yield response
             return
+        client = getattr(self, "_session_client", None) if httpx.stream is _ORIGINAL_HTTPX_STREAM else None
         with ExitStack() as stack:
             for attempt in range(3):
                 try:
-                    response = stack.enter_context(httpx.stream(
-                        "GET", url, headers=headers,
-                        follow_redirects=False, timeout=httpx.Timeout(30, read=120),
-                    ))
+                    if client is not None:
+                        response = stack.enter_context(client.stream("GET", url, headers=headers))
+                    else:
+                        response = stack.enter_context(httpx.stream(
+                            "GET", url, headers=headers,
+                            follow_redirects=False, timeout=httpx.Timeout(30, read=120),
+                        ))
                     break
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
                     # The request never produced a body byte, so asking again is
@@ -391,6 +431,9 @@ class ControlledDownloader:
     max_bytes: int = 100 * 1024**3
     max_stream_attempts: int = 3
     segment_bytes: int = 64 * 1024**2
+    max_workers: int = 6
+    parallel_chunk_bytes: int = 16 * 1024**2
+    parallel_min_bytes: int = 16 * 1024**2
     # Once the primary origin is proven unreachable, later files in the same
     # installation skip the repeated connect timeouts and try the mirror directly.
     primary_unreachable: bool = False
@@ -414,8 +457,15 @@ class ControlledDownloader:
             raise ValueError("DOWNLOAD_RESUME_BUDGET_INVALID")
         if type(self.segment_bytes) is not int or not 0 < self.segment_bytes <= 64 * 1024**2:
             raise ValueError("DOWNLOAD_SEGMENT_BUDGET_INVALID")
+        if type(self.max_workers) is not int or not 1 <= self.max_workers <= 16:
+            raise ValueError("DOWNLOAD_CONCURRENCY_BUDGET_INVALID")
+        if type(self.parallel_chunk_bytes) is not int or not 0 < self.parallel_chunk_bytes <= 64 * 1024**2:
+            raise ValueError("DOWNLOAD_SEGMENT_BUDGET_INVALID")
+        if type(self.parallel_min_bytes) is not int or self.parallel_min_bytes < 0:
+            raise ValueError("DOWNLOAD_SEGMENT_BUDGET_INVALID")
         cache.mkdir(parents=True, exist_ok=True)
         final = cache / spec.sha256
+        parts_dir = cache / (spec.sha256 + ".parts")
         if final.exists() and self.valid(final, spec):
             return final
         if self.before_transfer is not None:
@@ -423,6 +473,34 @@ class ControlledDownloader:
         partial = cache / (spec.sha256 + ".part")
         if partial.exists() and partial.stat().st_size >= spec.size and not self.valid(partial, spec):
             partial.unlink()
+            shutil.rmtree(parts_dir, ignore_errors=True)
+        range_stream = getattr(self.transport, "stream_range", None)
+        chunk_size = min(self.segment_bytes, self.parallel_chunk_bytes)
+        use_parallel = (
+            self.max_workers > 1
+            and range_stream is not None
+            and spec.size >= self.parallel_min_bytes
+            and spec.size > chunk_size
+        )
+        open_session = getattr(self.transport, "open_session", None)
+        with ExitStack() as session_stack:
+            if callable(open_session):
+                session_stack.enter_context(
+                    open_session(max_connections=(self.max_workers * 2 + 4) if use_parallel else 4)
+                )
+            if use_parallel:
+                self._download_parallel(spec, partial, parts_dir, chunk_size, progress=progress)
+            else:
+                self._download_sequential(spec, partial, progress=progress)
+        if not self.valid(partial, spec):
+            partial.unlink(missing_ok=True)
+            shutil.rmtree(parts_dir, ignore_errors=True)
+            raise ValueError("FILE_CHECKSUM_FAILED")
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        os.replace(partial, final)
+        return final
+
+    def _download_sequential(self, spec: PackageFile, partial: Path, *, progress=None) -> None:
         candidates = self._candidates(spec)
         candidate_index = 0
         retries = 0
@@ -473,11 +551,419 @@ class ControlledDownloader:
                 # Each success completes the next fixed block, bounding requests
                 # by 3 * (ceil(file_size / segment_bytes) + 1).
                 retries = 0
-        if not self.valid(partial, spec):
+
+    @staticmethod
+    def _segment_filename(start: int, end: int) -> str:
+        return f"{start:016d}-{end:016d}.part"
+
+    @staticmethod
+    def _plan_segments(prefix: int, total_size: int, chunk_size: int) -> list[tuple[int, int]]:
+        """Grid-aligned segments so paused/crashed runs reuse exact segment files."""
+        segments: list[tuple[int, int]] = []
+        pos = prefix
+        if pos < total_size:
+            first_end = min((pos // chunk_size + 1) * chunk_size, total_size) - 1
+            segments.append((pos, first_end))
+            pos = first_end + 1
+        while pos < total_size:
+            seg_end = min(pos + chunk_size, total_size) - 1
+            segments.append((pos, seg_end))
+            pos = seg_end + 1
+        return segments
+
+    @staticmethod
+    def _append_segment(partial: Path, seg_path: Path, *, expected_offset: int) -> None:
+        actual = partial.stat().st_size if partial.exists() else 0
+        if actual != expected_offset:
+            raise ValueError("DOWNLOAD_SEGMENT_SIZE_MISMATCH")
+        mode = "ab" if expected_offset else "wb"
+        with seg_path.open("rb") as src, partial.open(mode) as dst:
+            shutil.copyfileobj(src, dst, length=4 * 1024**2)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+    @staticmethod
+    def _write_full_stream(response, partial: Path, spec: PackageFile, *, progress=None) -> None:
+        reported = 0
+        with partial.open("wb") as output:
+            size = 0
+            try:
+                for chunk in response.iter_bytes():
+                    size += len(chunk)
+                    if size > spec.size:
+                        output.close()
+                        partial.unlink(missing_ok=True)
+                        raise ValueError("DOWNLOAD_SIZE_EXCEEDED")
+                    output.write(chunk)
+                    if progress is not None and size - reported >= 4 * 1024**2:
+                        reported = size
+                        progress(partial.stat().st_size)
+            finally:
+                if not output.closed:
+                    output.flush()
+                    os.fsync(output.fileno())
+        if progress is not None:
+            progress(partial.stat().st_size)
+        if size != spec.size:
             partial.unlink(missing_ok=True)
             raise ValueError("FILE_CHECKSUM_FAILED")
-        os.replace(partial, final)
-        return final
+
+    def _download_parallel(
+        self,
+        spec: PackageFile,
+        partial: Path,
+        parts_dir: Path,
+        chunk_size: int,
+        *,
+        progress=None,
+    ) -> None:
+        """Multi-threaded Range download with sliding-window commit into ``.part``."""
+        prefix = partial.stat().st_size if partial.exists() else 0
+        if prefix >= spec.size:
+            if self.valid(partial, spec):
+                shutil.rmtree(parts_dir, ignore_errors=True)
+                return
+            partial.unlink(missing_ok=True)
+            shutil.rmtree(parts_dir, ignore_errors=True)
+            prefix = 0
+        segments = self._plan_segments(prefix, spec.size, chunk_size)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        valid_lengths = {self._segment_filename(s, e): (e - s + 1) for s, e in segments}
+        for entry in list(parts_dir.iterdir()):
+            expected_len = valid_lengths.get(entry.name)
+            if expected_len is None:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                continue
+            try:
+                if entry.stat().st_size > expected_len:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                entry.unlink(missing_ok=True)
+
+        head = 0
+        while head < len(segments):
+            s, e = segments[head]
+            seg_path = parts_dir / self._segment_filename(s, e)
+            if seg_path.exists() and seg_path.stat().st_size == (e - s + 1):
+                self._append_segment(partial, seg_path, expected_offset=s)
+                seg_path.unlink(missing_ok=True)
+                head += 1
+            else:
+                break
+        segments = segments[head:]
+        if not segments:
+            shutil.rmtree(parts_dir, ignore_errors=True)
+            return
+
+        base_prefix = partial.stat().st_size if partial.exists() else 0
+        existing_part_bytes = sum(
+            (parts_dir / self._segment_filename(s, e)).stat().st_size
+            for s, e in segments
+            if (parts_dir / self._segment_filename(s, e)).exists()
+        )
+        confirmed_total = base_prefix + existing_part_bytes
+        last_reported = confirmed_total
+
+        candidates = self._candidates(spec)
+        state_lock = threading.Lock()
+        cond = threading.Condition(state_lock)
+        progress_lock = threading.Lock()
+        stop_event = threading.Event()
+        fatal_error: list[BaseException] = []
+        commit_idx = 0
+        next_dispatch_idx = 1
+        completed_segments: set[int] = set()
+        committing = False
+        worker_count = min(self.max_workers, len(segments))
+        max_window = max(worker_count * 4, 16)
+
+        def record_error(exc: BaseException) -> None:
+            with cond:
+                if not fatal_error or (
+                    isinstance(exc, InstallationInterrupted)
+                    and not isinstance(fatal_error[0], InstallationInterrupted)
+                ):
+                    fatal_error[:] = [exc]
+                stop_event.set()
+                cond.notify_all()
+
+        def sleep_interruptible(delay: float) -> None:
+            if self.sleep is time.sleep:
+                stop_event.wait(delay)
+            else:
+                self.sleep(delay)
+
+        def emit_progress(delta: int = 0, *, force: bool = False) -> None:
+            nonlocal confirmed_total, last_reported
+            should_emit = False
+            snapshot = 0
+            with state_lock:
+                confirmed_total += delta
+                if progress is not None and (force or confirmed_total - last_reported >= 4 * 1024**2):
+                    last_reported = confirmed_total
+                    snapshot = confirmed_total
+                    should_emit = True
+            if should_emit:
+                with progress_lock:
+                    if stop_event.is_set() and not force:
+                        return
+                    try:
+                        progress(snapshot)
+                    except BaseException as exc:
+                        record_error(exc)
+                        raise
+
+        def mark_completed_and_commit(idx: int) -> None:
+            nonlocal commit_idx, committing
+            with cond:
+                completed_segments.add(idx)
+                if committing or commit_idx not in completed_segments:
+                    cond.notify_all()
+                    return
+                committing = True
+            try:
+                while True:
+                    with cond:
+                        if commit_idx not in completed_segments or stop_event.is_set():
+                            committing = False
+                            cond.notify_all()
+                            return
+                        cur_idx = commit_idx
+                    s, e = segments[cur_idx]
+                    seg_path = parts_dir / self._segment_filename(s, e)
+                    self._append_segment(partial, seg_path, expected_offset=s)
+                    seg_path.unlink(missing_ok=True)
+                    with cond:
+                        completed_segments.discard(cur_idx)
+                        commit_idx += 1
+                        cond.notify_all()
+            except BaseException as exc:
+                with cond:
+                    committing = False
+                    cond.notify_all()
+                record_error(exc)
+                raise
+
+        def stream_segment_body(response, seg_path: Path, seg_start: int, seg_end: int, seg_offset: int) -> bool:
+            seg_len = seg_end - seg_start + 1
+            written = seg_offset
+            with seg_path.open("ab" if seg_offset else "wb") as output:
+                try:
+                    for chunk in response.iter_bytes():
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > seg_len:
+                            output.close()
+                            seg_path.unlink(missing_ok=True)
+                            raise ValueError("DOWNLOAD_SIZE_EXCEEDED")
+                        output.write(chunk)
+                        emit_progress(len(chunk))
+                        if stop_event.is_set():
+                            return False
+                finally:
+                    if not output.closed:
+                        output.flush()
+                        os.fsync(output.fileno())
+            if stop_event.is_set():
+                return False
+            if written != seg_len:
+                seg_path.unlink(missing_ok=True)
+                raise ValueError("DOWNLOAD_SEGMENT_SIZE_MISMATCH")
+            emit_progress(0, force=True)
+            return True
+
+        def download_segment(idx: int, start_candidate: int, *, initial_retries: int = 0) -> None:
+            s, e = segments[idx]
+            seg_len = e - s + 1
+            seg_path = parts_dir / self._segment_filename(s, e)
+            if seg_path.exists() and seg_path.stat().st_size == seg_len:
+                mark_completed_and_commit(idx)
+                return
+            cand_idx = start_candidate
+            retries = initial_retries
+            while not stop_event.is_set():
+                seg_offset = seg_path.stat().st_size if seg_path.exists() else 0
+                if seg_offset >= seg_len:
+                    mark_completed_and_commit(idx)
+                    return
+                url = candidates[cand_idx][1]
+                try:
+                    with self._open(spec, url, s + seg_offset, e) as response:
+                        if response.status_code in RETRYABLE_STATUS:
+                            raise DownloadRetryable(response.status_code, _retry_after_seconds(response))
+                        if response.status_code != 206:
+                            if response.status_code == 200:
+                                raise ValueError("INVALID_RESUME_RANGE")
+                            raise ValueError("DOWNLOAD_HTTP_REJECTED")
+                        expected = f"bytes {s + seg_offset}-{e}/{spec.size}"
+                        if response.headers.get("content-range") != expected:
+                            raise ValueError("INVALID_RESUME_RANGE")
+                        finished = stream_segment_body(response, seg_path, s, e, seg_offset)
+                        if not finished:
+                            return
+                    mark_completed_and_commit(idx)
+                    return
+                except InstallationInterrupted as exc:
+                    record_error(exc)
+                    return
+                except DownloadRetryable as exc:
+                    retries += 1
+                    if retries >= self.max_stream_attempts:
+                        record_error(ValueError(f"DOWNLOAD_HTTP_REJECTED:{exc.status}"))
+                        return
+                    sleep_interruptible(self._backoff(retries, exc.retry_after))
+                except DownloadStreamInterrupted as exc:
+                    retries += 1
+                    if retries >= self.max_stream_attempts:
+                        record_error(exc)
+                        return
+                    cand_idx = (cand_idx + 1) % len(candidates)
+                except ValueError as exc:
+                    if str(exc) == "DOWNLOAD_HTTP_REJECTED":
+                        if cand_idx + 1 < len(candidates):
+                            cand_idx += 1
+                            continue
+                        if cand_idx and 0 < retries < self.max_stream_attempts - 1:
+                            retries += 1
+                            cand_idx = 0
+                            continue
+                    if str(exc).startswith("DOWNLOAD_CONNECTION_FAILED"):
+                        retries += 1
+                        if candidates[cand_idx][0] == "primary":
+                            self.primary_unreachable = True
+                        if cand_idx + 1 < len(candidates) and retries < self.max_stream_attempts:
+                            cand_idx += 1
+                            continue
+                    record_error(exc)
+                    return
+                except BaseException as exc:
+                    record_error(exc)
+                    return
+
+        def worker_loop(start_candidate: int) -> None:
+            nonlocal next_dispatch_idx
+            while not stop_event.is_set():
+                with cond:
+                    while (
+                        not stop_event.is_set()
+                        and next_dispatch_idx < len(segments)
+                        and (next_dispatch_idx - commit_idx) >= max_window
+                    ):
+                        cond.wait(timeout=0.5)
+                    if stop_event.is_set() or next_dispatch_idx >= len(segments):
+                        return
+                    idx = next_dispatch_idx
+                    next_dispatch_idx += 1
+                download_segment(idx, start_candidate)
+
+        # Bootstrap on Segment 0: verify Range support and working candidate before
+        # fanning out peer workers so HTTP 200 servers or unreachable primaries never
+        # trigger duplicate full-file downloads or connection storms.
+        cand_idx = 0
+        retries = 0
+        while True:
+            s0, e0 = segments[0]
+            seg0_path = parts_dir / self._segment_filename(s0, e0)
+            seg0_offset = seg0_path.stat().st_size if seg0_path.exists() else 0
+            url = candidates[cand_idx][1]
+            executor: ThreadPoolExecutor | None = None
+            futures = []
+            seg0_interrupt_exc: DownloadStreamInterrupted | None = None
+            range_confirmed = False
+            try:
+                with self._open(spec, url, s0 + seg0_offset, e0) as response:
+                    if response.status_code in RETRYABLE_STATUS:
+                        raise DownloadRetryable(response.status_code, _retry_after_seconds(response))
+                    if response.status_code not in {200, 206}:
+                        raise ValueError("DOWNLOAD_HTTP_REJECTED")
+                    if response.status_code == 200:
+                        shutil.rmtree(parts_dir, ignore_errors=True)
+                        self._write_full_stream(response, partial, spec, progress=progress)
+                        return
+                    expected = f"bytes {s0 + seg0_offset}-{e0}/{spec.size}"
+                    if response.headers.get("content-range") != expected:
+                        raise ValueError("INVALID_RESUME_RANGE")
+                    range_confirmed = True
+                    if worker_count > 1:
+                        executor = ThreadPoolExecutor(
+                            max_workers=worker_count - 1,
+                            thread_name_prefix="shine-dl",
+                        )
+                        futures = [executor.submit(worker_loop, cand_idx) for _ in range(worker_count - 1)]
+                    try:
+                        finished = stream_segment_body(response, seg0_path, s0, e0, seg0_offset)
+                        if finished:
+                            mark_completed_and_commit(0)
+                    except DownloadStreamInterrupted as exc:
+                        seg0_interrupt_exc = exc
+                    except BaseException as exc:
+                        record_error(exc)
+                if seg0_interrupt_exc is not None and not stop_event.is_set():
+                    if 1 >= self.max_stream_attempts:
+                        record_error(seg0_interrupt_exc)
+                    else:
+                        download_segment(0, (cand_idx + 1) % len(candidates), initial_retries=1)
+                if not stop_event.is_set():
+                    worker_loop(cand_idx)
+                break
+            except DownloadRetryable as exc:
+                retries += 1
+                if retries >= self.max_stream_attempts:
+                    raise ValueError(f"DOWNLOAD_HTTP_REJECTED:{exc.status}") from None
+                self.sleep(self._backoff(retries, exc.retry_after))
+            except DownloadStreamInterrupted:
+                retries += 1
+                if retries >= self.max_stream_attempts:
+                    if partial.exists() and self.valid(partial, spec):
+                        return
+                    raise
+                # A 200 fallback stream may have written a partial prefix before dropping;
+                # recompute remaining segments from actual bytes on disk.
+                new_prefix = partial.stat().st_size if partial.exists() else 0
+                if new_prefix >= spec.size and self.valid(partial, spec):
+                    return
+                segments = self._plan_segments(new_prefix, spec.size, chunk_size)
+                parts_dir.mkdir(parents=True, exist_ok=True)
+                confirmed_total = new_prefix
+                last_reported = new_prefix
+                worker_count = min(self.max_workers, len(segments))
+                max_window = max(worker_count * 4, 16)
+                cand_idx = (cand_idx + 1) % len(candidates)
+            except ValueError as exc:
+                if range_confirmed:
+                    record_error(exc)
+                    break
+                if str(exc) == "DOWNLOAD_HTTP_REJECTED":
+                    if cand_idx + 1 < len(candidates):
+                        cand_idx += 1
+                        continue
+                    if cand_idx and 0 < retries < self.max_stream_attempts - 1:
+                        retries += 1
+                        cand_idx = 0
+                        continue
+                if not str(exc).startswith("DOWNLOAD_CONNECTION_FAILED"):
+                    raise
+                retries += 1
+                if candidates[cand_idx][0] == "primary":
+                    self.primary_unreachable = True
+                if cand_idx + 1 >= len(candidates) or retries >= self.max_stream_attempts:
+                    raise
+                cand_idx += 1
+            finally:
+                if executor is not None:
+                    for fut in futures:
+                        fut.result()
+                    executor.shutdown(wait=True)
+
+        if fatal_error:
+            raise fatal_error[0]
+        if progress is not None and partial.exists():
+            progress(partial.stat().st_size)
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
     def _candidates(self, spec: PackageFile):
         """The transport candidates of one pinned file, primary origin first.
@@ -612,6 +1098,43 @@ class ControlledDownloader:
             if size != expected_size:
                 partial.unlink(missing_ok=True)
                 raise ValueError("DOWNLOAD_SEGMENT_SIZE_MISMATCH" if end is not None else "FILE_CHECKSUM_FAILED")
+
+    @staticmethod
+    def partial_bytes(cache: Path, spec: PackageFile) -> int:
+        """Real bytes already on disk across ``<sha>.part`` and ``<sha>.parts/``."""
+        partial = cache / (spec.sha256 + ".part")
+        try:
+            prefix = partial.stat().st_size
+        except OSError:
+            prefix = 0
+        if prefix >= spec.size:
+            return 0
+        total = prefix
+        parts_dir = cache / (spec.sha256 + ".parts")
+        if parts_dir.is_dir():
+            seen: list[tuple[int, int]] = []
+            try:
+                entries = sorted(parts_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                entries = []
+            for entry in entries:
+                match = _PART_NAME_RE.match(entry.name)
+                if not match:
+                    continue
+                start, end = int(match.group(1)), int(match.group(2))
+                if start < prefix or start > end or end >= spec.size:
+                    continue
+                if seen and start <= seen[-1][1]:
+                    continue
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    continue
+                seg_len = end - start + 1
+                if 0 < size <= seg_len:
+                    seen.append((start, end))
+                    total += size
+        return min(spec.size, total)
 
     @staticmethod
     def valid(path, spec):
