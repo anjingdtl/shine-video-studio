@@ -366,3 +366,131 @@ def test_p5_subtitle_font_size_validation_and_ass_conversion(tmp_path):
         assert d2.status_code == 201
         assert d2.json()["delivery"]["version"] == 2
         assert seen_font_sizes == [28, 64]
+
+
+def test_p5_default_no_subtitles_and_srt_omits_speaker_prefix(tmp_path):
+    """Bugs 2 & 3: default delivery produces no subtitles; explicit SRT emits dialogue text only."""
+    from sqlalchemy import select
+
+    from shine.manual4.delivery.assembler import INCLUDE_SUBTITLES_DEFAULT, M4ClipSpec, build_episode_srt
+    from shine.manual4.storage.models import M4AuditEvent
+
+    assert INCLUDE_SUBTITLES_DEFAULT is False
+
+    # Direct unit test: speaker name & parenthetical voice annotation never enter SRT text.
+    clip = M4ClipSpec(
+        job_id="j1",
+        shot_id="s1",
+        shot_code="ep01-s01",
+        storage_path="renders/s1.mp4",
+        expected_sha256="a" * 64,
+        in_s=0.0,
+        out_s=6.0,
+        target_width=1344,
+        target_height=768,
+    )
+    unit_srt = build_episode_srt(
+        [
+            (
+                clip,
+                [
+                    {
+                        "speaker": "张传勋（普通话，年轻男声偏圆，语气随意，语速偏快，音量中，得意）",
+                        "text": "电教楼旁有条小路，直通宿舍。",
+                    },
+                    {
+                        "speaker": "旁白（男声，沉稳，叙述调，音量中）",
+                        "text": "夜风吹过教学楼的走廊。",
+                    },
+                ],
+            )
+        ]
+    )
+    assert "电教楼旁有条小路，直通宿舍。" in unit_srt
+    assert "夜风吹过教学楼的走廊。" in unit_srt
+    for forbidden in ("张传勋", "旁白", "普通话", "年轻男声", "沉稳", "："):
+        assert forbidden not in unit_srt
+
+    app, _data_dir = _setup_m4_client(tmp_path)
+    app.state.m4_delivery_assembler_stub = lambda *, episode_code, **_kw: {
+        "bytes": make_mp4_fixture(duration_s=10.0, width=672, height=384, fps=24),
+        "is_mock": True,
+    }
+    with TestClient(app) as client:
+        pid, ep_id, shots = _setup_ready_two_shot_project(client)
+        with app.state.m4_session_factory.begin() as mdb:
+            mdb.get(M4Shot, shots[0]["id"]).dialogue = [
+                {
+                    "speaker": "张传勋（普通话，年轻男声偏圆，语气随意，语速偏快，音量中，得意）",
+                    "text": "电教楼旁有条小路，直通宿舍。",
+                }
+            ]
+        client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"scope_kind": "project", "provider": "mock", "resolution_scale": 0.5},
+        )
+        execute_next_m4_run(
+            app.state.session_factory,
+            app.state.m4_session_factory,
+            app.state.settings,
+            app.state.m4_root,
+            worker_id="p5-default-sub-w",
+            video_stub=lambda *, shot_code, duration_s, width, height, **_kw: {
+                "bytes": make_mp4_fixture(duration_s=duration_s, width=width, height=height, fps=24),
+                "filename": f"{shot_code}.mp4",
+                "is_mock": True,
+            },
+        )
+
+        # Delivery state exposes the single default fact.
+        state_resp = client.get(f"/api/v1/manual4/projects/{pid}/delivery/state").json()
+        assert state_resp["assembly_defaults"]["include_subtitles"] is False
+
+        # Default assembly without include_subtitles produces NO subtitles.
+        d_default = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={},
+        )
+        assert d_default.status_code == 201, d_default.text
+        deliv_default = d_default.json()["delivery"]
+        assert deliv_default["has_subtitles"] is False
+        assert deliv_default["subtitle_url"] is None
+
+        # Explicit opt-in produces SRT with dialogue text only (no speaker prefix / voice description).
+        d_sub = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"include_subtitles": True},
+        )
+        assert d_sub.status_code == 201, d_sub.text
+        deliv_sub = d_sub.json()["delivery"]
+        assert deliv_sub["has_subtitles"] is True
+        assert deliv_sub["subtitle_url"] is not None
+        srt_body = client.get(deliv_sub["subtitle_url"]).text
+        assert "电教楼旁有条小路，直通宿舍。" in srt_body
+        assert "张传勋" not in srt_body
+        assert "普通话" not in srt_body
+        assert "年轻男声" not in srt_body
+
+        # Audit events truthfully record include_subtitles & has_subtitles for both deliveries.
+        with app.state.m4_session_factory() as mdb:
+            ev_default = mdb.scalar(
+                select(M4AuditEvent).where(
+                    M4AuditEvent.event_type == "M4_DELIVERY_ASSEMBLED",
+                    M4AuditEvent.entity_id == deliv_default["id"],
+                )
+            )
+            ev_sub = mdb.scalar(
+                select(M4AuditEvent).where(
+                    M4AuditEvent.event_type == "M4_DELIVERY_ASSEMBLED",
+                    M4AuditEvent.entity_id == deliv_sub["id"],
+                )
+            )
+            assert ev_default is not None
+            assert ev_default.payload["include_subtitles"] is False
+            assert ev_default.payload["has_subtitles"] is False
+            assert ev_sub is not None
+            assert ev_sub.payload["include_subtitles"] is True
+            assert ev_sub.payload["has_subtitles"] is True

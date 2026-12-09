@@ -1287,6 +1287,11 @@ export type M4DeliveryEpisode = {
 export type M4DeliveryState = {
   confirmed_revision: { id: string; revision: number } | null;
   has_active_run?: boolean;
+  assembly_defaults?: {
+    include_subtitles: boolean;
+    burn_subtitles: boolean;
+    subtitle_font_size: number;
+  };
   episodes: M4DeliveryEpisode[];
   deliveries: M4Delivery[];
   readiness: M4Overview['readiness'];

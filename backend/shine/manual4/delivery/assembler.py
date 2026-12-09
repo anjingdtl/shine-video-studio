@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from shine.manual4.materials.probe import probe_file
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 
+INCLUDE_SUBTITLES_DEFAULT = False
 SUBTITLE_FONT_SIZE_DEFAULT = 40
 SUBTITLE_FONT_SIZE_MIN = 12
 SUBTITLE_FONT_SIZE_MAX = 96
@@ -123,10 +124,8 @@ def build_episode_srt(clips: list[tuple[M4ClipSpec, list[dict[str, Any]]]]) -> s
             for idx, line in enumerate(lines):
                 start = cursor_s + idx * slice_dur
                 end = min(cursor_s + dur, start + slice_dur)
-                speaker = str(line.get("speaker") or "").strip()
                 text = str(line.get("text") or "").strip()
-                rendered = f"{speaker}：{text}" if speaker else text
-                blocks.append(f"{cue_idx}\n{_srt_stamp(start)} --> {_srt_stamp(end)}\n{rendered}\n")
+                blocks.append(f"{cue_idx}\n{_srt_stamp(start)} --> {_srt_stamp(end)}\n{text}\n")
                 cue_idx += 1
         cursor_s += dur
     return "\n".join(blocks)

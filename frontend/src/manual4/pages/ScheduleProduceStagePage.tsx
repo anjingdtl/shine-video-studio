@@ -457,12 +457,18 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   };
 
   const handleFreezePrompt = async (shot: M4ProductionShot) => {
+    const submittedText = promptTextForShot(shot);
     setBusyKey(`freeze:${shot.id}`);
     try {
-      const res = await freezeM4Prompt(projectId, shot.id, promptTextForShot(shot));
+      const res = await freezeM4Prompt(projectId, shot.id, submittedText);
       clearDraftEdits([shot.id]);
       await applyState(res.state);
-      onMessage?.(`已冻结 H3 原文提示词（版本 ${res.prompt.revision}）。`);
+      const narratorAppended = res.prompt.prompt_text !== submittedText;
+      onMessage?.(
+        narratorAppended
+          ? `已冻结 H3 提示词（版本 ${res.prompt.revision}；已按旁白台词补入画外音合同句并写入冻结文本）。`
+          : `已冻结 H3 原文提示词（版本 ${res.prompt.revision}）。`,
+      );
     } catch (err) {
       onMessage?.(`冻结失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -2101,7 +2107,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       <span className={`m4-badge ${sh.prompt_valid_for_run ? 'ok' : 'warn'}`}>
                         {sh.prompt_valid_for_run
                           ? `H3 已冻结${hasUnfrozenEdits ? ' · 有未冻结的改动' : ''}`
-                          : `待冻结（${sh.prompt_invalid_reason ?? '未冻结'}）`}
+                          : sh.prompt_invalid_reason === 'M4_NARRATOR_CONTRACT_REQUIRED'
+                            ? '待重新冻结（旁白缺少画外音合同句）'
+                            : `待冻结（${sh.prompt_invalid_reason ?? '未冻结'}）`}
                       </span>
                       {lj && (
                         <span className={`m4-badge ${lj.status === 'PASSED' ? 'ok' : lj.status === 'FAILED' ? 'warn' : 'busy'}`}>

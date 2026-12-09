@@ -270,12 +270,13 @@ def test_two_view_step_specs_prompts_note_and_scene_helpers():
     assert "direct front view head-and-shoulders studio portrait" in cu_pos
     assert "generous empty headroom above the entire head" in cu_pos
     assert "both complete outer shoulders" in cu_pos
-    assert "facial features" in cu_pos and "hairstyle" in cu_pos and "headwear" in cu_pos
+    assert "exact same character from the reference image" in cu_pos
+    assert "facial features" in cu_pos and "hairstyle" in cu_pos
     assert "#E8EAED" in cu_pos
     assert not cu_pos.startswith("<mva>")
     for required_cu_neg in (
+        "cropped head",
         "cropped hair",
-        "cropped topknot",
         "cropped shoulders",
         "waist",
         "belt",
@@ -285,8 +286,39 @@ def test_two_view_step_specs_prompts_note_and_scene_helpers():
         "full body",
     ):
         assert required_cu_neg in cu_neg
+    for forbidden_costume in (
+        "high bun",
+        "topknot",
+        "hairpin",
+        "headwear",
+        "chest armor",
+        "armor",
+        "pauldron",
+        "breastplate",
+        "robe",
+    ):
+        assert forbidden_costume not in cu_pos.lower()
+        assert forbidden_costume not in cu_neg.lower()
 
     # Right view prompt: headless full-body human physique + complete outfit, no gore, no empty clothes.
+    fb_plain_pos, fb_plain_neg = cs.build_step_prompts("fullbody_headless")
+    assert "exact same character from the reference image" in fb_plain_pos
+    assert "zero cropping of torso, arms, hands, legs, or feet" in fb_plain_pos
+    for forbidden_costume in (
+        "high bun",
+        "topknot",
+        "hairpin",
+        "headwear",
+        "armor",
+        "pauldron",
+        "breastplate",
+        "robe",
+        "trousers",
+        "skirt",
+    ):
+        assert forbidden_costume not in fb_plain_pos.lower()
+        assert forbidden_costume not in fb_plain_neg.lower()
+
     fb_pos, fb_neg = cs.build_step_prompts(
         "fullbody_headless",
         note="tall athletic build, dark blue Ming martial robe, leather belt and black boots",
@@ -320,7 +352,7 @@ def test_two_view_step_specs_prompts_note_and_scene_helpers():
         "helmet",
         "empty clothes",
         "flat lay",
-        "floating armor",
+        "floating clothes",
         "mannequin",
         "clothes hanger",
         "blood",

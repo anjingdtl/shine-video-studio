@@ -1253,3 +1253,146 @@ def test_p4_batch_freeze_prompts_survives_concurrent_worker_heartbeat(tmp_path):
             stop.set()
             t.join(timeout=5)
         assert hb_errors == []
+
+
+def test_p4_narrator_contract_convergence_freeze_and_legacy_refreeze(tmp_path):
+    """Bug 1: single narrator adjudicator + visible freeze contract + no silent rewrite of old frozen prompts."""
+    import hashlib
+
+    from shine.foundation.h3_audio import ensure_h3_execution_prompt_contract, narrator_sentence
+    from shine.manual4.h3 import spec_review as m4_spec_review
+    from shine.manual4.storage.models import M4AuditEvent, M4ManualPromptRevision, M4Shot
+
+    # Single source of truth: mirrored narrator vocabulary & helper are removed from manual4.
+    assert not hasattr(m4_spec_review, "NARRATOR_SPEAKER_NAMES")
+    assert not hasattr(m4_spec_review, "_is_narrator")
+
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        s1_id, s2_id = shots[0]["id"], shots[1]["id"]
+
+        # s1 has narrator with parenthetical voice description; s2 has on-screen character with voice description.
+        with app.state.m4_session_factory.begin() as mdb:
+            mdb.get(M4Shot, s1_id).dialogue = [
+                {"speaker": "旁白（男声，沉稳，叙述调，音量中）", "text": "那年秋天的校园很安静。"}
+            ]
+            mdb.get(M4Shot, s2_id).dialogue = [
+                {"speaker": "林晚（普通话，年轻女声，轻声）", "text": "前面就是电教楼。"}
+            ]
+
+        # 1. Draft review flags H3_NARRATOR; preview visibly includes narrator_sentence().
+        draft_text_s1 = "detailed_description:\n<Subject 1> walks quietly down the hallway."
+        draft_s1 = client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1_id}/prompt/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": draft_text_s1, "operation": "save"},
+        )
+        assert draft_s1.status_code == 200, draft_s1.text
+        assert "H3_NARRATOR" in {w["code"] for w in draft_s1.json()["prompt"]["warnings"]}
+
+        preview_s1 = client.put(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1_id}/prompt/draft",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": draft_text_s1, "operation": "preview"},
+        )
+        assert preview_s1.status_code == 200, preview_s1.text
+        assert narrator_sentence() in preview_s1.json()["preview"]["prompt_text"]
+
+        # 2. Freeze s1 -> narrator_sentence() lands in frozen prompt_text, prompt_sha256, and audit event.
+        frozen_s1 = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1_id}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": draft_text_s1},
+        )
+        assert frozen_s1.status_code == 200, frozen_s1.text
+        p1 = frozen_s1.json()["prompt"]
+        assert narrator_sentence() in p1["prompt_text"]
+        assert p1["prompt_sha256"] == hashlib.sha256(p1["prompt_text"].encode("utf-8")).hexdigest()
+        assert "H3_NARRATOR" not in {w["code"] for w in p1["warnings"]}
+
+        # 3. Freeze s2 (non-narrator) -> text stays byte-for-byte unchanged.
+        draft_text_s2 = "detailed_description:\n<Subject 1> points toward the teaching building."
+        frozen_s2 = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{s2_id}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": draft_text_s2},
+        )
+        assert frozen_s2.status_code == 200, frozen_s2.text
+        p2 = frozen_s2.json()["prompt"]
+        assert p2["prompt_text"] == draft_text_s2
+        assert narrator_sentence() not in p2["prompt_text"]
+        assert p2["prompt_sha256"] == hashlib.sha256(draft_text_s2.encode("utf-8")).hexdigest()
+
+        with app.state.m4_session_factory() as mdb:
+            ev1 = mdb.scalar(
+                select(M4AuditEvent).where(
+                    M4AuditEvent.event_type == "M4_PROMPT_FROZEN",
+                    M4AuditEvent.entity_id == p1["id"],
+                )
+            )
+            ev2 = mdb.scalar(
+                select(M4AuditEvent).where(
+                    M4AuditEvent.event_type == "M4_PROMPT_FROZEN",
+                    M4AuditEvent.entity_id == p2["id"],
+                )
+            )
+            assert ev1 is not None and ev1.payload["narrator_contract_appended"] is True
+            assert ev2 is not None and ev2.payload["narrator_contract_appended"] is False
+
+        # 4. Simulate historical already-frozen prompt missing narrator_sentence():
+        #    MUST NOT be silently rewritten; run creation refuses with M4_NARRATOR_CONTRACT_REQUIRED,
+        #    and re-freezing supersedes the old revision without mutating its historical bytes.
+        legacy_text = "detailed_description:\nLegacy frozen prompt without narrator sentence."
+        legacy_sha = hashlib.sha256(legacy_text.encode("utf-8")).hexdigest()
+        with app.state.m4_session_factory.begin() as mdb:
+            row = mdb.get(M4ManualPromptRevision, p1["id"])
+            row.prompt_text = legacy_text
+            row.prompt_sha256 = legacy_sha
+
+        state_before = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        s1_state = next(s for s in state_before["episodes"][0]["shots"] if s["id"] == s1_id)
+        assert s1_state["prompt_valid_for_run"] is False
+        assert s1_state["prompt_invalid_reason"] == "M4_NARRATOR_CONTRACT_REQUIRED"
+        assert s1_state["frozen_prompt"]["prompt_text"] == legacy_text
+        assert s1_state["frozen_prompt"]["prompt_sha256"] == legacy_sha
+
+        blocked = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"scope_kind": "project", "provider": "mock", "resolution_scale": 0.5},
+        )
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()["detail"]["code"] == "M4_MANUAL_PROMPT_INVALIDATED"
+        assert blocked.json()["detail"]["reason"] == "M4_NARRATOR_CONTRACT_REQUIRED"
+
+        # Re-freezing resolves cleanly while preserving old revision history.
+        refrozen = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{s1_id}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": legacy_text},
+        )
+        assert refrozen.status_code == 200, refrozen.text
+        p1_new = refrozen.json()["prompt"]
+        assert p1_new["revision"] == p1["revision"] + 1
+        assert narrator_sentence() in p1_new["prompt_text"]
+        assert p1_new["prompt_sha256"] != legacy_sha
+        with app.state.m4_session_factory() as mdb:
+            old_row = mdb.get(M4ManualPromptRevision, p1["id"])
+            assert old_row.status == "SUPERSEDED"
+            assert old_row.prompt_text == legacy_text
+            assert old_row.prompt_sha256 == legacy_sha
+
+        # 5. Execution prompt contract maps narrator speaker to off-screen narrator, never <Subject 1>.
+        enforced = ensure_h3_execution_prompt_contract(
+            p1_new["prompt_text"],
+            references=[{"use_as": "image", "h3_label": "<Subject 1>", "role_label": "林晚", "image_slot": 1}],
+            dialogue=[{"speaker": "旁白（男声，沉稳，叙述调，音量中）", "text": "那年秋天的校园很安静。"}],
+            project_language="Chinese",
+        )
+        expected_line = (
+            "An off-screen narrator (S1) says in Mandarin Chinese: "
+            "<d>[Chinese] 那年秋天的校园很安静。</d>"
+        )
+        assert expected_line in enforced
+        assert "<Subject 1> (S1) says" not in enforced

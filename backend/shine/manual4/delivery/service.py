@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.delivery.assembler import (
+    INCLUDE_SUBTITLES_DEFAULT,
     SUBTITLE_FONT_SIZE_DEFAULT,
     M4ClipSpec,
     assemble_m4_episode_reel,
@@ -411,6 +412,11 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
     return {
         "confirmed_revision": {"id": confirmed.id, "revision": confirmed.revision} if confirmed else None,
         "has_active_run": active_run is not None,
+        "assembly_defaults": {
+            "include_subtitles": INCLUDE_SUBTITLES_DEFAULT,
+            "burn_subtitles": False,
+            "subtitle_font_size": SUBTITLE_FONT_SIZE_DEFAULT,
+        },
         "episodes": episodes_data,
         "deliveries": [
             _serialize_delivery(d, acc_by_deliv.get(d.id), episode_shot_ids=ep_shot_ids_map.get(d.episode_id))
@@ -471,7 +477,7 @@ def assemble_episode_delivery(
     actor: str,
     shot_ids: list[str] | None = None,
     job_overrides: dict[str, str] | None = None,
-    include_subtitles: bool = True,
+    include_subtitles: bool = INCLUDE_SUBTITLES_DEFAULT,
     burn_subtitles: bool = False,
     subtitle_font_size: int = SUBTITLE_FONT_SIZE_DEFAULT,
     assembler_stub: Any = None,
@@ -551,6 +557,7 @@ def assemble_episode_delivery(
 
     font_size = clamp_m4_subtitle_font_size(subtitle_font_size)
     srt_text = build_episode_srt([(c, d) for c, d, _j in clips_with_dialogue]) if include_subtitles else ""
+    effective_burn = bool(burn_subtitles and srt_text.strip())
     edl = [
         {
             "ordinal": idx,
@@ -566,8 +573,8 @@ def assemble_episode_delivery(
     shots_digest = _canonical_sha(
         {
             "edl": edl,
-            "burn_subtitles": burn_subtitles,
-            "subtitle_font_size": font_size if (burn_subtitles and srt_text.strip()) else None,
+            "burn_subtitles": effective_burn,
+            "subtitle_font_size": font_size if effective_burn else None,
             "srt": srt_text,
         }
     )
@@ -615,7 +622,7 @@ def assemble_episode_delivery(
         if "burn_subtitles" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            stub_kwargs["burn_subtitles"] = burn_subtitles
+            stub_kwargs["burn_subtitles"] = effective_burn
         if "subtitle_font_size" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
@@ -640,7 +647,7 @@ def assemble_episode_delivery(
             [c for c, _d, _j in clips_with_dialogue],
             out_filename=out_filename,
             subtitle_srt=srt_text,
-            burn_subtitles=burn_subtitles,
+            burn_subtitles=effective_burn,
             subtitle_font_size=font_size,
         )
         deliv_qc = run_m4_technical_qc(
@@ -701,8 +708,10 @@ def assemble_episode_delivery(
                 "version": next_ver,
                 "sha256": out_meta["sha256"],
                 "is_mock": is_mock,
-                "burn_subtitles": burn_subtitles,
-                "subtitle_font_size": font_size if (burn_subtitles and srt_text.strip()) else None,
+                "include_subtitles": bool(include_subtitles),
+                "has_subtitles": bool(srt_text.strip()),
+                "burn_subtitles": effective_burn,
+                "subtitle_font_size": font_size if effective_burn else None,
             },
         )
     )

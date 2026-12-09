@@ -11,7 +11,13 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.foundation.h3_audio import sanitize_h3_camera_and_motion_text, strip_h3_markdown_formatting
+from shine.foundation.h3_audio import (
+    ensure_narrator_contract,
+    has_narrator_contract,
+    has_narrator_dialogue,
+    sanitize_h3_camera_and_motion_text,
+    strip_h3_markdown_formatting,
+)
 from shine.foundation.h3_references import video_reference_purpose
 from shine.manual4.contracts.schemas import canonical_digest
 from shine.manual4.contracts.video_reference import (
@@ -429,6 +435,8 @@ def validate_frozen_prompt_for_shot(
         )
     if prompt_row.reference_manifest_sha256 != manifest_digest(manifest):
         return False, "M4_REFERENCE_MANIFEST_CHANGED"
+    if has_narrator_dialogue(shot.dialogue) and not has_narrator_contract(prompt_row.prompt_text):
+        return False, "M4_NARRATOR_CONTRACT_REQUIRED"
     return True, None
 
 
@@ -541,6 +549,7 @@ def preview_prompt_draft(
         suggestions["non_diegetic_music"] = "N/A"
     sections.update(suggestions)
     text = "\n\n".join(f"{name}:\n{sections.get(name, '')}" for name in REF_SECTION_ORDER)
+    text, _narrator_appended = ensure_narrator_contract(text, shot.dialogue)
     guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
     return {
         "tier": tier,
@@ -704,6 +713,8 @@ def freeze_prompt(
     if not text.strip():
         raise HTTPException(422, {"code": "M4_PROMPT_EMPTY", "message": "人工 H3 提示词不能为空，请填写后冻结。"})
 
+    text, narrator_contract_appended = ensure_narrator_contract(text, shot.dialogue)
+
     guide_slot = shot_continuity_guide_slot(m4_db, shot, manifest)
     warnings = review_h3_prompt(
         text,
@@ -764,6 +775,7 @@ def freeze_prompt(
                 "revision": frozen.revision,
                 "prompt_sha256": p_sha,
                 "reference_manifest_sha256": m_sha,
+                "narrator_contract_appended": narrator_contract_appended,
             },
         )
     )

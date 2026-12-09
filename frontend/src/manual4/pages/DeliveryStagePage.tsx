@@ -95,7 +95,8 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
   const [selectedShotIdsByEp, setSelectedShotIdsByEp] = useState<Record<string, string[]>>({});
   const [retakeConfirmShotId, setRetakeConfirmShotId] = useState<string | null>(null);
   const [retakeSeedByShot, setRetakeSeedByShot] = useState<Record<string, number>>({});
-  const [includeSubtitles, setIncludeSubtitles] = useState(true);
+  const [includeSubtitles, setIncludeSubtitles] = useState(false);
+  const subtitleOptionTouchedRef = useRef(false);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
   const [subtitleFontSize, setSubtitleFontSize] = useState<number>(() => readStoredFontSize(projectId));
   const [watchedByDeliv, setWatchedByDeliv] = useState<Record<string, boolean>>({});
@@ -123,6 +124,10 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
     try {
       const data = await fetchM4DeliveryState(projectId);
       setState(data);
+      if (!subtitleOptionTouchedRef.current && data.assembly_defaults) {
+        setIncludeSubtitles(Boolean(data.assembly_defaults.include_subtitles));
+        setBurnSubtitles(Boolean(data.assembly_defaults.burn_subtitles));
+      }
     } catch (err) {
       if (!opts?.silent) {
         onMessage?.(`读取四阶成片状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -371,7 +376,12 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
               <input
                 type="checkbox"
                 checked={includeSubtitles}
-                onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  subtitleOptionTouchedRef.current = true;
+                  setIncludeSubtitles(checked);
+                  if (!checked) setBurnSubtitles(false);
+                }}
               />
               生成外挂 SRT 字幕
             </label>

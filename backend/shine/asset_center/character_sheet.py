@@ -91,16 +91,16 @@ CHARACTER_SHEET_NEGATIVE_PROMPT = (
     "extra limbs, cropped feet, cluttered background, busy scenery, frame border"
 )
 CHARACTER_SHEET_CLOSEUP_NEGATIVE_PROMPT = (
-    "extreme closeup, macro face, cropped head, cropped hair, cropped topknot, cropped bun, "
-    "cropped headwear, cropped shoulders, cut off hair, cut off top of head, touching top edge, "
-    "waist, belt, waist-up, half body, medium shot, mid-chest, lower chest, chest armor, torso, "
+    "extreme closeup, macro face, cropped head, cropped hair, "
+    "cropped shoulders, cut off hair, cut off top of head, touching top edge, "
+    "waist, belt, waist-up, half body, medium shot, mid-chest, lower chest, torso, "
     "abdomen, arms, sleeves, elbows, hands, full body, wide shot, small face, distant face, zoomed out, "
     "three-quarter view, side profile, turned head, tilted head, obscured face, "
     + CHARACTER_SHEET_NEGATIVE_PROMPT
 )
 CHARACTER_SHEET_FULLBODY_NEGATIVE_PROMPT = (
-    "head, face, eyes, nose, mouth, ears, hairstyle, hair, helmet, hat, headwear, portrait closeup, "
-    "empty clothes, flat lay, clothing flatlay, floating armor, hollow outfit, invisible body, "
+    "head, face, eyes, nose, mouth, ears, hairstyle, hair, helmet, hat, portrait closeup, "
+    "empty clothes, flat lay, clothing flatlay, floating clothes, hollow outfit, invisible body, "
     "mannequin, dress form, clothes hanger, ghost mannequin, "
     "blood, gore, wound, injury, horror, "
     "cropped torso, cropped hands, cropped legs, "
@@ -177,34 +177,35 @@ def build_step_prompts(
     if step_key == "closeup_front":
         base_prompt = (
             "square 1:1 direct front view head-and-shoulders studio portrait facing straight toward the camera "
-            "at eye level, framed cleanly with generous empty headroom above the entire head, full hairstyle, "
-            "high bun, topknot, hairpins, and headwear, and showing both complete outer shoulders with clear "
+            "at eye level, framed cleanly with generous empty headroom above the entire head and full hairstyle "
+            "as shown in the reference image, and showing both complete outer shoulders with clear "
             "empty studio margin on top, left, and right so neither hair nor shoulders touch or get cropped by "
             "the frame edges, bottom edge cropped cleanly right at the collarbone and upper shoulder line "
             "above the chest so the face is large and crystal clear with zero mid-chest, torso, arms, belt, "
             "or waist visible, exact same character from the reference image, strictly preserving natural "
-            "facial structure, facial features, age, skin texture, full head, hairstyle, headwear, neck, "
-            "collar, and complete outer shoulder contours, neutral relaxed expression, clean solid neutral "
-            "light gray seamless studio backdrop (#E8EAED), even soft studio lighting, single subject centered, "
-            "no text"
+            "facial structure, facial features, age, skin texture, full head, exact hairstyle and any "
+            "accessories from the reference image, neck, neckline or collar, and complete outer shoulder "
+            "contours, neutral relaxed expression, clean solid neutral light gray seamless studio backdrop "
+            "(#E8EAED), even soft studio lighting, single subject centered, no text"
         )
         return base_prompt, CHARACTER_SHEET_CLOSEUP_NEGATIVE_PROMPT
 
     if step_key == "fullbody_headless":
         base_prompt = (
             "headless full-body front standing human physique and costume reference from the base of the neck "
-            "and shoulders down to the soles of the shoes, exact same character body build, height impression, "
-            "proportions, posture, and outfit style from the reference image, real solid human body with clearly "
-            "defined shoulder width, shoulder line, ribcage, chest, torso, waist, hips, full arms, hands, full "
-            "legs, and footwear, head completely omitted above an intact collar and natural neckline with no "
-            "head, face, eyes, nose, mouth, ears, hair, helmet, or hat in frame, wearing the complete outfit "
-            "including upper garment, armor, pauldrons, breastplate, belt, robes, trousers or skirt, and shoes "
-            "matching the reference character's era, primary colors, and materials, standing straight upright "
-            "and facing directly forward symmetrically in a natural neutral standing pose with arms slightly "
-            "separated from the torso so body silhouette and garment structure remain clearly visible, generous "
-            "clearance above the collar and below the soles of the shoes with zero cropping of torso, arms, "
-            "hands, legs, or feet, single human figure centered, clean solid neutral light gray seamless studio "
-            "backdrop (#E8EAED), even soft studio lighting, no text"
+            "and shoulders down to the soles of the footwear, exact same character from the reference image "
+            "preserving body build, height impression, proportions, posture, and exact clothing from the "
+            "reference image, real solid human body with clearly defined shoulder width, shoulder line, "
+            "ribcage, chest, torso, waist, hips, full arms, hands, full legs, and footwear, head completely "
+            "omitted above an intact neckline and collar with no head, face, eyes, nose, mouth, ears, hair, "
+            "helmet, or hat in frame, wearing the complete outfit and footwear exactly as shown in the "
+            "reference image, faithfully matching the reference character's silhouette, garment cut, primary "
+            "colors, and materials without adding unreferenced garments or accessories, standing straight "
+            "upright and facing directly forward symmetrically in a natural neutral standing pose with arms "
+            "slightly separated from the torso so body silhouette and garment structure remain clearly visible, "
+            "generous clearance above the neckline and below the soles of the footwear with zero cropping of "
+            "torso, arms, hands, legs, or feet, single human figure centered, clean solid neutral light gray "
+            "seamless studio backdrop (#E8EAED), even soft studio lighting, no text"
         )
         if cleaned_note:
             base_prompt = (

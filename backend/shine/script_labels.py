@@ -53,9 +53,30 @@ PLANNER_SCENE_LABELS: frozenset[str] = frozenset(
 """The labels the plain script planner strips from a beat."""
 
 
+def _strip_speaker_qualifier(name: str) -> str:
+    """Strip trailing parenthetical voice/delivery descriptions from a speaker label."""
+    text = (name or "").strip()
+    while text.endswith((")", "）")):
+        depth = 0
+        cut = -1
+        for idx in range(len(text) - 1, -1, -1):
+            ch = text[idx]
+            if ch in (")", "）"):
+                depth += 1
+            elif ch in ("(", "（"):
+                depth -= 1
+                if depth == 0:
+                    cut = idx
+                    break
+        if cut <= 0:
+            break
+        text = text[:cut].rstrip()
+    return text
+
+
 def normalize_label(name: str) -> str:
-    """Case-fold and collapse whitespace so ``Voice-Over`` and ``voice over`` agree."""
-    return re.sub(r"\s+", "", (name or "").strip()).casefold()
+    """Strip trailing voice annotations, case-fold, and collapse whitespace."""
+    return re.sub(r"\s+", "", _strip_speaker_qualifier(name)).casefold()
 
 
 def is_narrator_speaker(name: str) -> bool:

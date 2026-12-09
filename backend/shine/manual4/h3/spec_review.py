@@ -10,7 +10,11 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from shine.foundation.h3_audio import find_h3_antipitfall_findings
+from shine.foundation.h3_audio import (
+    find_h3_antipitfall_findings,
+    has_narrator_contract,
+    has_narrator_dialogue,
+)
 
 BASE_SECTION_ORDER = ("integrated_multimodal_description", "overall_soundscape", "non_diegetic_music")
 REF_SECTION_ORDER = (
@@ -22,7 +26,6 @@ REF_SECTION_ORDER = (
     "non_diegetic_music",
 )
 LABEL_PATTERN = re.compile(r"<(Subject|Picture|Video|Audio) (\d+)>")
-NARRATOR_SPEAKER_NAMES = {"旁白", "画外音", "narrator", "voiceover", "voice-over", "vo"}
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _QUOTED_OR_DIALOGUE = re.compile(
@@ -41,10 +44,6 @@ def _finding(code: str, message: str, *, field: str = "prompt") -> dict[str, Any
         "field": field,
         "message": message,
     }
-
-
-def _is_narrator(speaker: str) -> bool:
-    return (speaker or "").strip().lower() in NARRATOR_SPEAKER_NAMES
 
 
 def section_order_for(mode: str = "Ref2VA") -> tuple[str, ...]:
@@ -319,13 +318,14 @@ def review_h3_prompt(
                     field="dialogue",
                 )
             )
-        if any(_is_narrator(str(row.get("speaker") or "")) for row in rows) and (
-            "off-screen narrator" not in text.casefold()
-        ):
+        if has_narrator_dialogue(rows) and not has_narrator_contract(text):
             findings.append(
                 _finding(
                     "H3_NARRATOR",
-                    "包含旁白台词，建议注明 off-screen narrator 不入镜。",
+                    (
+                        "包含旁白台词，冻结时将补入画外音合同句（off-screen narrator 不入镜、不对口型），"
+                        "可点「格式微修」预览完整文本。"
+                    ),
                     field="dialogue",
                 )
             )

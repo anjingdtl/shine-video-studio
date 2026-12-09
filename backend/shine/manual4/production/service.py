@@ -1054,6 +1054,20 @@ def _build_snapshot_payload(
             "M4_MANUAL_PROMPT_INVALIDATED",
         }
         if not ok or latest_prompt is None:
+            if err_code == "M4_NARRATOR_CONTRACT_REQUIRED":
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "M4_MANUAL_PROMPT_INVALIDATED",
+                        "shot_id": sh.id,
+                        "shot_code": sh.shot_code,
+                        "reason": err_code,
+                        "message": (
+                            f"镜头 {sh.shot_code} 包含旁白台词，但当前已冻结提示词缺少画外音合同句（{err_code}），"
+                            "请重新冻结以写入合同句后再排片，严禁静默改写已冻结文本。"
+                        ),
+                    },
+                )
             if err_code in invalid_codes:
                 raise HTTPException(
                     409,

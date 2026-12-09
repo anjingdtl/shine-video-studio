@@ -55,9 +55,69 @@ def _spec(*, narrator: bool) -> ShotSpec:
 
 def test_narrator_names_are_recognised_in_both_scripts():
     assert is_narrator_speaker("旁白")
+    assert is_narrator_speaker("旁白（男声，沉稳，叙述调，音量中）")
+    assert is_narrator_speaker("画外音（女声）")
+    assert is_narrator_speaker("画外音(低沉男声)")
+    assert is_narrator_speaker("内心独白（轻声）")
     assert is_narrator_speaker("Voice-Over")
+    assert is_narrator_speaker("Voice-Over (calm male)")
     assert is_narrator_speaker("narrator")
+    assert is_narrator_speaker("Narrator (warm, steady)")
+    assert is_narrator_speaker("VO（男）")
     assert not is_narrator_speaker("Lin")
+    assert not is_narrator_speaker("张传勋（普通话，年轻男声偏圆，语气随意，语速偏快，音量中，得意）")
+    assert not is_narrator_speaker("林晚（旁白）")
+
+
+def test_published_compiler_versions_replay_unchanged_with_narrator_normalization():
+    from types import SimpleNamespace
+
+    from shine.h3.compiler import (
+        COMPILER_VERSION,
+        LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
+        LEGACY_SOUND_COMPILER_VERSION,
+    )
+    from shine.h3.rulebook import PACK_ID, builtin_manifest, digest, recompile_for_provenance
+
+    compiler = H3PromptCompiler()
+    pack = builtin_manifest()
+    pack_sha = digest(pack)
+    for version in (
+        LEGACY_SOUND_COMPILER_VERSION,
+        LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
+        COMPILER_VERSION,
+    ):
+        for narrated in (False, True):
+            shot_spec = _spec(narrator=narrated)
+            compiled = compiler.compile(
+                spec=shot_spec,
+                style=_style(),
+                manifest=_manifest(),
+                mode_hint=GenerationMode.REF2VA,
+                project_language="Chinese",
+                compiler_version=version,
+            )
+            frozen = SimpleNamespace(
+                compiler_version=version,
+                shot_spec=shot_spec,
+                style_snapshot=_style(),
+                reference_manifest=_manifest(),
+                generation_mode=compiled.mode,
+                project_language="Chinese",
+                compiled_prompt=compiled.prompt,
+                prompt_sha256=compiled.prompt_sha256,
+                compiled_prompt_sections=compiled.sections,
+                manual_prompt=False,
+                rulepack_id=PACK_ID,
+                rulepack_hash=pack_sha,
+                rule_version=compiled.rule_version,
+                style_version_id=shot_spec.style_version_id,
+                expected_duration_s=shot_spec.duration_target_s,
+            )
+            replayed, variant = recompile_for_provenance(frozen)
+            assert variant is None
+            assert replayed.prompt == compiled.prompt
+            assert replayed.prompt_sha256 == compiled.prompt_sha256
 
 
 def test_narrator_line_compiles_without_a_narrator_reference():

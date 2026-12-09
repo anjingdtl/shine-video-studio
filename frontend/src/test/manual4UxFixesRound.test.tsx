@@ -1226,7 +1226,7 @@ describe('四阶流水线 7 项修复前端回归', () => {
     await waitFor(() => expect(assembleBody).not.toBeNull());
     expect(assembleBody).toMatchObject({
       shot_ids: ['shot-3', 'shot-1'],
-      include_subtitles: true,
+      include_subtitles: false,
       burn_subtitles: false,
     });
 

@@ -1091,7 +1091,11 @@ it('四阶排片重拍前提示用户是否需要调整提示词，产出成片�
       onRefresh={async () => {}}
     />,
   );
+  const includeSubCb = (await screen.findByLabelText('生成外挂 SRT 字幕')) as HTMLInputElement;
+  expect(includeSubCb.checked).toBe(false);
   const fontInput = await screen.findByLabelText(/字幕字号/);
+  expect(fontInput).toBeDisabled();
+  await user.click(includeSubCb);
   expect(fontInput).toHaveValue(40);
   await user.click(screen.getByLabelText('烧录字幕进画面'));
   await user.clear(fontInput);

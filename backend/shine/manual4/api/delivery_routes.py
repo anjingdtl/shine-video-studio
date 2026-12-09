@@ -17,6 +17,7 @@ from shine.manual4.api.deps import (
 from shine.manual4.api.deps import (
     require_m4_project as _project,
 )
+from shine.manual4.delivery.assembler import INCLUDE_SUBTITLES_DEFAULT, SUBTITLE_FONT_SIZE_DEFAULT
 from shine.manual4.delivery.service import (
     assemble_episode_delivery,
     get_delivery_state,
@@ -33,9 +34,9 @@ class M4AssembleDeliveryBody(BaseModel):
 
     shot_ids: list[str] | None = None
     job_overrides: dict[str, str] = Field(default_factory=dict)
-    include_subtitles: bool = True
+    include_subtitles: bool = INCLUDE_SUBTITLES_DEFAULT
     burn_subtitles: bool = False
-    subtitle_font_size: int = Field(default=40, ge=12, le=96)
+    subtitle_font_size: int = Field(default=SUBTITLE_FONT_SIZE_DEFAULT, ge=12, le=96)
 
 
 class M4AcceptDeliveryBody(BaseModel):
@@ -78,9 +79,9 @@ def m4_assemble_delivery(
         actor=actor,
         shot_ids=body.shot_ids if body else None,
         job_overrides=body.job_overrides if body else None,
-        include_subtitles=body.include_subtitles if body else True,
+        include_subtitles=body.include_subtitles if body else INCLUDE_SUBTITLES_DEFAULT,
         burn_subtitles=body.burn_subtitles if body else False,
-        subtitle_font_size=body.subtitle_font_size if body else 40,
+        subtitle_font_size=body.subtitle_font_size if body else SUBTITLE_FONT_SIZE_DEFAULT,
         assembler_stub=stub,
     )
     m4_db.commit()

@@ -32,6 +32,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from shine.h3.narrator import narrator_sentence
+from shine.script_labels import is_narrator_speaker
+
 _D_BLOCK_RE = re.compile(r"<d\s*>(.*?)</d\s*>", flags=re.IGNORECASE | re.DOTALL)
 _D_TAG_PRESENT_RE = re.compile(r"<\s*d\s*>.*?<\s*/\s*d\s*>", flags=re.IGNORECASE | re.DOTALL)
 _LANG_TAG_PREFIX_RE = re.compile(r"^\s*\[([^\[\]]{1,32})\]\s*(.*)$", flags=re.DOTALL)
@@ -586,7 +589,48 @@ def has_authorized_h3_speech(
     return bool(_D_TAG_PRESENT_RE.search(prompt_text or ""))
 
 
+_OVERALL_SOUNDSCAPE_HEADING_RE = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(?:overall_soundscape|non_diegetic_music)(?:\*\*)?[ \t]*[:：]"
+)
+
+
+def _dialogue_speaker(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("speaker") or item.get("speaker_id") or "")
+    return str(getattr(item, "speaker", None) or getattr(item, "speaker_id", None) or "")
+
+
+def has_narrator_dialogue(dialogue: Iterable[Any] | None) -> bool:
+    """Single adjudicator: whether structured dialogue contains an off-screen narrator."""
+    return any(is_narrator_speaker(_dialogue_speaker(row)) for row in (dialogue or ()))
+
+
+def has_narrator_contract(prompt_text: str) -> bool:
+    """Whether ``prompt_text`` already carries the canonical ``narrator_sentence()``."""
+    return narrator_sentence() in (prompt_text or "")
+
+
+def ensure_narrator_contract(prompt_text: str, dialogue: Iterable[Any] | None) -> tuple[str, bool]:
+    """Ensure a narrated shot's prompt carries ``narrator_sentence()`` without altering non-narrator shots.
+
+    Non-narrator shots and prompts that already include ``narrator_sentence()`` are returned
+    byte-for-byte unchanged.
+    """
+    if not prompt_text or not has_narrator_dialogue(dialogue) or has_narrator_contract(prompt_text):
+        return prompt_text, False
+    sentence = narrator_sentence()
+    match = _OVERALL_SOUNDSCAPE_HEADING_RE.search(prompt_text)
+    if match is not None:
+        before = prompt_text[: match.start()].rstrip()
+        after = prompt_text[match.start() :]
+        updated = f"{before}\n\n{sentence}\n\n{after}" if before else f"{sentence}\n\n{after}"
+        return updated, True
+    return f"{prompt_text.rstrip()}\n\n{sentence}", True
+
+
 def _match_speaker_label(speaker: str, references: list[dict[str, Any]]) -> str:
+    if is_narrator_speaker(speaker):
+        return "An off-screen narrator"
     sp = (speaker or "").strip().casefold()
     subjects = [
         r
