@@ -2307,8 +2307,18 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
             # Old shots landed before the structured field: parse the historical
             # flattened markers so their cut table still displays.
             cuts = [{"start_s": float(m.group(1))} for m in _CUT_MARKER.finditer(beat)]
-        duration = float(spec.get("duration_target_s") or 0.0)
-        total += duration
+        from shine.director.contracts import (
+            generation_seconds,
+            planned_seconds,
+            shot_boundary_kind,
+            shot_pre_roll_seconds,
+        )
+
+        duration = generation_seconds(shot)
+        pre_roll = shot_pre_roll_seconds(shot)
+        editorial_s = planned_seconds(shot)
+        boundary_kind = shot_boundary_kind(shot)
+        total += editorial_s
         continuity = spec.get("continuity") or {}
         rows.append({
             "shot_id": shot.id,
@@ -2320,11 +2330,14 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
             "characters": list(spec.get("characters") or []),
             "dialogue": list(spec.get("dialogue") or []),
             "duration_target_s": duration,
-            "editorial_seconds": duration,
+            "editorial_seconds": editorial_s,
+            "pre_roll_s": pre_roll,
             "h3_segment_count": 1,
             "h3_generation_seconds": duration,
             "internal_cuts": cuts,
             "continuity_mode": continuity.get("mode") or "cut",
+            "continuity_boundary_kind": boundary_kind,
+            "continuity_note": str(continuity.get("notes") or "").strip(),
             "previous_shot_id": continuity.get("previous_shot_id"),
             **(
                 {"anchor_shot_id": continuity.get("anchor_shot_id")}
@@ -2782,6 +2795,9 @@ def revise_director_shot(
     expected_revision: int | None = None,
     duration_target_s: float | None = None,
     continuity_mode: str | None = None,
+    continuity_boundary_kind: str | None = None,
+    pre_roll_s: float | None = None,
+    continuity_note: str | None = None,
     anchor_shot_id: str | None = None,
     carry_prev_tail: bool | None = None,
     blocking_anchor: str | None = None,
@@ -2790,7 +2806,13 @@ def revise_director_shot(
 ) -> dict[str, Any]:
     """Authoritative single executor for revising a landed shot row."""
     from shine.agents.continuity_engine import check_continuation_opening
-    from shine.models import Shot
+    from shine.director.contracts import (
+        DEFAULT_INTERNAL_CUT_PREROLL_S,
+        retime_shot_spec_preroll,
+        shot_boundary_kind,
+        shot_pre_roll_seconds,
+    )
+    from shine.models import Shot, StyleVersion
     from shine.schemas import ContinuityMode, ShotSpec
     from shine.services import require_project, revise_shot_record
 
@@ -2804,6 +2826,17 @@ def revise_director_shot(
             {"code": "SHOT_REVISION_CHANGED", "message": "镜头已更新，请刷新", "current_revision": shot.revision},
         )
     spec = ShotSpec.model_validate(shot.spec)
+    frozen_style = (
+        db.get(StyleVersion, project.frozen_style_version_id)
+        if project.frozen_style_version_id
+        else None
+    )
+    max_shot_s = (
+        float(frozen_style.snapshot["max_shot_seconds"])
+        if frozen_style and isinstance(frozen_style.snapshot, dict)
+        and frozen_style.snapshot.get("max_shot_seconds") is not None
+        else 15.0
+    )
     update: dict[str, Any] = {}
     if duration_target_s is not None:
         if any(line.end_s > duration_target_s for line in spec.dialogue):
@@ -2813,32 +2846,96 @@ def revise_director_shot(
             )
         update["duration_target_s"] = duration_target_s
     continuity_patch: dict[str, Any] = {}
+    target_mode = ContinuityMode(continuity_mode) if continuity_mode is not None else spec.continuity.mode
+    target_kind = continuity_boundary_kind
     if continuity_mode is not None:
-        next_mode = ContinuityMode(continuity_mode)
-        if str(next_mode.value).lower() == "last_frame":
+        if target_mode == ContinuityMode.CUT and target_kind is None:
+            target_kind = "independent"
+        elif target_mode == ContinuityMode.LAST_FRAME and target_kind is None:
+            # Keep existing boundary_kind if already set, else default to continuous when no pre_roll requested.
+            target_kind = spec.continuity.boundary_kind or ("internal_cut" if pre_roll_s else "continuous")
+    if continuity_mode is not None or continuity_boundary_kind is not None or pre_roll_s is not None:
+        prev_shot_id_auto: str | None = spec.continuity.previous_shot_id
+        if target_mode == ContinuityMode.LAST_FRAME:
             episode_id = episode_of_shot(db, project_id, shot.id)
             prev_spec: dict[str, Any] | None = None
             if episode_id != "unassigned":
                 ordered_ids = episode_shot_table(db, project_id, episode_id).get("shots") or []
-                shot_ids = [row.get("id") for row in ordered_ids if isinstance(row, dict)]
+                shot_ids = [
+                    str(row.get("shot_id") or row.get("id") or "")
+                    for row in ordered_ids
+                    if isinstance(row, dict)
+                ]
                 if shot.id in shot_ids:
                     idx = shot_ids.index(shot.id)
                     if idx > 0:
+                        prev_shot_id_auto = prev_shot_id_auto or shot_ids[idx - 1]
                         prev_row = db.get(Shot, shot_ids[idx - 1])
                         if prev_row is not None and isinstance(prev_row.spec, dict):
                             prev_spec = dict(prev_row.spec)
-            conflicts = check_continuation_opening(
-                prev_spec,
-                spec.model_dump(mode="json"),
-                mode="last_frame",
-                shot_id=shot.id,
-            )
-            if conflicts:
-                raise HTTPException(
-                    409,
-                    {"code": "CONTINUATION_OPENING_CONFLICT", "conflicts": conflicts},
+            if target_kind != "internal_cut":
+                conflicts = check_continuation_opening(
+                    prev_spec,
+                    spec.model_dump(mode="json"),
+                    mode="last_frame",
+                    shot_id=shot.id,
                 )
-        continuity_patch["mode"] = next_mode
+                if conflicts:
+                    raise HTTPException(
+                        409,
+                        {"code": "CONTINUATION_OPENING_CONFLICT", "conflicts": conflicts},
+                    )
+            if prev_shot_id_auto and not spec.continuity.previous_shot_id:
+                continuity_patch["previous_shot_id"] = prev_shot_id_auto
+        elif target_mode == ContinuityMode.CUT:
+            continuity_patch["previous_shot_id"] = None
+            continuity_patch["previous_job_id"] = None
+
+        desired_preroll: float | None = None
+        if target_mode != ContinuityMode.LAST_FRAME or target_kind in {"continuous", "independent"}:
+            desired_preroll = 0.0
+        elif target_kind == "internal_cut":
+            desired_preroll = (
+                float(pre_roll_s)
+                if pre_roll_s is not None
+                else (shot_pre_roll_seconds(spec) or DEFAULT_INTERNAL_CUT_PREROLL_S)
+            )
+        elif pre_roll_s is not None:
+            desired_preroll = float(pre_roll_s)
+
+        if continuity_mode is not None:
+            continuity_patch["mode"] = target_mode
+        if target_kind is not None and (
+            target_kind != shot_boundary_kind(spec) or spec.continuity.boundary_kind is not None
+        ):
+            continuity_patch["boundary_kind"] = target_kind
+        if desired_preroll is not None and abs(desired_preroll - shot_pre_roll_seconds(spec)) > 1e-6:
+            try:
+                retimed = retime_shot_spec_preroll(
+                    spec.model_copy(update=update) if update else spec,
+                    target_pre_roll_s=desired_preroll,
+                    max_shot_seconds=max_shot_s,
+                    boundary_kind=target_kind,
+                    mode=target_mode.value,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    422,
+                    {"code": "SHOT_PREROLL_RETIME_OUT_OF_RANGE", "message": f"调整预卷后物理时长超出允许范围：{exc}"},
+                ) from exc
+            spec = retimed
+            update = {
+                "duration_target_s": retimed.duration_target_s,
+                "dialogue": retimed.dialogue,
+                "timeline": retimed.timeline,
+                "internal_cuts": retimed.internal_cuts,
+                "blocking": retimed.blocking,
+                "continuity": retimed.continuity,
+            }
+            continuity_patch.pop("mode", None)
+            continuity_patch.pop("boundary_kind", None)
+    if continuity_note is not None:
+        continuity_patch["notes"] = continuity_note.strip()[:500]
     if anchor_shot_id is not None:
         continuity_patch["anchor_shot_id"] = anchor_shot_id.strip() or None
     if carry_prev_tail is not None:
@@ -2846,7 +2943,8 @@ def revise_director_shot(
     if blocking_anchor is not None:
         continuity_patch["blocking_anchor"] = blocking_anchor.strip()[:240]
     if continuity_patch:
-        update["continuity"] = spec.continuity.model_copy(update=continuity_patch)
+        base_cont = update.get("continuity") or spec.continuity
+        update["continuity"] = base_cont.model_copy(update=continuity_patch)
     if story_beat is not None and story_beat.strip():
         update["story_beat"] = story_beat.strip()
     if not update:

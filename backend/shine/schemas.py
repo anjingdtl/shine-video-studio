@@ -214,6 +214,8 @@ class ContinuitySettings(APIModel):
     anchor_job_id: str | None = None
     carry_prev_tail: bool = False
     blocking_anchor: str = Field(default="", max_length=240)
+    boundary_kind: Literal["continuous", "internal_cut", "independent"] | None = None
+    pre_roll_s: float | None = Field(default=None, ge=0.0, le=3.0, allow_inf_nan=False)
     reference_start_s: float | None = Field(default=None, ge=0)
     reference_end_s: float | None = Field(default=None, gt=0)
     notes: str = Field(default="", max_length=500)
@@ -247,6 +249,10 @@ class ContinuitySettings(APIModel):
                 data.pop("carry_prev_tail", None)
             if not (self.blocking_anchor or "").strip():
                 data.pop("blocking_anchor", None)
+            if self.boundary_kind is None:
+                data.pop("boundary_kind", None)
+            if self.pre_roll_s is None:
+                data.pop("pre_roll_s", None)
         return data
 
     @model_validator(mode="after")
@@ -254,6 +260,11 @@ class ContinuitySettings(APIModel):
         if self.reference_start_s is not None and self.reference_end_s is not None:
             if self.reference_end_s <= self.reference_start_s:
                 raise ValueError("continuity reference end_s must be after start_s")
+        if self.pre_roll_s is not None and self.pre_roll_s > 0:
+            if self.mode != ContinuityMode.LAST_FRAME:
+                raise ValueError("continuity pre_roll_s requires last_frame mode")
+            if self.boundary_kind not in (None, "internal_cut"):
+                raise ValueError("continuity pre_roll_s is only valid for internal_cut boundaries")
         return self
 
 
@@ -787,6 +798,16 @@ class ShotSpec(APIModel):
         validate_motion_lora_preset(self.motion_lora_preset)
         if any(line.end_s > self.duration_target_s for line in self.dialogue):
             raise ValueError("dialogue must fit inside the target shot duration")
+        pre_roll_s = float(self.continuity.pre_roll_s or 0.0)
+        if pre_roll_s > 0.0:
+            if self.duration_target_s - pre_roll_s < 1.5 - 1e-6:
+                raise ValueError("effective story duration after pre_roll_s is too short")
+            if any(line.start_s < pre_roll_s - 1e-6 for line in self.dialogue):
+                raise ValueError("dialogue must not start inside the technical pre_roll_s window")
+            if any(cut.start_s <= pre_roll_s + 1e-6 for cut in self.internal_cuts):
+                raise ValueError("story internal cuts must occur after pre_roll_s")
+            if any(beat.start_s < pre_roll_s - 1e-6 for beat in self.timeline):
+                raise ValueError("timeline windows must not start inside the technical pre_roll_s window")
         # In-shot cuts strictly increase and stay inside the segment (plan P0-C).
         previous = 0.0
         for cut in self.internal_cuts:

@@ -10,6 +10,7 @@ import pytest
 from shine.api_film import _land_shot
 from shine.asset_identity import shot_visible_characters
 from shine.h3.compiler import (
+    COMPILER_VERSION,
     KNOWN_COMPILER_VERSIONS,
     NATIVE_MULTIMODAL_COMPILER_VERSION,
     H3PromptCompiler,
@@ -55,7 +56,10 @@ def _native(spec, manifest=None, style=None):
 def test_all_released_compilers_match_pre_edit_full_object_baseline_and_provenance():
     # Captured on main b3f1d103 BEFORE edits. Includes prompt, sections, labels,
     # warnings and all rule/compiler identities, not a self-comparison hash.
-    historical = [v for v in KNOWN_COMPILER_VERSIONS if v != NATIVE_MULTIMODAL_COMPILER_VERSION]
+    historical = [
+        v for v in KNOWN_COMPILER_VERSIONS
+        if v not in {NATIVE_MULTIMODAL_COMPILER_VERSION, COMPILER_VERSION}
+    ]
     assert len(historical) == 31
     result = {}
     for version in historical:
@@ -248,7 +252,7 @@ def test_existing_unfrozen_shot_prunes_redundant_offscreen_character_while_prote
 
         # 1. Manifest & default 2.23.0 render request prune off-screen 金兀术 without mutating DB shot.spec.
         request, _, _ = make_render_request(db, project, legacy_shot, CreateJob(shot_id=legacy_shot.id))
-        assert request.compiler_version == "shine-h3-compiler/2.23.0"
+        assert request.compiler_version == "shine-h3-compiler/2.25.0"
         manifest_ids = {item.asset_id for item in request.reference_manifest}
         assert hero["id"] in manifest_ids and scene["id"] in manifest_ids
         assert offscreen["id"] not in manifest_ids

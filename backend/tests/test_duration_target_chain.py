@@ -52,7 +52,7 @@ def test_the_director_prompt_states_the_ceiling_and_distinguishes_cut_from_conti
     # written to its share of it, and the director shoots that scene whole.
     assert "total screen time" not in prompt
     assert "continuity.mode=last_frame for an uninterrupted take" in prompt
-    assert "continuity.mode=same_scene_cut for an editorial cut" in prompt
+    assert "in-shot H3 hard cut" in prompt
     assert "genuine narrative break" in prompt
 
 

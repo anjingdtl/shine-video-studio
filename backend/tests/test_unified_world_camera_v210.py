@@ -121,7 +121,7 @@ def test_character_placement_world_fields_omit_when_empty_and_replay_290():
 
     # Every released version <= 2.9.0 replays byte-identically and ignores new 2.10 fields.
     assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION in REPLAY_VERSIONS
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     for name, case in replay_cases().items():
         for ver in REPLAY_VERSIONS:
             compiled = H3PromptCompiler().compile(
@@ -321,7 +321,7 @@ def test_compiler_210_camera_first_eliminates_lens_bait_and_shields_internal_key
         spec=spec, style=STYLE, manifest=manifest, project_language="Chinese", mode_hint=GenerationMode.REF2VA
     )
     desc = compiled.sections["detailed_description"]
-    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert compiled.compiler_version == COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     # Camera-first: camera vantage comes BEFORE In frame: and It opens on.
     assert desc.index("Camera positioned on the flank of the confrontation axis") < desc.index("In frame:")
     assert desc.index("In frame:") < desc.index("It opens on")

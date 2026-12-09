@@ -12,15 +12,27 @@ MIN_SEGMENT_MS = int(MIN_SEGMENT_S * 1000)
 MAX_SEGMENT_MS = int(MAX_SEGMENT_S * 1000)
 
 
-def editorial_timing_preview(brief: str, max_segment_s: float = MAX_SEGMENT_S) -> dict | None:
+def editorial_timing_preview(
+    brief: str,
+    max_segment_s: float = MAX_SEGMENT_S,
+    *,
+    pre_roll_s: float = 0.0,
+) -> dict | None:
     """Group an explicit cut table without changing its timestamps or creating jobs.
 
     ``max_segment_s`` is the project's per-shot ceiling (never above H3's own
     15-second maximum); it is the same cap the director prompt and the landed
     spec are checked against, so the computed segmentation cannot promise a
     shot the duration verdict would then reject.
+
+    When ``pre_roll_s > 0`` (internal-cut continuity policy), every non-opening
+    segment reserves ``pre_roll_s`` inside the physical generation ceiling so
+    ``G = E + P`` always satisfies ``MIN_SEGMENT_S <= G <= max_segment_s``
+    without silently inflating the user's cap.
     """
     max_segment_ms = int(min(MAX_SEGMENT_S, max_segment_s) * 1000)
+    pre_roll_ms = max(0, round(float(pre_roll_s or 0.0) * 1000))
+    min_story_ms = 2000 if pre_roll_ms > 0 else MIN_SEGMENT_MS
     brief = brief.replace("\r\n", "\n")
     table = re.search(r"(?m)^\|\s*#\s*\|\s*切点\s*\|\s*时长\s*\|[^\n]*\n"
                       r"\|[-: |]+\n((?:\|[^\n]+(?:\n|$))+)", brief)
@@ -38,11 +50,17 @@ def editorial_timing_preview(brief: str, max_segment_s: float = MAX_SEGMENT_S) -
     count = len(boundaries) - 1
     if not 1 <= count <= 100:
         return None
+
+    def _segment_valid(pos: int, story_ms: int) -> bool:
+        pr = pre_roll_ms if pos > 0 else 0
+        gen_ms = story_ms + pr
+        return story_ms >= (min_story_ms if pos > 0 else MIN_SEGMENT_MS) and MIN_SEGMENT_MS <= gen_ms <= max_segment_ms
+
     options = []
     for first, second in combinations(range(1, count), 2):
         indices = (0, first, second, count)
         lengths = [boundaries[b] - boundaries[a] for a, b in zip(indices, indices[1:], strict=False)]
-        if all(MIN_SEGMENT_MS <= length <= max_segment_ms for length in lengths):
+        if all(_segment_valid(pos, length) for pos, length in enumerate(lengths)):
             options.append((max(lengths) - min(lengths), indices))
     indices = min(options)[1] if options else ()
     if not indices:
@@ -50,51 +68,74 @@ def editorial_timing_preview(brief: str, max_segment_s: float = MAX_SEGMENT_S) -
         # grouping in most cases: two editorial shots, or a short table, are
         # common.  The crew is served one grouping; without it the model is
         # asked to invent an arithmetic the server then rejects.
-        indices = _fallback_indices(boundaries, count, max_segment_ms)
+        indices = _fallback_indices(boundaries, count, max_segment_ms, pre_roll_ms=pre_roll_ms)
+    segments_out = []
+    for seg_pos, (a, b) in enumerate(zip(indices, indices[1:], strict=False)):
+        story_s = (boundaries[b] - boundaries[a]) / 1000
+        seg_pr_s = round(pre_roll_ms / 1000, 3) if (seg_pos > 0 and pre_roll_ms > 0) else 0.0
+        entry: dict = {
+            "first_shot": a + 1,
+            "last_shot": b,
+            "duration_s": story_s,
+        }
+        if pre_roll_ms > 0:
+            entry["effective_duration_s"] = story_s
+            entry["pre_roll_s"] = seg_pr_s
+            entry["generation_duration_s"] = round(story_s + seg_pr_s, 3)
+        segments_out.append(entry)
     return {
         "editorial_shot_count": count,
         "cut_starts_s": [boundary / 1000 for boundary in boundaries[:-1]],
         "total_s": boundaries[-1] / 1000,
-        "segments": [
-            {"first_shot": a + 1, "last_shot": b, "duration_s": (boundaries[b] - boundaries[a]) / 1000}
-            for a, b in zip(indices, indices[1:], strict=False)
-        ],
+        **({"pre_roll_s": round(pre_roll_ms / 1000, 3)} if pre_roll_ms > 0 else {}),
+        "segments": segments_out,
     }
 
 
-def _fallback_indices(boundaries: list[int], count: int,
-                      max_segment_ms: int = MAX_SEGMENT_MS) -> tuple[int, ...]:
+def _fallback_indices(
+    boundaries: list[int],
+    count: int,
+    max_segment_ms: int = MAX_SEGMENT_MS,
+    *,
+    pre_roll_ms: int = 0,
+) -> tuple[int, ...]:
     """The best legal grouping when no three-segment grouping exists.
 
     The search minimises the longest render segment and prefers more segments
     when two groupings are equally balanced, so the result follows the
     editorial table as closely as H3's 4-to-15-second window allows.
     """
-    memo: dict[tuple[int, int], tuple[int, tuple[int, ...]] | None] = {}
+    memo: dict[tuple[int, int, bool], tuple[int, tuple[int, ...]] | None] = {}
+    min_story_ms = 2000 if pre_roll_ms > 0 else MIN_SEGMENT_MS
 
-    def solve(segments: int, start: int):
+    def solve(segments: int, start: int, is_first: bool):
         """The smallest achievable longest segment for shots[start:] in `segments` parts."""
         if start == count:
             return None
+        pr = 0 if is_first else pre_roll_ms
+        min_len = MIN_SEGMENT_MS if is_first else max(min_story_ms, MIN_SEGMENT_MS - pr)
+        max_len = max_segment_ms - pr
+        if max_len < min_len:
+            return None
         if segments == 1:
             length = boundaries[count] - boundaries[start]
-            if MIN_SEGMENT_MS <= length <= max_segment_ms:
-                return (length, (count,))
+            if min_len <= length <= max_len:
+                return (length + pr, (count,))
             return None
-        key = (segments, start)
+        key = (segments, start, is_first)
         if key in memo:
             return memo[key]
         best = None
         for cut in range(start + 1, count):
             length = boundaries[cut] - boundaries[start]
-            if length < MIN_SEGMENT_MS:
+            if length < min_len:
                 continue
-            if length > max_segment_ms:
+            if length > max_len:
                 break
-            rest = solve(segments - 1, cut)
+            rest = solve(segments - 1, cut, False)
             if rest is None:
                 continue
-            candidate = (max(length, rest[0]), (cut, *rest[1]))
+            candidate = (max(length + pr, rest[0]), (cut, *rest[1]))
             if best is None or candidate[0] < best[0]:
                 best = candidate
         memo[key] = best
@@ -102,7 +143,7 @@ def _fallback_indices(boundaries: list[int], count: int,
 
     candidates = []
     for segments in range(1, count + 1):
-        result = solve(segments, 0)
+        result = solve(segments, 0, True)
         if result is not None:
             candidates.append((result[0], -segments, result[1]))
     if not candidates:

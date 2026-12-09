@@ -256,8 +256,12 @@ class DeliveryAssembler:
         audio_cap_s = clip.duration_s
         if video_dur_s is not None and video_dur_s > clip.in_s:
             audio_cap_s = min(audio_cap_s, video_dur_s - clip.in_s)
+        # Post-input `-ss` drops the opening `clip.in_s` *after* `-af` runs,
+        # so `atrim` must end at `clip.in_s + audio_cap_s` in source-stream time
+        # or trimmed clips lose `clip.in_s` of tail audio and drift out of sync.
+        audio_end_s = clip.in_s + audio_cap_s
         audio_filter = (
-            f"aresample=async=1:first_pts=0,atrim=0:{audio_cap_s:.6f}"
+            f"aresample=async=1:first_pts=0,atrim=0:{audio_end_s:.6f}"
             if audio_cap_s > 0
             else "aresample=async=1:first_pts=0"
         )

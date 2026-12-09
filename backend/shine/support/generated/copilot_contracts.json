@@ -2474,7 +2474,13 @@
     {
       "body": {
         "fields": {
+          "continuity_boundary_kind": {
+            "type": "string"
+          },
           "continuity_mode": {
+            "type": "string"
+          },
+          "continuity_note": {
             "type": "string"
           },
           "duration_target_s": {
@@ -2483,6 +2489,9 @@
           "expected_revision": {
             "minimum": 1.0,
             "type": "integer"
+          },
+          "pre_roll_s": {
+            "type": "number"
           }
         },
         "required": true,
@@ -2492,6 +2501,21 @@
         "schema": {
           "additionalProperties": false,
           "properties": {
+            "continuity_boundary_kind": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "continuous",
+                    "internal_cut",
+                    "independent"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "continuity_mode": {
               "anyOf": [
                 {
@@ -2499,6 +2523,17 @@
                     "cut",
                     "last_frame"
                   ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "continuity_note": {
+              "anyOf": [
+                {
+                  "maxLength": 500,
                   "type": "string"
                 },
                 {
@@ -2521,6 +2556,18 @@
             "expected_revision": {
               "minimum": 1.0,
               "type": "integer"
+            },
+            "pre_roll_s": {
+              "anyOf": [
+                {
+                  "maximum": 3.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -2528,7 +2575,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "904f150101fc356098c87b44824b5679f614aee55f94075066c42e22840887e4"
+        "schema_digest": "7d01a8cab68ffb5e4d6dddf100bdefa717a80a95e30989536e1e6f2ca5213c4b"
       },
       "operation": "PATCH /api/v1/projects/{}/director/storyboard/shots/{}",
       "parameters": [
@@ -6977,7 +7024,7 @@
     },
     {
       "action_id": "shot_revise",
-      "api_contract_digest": "8759f0db15f80753ee71715bd489d8cc73085c3f0e0131843af2b18b76dd25d8",
+      "api_contract_digest": "356ce25213d0e77765b4f239a2e4e94ac3db9db4350fe4decda1b2276b32e1da",
       "api_operations": [
         "PATCH /api/v1/projects/{}/director/storyboard/shots/{}",
         "GET /api/v1/projects/{}/shots"
@@ -9381,8 +9428,8 @@
     }
   ],
   "digests": {
-    "api_contract": "ec405cd3ac63f6ee20e70380db1c3b12b5e1823e2802f36e4324d8b3157d26e3",
-    "api_schema": "f445b9a8da32779c6c4cff8198b9fa518fc1a7ddee5b28474943ec7db508c822",
+    "api_contract": "fdffcbba50ba9a268a6d0ae8d1e4bb1f3ac71604d5ddff2399aac296ddb317b1",
+    "api_schema": "0f68a3593386e9d3de0f6ba5de34a9b7b87c510e860191891130e02312804416",
     "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [

@@ -260,8 +260,12 @@ def compile_episode_subtitle_track(db, project, episode_id: str, *, actor: str =
             base, source_in = float(clip["start_s"]), float(clip["in_s"])
             duration = float(clip["duration_s"])
         else:
-            base, source_in = offset, 0.0
-            duration = float(specs.get(shot["shot_id"], {}).get("duration_target_s") or 0)
+            from shine.director.contracts import planned_seconds, shot_pre_roll_seconds
+
+            shot_spec = specs.get(shot["shot_id"], {})
+            base = offset
+            source_in = shot_pre_roll_seconds(shot_spec)
+            duration = planned_seconds(shot_spec)
             offset += duration
         for line in shot["lines"]:
             # 每镜字幕是相对这一镜自己的时间写的；被裁掉的片头不再出现在成片里，

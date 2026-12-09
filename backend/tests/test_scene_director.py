@@ -115,7 +115,16 @@ def test_the_prompt_states_what_the_engine_checks_and_lets_the_server_decide_the
     assert "erupt/pressure at 4.6 chars/s" in prompt
     assert "calm/aftermath/turn_pause at 3.5 chars/s" in prompt
     assert "other beats at 4.2 chars/s" in prompt
-    assert "continuity_mode='same_scene_cut'" in prompt
+    assert "in-shot H3 hard cut" in prompt
+    assert "continuity_mode='cut'" in prompt
+    legacy_prompt = director.scene_director_prompt(
+        max_shot_seconds=10.0,
+        continuity_predecessor=False,
+        translation_supplied=False,
+        narration_allowed=False,
+        continuity_policy="legacy",
+    )
+    assert "continuity_mode='same_scene_cut'" in legacy_prompt
     assert "Ground visible cast, actor count" in prompt
     assert "No earlier shot of this episode exists" in prompt and "establishing_reset" in prompt
     assert "Narration is switched off" in prompt

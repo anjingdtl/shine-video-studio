@@ -1887,10 +1887,13 @@ export type EpisodeShotRow = {
   dialogue: Array<{ speaker_id: string; text: string; start_s: number; end_s: number }>;
   duration_target_s: number;
   editorial_seconds: number;
+  pre_roll_s?: number;
   h3_segment_count: number;
   h3_generation_seconds: number;
   internal_cuts: Array<{ start_s: number }>;
   continuity_mode: 'cut' | 'last_frame' | string;
+  continuity_boundary_kind?: 'continuous' | 'internal_cut' | 'independent' | 'same_scene_cut' | string;
+  continuity_note?: string;
   previous_shot_id: string | null;
   required_asset_ids: string[];
   requested_assets?: Array<{ family: string; name: string; description?: string }>;
@@ -1967,7 +1970,12 @@ export const retryEpisodeStoryboard = (projectId: string, episodeId: string, exp
     json('POST', { expected_state_version: expectedStateVersion }));
 
 export const editEpisodeShotRow = (projectId: string, shotId: string, body: {
-  expected_revision: number; duration_target_s?: number; continuity_mode?: 'cut' | 'last_frame',
+  expected_revision: number;
+  duration_target_s?: number;
+  continuity_mode?: 'cut' | 'last_frame';
+  continuity_boundary_kind?: 'continuous' | 'internal_cut' | 'independent';
+  pre_roll_s?: number;
+  continuity_note?: string;
 }) => api<{ shot_id: string; revision: number; changed: boolean }>(
   `/projects/${projectId}/director/storyboard/shots/${shotId}`, json('PATCH', body));
 

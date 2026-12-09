@@ -33,6 +33,20 @@ _MAX_ANCHOR_SKIP_FRAMES = 4
 _BACKTRACK_IMPROVEMENT_MARGIN = 5.0
 _BACKTRACK_MATCH_MAE_CEILING = 20.0
 
+# Rule C: Internal-cut pre-roll (last_frame + boundary_kind="internal_cut", pre_roll_s > 0).
+# Detect the real decoded hard-cut frame around planned_pre_roll_s; never blind-cut
+# fixed 0.5s when no reliable hard cut is observed (e.g. dissolve, flash, or huge drift).
+_PREROLL_SEARCH_BEFORE_S = 0.35
+_PREROLL_SEARCH_AFTER_S = 0.90
+_PREROLL_MAX_DEVIATION_S = 0.85
+_PREROLL_CUT_MIN_MAE = 18.0
+_PREROLL_CUT_STRONG_MAE = 35.0
+_PREROLL_CUT_MIN_HIST_L1 = 0.45
+_PREROLL_CUT_MIN_PEAK_RATIO = 2.8
+_PREROLL_CUT_MIN_NEIGHBOR_RATIO = 1.6
+_PREROLL_CUT_MIN_DEPARTURE_MAE = 16.0
+_PREROLL_DIALOGUE_GUARD_S = 0.05
+
 
 @dataclass(frozen=True)
 class SeamAnalysis:
@@ -54,9 +68,16 @@ class SeamAnalysis:
     trimmed_frames: int = 0
     trim_reason: str | None = None
     backtrack_detected: bool = False
+    boundary_kind: str | None = None
+    planned_pre_roll_s: float | None = None
+    detected_cut_frame: int | None = None
+    detected_cut_s: float | None = None
+    cut_deviation_s: float | None = None
+    cut_confidence: float | None = None
+    preroll_status: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "boundary_index": self.boundary_index,
             "prev_shot_id": self.prev_shot_id,
             "curr_shot_id": self.curr_shot_id,
@@ -76,6 +97,21 @@ class SeamAnalysis:
             "trim_reason": self.trim_reason,
             "backtrack_detected": self.backtrack_detected,
         }
+        if self.boundary_kind is not None:
+            payload["boundary_kind"] = self.boundary_kind
+        if self.planned_pre_roll_s is not None:
+            payload["planned_pre_roll_s"] = self.planned_pre_roll_s
+        if self.detected_cut_frame is not None:
+            payload["detected_cut_frame"] = self.detected_cut_frame
+        if self.detected_cut_s is not None:
+            payload["detected_cut_s"] = self.detected_cut_s
+        if self.cut_deviation_s is not None:
+            payload["cut_deviation_s"] = self.cut_deviation_s
+        if self.cut_confidence is not None:
+            payload["cut_confidence"] = self.cut_confidence
+        if self.preroll_status is not None:
+            payload["preroll_status"] = self.preroll_status
+        return payload
 
 
 def _decode_rgb_frames(
@@ -133,6 +169,106 @@ def _mae(a: bytes, b: bytes) -> float:
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
 
 
+def _hist_l1(a: bytes, b: bytes) -> float:
+    """Normalized 16-bin RGB histogram L1 distance in [0.0, 6.0]."""
+    ha = [0] * 48
+    hb = [0] * 48
+    pixels = _PROBE_WIDTH * _PROBE_HEIGHT
+    for i in range(0, len(a), 3):
+        ha[a[i] >> 4] += 1
+        ha[16 + (a[i + 1] >> 4)] += 1
+        ha[32 + (a[i + 2] >> 4)] += 1
+        hb[b[i] >> 4] += 1
+        hb[16 + (b[i + 1] >> 4)] += 1
+        hb[32 + (b[i + 2] >> 4)] += 1
+    return sum(abs(x - y) for x, y in zip(ha, hb, strict=True)) / float(pixels)
+
+
+def _detect_preroll_hard_cut(
+    curr_frames: list[bytes],
+    *,
+    eff_fps: float,
+    planned_pre_roll_s: float,
+    curr_duration_s: float,
+    first_dialogue_start_s: float | None = None,
+    first_story_cut_s: float | None = None,
+) -> tuple[int | None, float | None, float | None, float | None, str]:
+    """Detect the real hard-cut frame terminating technical pre-roll around ``planned_pre_roll_s``.
+
+    Returns ``(frame_idx, cut_s, deviation_s, confidence, status)``.
+    Never blind-cuts when no sharp persistent hard cut is observed (e.g. dissolve,
+    transient flash, continuous motion, excessive deviation, or dialogue overlap).
+    """
+    n = len(curr_frames)
+    if n < 6:
+        return None, None, None, None, "cut_not_detected_kept_raw"
+
+    # Compute adjacent frame pixel MAE across decoded head window.
+    diffs = [0.0] + [_mae(curr_frames[t], curr_frames[t - 1]) for t in range(1, n)]
+
+    min_s = max(0.10, planned_pre_roll_s - _PREROLL_SEARCH_BEFORE_S)
+    max_s = min(
+        planned_pre_roll_s + _PREROLL_SEARCH_AFTER_S,
+        max(0.0, curr_duration_s - _MIN_REMAINING_S),
+    )
+    if first_story_cut_s is not None:
+        max_s = min(max_s, max(0.0, float(first_story_cut_s) - 0.30))
+
+    lo = max(2, int(round(min_s * eff_fps)))
+    hi = min(n - 3, int(round(max_s * eff_fps)))
+    if hi < lo:
+        return None, None, None, None, "cut_not_detected_kept_raw"
+
+    candidates: list[tuple[float, float, int, float]] = []
+    for t in range(lo, hi + 1):
+        d = diffs[t]
+        if d < _PREROLL_CUT_MIN_MAE:
+            continue
+        hist_d = _hist_l1(curr_frames[t], curr_frames[t - 1])
+        if hist_d < _PREROLL_CUT_MIN_HIST_L1 and d < _PREROLL_CUT_STRONG_MAE:
+            continue
+        neighbors = [diffs[k] for k in range(max(1, t - 3), min(n, t + 4)) if k != t]
+        if not neighbors:
+            continue
+        ordered_nb = sorted(neighbors)
+        med_nb = ordered_nb[len(ordered_nb) // 2]
+        max_nb = ordered_nb[-1]
+        peak_ratio = d / max(med_nb, 1.5)
+        if peak_ratio < _PREROLL_CUT_MIN_PEAK_RATIO or d <= max_nb * _PREROLL_CUT_MIN_NEIGHBOR_RATIO:
+            continue
+        # Reject transient flashes: new shot must persist past t+2 and diverge from t-1.
+        post_persist = _mae(curr_frames[t + 2], curr_frames[t - 1])
+        post_settle = _mae(curr_frames[t + 2], curr_frames[t])
+        if post_persist < 0.65 * d or post_settle > 0.65 * d:
+            continue
+        # Must depart meaningfully from the inherited opening frame f[0].
+        if _mae(curr_frames[t], curr_frames[0]) < _PREROLL_CUT_MIN_DEPARTURE_MAE:
+            continue
+        cut_s = round(t / eff_fps, 3)
+        dev = abs(cut_s - planned_pre_roll_s)
+        conf = round(min(1.0, (peak_ratio / 6.0) * 0.6 + min(1.0, hist_d / 1.5) * 0.4), 3)
+        candidates.append((dev, -conf, t, conf))
+
+    if not candidates:
+        # Distinguish gradual dissolve/morph from no transition.
+        window_diffs = diffs[lo : hi + 1]
+        gradual_frames = sum(1 for val in window_diffs if val >= 2.0)
+        end_depart = _mae(curr_frames[min(hi + 2, n - 1)], curr_frames[0])
+        if gradual_frames >= 4 and end_depart >= _PREROLL_CUT_MIN_DEPARTURE_MAE:
+            return None, None, None, 0.0, "dissolve_detected_kept_raw"
+        return None, None, None, 0.0, "cut_not_detected_kept_raw"
+
+    candidates.sort()
+    best_dev, _neg_conf, best_t, best_conf = candidates[0]
+    cut_s = round(best_t / eff_fps, 3)
+    deviation_s = round(cut_s - planned_pre_roll_s, 3)
+    if abs(deviation_s) > _PREROLL_MAX_DEVIATION_S + 1e-6:
+        return best_t, cut_s, deviation_s, best_conf, "deviation_too_large_kept_raw"
+    if first_dialogue_start_s is not None and cut_s > float(first_dialogue_start_s) - _PREROLL_DIALOGUE_GUARD_S:
+        return best_t, cut_s, deviation_s, best_conf, "skipped_dialogue_protection"
+    return best_t, cut_s, deviation_s, best_conf, "trimmed_at_detected_cut"
+
+
 def analyze_continuity_seam(
     prev_video: Path,
     curr_video: Path,
@@ -141,16 +277,30 @@ def analyze_continuity_seam(
     prev_shot_id: str | None = None,
     curr_shot_id: str | None = None,
     continuity_mode: str = "cut",
+    boundary_kind: str | None = None,
+    planned_pre_roll_s: float = 0.0,
     curr_duration_s: float = 0.0,
     curr_fps: float = 24.0,
     first_dialogue_start_s: float | None = None,
+    first_story_cut_s: float | None = None,
     user_locked_cut: bool = False,
     ffmpeg_path: str = "ffmpeg",
 ) -> SeamAnalysis:
     """Measure boundary continuity metrics and compute a safe ``in_s`` trim if needed."""
     eff_fps = float(curr_fps) if curr_fps and curr_fps > 0 else 24.0
+    is_internal_cut = (
+        continuity_mode == "last_frame"
+        and str(boundary_kind or "").strip().lower() == "internal_cut"
+        and float(planned_pre_roll_s or 0.0) > 0.0
+    )
+    planned_p = round(float(planned_pre_roll_s or 0.0), 3) if is_internal_cut else None
     prev_frames = _decode_rgb_frames(prev_video, ffmpeg_path=ffmpeg_path, sseof_s=-0.5)
-    head_window_s = min(max(0.5, _MAX_AUTO_TRIM_S + 0.25), curr_duration_s if curr_duration_s > 0 else 2.0)
+    min_window = (
+        max(2.0, float(planned_pre_roll_s) + _PREROLL_SEARCH_AFTER_S + 0.35)
+        if is_internal_cut
+        else max(0.5, _MAX_AUTO_TRIM_S + 0.25)
+    )
+    head_window_s = min(min_window, curr_duration_s if curr_duration_s > 0 else min_window)
     curr_frames = _decode_rgb_frames(curr_video, ffmpeg_path=ffmpeg_path, duration_s=head_window_s)
     if not prev_frames or not curr_frames:
         return SeamAnalysis(
@@ -159,6 +309,9 @@ def analyze_continuity_seam(
             curr_shot_id=curr_shot_id,
             continuity_mode=continuity_mode,
             status="unavailable",
+            boundary_kind=boundary_kind if is_internal_cut else None,
+            planned_pre_roll_s=planned_p,
+            preroll_status="unavailable" if is_internal_cut else None,
         )
 
     prev_end = prev_frames[-1]
@@ -172,8 +325,37 @@ def analyze_continuity_seam(
     recommended_in_s = 0.0
     trim_reason: str | None = None
     backtrack_detected = False
+    detected_cut_frame: int | None = None
+    detected_cut_s: float | None = None
+    cut_deviation_s: float | None = None
+    cut_confidence: float | None = None
+    preroll_status: str | None = None
 
-    if continuity_mode == "last_frame" and not user_locked_cut and curr_duration_s > _MIN_REMAINING_S:
+    if is_internal_cut:
+        det_frame, det_s, dev_s, conf, status = _detect_preroll_hard_cut(
+            curr_frames,
+            eff_fps=eff_fps,
+            planned_pre_roll_s=float(planned_pre_roll_s),
+            curr_duration_s=curr_duration_s,
+            first_dialogue_start_s=first_dialogue_start_s,
+            first_story_cut_s=first_story_cut_s,
+        )
+        detected_cut_frame = det_frame
+        detected_cut_s = det_s
+        cut_deviation_s = dev_s
+        cut_confidence = conf
+        if user_locked_cut:
+            preroll_status = "user_locked_cut"
+            trim_reason = "preroll_user_locked_cut"
+        elif status == "trimmed_at_detected_cut" and det_frame is not None and det_s is not None:
+            preroll_status = status
+            trimmed_frames = det_frame
+            recommended_in_s = det_s
+            trim_reason = "trim_internal_cut_preroll"
+        else:
+            preroll_status = status
+            trim_reason = f"preroll_{status}"
+    elif continuity_mode == "last_frame" and not user_locked_cut and curr_duration_s > _MIN_REMAINING_S:
         max_trim_s = min(_MAX_AUTO_TRIM_S, max(0.0, curr_duration_s - _MIN_REMAINING_S))
         if first_dialogue_start_s is not None:
             max_trim_s = min(max_trim_s, max(0.0, float(first_dialogue_start_s) - _DIALOGUE_HEAD_BUFFER_S))
@@ -232,6 +414,13 @@ def analyze_continuity_seam(
         trimmed_frames=trimmed_frames,
         trim_reason=trim_reason,
         backtrack_detected=backtrack_detected,
+        boundary_kind=boundary_kind if is_internal_cut else None,
+        planned_pre_roll_s=planned_p,
+        detected_cut_frame=detected_cut_frame,
+        detected_cut_s=detected_cut_s,
+        cut_deviation_s=cut_deviation_s,
+        cut_confidence=cut_confidence,
+        preroll_status=preroll_status,
     )
 
 
@@ -261,11 +450,19 @@ def apply_seam_analysis_to_edl(
         spec = ((curr_job.request or {}).get("shot_spec")) or {}
         continuity = spec.get("continuity") or {}
         mode = str(continuity.get("mode") or "cut").lower()
+        b_kind = str(continuity.get("boundary_kind") or "").strip().lower() or None
+        planned_pre = float(continuity.get("pre_roll_s") or 0.0)
         dialogue = sorted(
             (line for line in (spec.get("dialogue") or []) if isinstance(line, dict)),
             key=lambda row: float(row.get("start_s") or 0.0),
         )
         first_dialogue = float(dialogue[0]["start_s"]) if dialogue else None
+        story_cuts = sorted(
+            float(c["start_s"])
+            for c in (spec.get("internal_cuts") or [])
+            if isinstance(c, dict) and c.get("start_s") is not None
+        )
+        first_story_cut = story_cuts[0] if story_cuts else None
         shot_id = str(curr_clip.get("shot_id") or curr_job.shot_id)
         analysis = analyze_continuity_seam(
             prev_path,
@@ -274,9 +471,12 @@ def apply_seam_analysis_to_edl(
             prev_shot_id=str(prev_clip.get("shot_id") or prev_job.shot_id),
             curr_shot_id=shot_id,
             continuity_mode=mode,
+            boundary_kind=b_kind,
+            planned_pre_roll_s=planned_pre,
             curr_duration_s=float(curr_clip.get("out_s") or 0.0),
             curr_fps=float(fps_map.get(curr_clip.get("artifact_id") or "") or 24.0),
             first_dialogue_start_s=first_dialogue,
+            first_story_cut_s=first_story_cut,
             user_locked_cut=shot_id in locked_shot_ids,
             ffmpeg_path=ffmpeg_path,
         )
@@ -286,12 +486,24 @@ def apply_seam_analysis_to_edl(
             and float(curr_clip.get("out_s") or 0.0) - analysis.recommended_in_s >= _MIN_REMAINING_S
         ):
             curr_clip["in_s"] = analysis.recommended_in_s
-            note = (
-                f"；已跳过 {analysis.trimmed_frames} 帧接缝重复首帧"
-                if analysis.trim_reason == "dedupe_anchored_opening_frame"
-                else f"；已修剪 {analysis.recommended_in_s:.3f}s 接缝回溯段"
-            )
+            if analysis.trim_reason == "trim_internal_cut_preroll":
+                note = (
+                    f"；已按实测硬切点剪除 {analysis.recommended_in_s:.3f}s 技术预卷"
+                    f"（第 {analysis.detected_cut_frame} 帧，计划 {planned_pre:.2f}s）"
+                )
+            elif analysis.trim_reason == "dedupe_anchored_opening_frame":
+                note = f"；已跳过 {analysis.trimmed_frames} 帧接缝重复首帧"
+            else:
+                note = f"；已修剪 {analysis.recommended_in_s:.3f}s 接缝回溯段"
             curr_clip["reason"] = f"{curr_clip.get('reason', '')}{note}"
+        elif (
+            analysis.status == "measured"
+            and analysis.preroll_status is not None
+            and analysis.preroll_status not in {"trimmed_at_detected_cut", "user_locked_cut"}
+        ):
+            curr_clip["reason"] = (
+                f"{curr_clip.get('reason', '')}；未检出可靠预卷硬切（{analysis.preroll_status}），保留原片待复核"
+            )
         report.append(analysis.as_dict())
     return report
 

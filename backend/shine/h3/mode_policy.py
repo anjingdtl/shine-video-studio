@@ -135,6 +135,7 @@ def resolve_shot_generation_mode(
     first_frame_bound: bool = False,
     last_frame_bound: bool = False,
     continuity_mode: str | None = None,
+    continuity_boundary_kind: str | None = None,
     has_continuity_source: bool = False,
     tail_continuity_mode: str | None = None,
     has_next_first_frame_source: bool = False,
@@ -161,6 +162,7 @@ def resolve_shot_generation_mode(
        - Everything else -> ``Ref2VA``.
     """
     norm_continuity = str(continuity_mode or "").strip().lower()
+    norm_boundary_kind = str(continuity_boundary_kind or "").strip().lower()
     norm_tail_continuity = str(tail_continuity_mode or "auto").strip().lower()
     if norm_tail_continuity not in {"auto", "next_first_frame", "off"}:
         norm_tail_continuity = "auto"
@@ -286,6 +288,17 @@ def resolve_shot_generation_mode(
             source="auto",
             reason_code="AUTO_SAME_SCENE_CUT_REF2VA",
             reason="同场景切机位（same_scene_cut）第 0 帧非前镜尾帧，自动保持 Ref2VA 模式。",
+        )
+
+    if norm_continuity == "last_frame" and norm_boundary_kind == "internal_cut":
+        return ModeResolution(
+            mode=GenerationMode.REF2VA,
+            source="auto",
+            reason_code="AUTO_INTERNAL_CUT_CONTINUITY_REF2VA",
+            reason=(
+                "镜内切镜尾帧接续（last_frame + internal_cut）默认使用 Ref2VA + 首帧 Guide，"
+                "完整保留主体、场景与音色参考。"
+            ),
         )
 
     # In automatic mode, next-shot first-frame continuity activates only when the operator

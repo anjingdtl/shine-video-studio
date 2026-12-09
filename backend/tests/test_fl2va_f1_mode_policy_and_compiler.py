@@ -338,12 +338,12 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
     )
 
     compiler = H3PromptCompiler()
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     assert LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION == "shine-h3-compiler/2.21.0"
     assert LEGACY_FL2VA_V222_COMPILER_VERSION == "shine-h3-compiler/2.22.0"
     assert len(LEGACY_2210_VERSIONS) == 29
     assert len(LEGACY_2220_VERSIONS) == 30
-    assert len(KNOWN_COMPILER_VERSIONS) == 32
+    assert len(KNOWN_COMPILER_VERSIONS) == 33
 
     # 1. Pure empty environment I2VA (2.23.0 clean + 2.22.0 exact historical replay)
     empty_spec = ShotSpec(
@@ -397,7 +397,7 @@ def test_f1_compiler_222_i2va_empty_scene_and_continuity_zero_dangling_tags():
         project_language="Chinese",
         mode_hint=GenerationMode.I2VA,
     )
-    assert res_empty.compiler_version == "shine-h3-compiler/2.23.0"
+    assert res_empty.compiler_version == "shine-h3-compiler/2.25.0"
     assert res_empty.mode == GenerationMode.I2VA
     assert (
         "preserve the exact framing, architecture, color temperature, and lighting of <Picture 1>"

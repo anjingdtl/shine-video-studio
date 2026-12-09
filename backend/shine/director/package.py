@@ -257,6 +257,7 @@ def _build_shot_generation_snapshot(
             first_frame_bound=mode_inputs["first_frame_bound"],
             last_frame_bound=mode_inputs["last_frame_bound"],
             continuity_mode=mode_inputs["continuity_mode"],
+            continuity_boundary_kind=mode_inputs["continuity_boundary_kind"],
             has_continuity_source=mode_inputs["has_continuity_source"],
             tail_continuity_mode=mode_inputs["tail_continuity_mode"],
             has_next_first_frame_source=mode_inputs["has_next_first_frame_source"],

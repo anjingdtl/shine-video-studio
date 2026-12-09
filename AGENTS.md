@@ -200,6 +200,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 事项 | 唯一位置 |
 |---|---|
 | 渲染模式裁决 / 执行点 | `h3/mode_policy.py`（`resolve_shot_generation_mode` / `require_project_mode`） / `make_render_request`（七阶）与 `manual4/production/service.py`（四阶） |
+| 七阶边界继承与镜内切策略 / 时长投影与坐标换算 / 预热硬切裁剪 | `agents/continuity_engine.py`（默认 `continuous_internal_cut`，旧项目/回退 `legacy`） / `director/contracts.py`（`planned_seconds`、`generation_seconds`、`retime_shot_spec_preroll`） / `media/seam.py::apply_seam_analysis_to_edl`（实测硬切点裁剪，绝不盲裁固定 0.5s）（2026-12-09 修订） |
 | FL2VA 可选能力包就绪裁决 / 选项矩阵与门禁 | `comfyops/setup_summary.py::fl2va_machine_readiness()` / `strategy.py::strategy_options()`、`strategy_blockers()` |
 | 提示词输出 / crew 提示词 / 分段答案 | `H3PromptCompiler` / `agents/crew_prompts.py` / `editorial_timing_plan` |
 | 图编译入口 / 图形态等价判断 | `comfy/graph_compiler.py` / `low_vram_attention_form_of_graph()` |

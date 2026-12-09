@@ -645,7 +645,7 @@ def test_every_released_version_keeps_its_exact_prompt_bytes():
     assert set(REPLAY_BASELINE) == set(replay_cases())
     assert LEGACY_NARRATIVE_CONTINUITY_V28_COMPILER_VERSION == "shine-h3-compiler/2.8.0"
     assert LEGACY_IMMERSION_FOLEY_V29_COMPILER_VERSION == "shine-h3-compiler/2.9.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     for name, case in replay_cases().items():
         for version in REPLAY_VERSIONS:
             compiled = _compile(case, version)

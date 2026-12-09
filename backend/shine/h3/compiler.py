@@ -207,11 +207,20 @@ LEGACY_FL2VA_V222_COMPILER_VERSION = "shine-h3-compiler/2.22.0"
 # I2VA/FL2VA scenes so locked empty plates stay free of hallucinated people or light sources.
 # Ref2VA stays byte-identical to 2.21.0/2.22.0, and all 30 historical versions (1.2.1..2.22.0)
 # replay byte-for-byte unchanged.
-COMPILER_VERSION = "shine-h3-compiler/2.23.0"
+LEGACY_FL2VA_EMPTY_CLEAN_V223_COMPILER_VERSION = "shine-h3-compiler/2.23.0"
 # Historical compatibility / exact provenance replay only (rolled back from
 # formal production after real A/B video reference regression). Never use as
 # default or in formal automatic production.
 NATIVE_MULTIMODAL_COMPILER_VERSION = "shine-h3-compiler/2.24.0"
+# 2.25.0 (7-stage continuous visual context + internal narrative CUT):
+# For ``last_frame`` segments with ``boundary_kind == "internal_cut"`` and
+# ``pre_roll_s > 0``, [Shot 1] holds the preceding final frame briefly from
+# 0.00s to P with no spoken dialogue and no new story action, and [Shot 2]
+# opens at P with a clean hard cut to the new framing/scene/cast (shifting any
+# subsequent story internal cuts to [Shot 3]+). Continuous ``last_frame``,
+# independent ``cut``, ``same_scene_cut``, I2VA/FL2VA, and all historical
+# versions (1.2.1..2.24.0) stay byte-identical for exact provenance replay.
+COMPILER_VERSION = "shine-h3-compiler/2.25.0"
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -243,8 +252,9 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
     LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
     LEGACY_FL2VA_V222_COMPILER_VERSION,
-    COMPILER_VERSION,
+    LEGACY_FL2VA_EMPTY_CLEAN_V223_COMPILER_VERSION,
     NATIVE_MULTIMODAL_COMPILER_VERSION,
+    COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
 LEGACY_SEMANTIC_VERSIONS = (
@@ -378,6 +388,12 @@ LEGACY_2220_VERSIONS = (
     *LEGACY_2210_VERSIONS,
     LEGACY_FL2VA_V222_COMPILER_VERSION,
 )
+#: Versions predating 2.25.0 internal-cut pre-roll compilation.
+LEGACY_2240_VERSIONS = (
+    *LEGACY_2220_VERSIONS,
+    LEGACY_FL2VA_EMPTY_CLEAN_V223_COMPILER_VERSION,
+    NATIVE_MULTIMODAL_COMPILER_VERSION,
+)
 RULE_VERSION = "h3-prompt-writing@d21241f0a4b3"
 SKILL_SHA256 = "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"
 BASE_RULE_SHA256 = "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"
@@ -503,6 +519,7 @@ class _Context:
     #: prose, no global color/lighting/blocking overrides, pure atmospheric soundscape).
     fl2va_empty_clean_v223: bool = False
     native_multimodal_v224: bool = False
+    internal_cut_preroll_v225: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1533,6 +1550,19 @@ def _has_last_frame_continuity(ctx: _Context) -> bool:
     return bool(prev_shot_id) or any(ref.role == "continuity_derivative" for ref in ctx.manifest)
 
 
+def _internal_cut_preroll_s(ctx: _Context) -> float:
+    """Return planned pre-roll P (>0) iff 2.25.0+ Ref2VA internal_cut boundary is active."""
+    if not ctx.internal_cut_preroll_v225:
+        return 0.0
+    mode, _ = _continuity_mode(ctx.spec.continuity)
+    if mode != ContinuityMode.LAST_FRAME:
+        return 0.0
+    if getattr(ctx.spec.continuity, "boundary_kind", None) != "internal_cut":
+        return 0.0
+    pre = float(getattr(ctx.spec.continuity, "pre_roll_s", 0.0) or 0.0)
+    return round(pre, 3) if pre > 0.0 else 0.0
+
+
 def _same_scene_cut_refs(
     ctx: _Context,
 ) -> tuple[ReferenceManifestItem | None, ReferenceManifestItem | None]:
@@ -2517,22 +2547,39 @@ def _shot_text_thin(ctx: _Context) -> str:
     """
     spec = ctx.spec
     cuts = list(spec.internal_cuts)
-    blocks: list[list[str]] = [[] for _ in range(len(cuts) + 1)]
+    preroll_s = _internal_cut_preroll_s(ctx)
+    has_preroll = preroll_s > 0.0
+    main_idx = 1 if has_preroll else 0
+    blocks: list[list[str]] = [[] for _ in range(len(cuts) + 1 + main_idx)]
+    if has_preroll:
+        cont_ref = next((ref for ref in ctx.manifest if ref.role == "continuity_derivative"), None)
+        if cont_ref is not None:
+            blocks[0].append(
+                f"[Shot 1] From 0.00s to {preroll_s:.2f}s, open directly on {cont_ref.label} "
+                "(the preceding shot's final frame), holding its exact framing, lighting, color grading, "
+                "and existing motion briefly with no spoken dialogue and no new story action."
+            )
+        else:
+            blocks[0].append(
+                f"[Shot 1] From 0.00s to {preroll_s:.2f}s, briefly hold the preceding shot's closing "
+                "visual frame with its existing motion and lighting, with no spoken dialogue and no new story action."
+            )
     for index, cut in enumerate(cuts, start=1):
         # Every later picture opens on a clean cut and names its own cast, so the
         # model never carries the previous picture's people across the cut.
-        opening = f"[Shot {index + 1}] At {_format_timestamp(cut.start_s)}, "
+        shot_no = index + 1 + main_idx
+        opening = f"[Shot {shot_no}] At {_format_timestamp(cut.start_s)}, "
         if ctx.director_convergence_v221 and cut.characters is not None and len(cut.characters) == 0:
             opening += "a clean hard cut to an empty frame with no characters visible. "
         elif framed := _sub_shot_performers(list(cut.characters or ()), ctx):
             opening += f"a clean hard cut: this picture shows {framed}. "
-        blocks[index].append(
+        blocks[index + main_idx].append(
             opening + _resolve_character_tokens(cut.visual_description.strip(), ctx)
         )
 
     def block_of(seconds: float) -> int:
         # The sub-shot that performs a moment: the last cut at or before it.
-        return sum(1 for cut in cuts if cut.start_s <= seconds)
+        return main_idx + sum(1 for cut in cuts if cut.start_s <= seconds)
 
     empty_env_v223 = _is_clean_empty_fl2va_shot(ctx)
     style_prose = _style_sentences(
@@ -2545,7 +2592,19 @@ def _shot_text_thin(ctx: _Context) -> str:
         native_multimodal=ctx.native_multimodal_v224,
         local_camera=spec.camera,
     )
-    blocks[0].append("[Shot 1] " + style_prose)
+    if has_preroll:
+        if _shot_explicitly_empty(ctx) or not _shot_visible_characters(ctx):
+            blocks[main_idx].append(
+                f"[Shot 2] At {_format_timestamp(preroll_s)}, a clean hard cut to an empty frame "
+                f"with no characters visible. {style_prose}"
+            )
+        else:
+            blocks[main_idx].append(
+                f"[Shot 2] At {_format_timestamp(preroll_s)}, a clean hard cut to a new camera angle "
+                f"and shot composition. {style_prose}"
+            )
+    else:
+        blocks[0].append("[Shot 1] " + style_prose)
     if ctx.fl2va_v222:
         pictures = [item for item in ctx.manifest if item.use_as == ReferenceUse.PICTURE]
         is_fl2va_dual = len(pictures) == 2 and {
@@ -2591,17 +2650,20 @@ def _shot_text_thin(ctx: _Context) -> str:
                 )
     cast = _cast_order(ctx)
     if cast:
-        blocks[0].append(cast)
+        blocks[main_idx].append(cast)
     elif solo_performer := _solo_performer_sentence(ctx):
-        blocks[0].append(solo_performer)
+        blocks[main_idx].append(solo_performer)
     if not empty_env_v223:
-        blocks[0].append(_performance_sentence(ctx))
+        blocks[main_idx].append(_performance_sentence(ctx))
     mode, _ = _continuity_mode(spec.continuity)
     # A soft continuation carries the prior pose, while a cut with an empty
     # set plate opens with the requested camera and placement.
-    top_continuity = ctx.handoff_v23 and mode == ContinuityMode.LAST_FRAME
+    # An internal_cut pre-roll shot already anchored frame 0 in [Shot 1] and
+    # hard-cut cleanly into [Shot 2], so never emit contradictory continuous
+    # framing prose into [Shot 2].
+    top_continuity = ctx.handoff_v23 and mode == ContinuityMode.LAST_FRAME and not has_preroll
     if top_continuity and not ctx.fl2va_v222:
-        blocks[0].extend(_continuity_sentences(ctx))
+        blocks[main_idx].extend(_continuity_sentences(ctx))
     include_story_beat = not (ctx.continuity_clean_v26 and bool(spec.timeline))
     camera_prose = _resolve_character_tokens(
         _camera_narrative(
@@ -2629,7 +2691,7 @@ def _shot_text_thin(ctx: _Context) -> str:
         if ctx.camera_world_v210
         else (placement_prose, entry_prose, beat_prose, camera_prose)
     )
-    if camera_prose and _same_scene_cut_scene_plate(ctx) is not None:
+    if not has_preroll and camera_prose and _same_scene_cut_scene_plate(ctx) is not None:
         blocks[0][:1] = [
             "[Shot 1] The first rendered frame is already in this camera setup.",
             camera_prose, placement_prose, entry_prose, *_continuity_sentences(ctx), style_prose,
@@ -2638,9 +2700,9 @@ def _shot_text_thin(ctx: _Context) -> str:
         top_continuity = True
     for sentence in ordered_opening:
         if sentence:
-            blocks[0].append(sentence)
+            blocks[main_idx].append(sentence)
     # The world's own scale and distances follow the framing they constrain.
-    blocks[0].extend(_world_sentences(ctx))
+    blocks[main_idx].extend(_world_sentences(ctx))
     if ctx.grounding_v212:
         grounded_props = [
             (item.label, _non_held_prop_support_phrase(ctx, item))
@@ -2654,7 +2716,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             )
         ]
         if grounded_props:
-            blocks[0].append(
+            blocks[main_idx].append(
                 "Prop grounding: "
                 + "; ".join(f"{label} is {support}" for label, support in grounded_props)
                 + "."
@@ -2675,17 +2737,17 @@ def _shot_text_thin(ctx: _Context) -> str:
 
     if ctx.acting_v25:
         if environment:
-            blocks[0].append(f"The scene is set in {environment}.")
-        blocks[0].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
+            blocks[main_idx].append(f"The scene is set in {environment}.")
+        blocks[main_idx].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
         if facts:
-            blocks[0].append(
+            blocks[main_idx].append(
                 "Background story facts, for the picture only and never heard: "
                 + " ".join(f"{fact.strip().rstrip('.')}." for fact in facts)
             )
         if any(is_narrator_speaker(speaker) for speaker in ctx.speaker_order):
-            blocks[0].append(narrator_sentence())
+            blocks[main_idx].append(narrator_sentence())
             if ctx.voiceover_lips_v217:
-                blocks[0].append("During narration-only lines, the visible performers keep their lips closed.")
+                blocks[main_idx].append("During narration-only lines, the visible performers keep their lips closed.")
         # Interleave timeline windows and timed dialogue chronologically per [Shot N]
         # block. On equal start_s, dialogue (kind_order=0) precedes the concurrent
         # continuation window (kind_order=1), while a pre-speech beat ending at
@@ -2710,18 +2772,18 @@ def _shot_text_thin(ctx: _Context) -> str:
                 _resolve_character_tokens(_timeline_sentence([beat], ctx=ctx), ctx)
             )
         if environment:
-            blocks[0].append(f"The scene is set in {environment}.")
-        blocks[0].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
+            blocks[main_idx].append(f"The scene is set in {environment}.")
+        blocks[main_idx].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
         if facts:
-            blocks[0].append(
+            blocks[main_idx].append(
                 "Background story facts, for the picture only and never heard: "
                 + " ".join(f"{fact.strip().rstrip('.')}." for fact in facts)
             )
         if any(is_narrator_speaker(speaker) for speaker in ctx.speaker_order):
-            blocks[0].append(narrator_sentence())
+            blocks[main_idx].append(narrator_sentence())
         for line in sorted(spec.dialogue, key=lambda item: item.start_s):
             blocks[block_of(line.start_s)].append(_dialogue_sentence(ctx, line))
-    if not top_continuity and not ctx.fl2va_v222:
+    if not top_continuity and not has_preroll and not ctx.fl2va_v222:
         blocks[0].extend(_continuity_sentences(ctx))
     if spec.exit_state.strip():
         blocks[-1].append(f"The shot settles on {_clause(_resolve_character_tokens(spec.exit_state, ctx))}")
@@ -3308,7 +3370,8 @@ def _subject_definitions(ctx: _Context) -> str:
             )
             subject_index += 1
         elif item.use_as == ReferenceUse.PICTURE:
-            last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx)
+            preroll_s = _internal_cut_preroll_s(ctx)
+            last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx) and preroll_s <= 0.0
             if item.frame_role:
                 lines.append(f"{item.label} is the {item.frame_role.value} reference for [Shot 1].")
             elif ctx.anchored_v21 and item.role == "continuity_derivative":
@@ -3317,6 +3380,11 @@ def _subject_definitions(ctx: _Context) -> str:
                     lines.append(
                         f"{item.label} is the still establishing spatial, lighting, and wardrobe reference "
                         "from the current scene."
+                    )
+                elif preroll_s > 0.0:
+                    lines.append(
+                        f"{item.label} is the preceding-shot final frame used only as the brief visual context "
+                        f"in [Shot 1] (0.00s to {preroll_s:.2f}s) before the hard cut to [Shot 2]."
                     )
                 elif last_frame_cont:
                     lines.append(
@@ -3597,7 +3665,8 @@ def _retention(ctx: _Context) -> str:
             )
             subject_index += 1
         elif item.use_as == ReferenceUse.PICTURE:
-            last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx)
+            preroll_s = _internal_cut_preroll_s(ctx)
+            last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx) and preroll_s <= 0.0
             if ctx.legacy_semantics:
                 lines.append(f"{item.label} ([Shot 1] frame): {marker} - the approved frame composition is retained.")
             elif item.frame_role:
@@ -3614,6 +3683,12 @@ def _retention(ctx: _Context) -> str:
                         "preserves the room architecture, set landmarks, practical lighting temperature, "
                         "color grade, and wardrobe continuity while rendering this shot's new camera angle "
                         "and shot scale cleanly from 0.0s."
+                    )
+                elif preroll_s > 0.0 and mode == ContinuityMode.LAST_FRAME:
+                    lines.append(
+                        f"{item.label} ([Shot 1] pre-roll visual context): partially_preserved - "
+                        f"holds the preceding shot's final frame briefly from 0.00s to {preroll_s:.2f}s, "
+                        f"then cuts cleanly at {_format_timestamp(preroll_s)} to [Shot 2]."
                     )
                 elif last_frame_cont and mode == ContinuityMode.LAST_FRAME:
                     lines.append(
@@ -3867,6 +3942,10 @@ class H3PromptCompiler:
             native_multimodal_v224=(
                 compiler_version == NATIVE_MULTIMODAL_COMPILER_VERSION
                 and mode == GenerationMode.REF2VA
+            ),
+            internal_cut_preroll_v225=(
+                mode == GenerationMode.REF2VA
+                and compiler_version not in LEGACY_2240_VERSIONS
             ),
         )
         if language_fallback:

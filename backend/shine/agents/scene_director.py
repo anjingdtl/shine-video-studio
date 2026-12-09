@@ -978,12 +978,34 @@ def skeleton_to_board_stub(
                 if isinstance(c, dict)
             ],
         }
+        # Preserve Stage A explicit continuity intent (e.g. explicit visual reset).
+        if sk_shot.get("continuity_mode"):
+            base_shot["continuity_mode"] = sk_shot["continuity_mode"]
+        if sk_shot.get("blocking_anchor"):
+            base_shot["blocking_anchor"] = sk_shot["blocking_anchor"]
+        if sk_shot.get("carry_prev_tail"):
+            base_shot["carry_prev_tail"] = True
+        eff_max_s = max_shot_s
+        if (
+            eff_max_s is not None
+            and engine.resolve_board_continuity_policy(raw, context)
+            == engine.CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+        ):
+            preroll = engine.resolve_board_preroll_s(raw, context)
+            has_pred = len(stub_shots) > 0 or bool(
+                production.get("continuity_predecessor") or context.get("continuity_predecessor")
+            )
+            motiv = str(base_shot.get("transition_motivation") or "")
+            exp_m = str(base_shot.get("continuity_mode") or "").strip().lower()
+            is_cut_boundary = has_pred and motiv not in engine.CONTINUE_MOTIVATIONS and exp_m != "cut"
+            if is_cut_boundary and preroll > 0.0:
+                eff_max_s = max(4.0, round(float(eff_max_s) - preroll, 3))
         filled = apply_mechanical_fields(
             base_shot,
             scene_location=scene_loc,
             registered_locations=reg_locs,
             beats_by_id=beats_by_id,
-            max_shot_seconds=max_shot_s,
+            max_shot_seconds=eff_max_s,
         )
         # Drop temporary line_indices hints before strict SceneShotBoard validation.
         filled.pop("line_indices", None)
@@ -1061,7 +1083,8 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
                           scene_budget_seconds: float | None = None,
                           episode_progress: dict | None = None,
                           has_approved_assets: bool = True,
-                          film_profile: str | None = None) -> str:
+                          film_profile: str | None = None,
+                          continuity_policy: str | None = None) -> str:
     """The scene director's system prompt.
 
     States three kinds of thing and nothing else: the director's authority,
@@ -1165,6 +1188,35 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "No approved master assets exist yet (context.assets is empty): set asset_ids to [] on EVERY shot; "
         "never put character names, tokens, or guessed ids into asset_ids. "
     )
+    use_legacy_boundary = str(continuity_policy or "").strip().lower() == engine.CONTINUITY_POLICY_LEGACY
+    boundary_clause = (
+        "Boundaries: for every shot state transition_motivation, the dramatic reason it joins the shot before "
+        "it: continuous_action or emotional_hold (the take continues via seamless last_frame handoff), "
+        "match_on_action, shot_reverse_shot or eyeline_match (a same-scene angle cut that keeps the 180-degree "
+        "axis — use continuity_mode='same_scene_cut' anchored to establishing_anchor_shot_id), establishing_reset "
+        "or time_or_space_jump (a fresh cut that starts a new space or time). "
+        "SAME-SCENE VISUAL MEMORY: place a medium or wide establishing shot within the first 1-2 shots of the "
+        "scene and set establishing_anchor_shot_id to it (NEVER pick an extreme close-up or detail insert as the "
+        "establishing anchor); optionally populate spatial_layout (landmarks, initial_positions). For angle/scale "
+        "cuts inside the same physical location, default to continuity_mode='same_scene_cut' with a concise "
+        "English blocking_anchor locking left/right positions against landmarks, and set carry_prev_tail=true "
+        "ONLY when the immediately preceding shot changed standing/seated blocking or handed off a prop. "
+        if use_legacy_boundary
+        else (
+            "Boundaries: for every shot state transition_motivation, the dramatic reason it joins the shot before "
+            "it. By default every non-opening segment inherits the preceding segment's real final frame as visual "
+            "context: use continuous_action or emotional_hold ONLY for an unbroken continuous take at matching "
+            "scale/angle (no internal cut, no pre-roll); use match_on_action, shot_reverse_shot, eyeline_match, "
+            "establishing_reset or time_or_space_jump for narrative cuts — the server automatically schedules "
+            "tail-frame visual inheritance plus an in-shot H3 hard cut after a short technical pre-roll (0.5s "
+            "default, reserved inside max_shot_seconds so keep non-opening cut segments' duration_s <= "
+            "max_shot_seconds - 0.5). Reserve explicit continuity_mode='cut' ONLY when visual context must be "
+            "completely reset (opening shot, memory/flashback/cross-timeline contamination, or standalone break), "
+            "and state that reset reason in handoff_cue. Describe ONLY the post-cut subjects, framing, blocking, "
+            "entry_state, timeline and dialogue of THIS shot — never add previous-shot characters into "
+            "blocking.placements or asset_ids just because frame 0 inherits the previous final frame. "
+        )
+    )
     return (
         "You are Shine's scene director. The brief is a drama scene script: numbered beats, each its visible "
         "action and its spoken lines written as 说话方：台词. The same scene is in inputs as a structured "
@@ -1250,19 +1302,9 @@ def scene_director_prompt(*, max_shot_seconds: float | None, continuity_predeces
         "blocking.placements[].gaze_target may name an off-frame {{Ck}}, NEVER write an unplaced character's "
         "{{Ck}} inside visual_description, camera.composition, timeline, entry_state or exit_state even after "
         "'off-frame') and prop_state ('held' | 'drawn' | 'planted_or_placed' | 'concealed'). "
-        "Boundaries: for every shot state transition_motivation, the dramatic reason it joins the shot before "
-        "it: continuous_action or emotional_hold (the take continues via seamless last_frame handoff), "
-        "match_on_action, shot_reverse_shot or eyeline_match (a same-scene angle cut that keeps the 180-degree "
-        "axis — use continuity_mode='same_scene_cut' anchored to establishing_anchor_shot_id), establishing_reset "
-        "or time_or_space_jump (a fresh cut that starts a new space or time). "
-        "SAME-SCENE VISUAL MEMORY: place a medium or wide establishing shot within the first 1-2 shots of the "
-        "scene and set establishing_anchor_shot_id to it (NEVER pick an extreme close-up or detail insert as the "
-        "establishing anchor); optionally populate spatial_layout (landmarks, initial_positions). For angle/scale "
-        "cuts inside the same physical location, default to continuity_mode='same_scene_cut' with a concise "
-        "English blocking_anchor locking left/right positions against landmarks, and set carry_prev_tail=true "
-        "ONLY when the immediately preceding shot changed standing/seated blocking or handed off a prop. "
+        f"{boundary_clause}"
         "Build a clear unified story arc instead of "
-        "chopping every beat into disconnected hard cuts: actively use continuous_action or emotional_hold "
+        "chopping every beat into disconnected cuts: actively use continuous_action or emotional_hold "
         "when two consecutive shots continue the same subject's escalating physical gesture or emotional hold "
         "at matching scale/angle (typically 25–45% of joins in a continuous dramatic sequence), while NEVER "
         "chaining 3+ consecutive 4s static last_frame segments. NEVER use continuous_action or emotional_hold "
@@ -1483,8 +1525,10 @@ def stage_a_skeleton_prompt(
         "Shot 1 opens the episode on a cut (establishing_reset or time_or_space_jump)."
         if not continuity_predecessor
         else (
-            "Shot 1 may use continuous_action/emotional_hold ONLY if it continues "
-            "previous_shot_exit_state without prop/lighting changes; otherwise cut."
+            "Shot 1 inherits the preceding shot's final frame by default: use continuous_action/emotional_hold "
+            "for an unbroken take, or a cut motivation (shot_reverse_shot/match_on_action/establishing_reset/"
+            "time_or_space_jump) for an in-shot cut after 0.5s technical pre-roll; set explicit "
+            "continuity_mode='cut' with a reset reason in handoff_cue ONLY when visual context must reset."
         )
     )
     asset_clause = (
@@ -1523,7 +1567,10 @@ def stage_a_skeleton_prompt(
         "2. BEAT UNIQUENESS & COVERAGE: every beat B1..Bn from narrative_spine.beats MUST appear EXACTLY ONCE "
         "across the entire board in ascending order (never repeat any beat across two shots or between a shot's "
         "beat_ids and internal_cuts[].beat_ids; at most 1 internal_cut per shot, >=2.0s on each side of cut).\n"
-        f"3. DURATION & PACING: each shot duration_s is 4 to {ceiling}s. {budget_note}{progress_note}"
+        f"3. DURATION & PACING: each shot duration_s is effective story length: 4 to {ceiling}s for opening/"
+        f"continuous/reset shots, and 3.5 to {max(4.0, ceiling - 0.5):g}s for non-opening cut-boundary shots "
+        f"(server adds 0.5s technical pre-roll so physical length never exceeds {ceiling}s). "
+        f"{budget_note}{progress_note}"
         f"{speech_pacing_guidance(film_profile)}"
         "Ensure duration_s leaves enough time for that shot's spoken lines plus a 1.2s breathing tail "
         "and keep at most 2 lines before internal_cuts[0].start_s so dialogue never overflows the cut window.\n"
@@ -1547,6 +1594,9 @@ def stage_a_skeleton_prompt(
         "(reverse angles are a cinematic option, not a rigid rule for every speaker).\n"
         "6. LOCATION & BOUNDARY: leave shot.location empty to inherit scene location (only name another "
         "registered_locations entry on a physical space switch with time_or_space_jump/establishing_reset). "
+        "Non-opening cut shots default to tail-frame inheritance + in-shot hard cut; set continuity_mode='cut' "
+        "ONLY for explicit visual context reset with a clear handoff_cue reason. framed_characters & asset_ids "
+        "list ONLY post-cut visible subjects of THIS shot, never previous-shot characters. "
         f"{opening} {asset_clause}"
     )
 
@@ -1867,7 +1917,21 @@ def merge_chunked_shotboard(
         raw_loc = str(shot.get("location") or "").strip()
         allowed_locs = ({scene_loc} if scene_loc else set()) | set(reg_locs or ())
         shot["location"] = raw_loc if raw_loc and (not allowed_locs or raw_loc in allowed_locs) else scene_loc
-        dialogue, dur_s, cuts = populate_shot_dialogue(shot, beats_by_id, max_shot_seconds=max_shot_s)
+        eff_max_s = max_shot_s
+        if (
+            eff_max_s is not None
+            and engine.resolve_board_continuity_policy(board, context)
+            == engine.CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+        ):
+            preroll = engine.resolve_board_preroll_s(board, context)
+            has_pred = len(merged_shots) > 0 or bool(
+                production.get("continuity_predecessor") or context.get("continuity_predecessor")
+            )
+            motiv = str(shot.get("transition_motivation") or "")
+            exp_m = str(shot.get("continuity_mode") or "").strip().lower()
+            if has_pred and motiv not in engine.CONTINUE_MOTIVATIONS and exp_m != "cut" and preroll > 0.0:
+                eff_max_s = max(4.0, round(float(eff_max_s) - preroll, 3))
+        dialogue, dur_s, cuts = populate_shot_dialogue(shot, beats_by_id, max_shot_seconds=eff_max_s)
         shot["dialogue"] = dialogue
         shot["duration_s"] = dur_s
         shot["internal_cuts"] = cuts
@@ -2196,17 +2260,43 @@ def landing_rows(board: dict[str, Any], scene: dict[str, Any],
                     v_str = str(pv or "").strip()
                     if k_str and v_str:
                         merged_prop_anchors[k_str] = v_str
+        # Single story-time -> model-time coordinate shift (t_model = t_story + P)
+        # for internal-cut continuity segments. Happens once here at landing;
+        # downstream ShotSpec, compiler, seam trim, and subtitles all read model time.
+        pre_roll_s = round(float(view.pre_roll_s or 0.0), 3) if view.boundary_kind == "internal_cut" else 0.0
+        landed_duration_s = round(float(shot["duration_s"]) + pre_roll_s, 3)
+        landed_dialogue = [dict(line) for line in shot.get("dialogue") or []]
+        if pre_roll_s > 0.0:
+            for line in landed_dialogue:
+                line["start_s"] = round(float(line["start_s"]) + pre_roll_s, 3)
+                line["end_s"] = round(float(line["end_s"]) + pre_roll_s, 3)
+            for cut in cuts:
+                cut["start_s"] = round(float(cut["start_s"]) + pre_roll_s, 3)
+            for row in timeline:
+                if isinstance(row, dict):
+                    row["start_s"] = round(float(row["start_s"]) + pre_roll_s, 3)
+                    row["end_s"] = round(float(row["end_s"]) + pre_roll_s, 3)
+            for change in changes or []:
+                if isinstance(change, dict):
+                    change["start_s"] = round(float(change["start_s"]) + pre_roll_s, 3)
+                    change["end_s"] = round(float(change["end_s"]) + pre_roll_s, 3)
+        is_internal_policy = (
+            engine.resolve_board_continuity_policy(board, context)
+            == engine.CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+        )
         rows.append({
             "id": shot["id"], "visual": str(shot.get("visual_description") or ""),
-            "duration_s": float(shot["duration_s"]), "asset_ids": list(shot.get("asset_ids") or []),
+            "duration_s": landed_duration_s, "asset_ids": list(shot.get("asset_ids") or []),
             "location": str(shot.get("location") or ""),
             "camera": camera_fields,
-            "dialogue": [dict(line) for line in shot.get("dialogue") or []],
+            "dialogue": landed_dialogue,
             "cast": list(view.cast),
             "internal_cuts": cuts,
             "ambience": str(shot.get("ambience") or ""), "music": str(shot.get("music") or ""),
             "mode": view.mode, "note": str(shot.get("handoff_cue") or ""),
             "motivation": view.motivation,
+            **({"boundary_kind": view.boundary_kind} if is_internal_policy else {}),
+            **({"pre_roll_s": pre_roll_s} if pre_roll_s > 0.0 else {}),
             **({"anchor_shot_id": view.anchor_shot_id} if view.anchor_shot_id else {}),
             **({"carry_prev_tail": True} if view.carry_prev_tail else {}),
             **({"blocking_anchor": view.blocking_anchor} if view.blocking_anchor else {}),
@@ -2234,6 +2324,8 @@ def board_server_fields(board: dict[str, Any], scene_artifact, context: dict[str
         for entry in (production.get("character_tokens") or [])
         if isinstance(entry, dict) and entry.get("token") and entry.get("character")
     }
+    policy = engine.resolve_board_continuity_policy(board, context)
+    preroll = engine.resolve_board_preroll_s(board, context)
     return {
         "drama_scene_artifact_id": scene_artifact.id,
         "drama_scene_sha256": scene_artifact.sha256,
@@ -2242,6 +2334,14 @@ def board_server_fields(board: dict[str, Any], scene_artifact, context: dict[str
         "cast": verdict.cast,
         "boundaries": verdict.boundaries,
         "warnings": verdict.warnings,
+        **(
+            {
+                "continuity_policy": policy,
+                "internal_cut_preroll_s": preroll,
+            }
+            if policy == engine.CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+            else {}
+        ),
         **({"character_tokens": token_map} if token_map else {}),
         # What the English rendering in this board was written for, so a later
         # scene under the same frozen style and facts reuses it instead of

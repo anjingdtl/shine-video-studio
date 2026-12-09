@@ -48,6 +48,11 @@ from itertools import combinations, pairwise
 from typing import Any, Literal
 
 from shine.asset_identity import split_character_names
+from shine.director.contracts import (
+    CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT,
+    CONTINUITY_POLICY_LEGACY,
+    DEFAULT_INTERNAL_CUT_PREROLL_S,
+)
 from shine.h3.narrator import is_narrator_speaker
 from shine.literary.drama import spoken_seconds
 from shine.schemas import BodyPosture, ContactStage, DistanceBand, distance_bands_conflict
@@ -239,6 +244,8 @@ class ShotView:
     anchor_shot_id: str | None = None
     carry_prev_tail: bool = False
     blocking_anchor: str = ""
+    boundary_kind: str = "independent"
+    pre_roll_s: float = 0.0
 
     @property
     def visible_subjects(self) -> list[str]:
@@ -1043,7 +1050,34 @@ def review_scene_board(
     _judge_coverage(verdict, views, beats)
     _judge_dialogue(verdict, views, beats)
     _judge_reverse_angle_coverage(verdict, views, shots, beats, token_map)
-    _decide_boundaries(verdict, views, shots, bool(context.get("continuity_predecessor")), board=board)
+    policy = resolve_board_continuity_policy(board, context)
+    preroll_s = resolve_board_preroll_s(board, context)
+    _decide_boundaries(
+        verdict,
+        views,
+        shots,
+        bool(context.get("continuity_predecessor")),
+        board=board,
+        policy=policy,
+        pre_roll_s=preroll_s,
+    )
+    cap = context.get("max_shot_seconds")
+    if cap is not None:
+        cap_f = float(cap)
+        for view in views:
+            if (
+                view.pre_roll_s > 0.0
+                and view.duration_s <= cap_f + 1e-6
+                and view.duration_s + view.pre_roll_s > cap_f + 1e-6
+            ):
+                verdict.refusals.append({
+                    "code": "SHOT_DURATION_OVER_LIMIT",
+                    "shot_id": view.id,
+                    "duration_s": round(view.duration_s + view.pre_roll_s, 3),
+                    "effective_duration_s": round(view.duration_s, 3),
+                    "pre_roll_s": round(view.pre_roll_s, 3),
+                    "max_shot_seconds": cap_f,
+                })
     _judge_world_facts(verdict, scene_stage, views, shots, beats)
     if stage == "skeleton":
         return verdict
@@ -2233,6 +2267,47 @@ def _blocking_anchor_sides(text: str) -> dict[str, str]:
     return found
 
 
+_EXPLICIT_RESET_CUE_RE = re.compile(
+    r"\b(?:reset|flashback|memory|dream|standalone|independent|fresh\s+start|new\s+timeline|break\s+visual)\b"
+    r"|(?:显式重置|重置视觉|独立开场|回忆|闪回|跨时空|独立返修|断开继承)",
+    flags=re.IGNORECASE,
+)
+
+
+def resolve_board_continuity_policy(
+    board: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+) -> str:
+    """Single policy resolver: explicit context -> board field -> legacy compat."""
+    raw = ""
+    if isinstance(context, dict):
+        raw = str(context.get("board_continuity_policy") or "").strip().lower()
+    if not raw and isinstance(board, dict):
+        raw = str(board.get("continuity_policy") or "").strip().lower()
+    if raw == CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT:
+        return CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+    return CONTINUITY_POLICY_LEGACY
+
+
+def resolve_board_preroll_s(
+    board: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+) -> float:
+    """Single planned pre-roll resolver for internal_cut boundaries."""
+    raw = None
+    if isinstance(context, dict) and context.get("internal_cut_preroll_s") is not None:
+        raw = context.get("internal_cut_preroll_s")
+    elif isinstance(board, dict) and board.get("internal_cut_preroll_s") is not None:
+        raw = board.get("internal_cut_preroll_s")
+    if raw is None:
+        return DEFAULT_INTERNAL_CUT_PREROLL_S
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_INTERNAL_CUT_PREROLL_S
+    return round(min(3.0, max(0.0, val)), 3)
+
+
 def _decide_boundaries(
     verdict: BoardVerdict,
     views: list[ShotView],
@@ -2240,8 +2315,137 @@ def _decide_boundaries(
     has_predecessor: bool,
     *,
     board: dict[str, Any] | None = None,
+    policy: str = CONTINUITY_POLICY_LEGACY,
+    pre_roll_s: float = DEFAULT_INTERNAL_CUT_PREROLL_S,
 ) -> None:
     """The mode of every boundary, from the director's stated reason."""
+    if policy == CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT:
+        consecutive_continuous = 0
+        eff_preroll = round(max(0.0, float(pre_roll_s)), 3)
+        for view in views:
+            cur_shot = shots[view.index]
+            motivation = str(cur_shot.get("transition_motivation") or "")
+            raw_cont = cur_shot.get("continuity")
+            explicit_mode = str(
+                cur_shot.get("continuity_mode")
+                or (raw_cont.get("mode") if isinstance(raw_cont, dict) else "")
+                or ""
+            ).strip().lower()
+            blocking_anchor = str(
+                cur_shot.get("blocking_anchor")
+                or (
+                    (cur_shot.get("continuity") or {}).get("blocking_anchor")
+                    if isinstance(cur_shot.get("continuity"), dict)
+                    else ""
+                )
+                or ""
+            ).strip()
+            handoff_cue = str(cur_shot.get("handoff_cue") or "").strip()
+            has_source = view.index > 0 or has_predecessor
+
+            if not has_source:
+                if motivation in CONTINUE_MOTIVATIONS:
+                    verdict.warnings.append({"code": "CONTINUATION_IGNORED_WITHOUT_PREDECESSOR", "shot_id": view.id})
+                view.mode = "cut"
+                view.motivation = motivation
+                view.blocking_anchor = blocking_anchor
+                view.boundary_kind = "independent"
+                view.pre_roll_s = 0.0
+                verdict.boundaries.append({
+                    "shot_id": view.id,
+                    "mode": "cut",
+                    "boundary_kind": "independent",
+                    "motivation": motivation,
+                })
+                consecutive_continuous = 0
+                continue
+
+            # Explicit visual-context reset: only honored with genuine break motivation or reset reason.
+            explicit_reset = (
+                explicit_mode == "cut"
+                and (
+                    motivation in {"time_or_space_jump", "establishing_reset"}
+                    or bool(_EXPLICIT_RESET_CUE_RE.search(handoff_cue))
+                )
+            )
+            if explicit_reset:
+                view.mode = "cut"
+                view.motivation = motivation
+                view.blocking_anchor = blocking_anchor
+                view.boundary_kind = "independent"
+                view.pre_roll_s = 0.0
+                verdict.boundaries.append({
+                    "shot_id": view.id,
+                    "mode": "cut",
+                    "boundary_kind": "independent",
+                    "motivation": motivation,
+                    **({"reset_reason": handoff_cue[:200]} if handoff_cue else {}),
+                })
+                consecutive_continuous = 0
+                continue
+
+            # Check if this is an unbroken continuous take (no internal cut, no pre-roll).
+            continues = motivation in CONTINUE_MOTIVATIONS and explicit_mode != "same_scene_cut"
+            cur_loc = str(cur_shot.get("location") or "").strip()
+            if continues and view.index > 0:
+                prev_shot = shots[view.index - 1]
+                prev_loc = str(prev_shot.get("location") or "").strip()
+                prev_scale = _shot_scale_tier(prev_shot)
+                cur_scale = _shot_scale_tier(cur_shot)
+                static_cam = _is_static_camera(cur_shot)
+                if prev_loc and cur_loc and prev_loc != cur_loc:
+                    verdict.warnings.append({
+                        "code": "CONTINUATION_CONVERTED_TO_INTERNAL_CUT_ON_LOCATION_CHANGE",
+                        "shot_id": view.id,
+                        "from": prev_loc,
+                        "to": cur_loc,
+                    })
+                    continues = False
+                elif prev_scale and cur_scale and prev_scale != cur_scale and static_cam:
+                    verdict.warnings.append({
+                        "code": "CONTINUATION_CONVERTED_TO_INTERNAL_CUT_ON_SCALE_CHANGE",
+                        "shot_id": view.id,
+                        "from_scale": prev_scale,
+                        "to_scale": cur_scale,
+                    })
+                    continues = False
+                else:
+                    prev_cast = set(views[view.index - 1].cast)
+                    added_cast = sorted(set(view.cast) - prev_cast)
+                    if added_cast and prev_scale == "close" and static_cam:
+                        verdict.warnings.append({
+                            "code": "CONTINUATION_CONVERTED_TO_INTERNAL_CUT_ON_CAST_ENTRY",
+                            "shot_id": view.id,
+                            "added_characters": added_cast,
+                        })
+                        continues = False
+
+            view.mode = "last_frame"
+            view.motivation = motivation
+            view.blocking_anchor = blocking_anchor
+            if continues:
+                view.boundary_kind = "continuous"
+                view.pre_roll_s = 0.0
+                consecutive_continuous += 1
+                if consecutive_continuous >= 3:
+                    verdict.warnings.append({
+                        "code": "CONTINUATION_CHAIN_LONG",
+                        "shot_id": view.id,
+                        "consecutive_last_frame": consecutive_continuous,
+                    })
+            else:
+                view.boundary_kind = "internal_cut"
+                view.pre_roll_s = eff_preroll
+                consecutive_continuous = 0
+            verdict.boundaries.append({
+                "shot_id": view.id,
+                "mode": "last_frame",
+                "boundary_kind": view.boundary_kind,
+                "pre_roll_s": view.pre_roll_s,
+                "motivation": motivation,
+            })
+        return
+
     anchor_id = _pick_establishing_anchor(board, views, shots, verdict)
     board_has_spatial_anchor = bool(
         _declared_establishing_anchor_id(board)
@@ -2393,6 +2597,11 @@ def _decide_boundaries(
             mode = "cut"
 
         view.mode, view.motivation = mode, motivation
+        view.boundary_kind = (
+            "continuous" if mode == "last_frame"
+            else ("independent" if mode == "cut" else mode)
+        )
+        view.pre_roll_s = 0.0
         view.blocking_anchor = blocking_anchor
         if mode == "same_scene_cut":
             view.anchor_shot_id = anchor_id if view.index > anchor_index else None
@@ -3094,7 +3303,7 @@ def _judge_continuation_openings(
     previous_shot: dict[str, Any] | None = None,
 ) -> None:
     for view in views:
-        if view.mode != "last_frame":
+        if view.mode != "last_frame" or view.boundary_kind == "internal_cut":
             continue
         prev = shots[view.index - 1] if view.index > 0 else previous_shot
         verdict.refusals.extend(

@@ -896,14 +896,14 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     });
     setEditing(null);
   });
-  /** 衔接由用户确认：接拍延续上一镜末帧（连贯），切开为独立镜头。后端早已支持
-   *  continuity_mode 修订，这里把确认入口暴露到界面，不再只读。 */
+  /** 衔接由用户确认：尾帧镜内切 / 连续接拍延续上一镜末帧，切开为独立镜头（显式断开继承）。 */
   const toggleContinuity = (shot: EpisodeShotRow) => act(`continuity-${shot.shot_id}`, async () => {
+    const isInherited = shot.continuity_mode === 'last_frame';
     await editEpisodeShotRow(projectId, shot.shot_id, {
       expected_revision: shot.revision,
-      continuity_mode: shot.continuity_mode === 'last_frame' ? 'cut' : 'last_frame',
+      continuity_mode: isInherited ? 'cut' : 'last_frame',
     });
-  }, shot.continuity_mode === 'last_frame' ? '已改为切开（独立镜头）。' : '已改为接拍（延续上一镜末帧）。');
+  }, shot.continuity_mode === 'last_frame' ? '已改为切开（显式断开继承）。' : '已改为接拍（延续上一镜末帧）。');
 
   /** 字幕按集读取一次，找到这一镜现有的行；保存后由子面板回调刷新。 */
   const openSubtitle = async (episodeId: string, shot: EpisodeShotRow) => {
@@ -1193,18 +1193,28 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                   <td>{shot.dialogue.length
                     ? shot.dialogue.map((line) => `${line.speaker_id}：「${line.text}」`).join(' ')
                     : <span className="muted">无对白</span>}</td>
-                  <td title={`H3：${shot.h3_segment_count} 段 · ${shot.h3_generation_seconds}s`}>
+                  <td title={shot.pre_roll_s && shot.pre_roll_s > 0
+                    ? `有效剧情 ${shot.editorial_seconds}s + 技术预卷 ${shot.pre_roll_s}s = H3 生成 ${shot.h3_generation_seconds}s`
+                    : `H3：${shot.h3_segment_count} 段 · ${shot.h3_generation_seconds}s`}>
                     {editing?.shotId === shot.shot_id
                       ? <input type="number" min={4} max={15} step={0.5}
                           value={editing.duration}
                           onChange={(event) => setEditing({ shotId: shot.shot_id, duration: event.target.value })} />
-                      : shot.duration_target_s}
+                      : shot.pre_roll_s && shot.pre_roll_s > 0
+                        ? <>{shot.editorial_seconds}<span className="muted" style={{ fontSize: 11 }}> (+{shot.pre_roll_s})</span></>
+                        : shot.duration_target_s}
                   </td>
                   <td>
                     <button type="button" className="btn-text" disabled={busy !== '' || (!!confirmedVersion && !table?.stale)}
-                      title="点击切换衔接：接拍延续上一镜末帧（画面连贯），切开为独立镜头"
+                      title={
+                        shot.continuity_mode === 'last_frame' && shot.continuity_boundary_kind === 'internal_cut'
+                          ? `继承上镜尾帧并在镜内约 ${shot.pre_roll_s ?? 0.5}s 硬切，后期自动剪除预卷；点击改为切开（显式断开）`
+                          : '点击切换衔接：接拍延续上一镜末帧（画面连贯），切开为独立镜头'
+                      }
                       onClick={() => void toggleContinuity(shot)}>
-                      {shot.continuity_mode === 'last_frame' ? '接拍' : '切开'}
+                      {shot.continuity_mode === 'last_frame'
+                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切' : '接拍')
+                        : '切开'}
                     </button>
                   </td>
                   <td>

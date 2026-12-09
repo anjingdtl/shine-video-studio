@@ -298,14 +298,15 @@ def test_intentional_axis_cross_allowed_while_unmotivated_axis_flip_remains_hard
 
 
 def test_h3_compiler_221_version_registration_and_historical_replay():
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION == "shine-h3-compiler/2.20.0"
-    assert KNOWN_COMPILER_VERSIONS[-5:] == (
+    assert KNOWN_COMPILER_VERSIONS[-6:] == (
         LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
         "shine-h3-compiler/2.21.0",
         "shine-h3-compiler/2.22.0",
-        COMPILER_VERSION,
+        "shine-h3-compiler/2.23.0",
         "shine-h3-compiler/2.24.0",
+        COMPILER_VERSION,
     )
     assert LEGACY_2200_VERSIONS[-1] == LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION
     assert COMPILER_VERSION not in LEGACY_2200_VERSIONS
@@ -388,7 +389,7 @@ def test_h3_compiler_221_subject_when_visible_and_offscreen_voice_and_empty_fram
         spec=spec_offscreen, style=_style(), manifest=_manifest(include_b=False),
         project_language="Chinese", mode_hint=GenerationMode.REF2VA,
     )
-    assert res.compiler_version == "shine-h3-compiler/2.23.0"
+    assert res.compiler_version == "shine-h3-compiler/2.25.0"
     # Subject definition & retention use when-visible semantics (never "in every frame").
     assert "identity reference for" in res.sections["subject_definitions"]
     assert "when visible." in res.sections["subject_definitions"]

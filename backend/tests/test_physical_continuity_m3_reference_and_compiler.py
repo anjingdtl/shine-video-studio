@@ -553,15 +553,16 @@ def _desc(shot: ShotSpec, **kwargs) -> str:
 
 def test_the_version_is_registered_and_219_becomes_a_released_version():
     assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION == "shine-h3-compiler/2.20.0"
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     assert V219 == "shine-h3-compiler/2.19.0"
-    assert KNOWN_COMPILER_VERSIONS[-6:] == (
+    assert KNOWN_COMPILER_VERSIONS[-7:] == (
         V219,
         LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION,
         LEGACY_DIRECTOR_CONVERGENCE_V221_COMPILER_VERSION,
         "shine-h3-compiler/2.22.0",
-        COMPILER_VERSION,
+        "shine-h3-compiler/2.23.0",
         "shine-h3-compiler/2.24.0",
+        COMPILER_VERSION,
     )
     assert LEGACY_2190_VERSIONS[-1] == V219
     assert LEGACY_PHYSICAL_CONTINUITY_V220_COMPILER_VERSION not in LEGACY_2190_VERSIONS

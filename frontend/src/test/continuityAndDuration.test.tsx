@@ -60,6 +60,41 @@ describe('衔接确认入口', () => {
     expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)[0].body)
       .toMatchObject({ expected_revision: 1, continuity_mode: 'last_frame' });
   });
+
+  it('尾帧镜内切镜头显示有效时长、预卷与「镜内切」徽标，点击可显式切开', async () => {
+    stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/state$/,
+      respond: () => jsonResponse({
+        task_id: 'run-1', status: 'SUCCEEDED', state_version: 3,
+        episodes: [{ episode_id: 'ep-01', order: 1, status: 'APPLIED', shot_ids: ['s1'],
+          units: [{ index: 0, production_section_id: 'sec-1', state: 'APPLIED', shot_count: 1,
+            material_notices: [], section_order: 1, section_title: '第1场' }] }],
+      }) });
+    stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/episodes\/ep-01\/shots$/,
+      respond: () => jsonResponse({
+        episode_id: 'ep-01',
+        shots: [shotRow({
+          duration_target_s: 6.5,
+          editorial_seconds: 6.0,
+          pre_roll_s: 0.5,
+          h3_generation_seconds: 6.5,
+          continuity_mode: 'last_frame',
+          continuity_boundary_kind: 'internal_cut',
+          previous_shot_id: 's0',
+        })],
+        total_editorial_seconds: 6.0,
+        shot_count: 1,
+      }) });
+    stub.add({ method: 'GET', pattern: /projects\/p1\/episode-plans$/, respond: () => jsonResponse([]) });
+    stub.add({ method: 'PATCH', pattern: /projects\/p1\/director\/storyboard\/shots\/s1$/,
+      respond: () => jsonResponse({ shot_id: 's1', revision: 2, changed: true }) });
+    render(<EpisodeStoryboardPanel projectId={PROJECT} />);
+    const toggle = await screen.findByRole('button', { name: '镜内切' });
+    expect(screen.getByText('(+0.5)')).toBeInTheDocument();
+    await userEvent.setup().click(toggle);
+    await waitFor(() => expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)).toHaveLength(1));
+    expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)[0].body)
+      .toMatchObject({ expected_revision: 1, continuity_mode: 'cut' });
+  });
 });
 
 describe('落镜总时长超差：显式核对', () => {

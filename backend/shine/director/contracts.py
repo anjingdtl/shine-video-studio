@@ -24,6 +24,11 @@ DEFAULT_TOLERANCE_SECONDS = 10
 MAX_REPAIRS_PER_SHOT = 20
 MAX_BATCH_SHOT_LIMIT = 50
 
+#: Single authoritative continuity policy identifiers & initial experimental pre-roll default.
+CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT = "continuous_internal_cut"
+CONTINUITY_POLICY_LEGACY = "legacy"
+DEFAULT_INTERNAL_CUT_PREROLL_S = 0.5
+
 
 class PackagePolicyContract(APIModel):
     """The typed, versioned execution policy a director package freezes.
@@ -203,11 +208,146 @@ def shot_continuity_dependency_ids(
     return [prev_id] if prev_id else []
 
 
-def planned_seconds(shot: Any) -> float:
+def _spec_of(shot_or_spec: Any) -> ShotSpec | None:
+    if isinstance(shot_or_spec, ShotSpec):
+        return shot_or_spec
+    raw = getattr(shot_or_spec, "spec", shot_or_spec)
+    if isinstance(raw, ShotSpec):
+        return raw
+    if not isinstance(raw, dict):
+        return None
     try:
-        return float(ShotSpec.model_validate(shot.spec).duration_target_s)
+        return ShotSpec.model_validate(raw)
     except Exception:
+        return None
+
+
+def shot_boundary_kind(shot_or_spec: Any) -> str:
+    """Single projection of a shot's physical/narrative boundary relation."""
+    spec = _spec_of(shot_or_spec)
+    if spec is None:
+        raw = getattr(shot_or_spec, "spec", shot_or_spec)
+        cont = raw.get("continuity") if isinstance(raw, dict) and isinstance(raw.get("continuity"), dict) else {}
+        explicit = str(cont.get("boundary_kind") or "").strip().lower()
+        if explicit in {"continuous", "internal_cut", "independent"}:
+            return explicit
+        mode = str(cont.get("mode") or "cut").strip().lower()
+        if mode == "last_frame":
+            return "internal_cut" if float(cont.get("pre_roll_s") or 0.0) > 0.0 else "continuous"
+        return mode if mode != "cut" else "independent"
+    if spec.continuity.boundary_kind is not None:
+        return spec.continuity.boundary_kind
+    mode = spec.continuity.mode.value
+    if mode == "last_frame":
+        return "internal_cut" if float(spec.continuity.pre_roll_s or 0.0) > 0.0 else "continuous"
+    return "independent" if mode == "cut" else mode
+
+
+def shot_pre_roll_seconds(shot_or_spec: Any) -> float:
+    """Single projection of a shot's planned technical pre-roll P (seconds)."""
+    spec = _spec_of(shot_or_spec)
+    if spec is None:
+        raw = getattr(shot_or_spec, "spec", shot_or_spec)
+        cont = raw.get("continuity") if isinstance(raw, dict) and isinstance(raw.get("continuity"), dict) else {}
+        if str(cont.get("mode") or "").strip().lower() != "last_frame":
+            return 0.0
+        if str(cont.get("boundary_kind") or "").strip().lower() == "continuous":
+            return 0.0
+        return round(max(0.0, float(cont.get("pre_roll_s") or 0.0)), 3)
+    if spec.continuity.mode.value != "last_frame" or spec.continuity.boundary_kind == "continuous":
         return 0.0
+    return round(max(0.0, float(spec.continuity.pre_roll_s or 0.0)), 3)
+
+
+def generation_seconds(shot: Any) -> float:
+    """Physical H3 generation length G of one shot (seconds)."""
+    spec = _spec_of(shot)
+    if spec is not None:
+        return round(float(spec.duration_target_s), 3)
+    raw = getattr(shot, "spec", shot)
+    if isinstance(raw, dict):
+        try:
+            return round(float(raw.get("duration_target_s") or 0.0), 3)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def planned_seconds(shot: Any) -> float:
+    """Effective story duration E = G - P of one shot (seconds).
+
+    Historical shots carry no pre_roll_s (P == 0), so E == G == duration_target_s.
+    Internal-cut continuity shots exclude the discarded technical pre-roll P so
+    episode planning, shot tables, progress and delivery budgets stay on one truth.
+    """
+    gen_s = generation_seconds(shot)
+    if gen_s <= 0.0:
+        return 0.0
+    pre_s = shot_pre_roll_seconds(shot)
+    return round(max(0.0, gen_s - pre_s), 3)
+
+
+def retime_shot_spec_preroll(
+    spec: ShotSpec,
+    *,
+    target_pre_roll_s: float,
+    max_shot_seconds: float | None = None,
+    boundary_kind: str | None = None,
+    mode: str | None = None,
+) -> ShotSpec:
+    """Single authoritative story <-> model timeline converter (t_model = t_story + P).
+
+    Shifts duration_target_s, dialogue, timeline, internal_cuts, and blocking
+    state_changes by ``delta = target_pre_roll_s - current_pre_roll_s`` in one
+    step, refusing any physical length outside [4.0, min(15.0, max_shot_seconds)].
+    """
+    cur_p = shot_pre_roll_seconds(spec)
+    new_p = round(max(0.0, float(target_pre_roll_s)), 3)
+    delta = round(new_p - cur_p, 3)
+    new_gen_s = round(float(spec.duration_target_s) + delta, 3)
+    cap = min(15.0, float(max_shot_seconds)) if max_shot_seconds is not None else 15.0
+    if new_gen_s < 4.0 - 1e-6 or new_gen_s > cap + 1e-6:
+        raise ValueError(f"SHOT_DURATION_OUT_OF_RANGE:{new_gen_s:.3f}:cap={cap:.3f}")
+
+    def _shift(t: float) -> float:
+        return round(max(0.0, float(t) + delta), 3)
+
+    new_dialogue = [
+        line.model_copy(update={"start_s": _shift(line.start_s), "end_s": _shift(line.end_s)})
+        for line in spec.dialogue
+    ]
+    new_timeline = [
+        beat.model_copy(update={"start_s": _shift(beat.start_s), "end_s": _shift(beat.end_s)})
+        for beat in spec.timeline
+    ]
+    new_cuts = [
+        cut.model_copy(update={"start_s": _shift(cut.start_s)})
+        for cut in spec.internal_cuts
+    ]
+    new_blocking = spec.blocking
+    if new_blocking is not None and new_blocking.state_changes:
+        new_blocking = new_blocking.model_copy(update={
+            "state_changes": [
+                change.model_copy(update={"start_s": _shift(change.start_s), "end_s": _shift(change.end_s)})
+                for change in new_blocking.state_changes
+            ]
+        })
+    cont_patch: dict[str, Any] = {
+        "pre_roll_s": new_p if new_p > 0.0 else None,
+    }
+    if boundary_kind is not None:
+        cont_patch["boundary_kind"] = boundary_kind
+    if mode is not None:
+        cont_patch["mode"] = mode
+    new_cont = spec.continuity.model_copy(update=cont_patch)
+    return spec.model_copy(update={
+        "duration_target_s": new_gen_s,
+        "dialogue": new_dialogue,
+        "timeline": new_timeline,
+        "internal_cuts": new_cuts,
+        "blocking": new_blocking,
+        "continuity": new_cont,
+    })
 
 
 def episode_video_seconds(shots: Iterable[Any], *, target_seconds: float) -> float:

@@ -237,6 +237,9 @@ class ShotRowEditBody(APIModel):
     expected_revision: int = Field(ge=1)
     duration_target_s: float | None = Field(default=None, ge=4, le=15)
     continuity_mode: Literal["cut", "last_frame"] | None = None
+    continuity_boundary_kind: Literal["continuous", "internal_cut", "independent"] | None = None
+    pre_roll_s: float | None = Field(default=None, ge=0.0, le=3.0)
+    continuity_note: str | None = Field(default=None, max_length=500)
 
 
 @router.patch("/projects/{project_id}/director/storyboard/shots/{shot_id}")
@@ -249,6 +252,9 @@ def edit_shot_row(project_id: str, shot_id: str, body: ShotRowEditBody, actor: O
         expected_revision=body.expected_revision,
         duration_target_s=body.duration_target_s,
         continuity_mode=body.continuity_mode,
+        continuity_boundary_kind=body.continuity_boundary_kind,
+        pre_roll_s=body.pre_roll_s,
+        continuity_note=body.continuity_note,
         actor=actor,
     )
     if result.get("changed"):

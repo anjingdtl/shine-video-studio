@@ -728,6 +728,16 @@ def validate_output(role: str, proposal, body: FilmRunRequest, inputs: list[Agen
                 "previous_shot": production.get("previous_shot"),
                 "registered_locations": production.get("registered_locations") or [],
                 "character_tokens": production.get("character_tokens") or [],
+                **(
+                    {"board_continuity_policy": context["board_continuity_policy"]}
+                    if context.get("board_continuity_policy")
+                    else {}
+                ),
+                **(
+                    {"internal_cut_preroll_s": context["internal_cut_preroll_s"]}
+                    if context.get("internal_cut_preroll_s") is not None
+                    else {}
+                ),
             },
         )
         offending_visual_fields = [
@@ -1317,12 +1327,26 @@ class FilmAgentDispatcher:
             if cap is not None:
                 context["max_shot_seconds"] = float(cap)
         if body.tool == "scene_board":
+            from shine.director.contracts import (
+                CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT,
+                DEFAULT_INTERNAL_CUT_PREROLL_S,
+            )
+
             if context.get("max_shot_seconds") is None:
                 context["max_shot_seconds"] = DEFAULT_MAX_SHOT_SECONDS
             narration_level, dialogue_ratio = _effective_narrative_policy(
                 style.snapshot if style else None, film_profile)
             context["narration_level"] = narration_level
             context["dialogue_ratio_percent"] = dialogue_ratio
+            prod_ctx = context.get("production_context") if isinstance(context.get("production_context"), dict) else {}
+            context["board_continuity_policy"] = (
+                str(prod_ctx.get("continuity_policy") or "").strip().lower()
+                or CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT
+            )
+            raw_preroll = prod_ctx.get("internal_cut_preroll_s")
+            context["internal_cut_preroll_s"] = (
+                float(raw_preroll) if raw_preroll is not None else DEFAULT_INTERNAL_CUT_PREROLL_S
+            )
         if role in {"scriptwriter", "director"}:
             memory_view = _storyboard_memory_view(
                 db,
@@ -1875,6 +1899,16 @@ class FilmAgentDispatcher:
                     "previous_shot": production.get("previous_shot"),
                     "registered_locations": production.get("registered_locations") or [],
                     "character_tokens": production.get("character_tokens") or [],
+                    **(
+                        {"board_continuity_policy": context["board_continuity_policy"]}
+                        if context.get("board_continuity_policy")
+                        else {}
+                    ),
+                    **(
+                        {"internal_cut_preroll_s": context["internal_cut_preroll_s"]}
+                        if context.get("internal_cut_preroll_s") is not None
+                        else {}
+                    ),
                 }
                 acting_warnings: list[dict] = []
                 acting_meta: dict | None = None
@@ -2793,6 +2827,16 @@ class FilmAgentDispatcher:
                 "previous_shot": production.get("previous_shot"),
                 "registered_locations": production.get("registered_locations") or [],
                 "character_tokens": production.get("character_tokens") or [],
+                **(
+                    {"board_continuity_policy": context["board_continuity_policy"]}
+                    if context.get("board_continuity_policy")
+                    else {}
+                ),
+                **(
+                    {"internal_cut_preroll_s": context["internal_cut_preroll_s"]}
+                    if context.get("internal_cut_preroll_s") is not None
+                    else {}
+                ),
             }
             token_map = continuity_engine._character_token_map(
                 production.get("character_tokens"), None

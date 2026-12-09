@@ -83,7 +83,7 @@ def test_reference_purpose_replays_v224_and_does_not_alter_default_v223_producti
     assert "mask" not in replayed_v224.sections["retention_analysis"]
 
     # Formal default 2.23.0 ignores video purpose tags and stays byte-identical to untagged video refs.
-    assert COMPILER_VERSION == "shine-h3-compiler/2.23.0"
+    assert COMPILER_VERSION == "shine-h3-compiler/2.25.0"
     default_tagged = H3PromptCompiler().compile(
         spec=_spec(), style=_style(), manifest=manifest, mode_hint=GenerationMode.REF2VA,
     )
@@ -91,7 +91,7 @@ def test_reference_purpose_replays_v224_and_does_not_alter_default_v223_producti
         spec=_spec(), style=_style(), manifest=[*_manifest(include_b=False), _video(role=None)],
         mode_hint=GenerationMode.REF2VA,
     )
-    assert default_tagged.compiler_version == "shine-h3-compiler/2.23.0"
+    assert default_tagged.compiler_version == "shine-h3-compiler/2.25.0"
     assert default_tagged.prompt == default_plain.prompt
     assert default_tagged.prompt_sha256 == default_plain.prompt_sha256
 

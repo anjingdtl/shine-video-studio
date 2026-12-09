@@ -744,6 +744,16 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                     "registered_locations": reg_locs,
                     "character_tokens": board.get("character_tokens") or {},
                     **(
+                        {"board_continuity_policy": board["continuity_policy"]}
+                        if board.get("continuity_policy")
+                        else {}
+                    ),
+                    **(
+                        {"internal_cut_preroll_s": board["internal_cut_preroll_s"]}
+                        if board.get("internal_cut_preroll_s") is not None
+                        else {}
+                    ),
+                    **(
                         {
                             "previous_blocking": (earlier.spec or {}).get("blocking"),
                             "previous_shot": earlier.spec,
@@ -807,9 +817,25 @@ def apply_camera(project_id: str, artifact_id: str, body: ApplyCamera, db: DBSes
                 continuity = None
                 if row["mode"] == "last_frame" and source:
                     continuity = {"mode": "last_frame", "previous_shot_id": source}
+                    if row.get("boundary_kind"):
+                        continuity["boundary_kind"] = row["boundary_kind"]
+                    if row.get("pre_roll_s"):
+                        continuity["pre_roll_s"] = float(row["pre_roll_s"])
+                    blocking_anchor = str(row.get("blocking_anchor") or "").strip()
+                    if blocking_anchor:
+                        continuity["blocking_anchor"] = blocking_anchor[:240]
                     note = str(row.get("note") or "").strip()
                     if note:
                         continuity["notes"] = note[:500]
+                elif row["mode"] == "cut" and row.get("boundary_kind") == "independent":
+                    # Only carry an explicit reset reason into continuity.notes when a predecessor
+                    # existed; an episode-opening shot with no predecessor keeps notes empty.
+                    note = str(row.get("note") or "").strip() if source else ""
+                    continuity = {
+                        "mode": "cut",
+                        "boundary_kind": "independent",
+                        **({"notes": note[:500]} if note else {}),
+                    }
                 elif row["mode"] == "same_scene_cut":
                     anchor_board_id = str(row.get("anchor_shot_id") or "").strip()
                     anchor_shot_id = (
