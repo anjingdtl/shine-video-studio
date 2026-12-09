@@ -238,9 +238,13 @@ def test_compiler_v225_internal_cut_preroll_structure_and_v223_byte_identical_re
     assert "continue directly from <Picture 3>" not in lines[1]
     # Story internal cut becomes [Shot 3] at 00:04.500!
     assert lines[2].startswith("[Shot 3] At 00:04.500, a clean hard cut to an empty frame")
-    # Subject definitions scope <Picture 3> to [Shot 1] pre-roll only.
-    assert "0.00s to 0.50s" in res_v225.sections["subject_definitions"]
-    assert "pre-roll visual context" in res_v225.sections["retention_analysis"]
+    # Subject definitions scope <Picture 3> to [Shot 1] pre-roll only, and <Picture 2> scene plate to [Shot 2].
+    subj_defs = res_v225.sections["subject_definitions"]
+    retention = res_v225.sections["retention_analysis"]
+    assert "0.00s to 0.50s" in subj_defs
+    assert "<Picture 2> is the empty environment and lighting reference for [Shot 2]" in subj_defs
+    assert "pre-roll visual context" in retention
+    assert "<Picture 2> ([Shot 2] environment reference)" in retention
 
     # Continuous last_frame (without internal_cut pre-roll) stays BYTE-IDENTICAL between 2.23.0 and 2.25.0!
     cont_spec = ShotSpec.model_validate({

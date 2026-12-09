@@ -3371,6 +3371,7 @@ def _subject_definitions(ctx: _Context) -> str:
             subject_index += 1
         elif item.use_as == ReferenceUse.PICTURE:
             preroll_s = _internal_cut_preroll_s(ctx)
+            story_shot_tag = "[Shot 2]" if preroll_s > 0.0 else "[Shot 1]"
             last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx) and preroll_s <= 0.0
             if item.frame_role:
                 lines.append(f"{item.label} is the {item.frame_role.value} reference for [Shot 1].")
@@ -3420,7 +3421,7 @@ def _subject_definitions(ctx: _Context) -> str:
                                 "preserving the reference length and continuous silhouette."
                             )
                     lines.append(
-                        f"{item.label} is a non-held prop appearance reference for [Shot 1], physically "
+                        f"{item.label} is a non-held prop appearance reference for {story_shot_tag}, physically "
                         f"{support} with firm gravity contact; keep this object's design, scale and surface "
                         "contact consistent when shown." + shaft
                     )
@@ -3435,7 +3436,7 @@ def _subject_definitions(ctx: _Context) -> str:
                                 "grip below the head and a clear gap between the prop and the performer's face."
                             )
                     lines.append(
-                        f"{item.label} is a prop appearance reference for [Shot 1]; "
+                        f"{item.label} is a prop appearance reference for {story_shot_tag}; "
                         "keep this object's design and details consistent when shown." + held_shaft
                     )
             elif ctx.anchored_v21 and item.asset_role == "scene":
@@ -3456,35 +3457,35 @@ def _subject_definitions(ctx: _Context) -> str:
                     if last_frame_cont:
                         lines.append(
                             f"{item.label} is the opening camera-angle architectural and terrain reference "
-                            "for [Shot 1]; establish the opening wall/horizon geometry and materials from it "
+                            f"for {story_shot_tag}; establish the opening wall/horizon geometry and materials from it "
                             "without overriding the lighting, exposure or color temperature of the preceding "
                             f"shot's final frame.{ensemble_guard}"
                         )
                     else:
                         lines.append(
                             f"{item.label} is the opening camera-angle architectural and terrain reference "
-                            "for [Shot 1]; establish the opening wall/horizon geometry and materials from it."
+                            f"for {story_shot_tag}; establish the opening wall/horizon geometry and materials from it."
                             f"{ensemble_guard}"
                         )
                 elif ctx.scene_angle_v27 and role_tag.startswith("scene_angle_ending:"):
                     lines.append(
                         f"{item.label} is the destination camera-angle architectural and terrain reference "
-                        "for [Shot 1]; as the camera moves, transition smoothly into this direction's "
+                        f"for {story_shot_tag}; as the camera moves, transition smoothly into this direction's "
                         f"geometry and landmarks without warping or repeating structures.{ensemble_guard}"
                     )
                 elif last_frame_cont:
                     lines.append(
-                        f"{item.label} is the architectural and spatial layout reference for [Shot 1]; "
+                        f"{item.label} is the architectural and spatial layout reference for {story_shot_tag}; "
                         "use it for room geometry and materials only, without overriding the lighting, "
                         f"exposure or color temperature of the preceding shot's final frame.{ensemble_guard}"
                     )
                 else:
                     lines.append(
-                        f"{item.label} is the empty environment and lighting reference for [Shot 1]; "
+                        f"{item.label} is the empty environment and lighting reference for {story_shot_tag}; "
                         f"use it for the setting, architecture and atmosphere only.{ensemble_guard}"
                     )
             else:
-                lines.append(f"{item.label} is the composition reference for [Shot 1].")
+                lines.append(f"{item.label} is the composition reference for {story_shot_tag}.")
         elif item.use_as == ReferenceUse.VIDEO:
             anchor_video, prev_tail_video = _same_scene_cut_videos(ctx)
             if anchor_video is not None and item is anchor_video:
@@ -3666,6 +3667,7 @@ def _retention(ctx: _Context) -> str:
             subject_index += 1
         elif item.use_as == ReferenceUse.PICTURE:
             preroll_s = _internal_cut_preroll_s(ctx)
+            story_shot_tag = "[Shot 2]" if preroll_s > 0.0 else "[Shot 1]"
             last_frame_cont = ctx.continuity_color_v24 and _has_last_frame_continuity(ctx) and preroll_s <= 0.0
             if ctx.legacy_semantics:
                 lines.append(f"{item.label} ([Shot 1] frame): {marker} - the approved frame composition is retained.")
@@ -3710,7 +3712,7 @@ def _retention(ctx: _Context) -> str:
                     )
             elif ctx.anchored_v21 and item.asset_role == "prop":
                 lines.append(
-                    f"{item.label} ([Shot 1] prop reference): fully_preserved - "
+                    f"{item.label} ({story_shot_tag} prop reference): fully_preserved - "
                     "the prop keeps its reference appearance whenever visible."
                 )
             elif ctx.anchored_v21 and item.asset_role == "scene":
@@ -3718,49 +3720,49 @@ def _retention(ctx: _Context) -> str:
                 anchor_video, _prev_tail_video = _same_scene_cut_videos(ctx)
                 if anchor_video is not None:
                     lines.append(
-                        f"{item.label} ([Shot 1] angle background reference): partially_preserved - "
+                        f"{item.label} ({story_shot_tag} angle background reference): partially_preserved - "
                         f"guides the visible wall architecture and background detail for this camera direction "
                         f"in matching lighting and color grade with {anchor_video.label}."
                     )
                 elif ctx.scene_angle_v27 and role_tag.startswith("scene_angle_opening:"):
                     if last_frame_cont:
                         lines.append(
-                            f"{item.label} ([Shot 1] opening camera-angle architectural reference): "
+                            f"{item.label} ({story_shot_tag} opening camera-angle architectural reference): "
                             "partially_preserved - locks the opening wall/horizon geometry and materials "
                             "while preserving the current scene's lighting and color grade."
                         )
                     else:
                         lines.append(
-                            f"{item.label} ([Shot 1] opening camera-angle environment reference): "
+                            f"{item.label} ({story_shot_tag} opening camera-angle environment reference): "
                             "partially_preserved - establishes the opening direction's architecture, "
                             "terrain and lighting at the start of the camera move."
                         )
                 elif ctx.scene_angle_v27 and role_tag.startswith("scene_angle_ending:"):
                     lines.append(
-                        f"{item.label} ([Shot 1] destination camera-angle architectural reference): "
+                        f"{item.label} ({story_shot_tag} destination camera-angle architectural reference): "
                         "partially_preserved - guides the destination direction's architecture and "
                         "landmarks as the camera completes its movement without warping or repeating structures."
                     )
                 elif last_frame_cont:
                     lines.append(
-                        f"{item.label} ([Shot 1] architectural reference): partially_preserved - "
+                        f"{item.label} ({story_shot_tag} architectural reference): partially_preserved - "
                         "guides the setting geometry and materials only while preserving the current scene's "
                         "lighting and color grade."
                     )
                 else:
                     lines.append(
-                        f"{item.label} ([Shot 1] environment reference): partially_preserved - "
+                        f"{item.label} ({story_shot_tag} environment reference): partially_preserved - "
                         "guides the setting, architecture and lighting while the action proceeds."
                     )
             else:
                 if ctx.thin_shell:
                     lines.append(
-                        f"{item.label} ([Shot 1] composition reference): partially_preserved - "
+                        f"{item.label} ({story_shot_tag} composition reference): partially_preserved - "
                         "guides the frame while the action proceeds."
                     )
                 else:
                     lines.append(
-                        f"{item.label} ([Shot 1] composition reference): partially_preserved - "
+                        f"{item.label} ({story_shot_tag} composition reference): partially_preserved - "
                         "the approved composition and scene layout guide the frame while the action proceeds."
                     )
         elif item.use_as == ReferenceUse.VIDEO:
