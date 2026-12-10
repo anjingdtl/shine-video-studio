@@ -466,6 +466,19 @@ def release_dead_renderer_lease(db, lease, *, text_unloaded: bool = False) -> bo
         ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
         return True
 
+    if str(lease.owner or "").startswith("mv:"):
+        # The same proof for an MV renderer that died with its Worker: the lease is a claim
+        # on a live process, so it is released once that process is provably gone and the
+        # lease has stopped being renewed.  Until then it blocks every later admission.
+        from shine.platform_gpu import data_dir_for_session, is_mv_renderer_gone_for_lease
+
+        if lease.expires_at is None or lease.expires_at > utcnow():
+            return False
+        if not is_mv_renderer_gone_for_lease(data_dir_for_session(db), lease.id):
+            return False
+        ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
+        return True
+
     handoffs = db.scalars(select(AppSetting).where(AppSetting.key.like(HANDOFF_PREFIX + "%"))).all()
     for row in handoffs:
         value = row.value

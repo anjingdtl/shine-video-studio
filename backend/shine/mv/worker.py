@@ -1,25 +1,32 @@
 """MV production handler executed inside Shine's sole resident Worker.
 
 Single-executor guarantees:
-- Claims one ``MVProductionRun`` at a time inside ``shine.db``.
-- Holds ONE shared exclusive GPU lease (``mv:<run_id>``) and ONE managed ComfyUI
-  process across all queued segments of the run, releasing both cleanly when done.
-- Persists submit intent + ``prompt_graph_sha256`` BEFORE calling ``/prompt``,
-  persists ``prompt_id`` immediately after ACK, and transitions uncertain outcomes
-  to ``NEEDS_REVIEW`` without ever blind-resubmitting.
-- Automatically extracts real tail frames (or 2s video context) from passed
-  upstream candidates strictly on demand when continuity is requested.
+- Claims one ``MVProductionRun`` at a time inside ``shine.db`` and settles it in exactly one
+  place (``_settle_mv_run``) - the same function that closes a run a dead Worker left behind.
+- Holds ONE shared exclusive GPU lease (``mv:<run_id>:<attempt>``) and ONE managed ComfyUI
+  process across all queued jobs of the run, releasing both cleanly when done.
+- Persists submit intent + ``prompt_graph_sha256`` BEFORE calling ``/prompt``, persists
+  ``prompt_id`` immediately after the ACK, and parks an uncertain outcome at ``NEEDS_REVIEW``
+  with its identity kept, never resubmitting it.
+- Waits for a busy GPU by handing the run back to the queue: waiting is neither a failure
+  nor a pause, and the Worker's own poll cadence claims the run again.
+- Only settles a run it still owns, so a run the user resumed or cancelled meanwhile is
+  never overwritten by a stale settlement.
+- Adopts a finished take only through the single candidate adjudication in ``shine.mv.service``.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import sessionmaker
 
 from shine.comfy.client import ComfySubmissionUncertain
@@ -34,95 +41,260 @@ from shine.models import utcnow
 from shine.mv.driver import MVNativeDriver, MVSegmentRenderSpec
 from shine.mv.managed_renderer import managed_mv_comfyui
 from shine.mv.models import (
+    MV_CLAIMED_RUN_STATUSES,
     MV_IN_FLIGHT_JOB_STATUSES,
     MVJobAttempt,
     MVProductionRun,
     MVRenderJob,
-    MVSegment,
 )
-from shine.mv.service import mv_project_root
-from shine.mv.timeline import MVRenderWindowPlan
+from shine.mv.service import (
+    adopt_passed_candidate,
+    continuity_source_problem,
+    mv_project_root,
+)
+from shine.mv.timeline import MVRenderWindowPlan, MVTimelineError, sample_mean_luma
+from shine.platform_gpu import inspect_gpu_status
 from shine.services import add_audit
 
 logger = logging.getLogger("shine.mv.worker")
 
+# Refusals that mean "the GPU ledger is not clear yet", as opposed to a blocked runtime.
+_GPU_WAIT_CODES = {"GPU_BUSY_OTHER_LINE", "GPU_RECONCILE_REQUIRED"}
 
-def recover_mv_interrupted_runs(session_factory: sessionmaker, worker_id: str) -> int:
-    """Safely settle interrupted MV runs after a worker crash without blind-resubmitting."""
-    recovered = 0
+
+def _settle_in_flight_job(db, job: MVRenderJob, now) -> None:
+    """Close a job found ``SUBMITTING``/``RUNNING`` when its Worker lets go of the run.
+
+    The submit intent is written before ``/prompt`` is ever called, so an attempt with
+    neither an intent nor an external id provably never left this machine and is simply
+    queued again.  Anything past that boundary may be running in ComfyUI: it is parked for
+    review with its identity kept, never resubmitted.
+    """
+    attempts = db.scalars(
+        select(MVJobAttempt).where(
+            MVJobAttempt.job_id == job.id, MVJobAttempt.status.in_(MV_IN_FLIGHT_JOB_STATUSES)
+        )
+    ).all()
+    if not job.provider_job_id and not any(
+        attempt.submit_intent_at is not None or attempt.prompt_id for attempt in attempts
+    ):
+        for attempt in attempts:
+            attempt.status = "FAILED"
+            attempt.error_code = "MV_ATTEMPT_INTERRUPTED_BEFORE_SUBMIT"
+            attempt.error_detail = "Worker 在落盘提交意图前中断，请求从未发送到 ComfyUI。"
+            attempt.updated_at = now
+        job.status = "QUEUED"
+        job.state_version += 1
+        job.updated_at = now
+        return
+    for attempt in attempts:
+        attempt.status = "NEEDS_REVIEW"
+        attempt.error_code = attempt.error_code or "MV_WORKER_INTERRUPTED_IN_FLIGHT"
+        attempt.updated_at = now
+    job.status = "NEEDS_REVIEW"
+    job.failure_code = job.failure_code or "MV_WORKER_INTERRUPTED_IN_FLIGHT"
+    job.failure_detail = job.failure_detail or (
+        "Worker 在 MV 任务执行期间中断，外部结果未知；已挂起等待核对，禁止自动重投。"
+    )
+    job.state_version += 1
+    job.updated_at = now
+
+
+def _settle_mv_run(
+    db, run: MVProductionRun, jobs: list[MVRenderJob], *, recovering: bool = False
+) -> None:
+    """The one settlement of an MV run.
+
+    Applies control requests at a job boundary, keeps unsettled work reviewable, and decides
+    the run's status from its jobs.  The Worker's own ``finally`` and crash recovery both
+    come here, so a run that finished normally and a run a dead Worker left behind are
+    closed by the same rules.
+    """
     now = utcnow()
-    with session_factory.begin() as db:
-        db.execute(text("BEGIN IMMEDIATE"))
-        running = db.scalars(
-            select(MVProductionRun).where(
-                MVProductionRun.status.in_(("RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED")),
-                MVProductionRun.worker_id != worker_id,
-            )
-        ).all()
-        for run in running:
-            jobs = db.scalars(select(MVRenderJob).where(MVRenderJob.run_id == run.id)).all()
-            in_flight = [j for j in jobs if j.status in MV_IN_FLIGHT_JOB_STATUSES]
-            for job in in_flight:
-                job.status = "NEEDS_REVIEW"
-                job.failure_code = job.failure_code or "MV_WORKER_CRASHED_IN_FLIGHT"
-                job.failure_detail = (
-                    job.failure_detail or "Worker 在 MV 任务执行期间退出，已挂起等待核对，禁止自动重投。"
-                )
+    for job in jobs:
+        if job.status in MV_IN_FLIGHT_JOB_STATUSES:
+            _settle_in_flight_job(db, job, now)
+    if run.status == "CANCEL_REQUESTED":
+        for job in jobs:
+            if job.status == "QUEUED":
+                job.status = "CANCELLED"
                 job.state_version += 1
                 job.updated_at = now
-                for att in db.scalars(
-                    select(MVJobAttempt).where(
-                        MVJobAttempt.job_id == job.id,
-                        MVJobAttempt.status.in_(("SUBMITTING", "RUNNING")),
-                    )
-                ).all():
-                    att.status = "NEEDS_REVIEW"
-                    att.error_code = job.failure_code
-                    att.updated_at = now
-            if any(j.status == "NEEDS_REVIEW" for j in jobs):
-                run.status = "NEEDS_REVIEW"
-            elif run.status == "CANCEL_REQUESTED":
-                for j in jobs:
-                    if j.status == "QUEUED":
-                        j.status = "CANCELLED"
-                        j.updated_at = now
-                run.status = "CANCELLED"
-            elif any(j.status == "QUEUED" for j in jobs):
-                run.status = "QUEUED"
-            else:
-                run.status = "COMPLETED" if jobs and all(j.status == "PASSED" for j in jobs) else "FAILED"
-            run.worker_id = None
-            run.updated_at = now
+
+    has_queued = any(job.status == "QUEUED" for job in jobs)
+    if any(job.status == "NEEDS_REVIEW" for job in jobs):
+        # An unknown submission outranks a pause or a cancel: it stays until the user decides.
+        run.status = "NEEDS_REVIEW"
+    elif run.status == "CANCEL_REQUESTED":
+        run.status = "CANCELLED"
+    elif jobs and all(job.status == "PASSED" for job in jobs):
+        run.status = "COMPLETED"
+    elif run.status == "PAUSE_REQUESTED" and has_queued:
+        run.status = "PAUSED"
+    elif has_queued and (recovering or run.status == "QUEUED"):
+        # Already back in the queue (resumed by the user, or recovered after a crash): the next
+        # claim resumes at the first unfinished job.  Nothing here may turn it into a pause.
+        run.status = "QUEUED"
+    elif run.error_code or any(job.status in {"FAILED", "BLOCKED"} for job in jobs) or not has_queued:
+        run.status = "FAILED"
+        # A failed run never submits what it had left queued: those jobs are closed as never
+        # sent, instead of showing as waiting forever inside a batch that will not continue.
+        for job in jobs:
+            if job.status == "QUEUED":
+                job.status = "FAILED"
+                job.failure_code = run.error_code or "MV_RUN_FAILED_BEFORE_SUBMIT"
+                job.failure_detail = "所属批次已失败，未提交到 ComfyUI。"
+                job.state_version += 1
+                job.updated_at = now
+        # A run that failed because one of its jobs did says so for the same reason.
+        failed = next((job for job in jobs if job.status == "FAILED"), None)
+        run.error_code = run.error_code or (failed.failure_code if failed is not None else None)
+        run.error_detail = run.error_detail or (failed.failure_detail if failed is not None else None)
+    else:
+        run.status = "PAUSED"
+
+    # Nobody drives a settled batch.  A run parked for review keeps only the lease it held, as
+    # the evidence the release decision checks; the physical lease itself is released by the
+    # managed renderer when the Worker leaves it.
+    run.worker_id = None
+    if run.status != "NEEDS_REVIEW":
+        run.lease_id = None
+        run.lease_owner = None
+    run.updated_at = now
+
+
+def _ordered_jobs(db, run_id: str) -> list[MVRenderJob]:
+    return list(
+        db.scalars(select(MVRenderJob).where(MVRenderJob.run_id == run_id).order_by(MVRenderJob.ordinal)).all()
+    )
+
+
+def recover_mv_interrupted_runs(session_factory: sessionmaker, worker_id: str) -> int:
+    """Settle runs a Worker is no longer driving, without ever resubmitting.
+
+    This Worker is the only MV executor, so a run still claimed by another worker id - or one
+    that still carries a ``SUBMITTING``/``RUNNING`` job - was left behind by a Worker that
+    went away.  Its in-flight jobs are parked for review unless provably unsubmitted, and the
+    run then goes through the same settlement as a run that has just finished.
+    """
+    not_mine = or_(MVProductionRun.worker_id.is_(None), MVProductionRun.worker_id != worker_id)
+    claimed_elsewhere = select(MVProductionRun.id).where(
+        MVProductionRun.status.in_(MV_CLAIMED_RUN_STATUSES), not_mine
+    )
+    stranded = (
+        select(MVRenderJob.run_id)
+        .join(MVProductionRun, MVRenderJob.run_id == MVProductionRun.id)
+        .where(MVRenderJob.status.in_(MV_IN_FLIGHT_JOB_STATUSES), not_mine)
+    )
+    with session_factory() as db:
+        run_ids = list(db.scalars(claimed_elsewhere.union(stranded)).all())
+    if not run_ids:
+        return 0
+
+    recovered = 0
+    with session_factory.begin() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        for run_id in run_ids:
+            run = db.get(MVProductionRun, run_id)
+            if run is None:
+                continue
+            _settle_mv_run(db, run, _ordered_jobs(db, run.id), recovering=True)
             recovered += 1
     return recovered
 
 
-def _settle_mv_run(db, run: MVProductionRun, jobs: list[MVRenderJob]) -> None:
-    now = utcnow()
-    if run.status == "CANCEL_REQUESTED":
-        for j in jobs:
-            if j.status == "QUEUED":
-                j.status = "CANCELLED"
-                j.state_version += 1
-                j.updated_at = now
-    has_queued = any(j.status == "QUEUED" for j in jobs)
-    if any(j.status == "NEEDS_REVIEW" for j in jobs):
-        run.status = "NEEDS_REVIEW"
-    elif run.status == "CANCEL_REQUESTED":
-        run.status = "CANCELLED"
-    elif jobs and all(j.status == "PASSED" for j in jobs):
-        run.status = "COMPLETED"
-    elif run.status == "PAUSE_REQUESTED" and has_queued:
-        run.status = "PAUSED"
-    elif run.error_code or any(j.status in {"FAILED", "BLOCKED"} for j in jobs) or not has_queued:
-        run.status = "FAILED"
-    else:
-        run.status = "PAUSED"
-    if run.status != "NEEDS_REVIEW":
-        run.worker_id = None
-        run.lease_id = None
-        run.lease_owner = None
-    run.updated_at = now
+def _claim_mv_run(session_factory: sessionmaker, worker_id: str) -> tuple[str, str] | None:
+    with session_factory.begin() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        run = db.scalar(
+            select(MVProductionRun)
+            .where(MVProductionRun.status.in_(("QUEUED", "PENDING")))
+            .order_by(MVProductionRun.created_at)
+            .limit(1)
+        )
+        if run is None:
+            return None
+        run.status = "RUNNING"
+        run.worker_id = worker_id
+        run.updated_at = utcnow()
+        return run.id, run.project_id
+
+
+def _continuity_chain_root(db, job: MVRenderJob) -> MVRenderJob:
+    """The first take of this continuity chain: its look is the established look."""
+    seen: set[str] = set()
+    current = job
+    while current.id not in seen:
+        seen.add(current.id)
+        if not current.continuity_source_job_id:
+            return current
+        upstream = db.get(MVRenderJob, current.continuity_source_job_id)
+        if upstream is None:
+            return current
+        current = upstream
+    return current
+
+
+def _continuity_target_luma(db, job: MVRenderJob, settings: Settings) -> float | None:
+    root = _continuity_chain_root(db, job)
+    if root.trimmed_video_path is None:
+        return None
+    root_video = (settings.data_dir / root.trimmed_video_path).resolve()
+    return sample_mean_luma(root_video, ffmpeg_path=settings.ffmpeg_path)
+
+
+def _normalize_image_exposure(
+    src: Path, target_luma: float, out: Path, *, ffmpeg_path: str
+) -> int | None:
+    """Shift a tail PNG's exposure toward the chain's established luma (RGB 0-255 units)."""
+    mean = sample_mean_luma(src, ffmpeg_path=ffmpeg_path)
+    if mean is None or abs(target_luma - mean) < 1.0:
+        return None
+    offset = int(round(max(-96.0, min(96.0, target_luma - mean))))
+    executable = shutil.which(ffmpeg_path)
+    if not executable:
+        return None
+    expr = f"clip(val+{offset},0,255)"
+    proc = subprocess.run(
+        [
+            executable, "-v", "error", "-y", "-i", str(src),
+            "-vf", f"format=rgb24,lutrgb=r='{expr}':g='{expr}':b='{expr}'",
+            "-frames:v", "1", str(out),
+        ],
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not out.is_file():
+        return None
+    return offset
+
+
+def _normalize_video_exposure(
+    src: Path, target_luma: float, out: Path, *, ffmpeg_path: str
+) -> int | None:
+    """Shift a context MP4's limited-range Y toward the chain's established luma."""
+    mean = sample_mean_luma(src, ffmpeg_path=ffmpeg_path)
+    if mean is None or abs(target_luma - mean) < 1.0:
+        return None
+    offset = int(round(max(-96.0, min(96.0, (target_luma - mean) * 219.0 / 255.0))))
+    executable = shutil.which(ffmpeg_path)
+    if not executable:
+        return None
+    proc = subprocess.run(
+        [
+            executable, "-v", "error", "-y", "-i", str(src),
+            "-vf", f"lutyuv=y='clip(val+{offset},0,255)',format=yuv420p",
+            "-an", "-c:v", "libx264", "-crf", "15", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            str(out),
+        ],
+        capture_output=True,
+        timeout=300,
+        check=False,
+    )
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        return None
+    return offset
 
 
 def _build_job_references(
@@ -147,19 +319,37 @@ def _build_job_references(
 
     first_frame_guide_slot: int | None = None
     prev_video_path: Path | None = None
-    if job.continuity_mode in {"internal_cut", "last_frame", "video_context"} and job.continuity_source_job_id:
-        src_job = db.get(MVRenderJob, job.continuity_source_job_id)
-        if src_job is None or src_job.status != "PASSED" or src_job.stale or not src_job.trimmed_video_path:
+    if (
+        job.continuity_mode in {"internal_cut", "video_context", "tail_context"}
+        and job.continuity_source_job_id
+    ):
+        # The upstream take must still sit on its segment in the current timeline.
+        problem = continuity_source_problem(db, job)
+        if problem is not None:
             raise H3ExecutionError(
                 "MV_CONTINUITY_SOURCE_UNAVAILABLE",
-                f"上游接续段任务 {job.continuity_source_job_id} 未通过或已过期，无法提取接续参考。",
+                f"第 {job.ordinal} 段无法提取接续参考：{problem}",
             )
+        src_job = db.get(MVRenderJob, job.continuity_source_job_id)
+        assert src_job is not None and src_job.trimmed_video_path is not None
         src_video = (settings.data_dir / src_job.trimmed_video_path).resolve()
         prev_video_path = src_video
         cont_dir = mv_project_root(settings, job.project_id) / "continuity" / job.id
-        if job.continuity_mode in {"internal_cut", "last_frame"}:
+        target_luma = _continuity_target_luma(db, job, settings)
+        if job.continuity_mode in {"internal_cut", "tail_context"}:
             tail_png = cont_dir / f"tail_from_{src_job.id[:8]}.png"
             extract_last_frame_png(src_video, tail_png, ffmpeg_path=settings.ffmpeg_path)
+            if target_luma is not None:
+                normalized = cont_dir / f"tail_from_{src_job.id[:8]}_exposure.png"
+                offset = _normalize_image_exposure(
+                    tail_png, target_luma, normalized, ffmpeg_path=settings.ffmpeg_path
+                )
+                if offset is not None:
+                    logger.info(
+                        "mv_continuity_exposure_normalized job=%s mode=%s reference=tail offset=%s target=%.2f",
+                        job.id, job.continuity_mode, offset, target_luma,
+                    )
+                    tail_png = normalized
             tail_sha = hashlib.sha256(tail_png.read_bytes()).hexdigest()
             refs.append(
                 H3ReferenceInput(
@@ -172,7 +362,7 @@ def _build_job_references(
                 )
             )
             first_frame_guide_slot = sum(1 for r in refs if r.family == "image")
-        elif job.continuity_mode == "video_context":
+        if job.continuity_mode in {"video_context", "tail_context"}:
             ctx_mp4 = cont_dir / f"ctx_from_{src_job.id[:8]}.mp4"
             extract_continuity_video_segment(
                 src_video,
@@ -181,6 +371,17 @@ def _build_job_references(
                 ffmpeg_path=settings.ffmpeg_path,
                 ffprobe_path=settings.ffprobe_path,
             )
+            if target_luma is not None:
+                normalized = cont_dir / f"ctx_from_{src_job.id[:8]}_exposure.mp4"
+                offset = _normalize_video_exposure(
+                    ctx_mp4, target_luma, normalized, ffmpeg_path=settings.ffmpeg_path
+                )
+                if offset is not None:
+                    logger.info(
+                        "mv_continuity_exposure_normalized job=%s mode=%s reference=context offset=%s target=%.2f",
+                        job.id, job.continuity_mode, offset, target_luma,
+                    )
+                    ctx_mp4 = normalized
             ctx_sha = hashlib.sha256(ctx_mp4.read_bytes()).hexdigest()
             refs.append(
                 H3ReferenceInput(
@@ -196,6 +397,36 @@ def _build_job_references(
     return refs, first_frame_guide_slot, prev_video_path
 
 
+def _record_run_settled(db, run: MVProductionRun, jobs: list[MVRenderJob]) -> None:
+    add_audit(
+        db,
+        "mv-worker",
+        "MV_PRODUCTION_RUN_SETTLED",
+        "mv_production_run",
+        run.id,
+        {
+            "status": run.status,
+            "passed": sum(1 for j in jobs if j.status == "PASSED"),
+            "needs_review": sum(1 for j in jobs if j.status == "NEEDS_REVIEW"),
+            "total": len(jobs),
+        },
+        project_id=run.project_id,
+    )
+
+
+def _gpu_ledger_busy(session_factory: sessionmaker, data_dir: Path) -> bool:
+    """Read-only look at the one GPU ledger, taken before a run is claimed for it.
+
+    A run claimed while the GPU is held would only be handed straight back to the queue, and
+    every refused admission leaves a released lease row in the ledger all three lines share.  So
+    the Worker reads that ledger first and claims only when it is free; admission itself stays
+    the single arbiter and still decides the race it may lose.  A lease waiting for
+    reconciliation counts as held: it is cleared by the Worker's own reconciliation tick or by
+    the one release action, and an MV run never fails merely because it waited.
+    """
+    return bool(inspect_gpu_status(session_factory, data_dir)["busy"])
+
+
 def run_mv_production_once(
     session_factory: sessionmaker,
     worker_id: str,
@@ -204,27 +435,30 @@ def run_mv_production_once(
     comfy_client=None,
     heartbeat_fn=None,
 ) -> str | None:
-    """Claim and execute at most one queued MVProductionRun inside Shine's resident Worker."""
+    """Claim and execute at most one queued MVProductionRun inside Shine's resident Worker.
+
+    Returns ``None`` when there was nothing to run or when the run went back to the queue to
+    wait for the GPU: the Worker's own poll cadance then decides when to look again, so a
+    waiting run is never spun on and never settled as if it had paused.
+    """
+
     if settings.render_provider != "comfyui" or settings.offline_simulation:
         return None
 
-    run_id: str | None = None
-    project_id = ""
-    with session_factory.begin() as db:
-        db.execute(text("BEGIN IMMEDIATE"))
-        run = db.scalar(
-            select(MVProductionRun)
-            .where(MVProductionRun.status.in_(("QUEUED", "PENDING")))
-            .order_by(MVProductionRun.created_at)
-            .limit(1)
-        )
-        if run is None:
+    if _gpu_ledger_busy(session_factory, settings.data_dir):
+        return None
+
+    claimed = _claim_mv_run(session_factory, worker_id)
+    if claimed is None:
+        return None
+    run_id, project_id = claimed
+
+    def _owned(db) -> MVProductionRun | None:
+        """The run, only while this Worker still holds it and the user has not closed it."""
+        run = db.get(MVProductionRun, run_id)
+        if run is None or run.worker_id != worker_id or run.status in {"CANCELLED", "PAUSED"}:
             return None
-        run.status = "RUNNING"
-        run.worker_id = worker_id
-        run.updated_at = utcnow()
-        run_id = run.id
-        project_id = run.project_id
+        return run
 
     def _run_with_client(client) -> None:
         driver = MVNativeDriver()
@@ -369,6 +603,65 @@ def run_mv_production_once(
                         a.submitted_at = now_s
                         a.updated_at = now_s
 
+            def _finish(
+                status: str,
+                code: str | None,
+                detail: str | None,
+                *,
+                _job_id: str = job_id,
+                _attempt_id: str = attempt_id,
+            ) -> None:
+                now_x = utcnow()
+                with session_factory.begin() as db:
+                    db.execute(text("BEGIN IMMEDIATE"))
+                    j = db.get(MVRenderJob, _job_id)
+                    a = db.get(MVJobAttempt, _attempt_id)
+                    if j is not None:
+                        j.status = status
+                        j.failure_code = code
+                        j.failure_detail = detail
+                        j.state_version += 1
+                        j.updated_at = now_x
+                    if a is not None:
+                        a.status = status
+                        a.error_code = code
+                        a.error_detail = detail
+                        a.updated_at = now_x
+
+            def _fail_from_worker_error(
+                exc: Exception, *, _job_id: str = job_id, _attempt_id: str = attempt_id
+            ) -> str:
+                now_x = utcnow()
+                with session_factory.begin() as db:
+                    db.execute(text("BEGIN IMMEDIATE"))
+                    j = db.get(MVRenderJob, _job_id)
+                    a = db.get(MVJobAttempt, _attempt_id)
+                    sent = bool(j is not None and j.provider_job_id) or bool(
+                        a is not None and (a.submit_intent_at is not None or a.prompt_id)
+                    )
+                    reason = f"{type(exc).__name__}: {exc}"
+                    if sent:
+                        status = "NEEDS_REVIEW"
+                        detail = (
+                            "任务执行期间发生内部错误，该任务已提交到 ComfyUI 的结果尚未可靠入账，"
+                            f"需人工核对（不会自动重投）：{reason}"
+                        )
+                    else:
+                        status = "FAILED"
+                        detail = f"提交到 ComfyUI 之前发生内部错误：{reason}"
+                    if j is not None:
+                        j.status = status
+                        j.failure_code = "MV_RUN_INTERNAL_ERROR"
+                        j.failure_detail = detail
+                        j.state_version += 1
+                        j.updated_at = now_x
+                    if a is not None:
+                        a.status = status
+                        a.error_code = "MV_RUN_INTERNAL_ERROR"
+                        a.error_detail = detail
+                        a.updated_at = now_x
+                return status
+
             try:
                 receipt = driver.execute(
                     client,
@@ -380,175 +673,175 @@ def run_mv_production_once(
                     on_heartbeat=heartbeat_fn,
                 )
             except ComfySubmissionUncertain as exc:
-                now_u = utcnow()
-                with session_factory.begin() as db:
-                    db.execute(text("BEGIN IMMEDIATE"))
-                    j = db.get(MVRenderJob, job_id)
-                    a = db.get(MVJobAttempt, attempt_id)
-                    if j is not None:
-                        j.status = "NEEDS_REVIEW"
-                        j.failure_code = "COMFY_SUBMISSION_UNCERTAIN"
-                        j.failure_detail = str(exc)
-                        j.state_version += 1
-                        j.updated_at = now_u
-                    if a is not None:
-                        a.status = "NEEDS_REVIEW"
-                        a.error_code = "COMFY_SUBMISSION_UNCERTAIN"
-                        a.error_detail = str(exc)
-                        a.updated_at = now_u
+                # The ACK could not be recovered by identity: the prompt may or may not be
+                # queued.  Keep its identity, never resubmit, and stop here - later jobs may
+                # be continuations of this one.
+                _finish("NEEDS_REVIEW", "COMFY_SUBMISSION_UNCERTAIN", str(exc))
+                break
+            except (H3ExecutionError, MVTimelineError) as exc:
+                _finish("FAILED", str(exc.code), exc.message)
                 continue
-            except H3ExecutionError as exc:
-                now_e = utcnow()
-                with session_factory.begin() as db:
-                    db.execute(text("BEGIN IMMEDIATE"))
-                    j = db.get(MVRenderJob, job_id)
-                    a = db.get(MVJobAttempt, attempt_id)
-                    if j is not None:
-                        j.status = "FAILED"
-                        j.failure_code = exc.code
-                        j.failure_detail = exc.message
-                        j.state_version += 1
-                        j.updated_at = now_e
-                    if a is not None:
-                        a.status = "FAILED"
-                        a.error_code = exc.code
-                        a.error_detail = exc.message
-                        a.updated_at = now_e
+            except Exception as exc:  # noqa: BLE001
+                # The Worker itself failed on this job.  Past the submit boundary the prompt may
+                # be running in ComfyUI: the take is parked for review with its identity and the
+                # real error, never left ``RUNNING`` as if the Worker had died and never resent.
+                # Before that boundary it provably never left this machine and has simply failed.
+                if _fail_from_worker_error(exc) == "NEEDS_REVIEW":
+                    break
                 continue
 
             now_f = utcnow()
-            with session_factory.begin() as db:
-                db.execute(text("BEGIN IMMEDIATE"))
-                j = db.get(MVRenderJob, job_id)
-                a = db.get(MVJobAttempt, attempt_id)
-                if j is None:
-                    continue
-                j.provider_job_id = receipt.prompt_id or j.provider_job_id
-                j.prompt_graph_sha256 = receipt.prompt_graph_sha256 or j.prompt_graph_sha256
-                j.workflow_recipe_sha256 = receipt.workflow_recipe_sha256 or j.workflow_recipe_sha256
-                j.elapsed_seconds = receipt.elapsed_seconds
-                j.state_version += 1
-                j.updated_at = now_f
-                if receipt.status == "completed" and receipt.trimmed_video_path is not None:
-                    j.status = "PASSED"
-                    j.raw_video_path = (
-                        receipt.raw_video_path.relative_to(settings.data_dir).as_posix()
-                        if receipt.raw_video_path
-                        else None
-                    )
-                    j.raw_video_sha256 = receipt.raw_video_sha256
-                    j.trimmed_video_path = receipt.trimmed_video_path.relative_to(settings.data_dir).as_posix()
-                    j.trimmed_video_sha256 = receipt.trimmed_video_sha256
-                    j.measured_frames = receipt.measured_frames
-                    j.measured_width = receipt.measured_width
-                    j.measured_height = receipt.measured_height
-                    j.measured_fps = receipt.measured_fps
-                    j.measured_duration_s = receipt.measured_duration_s
-                    j.failure_code = None
-                    j.failure_detail = None
-                    # Auto-adopt as active candidate ONLY if segment currently has none;
-                    # never silently overwrite user's chosen version.
-                    seg = db.get(MVSegment, j.segment_id)
-                    if seg is not None and not seg.active_candidate_job_id:
-                        seg.active_candidate_job_id = j.id
-                        seg.updated_at = now_f
-                    if receipt.seam_analysis:
-                        eff_start = receipt.seam_analysis.get("effective_trim_start_frame")
-                        if isinstance(eff_start, int):
-                            j.trim_start_frame = eff_start
-                        logger.info(
-                            "mv_internal_cut_seam job_id=%s status=%s detected_frame=%s eff_trim=%s",
-                            j.id,
-                            receipt.seam_analysis.get("preroll_status"),
-                            receipt.seam_analysis.get("detected_cut_frame"),
-                            eff_start,
+            job_status = ""
+            try:
+                with session_factory.begin() as db:
+                    db.execute(text("BEGIN IMMEDIATE"))
+                    j = db.get(MVRenderJob, job_id)
+                    a = db.get(MVJobAttempt, attempt_id)
+                    if j is None:
+                        break
+                        j.provider_job_id = receipt.prompt_id or j.provider_job_id
+                    j.prompt_graph_sha256 = receipt.prompt_graph_sha256 or j.prompt_graph_sha256
+                    j.workflow_recipe_sha256 = receipt.workflow_recipe_sha256 or j.workflow_recipe_sha256
+                    j.elapsed_seconds = receipt.elapsed_seconds
+                    j.state_version += 1
+                    j.updated_at = now_f
+                    if receipt.status == "completed" and receipt.trimmed_video_path is not None:
+                        j.status = "PASSED"
+                        j.raw_video_path = (
+                            receipt.raw_video_path.relative_to(settings.data_dir).as_posix()
+                            if receipt.raw_video_path
+                            else None
                         )
-                    if a is not None:
-                        a.status = "SUCCEEDED"
-                        a.updated_at = now_f
-                elif receipt.status == "timeout":
-                    j.status = "NEEDS_REVIEW"
-                    j.failure_code = receipt.error_code or "COMFY_RENDER_TIMEOUT"
-                    j.failure_detail = receipt.error
-                    if a is not None:
-                        a.status = "NEEDS_REVIEW"
-                        a.error_code = j.failure_code
-                        a.error_detail = j.failure_detail
-                        a.updated_at = now_f
-                else:
-                    j.status = "FAILED"
-                    j.failure_code = receipt.error_code or "MV_RENDER_FAILED"
-                    j.failure_detail = receipt.error
-                    if a is not None:
-                        a.status = "FAILED"
-                        a.error_code = j.failure_code
-                        a.error_detail = j.failure_detail
-                        a.updated_at = now_f
+                        j.raw_video_sha256 = receipt.raw_video_sha256
+                        j.trimmed_video_path = receipt.trimmed_video_path.relative_to(settings.data_dir).as_posix()
+                        j.trimmed_video_sha256 = receipt.trimmed_video_sha256
+                        j.measured_frames = receipt.measured_frames
+                        j.measured_width = receipt.measured_width
+                        j.measured_height = receipt.measured_height
+                        j.measured_fps = receipt.measured_fps
+                        j.measured_duration_s = receipt.measured_duration_s
+                        j.failure_code = None
+                        j.failure_detail = None
+                        if receipt.seam_analysis:
+                            # Advisory review evidence only.  ``trim_start_frame`` is the frozen
+                            # audio<->frame mapping of the request and is never rewritten here.
+                            j.seam_analysis_json = receipt.seam_analysis
+                            logger.info(
+                                "mv_internal_cut_seam job_id=%s status=%s detected_frame=%s residual_frames=%s",
+                                j.id,
+                                receipt.seam_analysis.get("preroll_status"),
+                                receipt.seam_analysis.get("detected_cut_frame"),
+                                receipt.seam_analysis.get("preroll_residual_frames"),
+                            )
+                        if a is not None:
+                            a.status = "SUCCEEDED"
+                            a.updated_at = now_f
+                    elif receipt.status == "timeout":
+                        j.status = "NEEDS_REVIEW"
+                        j.failure_code = receipt.error_code or "COMFY_RENDER_TIMEOUT"
+                        j.failure_detail = receipt.error
+                        if a is not None:
+                            a.status = "NEEDS_REVIEW"
+                            a.error_code = j.failure_code
+                            a.error_detail = j.failure_detail
+                            a.updated_at = now_f
+                    else:
+                        j.status = "FAILED"
+                        j.failure_code = receipt.error_code or "MV_RENDER_FAILED"
+                        j.failure_detail = receipt.error
+                        if a is not None:
+                            a.status = "FAILED"
+                            a.error_code = j.failure_code
+                            a.error_detail = j.failure_detail
+                            a.updated_at = now_f
+                    # First-candidate adoption goes through the single candidate adjudication:
+                    # it fills a selection that is empty or no longer usable, and never
+                    # replaces a take that is still current.
+                    if j.status == "PASSED":
+                        adopt_passed_candidate(db, j)
+                    job_status = j.status
+                if job_status == "NEEDS_REVIEW":
+                    # Later jobs may continue from this one; leave them queued for the review.
+                    break
+            except Exception as exc:  # noqa: BLE001
+                if _fail_from_worker_error(exc) == "NEEDS_REVIEW":
+                    break
+                continue
 
     try:
-        if comfy_client is not None:
-            _run_with_client(comfy_client)
-        else:
+        with session_factory() as db:
+            has_work = (
+                db.scalar(
+                    select(MVRenderJob.id)
+                    .where(MVRenderJob.run_id == run_id, MVRenderJob.status == "QUEUED")
+                    .limit(1)
+                )
+                is not None
+            )
+        # A resumed run whose jobs all finished settles below without booting a renderer.
+        if has_work:
+            if comfy_client is not None:
+                _run_with_client(comfy_client)
+            else:
 
-            def _on_lease(lease_id: str, owner: str) -> None:
-                with session_factory.begin() as db:
-                    r = db.get(MVProductionRun, run_id)
-                    if r is not None:
-                        r.lease_id = lease_id
-                        r.lease_owner = owner
-                        r.updated_at = utcnow()
+                def _on_lease(lease_id: str, owner: str) -> None:
+                    with session_factory.begin() as db:
+                        r = db.get(MVProductionRun, run_id)
+                        if r is not None:
+                            r.lease_id = lease_id
+                            r.lease_owner = owner
+                            r.updated_at = utcnow()
 
-            with managed_mv_comfyui(
-                session_factory,
-                settings,
-                settings.data_dir / "mv" / "_runtime",
-                owner=f"mv:{run_id}",
-                on_lease_acquired=_on_lease,
-                on_heartbeat=heartbeat_fn,
-            ) as (managed_client, _spec, _lease_id):
-                _run_with_client(managed_client)
+                # One lease owner per acquisition attempt, as on the four-stage line: the
+                # scheduler keeps a released row per owner, so a run that was once refused
+                # the GPU must ask again under a new owner once the GPU is free.
+                with managed_mv_comfyui(
+                    session_factory,
+                    settings,
+                    settings.data_dir / "mv" / "_runtime",
+                    owner=f"mv:{run_id}:{uuid4().hex[:8]}",
+                    on_lease_acquired=_on_lease,
+                    on_heartbeat=heartbeat_fn,
+                ) as (managed_client, _spec, _lease_id):
+                    _run_with_client(managed_client)
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"code": str(exc.detail), "message": str(exc.detail)}
         code = str(detail.get("code") or "MV_RUNTIME_BLOCKED")
-        if code == "GPU_BUSY_OTHER_LINE":
-            # Waiting for GPU is not failure: re-queue cleanly
-            with session_factory.begin() as db:
-                r = db.get(MVProductionRun, run_id)
-                if r is not None and r.status == "RUNNING":
-                    r.status = "QUEUED"
-                    r.worker_id = None
-                    r.updated_at = utcnow()
-            return f"mv-waiting-gpu:{run_id}"
         with session_factory.begin() as db:
-            r = db.get(MVProductionRun, run_id)
-            if r is not None:
-                r.error_code = code
-                r.error_detail = str(detail.get("message") or code)
-                r.updated_at = utcnow()
+            db.execute(text("BEGIN IMMEDIATE"))
+            run = _owned(db)
+            if run is not None:
+                if code in _GPU_WAIT_CODES and run.status == "RUNNING":
+                    # Waiting for the GPU is neither a failure nor a pause: hand the run back
+                    # to the queue and let the Worker's own poll cadance claim it again.  A
+                    # lease awaiting reconciliation is cleared by the reconciliation tick.
+                    run.status = "QUEUED"
+                    run.worker_id = None
+                    run.error_code = None
+                    run.updated_at = utcnow()
+                elif code not in _GPU_WAIT_CODES:
+                    run.error_code = code
+                    run.error_detail = str(detail.get("message") or code)
+                    run.updated_at = utcnow()
+                # A GPU-busy refusal on a run the user just paused or cancelled is left as it
+                # is, so the settlement below applies the user's request.
     except Exception as exc:  # noqa: BLE001
         logger.exception("mv_run_unhandled_error run_id=%s", run_id)
         with session_factory.begin() as db:
-            r = db.get(MVProductionRun, run_id)
-            if r is not None:
-                r.error_code = "MV_RUN_INTERNAL_ERROR"
-                r.error_detail = f"{type(exc).__name__}: {exc}"
-                r.updated_at = utcnow()
+            db.execute(text("BEGIN IMMEDIATE"))
+            run = _owned(db)
+            if run is not None:
+                run.error_code = "MV_RUN_INTERNAL_ERROR"
+                run.error_detail = f"{type(exc).__name__}: {exc}"
+                run.updated_at = utcnow()
     finally:
+        settled = False
         with session_factory.begin() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            r = db.get(MVProductionRun, run_id)
-            if r is not None:
-                jobs = db.scalars(
-                    select(MVRenderJob).where(MVRenderJob.run_id == run_id).order_by(MVRenderJob.ordinal)
-                ).all()
-                _settle_mv_run(db, r, jobs)
-                add_audit(
-                    db,
-                    "mv-worker",
-                    "MV_PRODUCTION_RUN_SETTLED",
-                    "mv_production_run",
-                    r.id,
-                    {"status": r.status, "passed": sum(1 for j in jobs if j.status == "PASSED"), "total": len(jobs)},
-                    project_id=project_id,
-                )
-    return f"mv-run:{run_id}"
+            run = _owned(db)
+            if run is not None:
+                jobs = _ordered_jobs(db, run_id)
+                _settle_mv_run(db, run, jobs)
+                _record_run_settled(db, run, jobs)
+                settled = True
+    return f"mv-run:{run_id}" if settled else None

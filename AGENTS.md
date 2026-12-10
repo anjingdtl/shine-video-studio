@@ -240,6 +240,10 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 作品锁定清点与释放 / 删除裁决与执行 / 文件归属 | `project_deletion.project_locks` 与 `release_project_locks` / `deletion_blockers` 与 `delete_project`（预览同源，回滚） / `output_layout._referenced_paths` |
 | 目标是否完成 / 最小修复范围 | `copilot/objective_verify.py` / `support/diagnostics.minimal_repair_scope` |
 | 整栈启动 / 停止 / 代码更新 / 栈存活裁决 | `scripts/start_shine.ps1` / `scripts/stop_shine.py` / `scripts/update_checkout.ps1` / `shine_supervisor.py::_stack_live` |
+| MV 候选可否代表片段（技术无效 / 版本变化 / 可交付） | `mv/service.py::_CandidateScope.verdict`（工作台、候选采纳、接续源、Worker 自动采纳、交付共用同一裁决；持久化的 `stale` 只由 `_refresh_continuity_stale` 按它刷新，裁决本身不读它） |
+| MV 镜内切点与音画映射 / 批次结算（正常收尾、崩溃恢复、暂停取消）/ 等待显卡 | 冻结请求的 `trim_start_frame`（`mv/driver.py::_resolve_internal_cut_trim` 只测量不移动，切点进 `seam_analysis_json` 作审片证据）/ `mv/worker.py::_settle_mv_run`（Worker `finally` 与 `recover_mv_interrupted_runs` 同一入口）/ 认领前经 `_gpu_ledger_busy` 只读查看同一张 `resource_leases`：显卡未空即留在队列，不暂停、不失败、不新增租约行，每次申请用唯一 owner |
+| MV 未知提交的放弃 / 成片母带权威哈希 | `mv/service.py::_abandon_mv_unknown_results`（只经 `control_mv_run(cancel)`，租约须已 `RELEASED`，保留提交身份、永不重投）/ `mv/delivery.py::mux_mv_with_master(expected_master_sha256=…)`（以 `MVMusicMaster.sha256` 为准，封装前后比对；音轨起点以「解码后第 0 个样本落在第 0 帧」为准，不以源容器的 `start_time` 为准）（2026-12-10 登记） |
+| MV 默认接续模式 / 接续参考构造（尾帧首帧引导槽位与上镜上下文片段） | `mv/timeline.py::MV_DEFAULT_CONTINUITY_MODE`（默认 `tail_context`：尾帧钉首帧构图 + 上镜片段给运动；`video_context`（换机位/重新构图）与 `internal_cut`（镜内硬切）保留为备选；只钉静帧的 `last_frame` 已按用户裁定删除，不得再加回）/ `mv/worker.py::_build_job_references`（唯一参考装配点；参考曝光向本条接续链首段归一化）（2026-12-10 登记） |
 
 ### 3.4 V1.3 与个人桌面补充（原文保留）
 

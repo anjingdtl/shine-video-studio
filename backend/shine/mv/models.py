@@ -33,6 +33,8 @@ def _id() -> str:
 
 
 MV_ACTIVE_RUN_STATUSES = ("QUEUED", "PENDING", "RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED")
+#: Run statuses a Worker holds between claiming and settling one run.
+MV_CLAIMED_RUN_STATUSES = ("RUNNING", "PAUSE_REQUESTED", "CANCEL_REQUESTED")
 MV_IN_FLIGHT_JOB_STATUSES = ("SUBMITTING", "RUNNING")
 
 
@@ -176,6 +178,10 @@ class MVSegment(Base):
     seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     locked_by_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     active_candidate_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Production-facts hash the selection was explicitly adopted under.  A user who
+    # re-adopts a historical take after editing the facts records that decision here;
+    # it is never written by carry-over or by the Worker's first-candidate auto-adopt.
+    selection_facts_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
@@ -263,6 +269,10 @@ class MVRenderJob(Base):
     reference_manifest_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     driving_audio_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     driving_audio_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Raw production facts (segment settings + project settings) this request was frozen
+    # from.  ``prompt_text`` above is the compiled prompt, so the user's own prompt, the
+    # bindings and the director intent are only recoverable from this snapshot.
+    production_facts_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     # Execution state & artifacts (immutable once completed)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED", index=True)
@@ -284,6 +294,9 @@ class MVRenderJob(Base):
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Advisory measurement of the ``internal_cut`` opening cut (written once at completion).
+    # It is review information only: the frozen ``trim_start_frame`` is never rewritten by it.
+    seam_analysis_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
 

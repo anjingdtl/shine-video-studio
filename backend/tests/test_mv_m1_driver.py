@@ -379,7 +379,6 @@ def test_ut03_mv_internal_cut_seam_trim_uses_real_seam_analysis(tmp_path: Path):
         prev_video_path=prev_mp4,
         raw_video_path=raw_early_mp4,
         planned_start_frame=12,
-        target_frames=36,
         planned_pre_roll_s=0.5,
         render_duration_s=56 / 24.0,
         fps_float=24.0,
@@ -390,3 +389,6 @@ def test_ut03_mv_internal_cut_seam_trim_uses_real_seam_analysis(tmp_path: Path):
     assert payload["boundary_mae_trimmed"] is not None
     # Cut landed early (frame 7 <= 12) -> keep planned_start 12 so lip-sync stays 0ms locked!
     assert eff_start == 12
+    assert payload["effective_trim_start_frame"] == 12
+    assert payload["preroll_residual_frames"] == 0
+    assert payload["review_note"] is None

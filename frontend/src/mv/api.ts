@@ -3,7 +3,7 @@ import { api, json } from '../api';
 export type MVStageKey = 'creative' | 'timeline' | 'produce' | 'deliver';
 export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
 export type MVAudioLockMode = 'latent_mask' | 'add_guide' | 'none';
-export type MVContinuityMode = 'internal_cut' | 'last_frame' | 'video_context' | 'independent';
+export type MVContinuityMode = 'tail_context' | 'video_context' | 'internal_cut' | 'independent';
 export type MVDeliveryProfile = 'stream_copy' | 'lossless_master' | 'high_quality_aac';
 
 export type MVReferenceBinding = {
@@ -38,6 +38,39 @@ export type MVJobAttempt = {
   error_code: string | null;
   error_detail: string | null;
   created_at: string;
+};
+
+/**
+ * The server's single adjudication of one take standing for one segment.  The workbench
+ * only reads it; it never re-derives whether a take is usable.
+ * - `current`: may be delivered as this segment.
+ * - `superseded`: same music, older production facts — a historical version the user may adopt.
+ * - `invalid`: another master / interval, or the upstream it continued from is no longer selected.
+ * - `incomplete` / `missing`: not a finished take / nothing selected.
+ */
+export type MVCandidateValidity = {
+  status: 'current' | 'superseded' | 'invalid' | 'incomplete' | 'missing';
+  selectable: boolean;
+  deliverable: boolean;
+  placement_valid: boolean;
+  dependency_broken: boolean;
+  changed_facts: string[];
+  reasons: string[];
+};
+
+/** Advisory measurement of an internal-cut opening. Review information only, never a gate. */
+export type MVSeamAnalysis = {
+  preroll_status?: string | null;
+  planned_pre_roll_s?: number | null;
+  detected_cut_frame?: number | null;
+  detected_cut_s?: number | null;
+  cut_deviation_s?: number | null;
+  cut_confidence?: number | null;
+  planned_trim_start_frame?: number | null;
+  effective_trim_start_frame?: number | null;
+  audio_video_mapping_locked?: boolean | null;
+  preroll_residual_frames?: number | null;
+  review_note?: string | null;
 };
 
 export type MVRenderJob = {
@@ -87,6 +120,8 @@ export type MVRenderJob = {
   failure_code: string | null;
   failure_detail: string | null;
   stale: boolean;
+  validity?: MVCandidateValidity | null;
+  seam_analysis?: MVSeamAnalysis | null;
   media_url: string | null;
   attempts: MVJobAttempt[];
   created_at: string;
@@ -116,6 +151,8 @@ export type MVSegment = {
   seed: number | null;
   locked_by_user: boolean;
   active_candidate_job_id: string | null;
+  /** Verdict on the selected take; `null` when nothing is selected. */
+  selection?: MVCandidateValidity | null;
   revision: number;
   candidates: MVRenderJob[];
 };
@@ -250,7 +287,10 @@ export type MVOverview = {
     has_master: boolean;
     references_count: number;
     segments_count: number;
+    /** Selected takes the adjudication lets into the cut. */
     completed_segments: number;
+    superseded_segments?: number;
+    invalid_segments?: number;
     deliveries_count: number;
     active_run_status: string | null;
     next_stage: MVStageKey | null;
@@ -382,7 +422,13 @@ export const mvApi = {
     ),
 
   selectCandidate: (projectId: string, segmentKey: string, jobId: string) =>
-    api<{ segment_key: string; active_candidate_job_id: string; invalidated_dependant_job_ids: string[]; overview: MVOverview }>(
+    api<{
+      segment_key: string;
+      active_candidate_job_id: string;
+      invalidated_dependant_job_ids: string[];
+      validity: MVCandidateValidity;
+      overview: MVOverview;
+    }>(
       `/mv/projects/${projectId}/segments/${encodeURIComponent(segmentKey)}/select-candidate`,
       json('POST', { job_id: jobId }),
     ),

@@ -228,8 +228,12 @@ def _project_leases(db: Session, project_id: str, m4: Session | None) -> list[Re
         ).all())
     owners: list[str] = [f"h3:{job_id}" for job_id in
                          db.scalars(select(Job.id).where(Job.project_id == project_id)).all()]
-    owners.extend(f"mv:{run_id}" for run_id in
-                  db.scalars(select(MVProductionRun.id).where(MVProductionRun.project_id == project_id)).all())
+    # An MV lease is owned per acquisition attempt (``mv:<run_id>:<attempt>``); runs from
+    # before that held the bare ``mv:<run_id>``.
+    for mv_run_id in db.scalars(
+        select(MVProductionRun.id).where(MVProductionRun.project_id == project_id)
+    ).all():
+        owners.extend((f"mv:{mv_run_id}", f"mv:{mv_run_id}:%"))
     owners.extend(f"image:{item_id}:%" for item_id in
                   db.scalars(select(MaterialItem.id).where(MaterialItem.project_id == project_id)).all())
     owners.extend(f"relayvsr:{item_id}" for item_id in

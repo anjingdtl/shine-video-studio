@@ -199,9 +199,11 @@ def test_it01_master_import_versions_optimistic_lock_and_locked_segments(tmp_pat
     assert ov["master"]["version_no"] == 1
     assert ov["master"]["decoded_samples"] == 48000 * 11
     assert len(ov["timeline"]["segments"]) >= 2
-    # Default continuity: seg-01 is independent, seg-02+ use internal_cut referencing previous segment
+    # Default continuity: seg-01 is independent; seg-02+ continue from the previous 2-15 s
+    # video context so the first frame already moves.  A still tail frame or an in-shot hard
+    # cut stays an explicit per-segment choice.
     assert ov["timeline"]["segments"][0]["continuity_mode"] == "independent"
-    assert ov["timeline"]["segments"][1]["continuity_mode"] == "internal_cut"
+    assert ov["timeline"]["segments"][1]["continuity_mode"] == "tail_context"
     assert (
         ov["timeline"]["segments"][1]["continuity_source_segment_key"]
         == ov["timeline"]["segments"][0]["segment_key"]
@@ -338,7 +340,7 @@ def test_it02_and_it03_crash_recovery_and_selective_invalidation(tmp_path: Path)
     for s in segs:
         s["reference_bindings"] = [{"source": "asset", "asset_id": ref["id"], "role": "subject", "name": "Singer"}]
         s["prompt_text"] = "<Picture 1> sings on stage"
-    segs[1]["continuity_mode"] = "last_frame"
+    segs[1]["continuity_mode"] = "tail_context"
     segs[1]["continuity_source_segment_key"] = segs[0]["segment_key"]
     segs[2]["continuity_mode"] = "independent"
 
@@ -484,6 +486,7 @@ def test_media01_lossless_stream_copy_and_aac_delivery_verification(tmp_path: Pa
         video_only_sha256=concat["sha256"],
         expected_video_frames=121,
         master_path=flac,
+        expected_master_sha256=flac_sha_before,  # the hash frozen with the master's record
         output_dir=tmp_path / "out",
         output_stem="mv_copy",
         delivery_profile="stream_copy",
@@ -502,6 +505,7 @@ def test_media01_lossless_stream_copy_and_aac_delivery_verification(tmp_path: Pa
         video_only_sha256=concat["sha256"],
         expected_video_frames=121,
         master_path=wav,
+        expected_master_sha256=hashlib.sha256(wav.read_bytes()).hexdigest(),
         output_dir=tmp_path / "out",
         output_stem="mv_lossless",
         delivery_profile="lossless_master",
@@ -516,6 +520,7 @@ def test_media01_lossless_stream_copy_and_aac_delivery_verification(tmp_path: Pa
         video_only_sha256=concat["sha256"],
         expected_video_frames=121,
         master_path=flac,
+        expected_master_sha256=flac_sha_before,  # the hash frozen with the master's record
         output_dir=tmp_path / "out",
         output_stem="mv_aac",
         delivery_profile="high_quality_aac",

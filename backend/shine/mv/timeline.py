@@ -35,6 +35,11 @@ MV_MIN_SEGMENT_S = 4.0
 MV_MAX_SEGMENT_S = 10.0
 MV_DEFAULT_MAX_SEGMENT_S = 8.0
 MV_INTERNAL_CUT_PREROLL_S = 0.5
+# Auto-arranged segments continue from the previous take's real final frame *and* its clip:
+# the still pins the opening composition so a cut is not re-framed, and the clip keeps motion
+# (and exposure) flowing so the opening does not hold on a static frame.  In-shot hard cuts,
+# still-frame-only and context-only continuation remain explicit per-segment choices.
+MV_DEFAULT_CONTINUITY_MODE = "tail_context"
 H3_HARD_MAX_FRAMES = 260
 
 
@@ -397,6 +402,33 @@ def _parse_int_or_none(val: Any) -> int | None:
         return None
 
 
+_LUMA_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+
+
+def sample_mean_luma(path: Path, *, ffmpeg_path: str = "ffmpeg") -> float | None:
+    """Mean luma of evenly sampled frames (2/s; a still image counts as its one frame),
+    shared by render-side continuity exposure normalization and delivery-side alignment."""
+    executable = shutil.which(ffmpeg_path)
+    if not executable or not Path(path).is_file():
+        return None
+    is_image = Path(path).suffix.lower() in _LUMA_IMAGE_SUFFIXES
+    sample_filter = "scale=8:8:flags=area,format=gray" if is_image else (
+        "fps=2,scale=8:8:flags=area,format=gray"
+    )
+    cmd = [executable, "-v", "error", "-i", str(path), "-vf", sample_filter]
+    if is_image:
+        cmd += ["-frames:v", "1"]
+    cmd += ["-f", "rawvideo", "-"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    frame_bytes = 8 * 8
+    frames = len(proc.stdout) // frame_bytes
+    if frames <= 0:
+        return None
+    return sum(proc.stdout[: frames * frame_bytes]) / (frames * frame_bytes)
+
+
 def probe_music_master(
     path: Path,
     *,
@@ -424,7 +456,9 @@ def probe_music_master(
         "-show_streams",
         str(path),
     ]
-    proc = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(
+        probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False
+    )
     if proc.returncode != 0:
         raise MVTimelineError("MV_MASTER_PROBE_FAILED", f"无法解析音频元数据：{proc.stderr.strip()[:240]}")
     try:
@@ -620,7 +654,9 @@ def slice_driving_audio(
         str(output_channels),
         str(tmp_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False
+    )
     if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
         tmp_path.unlink(missing_ok=True)
         raise MVTimelineError("MV_DRIVING_SLICE_FAILED", f"驱动音频切片失败：{proc.stderr.strip()[:240]}")
@@ -665,7 +701,9 @@ def count_decoded_video_frames(
         "json",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False
+    )
     if proc.returncode != 0:
         raise MVTimelineError("MV_VIDEO_PROBE_FAILED", f"视频帧数核验失败：{proc.stderr.strip()[:240]}")
     payload = json.loads(proc.stdout or "{}")
@@ -748,7 +786,9 @@ def trim_and_strip_h3_video(
         "+faststart",
         str(tmp_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False
+    )
     if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
         tmp_path.unlink(missing_ok=True)
         raise MVTimelineError("MV_VIDEO_TRIM_FAILED", f"视频帧裁切与音轨剥离失败：{proc.stderr.strip()[:240]}")

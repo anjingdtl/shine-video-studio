@@ -22,6 +22,7 @@ from shine.comfy.graph_compiler import (
     MV_AUDIO_LOCK_MODES,
     VARIANT_ACCELERATORS,
 )
+from shine.comfyops.models import ResourceLease
 from shine.config import Settings
 from shine.foundation.materials import resolve_library_version_file
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
@@ -47,6 +48,7 @@ from shine.mv.models import (
     MVTimelineRevision,
 )
 from shine.mv.timeline import (
+    MV_DEFAULT_CONTINUITY_MODE,
     MV_DEFAULT_MAX_SEGMENT_S,
     MV_INTERNAL_CUT_PREROLL_S,
     MV_MAX_SEGMENT_S,
@@ -74,6 +76,306 @@ def _safe_filename(name: str, fallback: str = "master.wav") -> str:
 def _canonical_sha(payload: Any) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+#: Delivery refusals caused by the master no longer being what its ledger record froze.
+_MV_MASTER_INTEGRITY_CODES = frozenset(
+    {"MV_MASTER_FILE_MISSING", "MV_MASTER_HASH_MISMATCH", "MV_MASTER_MUTATED"}
+)
+
+
+#: Production facts a request is frozen from.  A change to any of them is a *version change*:
+#: the take still maps to the same music, so it stays adoptable as a historical version.
+#: Where it sits in the music (master / sample interval / frames) is adjudicated separately
+#: as placement, and a placement mismatch makes a take unusable on this timeline.
+_PRODUCTION_FACT_LABELS: dict[str, str] = {
+    "prompt_text": "表演提示词",
+    "reference_bindings": "参考素材",
+    "performance_mode": "表演模式",
+    "audio_lock_mode": "音频驱动方式",
+    "continuity_mode": "接续模式",
+    "continuity_source_segment_key": "接续来源",
+    "seed": "固定种子",
+    "width": "输出宽度",
+    "height": "输出高度",
+    "variant_id": "模型变体",
+    "accelerator_id": "采样预设",
+    "song_language": "演唱语言",
+    "director_intent": "导演意图",
+}
+
+
+def _canonical_bindings(bindings: Any) -> list[dict[str, str]]:
+    """Reference bindings as the resolver reads them, independent of key order or extra keys."""
+    items: list[dict[str, str]] = []
+    for raw in bindings or []:
+        if not isinstance(raw, dict):
+            continue
+        source = str(raw.get("source") or "asset").strip().lower()
+        identity = str(
+            (raw.get("library_version_id") or raw.get("id") or "")
+            if source == "library"
+            else (raw.get("asset_id") or raw.get("id") or "")
+        ).strip()
+        if not identity:
+            continue
+        items.append(
+            {
+                "source": source,
+                "id": identity,
+                "role": str(raw.get("role") or "subject").strip().lower(),
+                "name": str(raw.get("name") or raw.get("role_label") or "").strip(),
+            }
+        )
+    return sorted(items, key=lambda item: (item["source"], item["id"], item["role"], item["name"]))
+
+
+def _segment_production_facts(mv_proj: MVProject, seg: MVSegment) -> dict[str, Any]:
+    """The production facts of one segment row plus the project settings its render used."""
+    return {
+        "prompt_text": str(seg.prompt_text or "").strip(),
+        "reference_bindings": _canonical_bindings(seg.reference_bindings_json),
+        "performance_mode": seg.performance_mode,
+        "audio_lock_mode": seg.audio_lock_mode,
+        "continuity_mode": seg.continuity_mode,
+        "continuity_source_segment_key": (
+            seg.continuity_source_segment_key if seg.continuity_mode != "independent" else None
+        ),
+        "seed": seg.seed,
+        "width": mv_proj.width,
+        "height": mv_proj.height,
+        "variant_id": mv_proj.variant_id,
+        "accelerator_id": mv_proj.accelerator_id,
+        "song_language": mv_proj.song_language,
+        "director_intent": str(mv_proj.director_intent or "").strip(),
+    }
+
+
+class _CandidateScope:
+    """Everything the single candidate adjudication reads: one project, one master, one timeline.
+
+    :meth:`verdict` is the only place that decides whether a render job may stand for a
+    segment.  The workbench projection, candidate adoption, continuity source selection,
+    the Worker's first-candidate adoption and delivery all call it; none re-derives the
+    rules, so the workbench, production and the delivered cut can never disagree.
+    """
+
+    def __init__(
+        self,
+        db: Session,
+        mv_proj: MVProject,
+        *,
+        master: MVMusicMaster | None = None,
+        tl: MVTimelineRevision | None = None,
+        segs: list[MVSegment] | None = None,
+    ) -> None:
+        self.db = db
+        self.mv_proj = mv_proj
+        self.master = master
+        if self.master is None and mv_proj.current_master_id:
+            self.master = db.get(MVMusicMaster, mv_proj.current_master_id)
+        self.tl = tl
+        if self.tl is None and mv_proj.current_timeline_revision_id:
+            self.tl = db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
+        if segs is not None:
+            self.segs = segs
+        elif self.tl is not None:
+            self.segs = list(
+                db.scalars(
+                    select(MVSegment)
+                    .where(MVSegment.timeline_revision_id == self.tl.id)
+                    .order_by(MVSegment.ordinal)
+                ).all()
+            )
+        else:
+            self.segs = []
+        self.segs_by_key = {seg.segment_key: seg for seg in self.segs}
+        self._jobs: dict[str, MVRenderJob | None] = {}
+        self._master_sha: dict[str | None, str | None] = {}
+        self._facts_sha: dict[str, str] = {}
+        self._broken: dict[str, bool] = {}
+
+    def invalidate(self) -> None:
+        """Forget memoized verdicts after a selection or job status changed in this session."""
+        self._jobs.clear()
+        self._broken.clear()
+
+    def job(self, job_id: str | None) -> MVRenderJob | None:
+        if not job_id:
+            return None
+        if job_id not in self._jobs:
+            self._jobs[job_id] = self.db.get(MVRenderJob, job_id)
+        return self._jobs[job_id]
+
+    def facts_sha(self, seg: MVSegment) -> str:
+        if seg.id not in self._facts_sha:
+            self._facts_sha[seg.id] = _canonical_sha(_segment_production_facts(self.mv_proj, seg))
+        return self._facts_sha[seg.id]
+
+    def _timeline_master_sha(self, timeline_revision_id: str | None) -> str | None:
+        if timeline_revision_id not in self._master_sha:
+            revision = self.db.get(MVTimelineRevision, timeline_revision_id) if timeline_revision_id else None
+            master = self.db.get(MVMusicMaster, revision.master_id) if revision is not None else None
+            self._master_sha[timeline_revision_id] = master.sha256 if master is not None else None
+        return self._master_sha[timeline_revision_id]
+
+    def placement_reasons(self, seg: MVSegment, job: MVRenderJob) -> list[str]:
+        """Why this job cannot sit on this segment's place in the music (technical invalidity)."""
+        reasons: list[str] = []
+        if self.master is None or self.tl is None:
+            return ["当前没有音乐母带或时间轴。"]
+        if job.segment_key != seg.segment_key:
+            reasons.append("候选不属于当前片段。")
+        if self._timeline_master_sha(job.timeline_revision_id) != self.master.sha256:
+            reasons.append("候选对应的是另一版音乐母带，音画映射不适用于当前母带。")
+        if (job.start_sample, job.end_sample) != (seg.start_sample, seg.end_sample):
+            reasons.append("候选的音乐区间与当前片段不一致。")
+        if (job.start_frame, job.end_frame, job.target_frames) != (
+            seg.start_frame,
+            seg.end_frame,
+            seg.target_frames,
+        ) or (job.fps_num, job.fps_den) != (self.tl.fps_num, self.tl.fps_den):
+            reasons.append("候选的帧区间与当前时间轴不一致。")
+        return reasons
+
+    def dependency_broken(self, job: MVRenderJob, _stack: set[int] | None = None) -> bool:
+        """Whether the upstream take this job continued from is no longer the one in the cut.
+
+        A continuation is derived from two facts that already exist - which upstream job it
+        was rendered from, and which candidate the upstream segment has selected now - so it
+        also follows a timeline edit or a restored upstream selection, not only a replacement.
+        """
+        if job.continuity_mode == "independent" or not job.continuity_source_job_id:
+            return False
+        if job.id in self._broken:
+            return self._broken[job.id]
+        stack = _stack if _stack is not None else set()
+        if id(job) in stack:
+            return True
+        stack.add(id(job))
+        source = self.job(job.continuity_source_job_id)
+        broken = True
+        if source is not None:
+            upstream = self.segs_by_key.get(source.segment_key)
+            if upstream is not None and upstream.active_candidate_job_id == source.id:
+                broken = self.dependency_broken(source, stack)
+        stack.discard(id(job))
+        self._broken[job.id] = broken
+        return broken
+
+    def changed_facts(self, seg: MVSegment, job: MVRenderJob) -> list[str] | None:
+        """Production facts that differ from the job's frozen request; ``None`` when unknown."""
+        frozen = job.production_facts_json
+        if not isinstance(frozen, dict):
+            return None
+        current = _segment_production_facts(self.mv_proj, seg)
+        return [
+            label
+            for key, label in _PRODUCTION_FACT_LABELS.items()
+            if key in frozen and frozen.get(key) != current[key]
+        ]
+
+    def verdict(self, seg: MVSegment, job: MVRenderJob | None) -> dict[str, Any]:
+        """The single adjudication of one render job standing for one segment.
+
+        ``current``     - may be delivered as this segment.
+        ``superseded``  - still sits on the same music, but its production facts are no longer
+                          the segment's (or were never frozen).  A historical artistic version:
+                          adoptable by an explicit user action, never delivered by default.
+        ``invalid``     - placement or continuity is broken; it cannot stand for this segment.
+        ``incomplete``  - not a finished take.
+        """
+        if job is None:
+            return {
+                "status": "missing",
+                "selectable": False,
+                "deliverable": False,
+                "placement_valid": False,
+                "dependency_broken": False,
+                "changed_facts": [],
+                "reasons": ["当前没有选用任何候选。"],
+            }
+        placement = self.placement_reasons(seg, job)
+        broken = self.dependency_broken(job)
+        reasons = list(placement)
+        if broken:
+            reasons.append("本候选接续的上游版本不是上游片段当前采用的候选，接续画面已不匹配。")
+        if reasons:
+            return {
+                "status": "invalid",
+                "selectable": False,
+                "deliverable": False,
+                "placement_valid": not placement,
+                "dependency_broken": broken,
+                "changed_facts": [],
+                "reasons": reasons,
+            }
+        if job.status != "PASSED" or not job.trimmed_video_path:
+            return {
+                "status": "incomplete",
+                "selectable": False,
+                "deliverable": False,
+                "placement_valid": True,
+                "dependency_broken": False,
+                "changed_facts": [],
+                "reasons": ["候选尚未完成渲染。"],
+            }
+        changed = self.changed_facts(seg, job)
+        adopted = seg.active_candidate_job_id == job.id and seg.selection_facts_sha256 == self.facts_sha(seg)
+        if changed == []:
+            status, reasons = "current", []
+        elif adopted:
+            # A historical version the user explicitly re-adopted under the current facts.
+            status, reasons = "current", ["已按当前制片事实明确采纳的历史艺术版本。"]
+        elif changed is None:
+            status, reasons = "superseded", ["该候选未冻结制片事实，无法确认与当前制片事实一致；可明确采纳，或重拍。"]
+        else:
+            status, reasons = (
+                "superseded",
+                [f"制片事实已变更（{'、'.join(changed)}），这是变更前的历史版本；可重拍，或明确采纳。"],
+            )
+        return {
+            "status": status,
+            "selectable": True,
+            "deliverable": status == "current",
+            "placement_valid": True,
+            "dependency_broken": False,
+            "changed_facts": changed or [],
+            "reasons": reasons,
+        }
+
+
+def _refresh_continuity_stale(db: Session, scope: _CandidateScope) -> list[str]:
+    """Re-materialize the persisted ``stale`` flag from the adjudication.
+
+    Called after a selection or timeline change.  Only takes that could stand on the current
+    timeline are touched; the history of other masters and intervals is left as recorded.
+    Returns the jobs whose continuity just broke.
+    """
+    if scope.tl is None:
+        return []
+    scope.invalidate()
+    now = utcnow()
+    flipped: list[str] = []
+    jobs = db.scalars(
+        select(MVRenderJob).where(
+            MVRenderJob.project_id == scope.mv_proj.project_id,
+            MVRenderJob.continuity_source_job_id.is_not(None),
+        )
+    ).all()
+    for job in jobs:
+        seg = scope.segs_by_key.get(job.segment_key)
+        if seg is None or scope.placement_reasons(seg, job):
+            continue
+        broken = scope.dependency_broken(job)
+        if broken and not job.stale:
+            job.stale = True
+            job.updated_at = now
+            flipped.append(job.id)
+        elif not broken and job.stale:
+            job.stale = False
+            job.updated_at = now
+    return flipped
 
 
 def mv_project_root(settings: Settings, project_id: str) -> Path:
@@ -531,6 +833,8 @@ def _create_timeline_revision(
     )
     db.add(tl)
     db.flush()
+    # Placement-only view of the revision being written; the segments list is still empty here.
+    scope = _CandidateScope(db, mv_proj, master=master, tl=tl, segs=[])
 
     created_segs: list[MVSegment] = []
     seen_keys: set[str] = set()
@@ -563,15 +867,6 @@ def _create_timeline_revision(
             cont_src = created_segs[-1].segment_key
 
         old_seg = old_by_key.get(seg_key)
-        active_cand = None
-        if (
-            preserve_candidates
-            and old_seg is not None
-            and old_seg.start_sample == span.start_sample
-            and old_seg.end_sample == span.end_sample
-            and old_seg.target_frames == span.target_frames
-        ):
-            active_cand = old_seg.active_candidate_job_id
 
         seg = MVSegment(
             project_id=mv_proj.project_id,
@@ -591,11 +886,21 @@ def _create_timeline_revision(
             reference_bindings_json=list(raw.get("reference_bindings") or []),
             seed=int(raw["seed"]) if raw.get("seed") is not None and str(raw.get("seed")).strip() != "" else None,
             locked_by_user=bool(raw.get("locked_by_user", False)),
-            active_candidate_job_id=active_cand,
             revision=(old_seg.revision + 1) if old_seg is not None else 1,
             created_at=now,
             updated_at=now,
         )
+        # The selected take survives a revision only while it still sits on this exact place
+        # of the same master.  Whether its production facts are still current is adjudicated
+        # on every read, so a selection is neither lost here nor certified here.
+        if preserve_candidates and old_seg is not None and old_seg.active_candidate_job_id:
+            selected = db.get(MVRenderJob, old_seg.active_candidate_job_id)
+            if (
+                selected is not None
+                and selected.status == "PASSED"
+                and not scope.placement_reasons(seg, selected)
+            ):
+                seg.active_candidate_job_id = selected.id
         db.add(seg)
         created_segs.append(seg)
 
@@ -603,6 +908,8 @@ def _create_timeline_revision(
     mv_proj.revision += 1
     mv_proj.updated_at = now
     db.flush()
+    if preserve_candidates:
+        _refresh_continuity_stale(db, _CandidateScope(db, mv_proj, master=master, tl=tl, segs=created_segs))
     return tl, created_segs
 
 
@@ -753,7 +1060,7 @@ def import_music_master(
             "end_sample": boundaries[idx + 1],
             "performance_mode": "singing",
             "audio_lock_mode": mv_proj.audio_lock_mode,
-            "continuity_mode": "independent" if idx == 0 else "internal_cut",
+            "continuity_mode": "independent" if idx == 0 else MV_DEFAULT_CONTINUITY_MODE,
             "continuity_source_segment_key": None if idx == 0 else f"seg-{idx:02d}",
             "prompt_text": "",
             "reference_bindings": [],
@@ -1002,7 +1309,7 @@ def propose_mv_arrangement(
                 "target_frames": sp.target_frames,
                 "performance_mode": perf,
                 "audio_lock_mode": "none" if perf == "plate" else mv_proj.audio_lock_mode,
-                "continuity_mode": "independent" if idx == 0 else "internal_cut",
+                "continuity_mode": "independent" if idx == 0 else MV_DEFAULT_CONTINUITY_MODE,
                 "continuity_source_segment_key": None if idx == 0 else f"seg-{sp.ordinal - 1:02d}",
                 "prompt_text": prompt_text,
                 "reference_bindings": default_bindings,
@@ -1161,6 +1468,7 @@ def start_mv_production_run(
 
     compiler = H3PromptCompiler()
     seg_by_key = {s.segment_key: s for s in all_segs}
+    scope = _CandidateScope(db, mv_proj, master=master, tl=tl, segs=list(all_segs))
     queued_job_by_key: dict[str, str] = {}
     driving_dir = mv_project_root(settings, project_id) / "driving_audio" / run.id
     created_jobs: list[MVRenderJob] = []
@@ -1194,18 +1502,40 @@ def start_mv_production_run(
                 },
             )
 
-        # Continuity source: either an already-completed candidate from upstream segment, or the job queued in this run
+        # Continuity source: the upstream job queued in this run, or the upstream segment's
+        # selected candidate - which must still be a current one, by the same adjudication
+        # the delivered cut is held to.
         continuity_source_job_id: str | None = None
-        if seg.continuity_mode in {"internal_cut", "last_frame", "video_context"} and seg.continuity_source_segment_key:
+        if (
+            seg.continuity_mode in {"internal_cut", "video_context", "tail_context"}
+            and seg.continuity_source_segment_key
+        ):
+            source_verdict: dict[str, Any] | None = None
             if seg.continuity_source_segment_key in queued_job_by_key:
                 continuity_source_job_id = queued_job_by_key[seg.continuity_source_segment_key]
             else:
                 src_seg = seg_by_key.get(seg.continuity_source_segment_key)
-                if src_seg and src_seg.active_candidate_job_id:
-                    src_job = db.get(MVRenderJob, src_seg.active_candidate_job_id)
-                    if src_job is not None and src_job.status == "PASSED" and not src_job.stale:
+                src_job = scope.job(src_seg.active_candidate_job_id) if src_seg is not None else None
+                if src_job is not None:
+                    source_verdict = scope.verdict(src_seg, src_job)
+                    if source_verdict["deliverable"]:
                         continuity_source_job_id = src_job.id
             if continuity_source_job_id is None:
+                if source_verdict is not None:
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "MV_CONTINUITY_SOURCE_INVALID",
+                            "message": (
+                                f"第 {seg.ordinal} 段接续上游段 {seg.continuity_source_segment_key}，"
+                                f"但上游当前采用的候选不是当前有效版本（{'；'.join(source_verdict['reasons'])}）。"
+                                "请先重拍上游段，或在成片页明确采纳其历史版本。"
+                            ),
+                            "segment_key": seg.segment_key,
+                            "source_segment_key": seg.continuity_source_segment_key,
+                            "validity": source_verdict,
+                        },
+                    )
                 raise HTTPException(
                     409,
                     {
@@ -1219,7 +1549,7 @@ def start_mv_production_run(
 
         # Include placeholder continuity slot in prompt compile when continuity is active
         compile_refs = list(resolved_refs)
-        if seg.continuity_mode in {"internal_cut", "last_frame"} and continuity_source_job_id:
+        if seg.continuity_mode in {"internal_cut", "tail_context"} and continuity_source_job_id:
             compile_refs.append(
                 {
                     "family": "image",
@@ -1228,7 +1558,7 @@ def start_mv_production_run(
                     "asset_id": f"continuity:{continuity_source_job_id}",
                 }
             )
-        elif seg.continuity_mode == "video_context" and continuity_source_job_id:
+        if seg.continuity_mode in {"video_context", "tail_context"} and continuity_source_job_id:
             compile_refs.append(
                 {
                     "family": "video",
@@ -1319,6 +1649,7 @@ def start_mv_production_run(
             reference_manifest_json=resolved_refs,
             driving_audio_path=driving_rel,
             driving_audio_sha256=driving_sha,
+            production_facts_json=_segment_production_facts(mv_proj, seg),
             status="QUEUED",
             created_at=now,
             updated_at=now,
@@ -1346,38 +1677,115 @@ def start_mv_production_run(
     }
 
 
+def _abandon_mv_unknown_results(db: Session, run: MVProductionRun, jobs: list[MVRenderJob], now) -> int:
+    """Record the user's decision to stop waiting for a run's unknown submissions.
+
+    Nothing is resubmitted and nothing is deleted: every take keeps its prompt id, graph
+    hash and the note that made it unknown.  Only a run whose renderer and GPU lease are
+    provably released may be abandoned - an unknown result whose renderer may still be
+    running is evidence, not garbage.
+    """
+    if run.lease_id:
+        lease = db.get(ResourceLease, run.lease_id)
+        if lease is None or lease.status != "RELEASED":
+            raise HTTPException(
+                409,
+                {
+                    "code": "MV_RENDERER_NOT_STOPPED",
+                    "message": (
+                        "该批次的受管 ComfyUI 或显卡租约尚未确认停止，暂不能放弃未知结果；"
+                        "请在基础配置中关闭本机后台并释放显存后重试。"
+                    ),
+                    "lease_id": run.lease_id,
+                    "lease_status": lease.status if lease is not None else None,
+                },
+            )
+    abandoned = 0
+    for job in jobs:
+        if job.status == "NEEDS_REVIEW":
+            job.status = "FAILED"
+            job.failure_code = "USER_ABANDONED_UNRECONCILED"
+            job.state_version += 1
+            job.updated_at = now
+            abandoned += 1
+            for attempt in db.scalars(
+                select(MVJobAttempt).where(
+                    MVJobAttempt.job_id == job.id, MVJobAttempt.status == "NEEDS_REVIEW"
+                )
+            ).all():
+                attempt.status = "FAILED"
+                attempt.error_code = "USER_ABANDONED_UNRECONCILED"
+                attempt.updated_at = now
+        elif job.status == "QUEUED":
+            job.status = "CANCELLED"
+            job.state_version += 1
+            job.updated_at = now
+    return abandoned
+
+
 def control_mv_run(db: Session, project_id: str, run_id: str, action: str) -> dict[str, Any]:
-    """Pause, resume, or cancel an MV production run without ever dropping unknown submissions."""
+    """Pause, resume, or cancel an MV production run without ever dropping unknown submissions.
+
+    A repeated request is answered with the run's current state instead of an error, so
+    clicking twice is always safe.  A pause or a cancel only asks the Worker to stop at the
+    next job boundary; the job already rendering is allowed to finish and is recorded as
+    whatever it really became.
+    """
     require_mv_project(db, project_id)
     run = db.get(MVProductionRun, run_id)
     if run is None or run.project_id != project_id:
         raise HTTPException(404, {"code": "MV_RUN_NOT_FOUND", "message": "未找到该 MV 生产批次。"})
     now = utcnow()
     jobs = db.scalars(select(MVRenderJob).where(MVRenderJob.run_id == run.id).order_by(MVRenderJob.ordinal)).all()
+    unchanged = {"run_id": run.id, "status": run.status, "unchanged": True, "abandoned_unknown_jobs": 0}
+    abandoned = 0
 
     if action == "pause":
         if run.status in {"QUEUED", "PENDING"}:
             run.status = "PAUSED"
         elif run.status == "RUNNING":
             run.status = "PAUSE_REQUESTED"
+        elif run.status in {"PAUSED", "PAUSE_REQUESTED"}:
+            return unchanged
         else:
             raise HTTPException(409, {"code": "MV_RUN_CANNOT_PAUSE", "message": f"当前状态 {run.status} 不可暂停。"})
     elif action == "resume":
-        if run.status not in {"PAUSED", "PAUSE_REQUESTED"}:
+        if run.status in {"PAUSED", "PAUSE_REQUESTED"}:
+            run.status = "QUEUED"
+        elif run.status in {"QUEUED", "PENDING", "RUNNING"}:
+            return unchanged
+        elif run.status == "NEEDS_REVIEW":
+            unresolved = sum(1 for job in jobs if job.status == "NEEDS_REVIEW")
+            raise HTTPException(
+                409,
+                {
+                    "code": "MV_RUN_UNRESOLVED",
+                    "message": (
+                        f"该批次还有 {unresolved} 个任务的提交结果未核对，不能直接恢复；"
+                        "这些任务不会被自动重投。请取消批次（明确放弃这些未知结果）后重拍相关片段。"
+                    ),
+                    "unresolved_jobs": unresolved,
+                },
+            )
+        else:
             raise HTTPException(409, {"code": "MV_RUN_CANNOT_RESUME", "message": f"当前状态 {run.status} 不可恢复。"})
-        run.status = "QUEUED"
     elif action == "cancel":
-        if run.status in {"COMPLETED", "CANCELLED"}:
-            return {"run_id": run.id, "status": run.status}
-        if run.status == "RUNNING":
+        if run.status in {"COMPLETED", "FAILED", "CANCELLED", "CANCEL_REQUESTED"}:
+            return unchanged
+        if run.status in {"RUNNING", "PAUSE_REQUESTED"}:
             run.status = "CANCEL_REQUESTED"
+        elif run.status == "NEEDS_REVIEW":
+            # Only a user action may give up an unknown result.
+            abandoned = _abandon_mv_unknown_results(db, run, jobs, now)
+            run.status = "CANCELLED"
+            run.worker_id = None
         else:
             for job in jobs:
                 if job.status == "QUEUED":
                     job.status = "CANCELLED"
                     job.state_version += 1
                     job.updated_at = now
-            run.status = "NEEDS_REVIEW" if any(j.status == "NEEDS_REVIEW" for j in jobs) else "CANCELLED"
+            run.status = "CANCELLED"
     else:
         raise HTTPException(400, {"code": "MV_RUN_ACTION_UNKNOWN", "message": f"不支持的控制动作：{action}"})
     run.updated_at = now
@@ -1387,11 +1795,11 @@ def control_mv_run(db: Session, project_id: str, run_id: str, action: str) -> di
         "MV_RUN_CONTROLLED",
         "mv_production_run",
         run.id,
-        {"action": action, "status": run.status},
+        {"action": action, "status": run.status, "abandoned_unknown_jobs": abandoned},
         project_id=project_id,
     )
     db.flush()
-    return {"run_id": run.id, "status": run.status}
+    return {"run_id": run.id, "status": run.status, "abandoned_unknown_jobs": abandoned}
 
 
 def select_segment_candidate(
@@ -1401,63 +1809,44 @@ def select_segment_candidate(
     segment_key: str,
     job_id: str,
 ) -> dict[str, Any]:
-    """Explicitly adopt one completed candidate for a segment and invalidate only direct continuity dependants."""
+    """Explicitly adopt one finished take for a segment; invalidate only what really depended on it.
+
+    A take whose production facts are no longer current can be adopted here on purpose: that
+    is the user's decision to keep a historical artistic version, recorded as the facts it
+    was adopted under.  A take that cannot sit on this segment (other master, other interval,
+    broken continuity) is refused by the same adjudication delivery uses.
+    """
     _, mv_proj = require_mv_project(db, project_id)
     if not mv_proj.current_timeline_revision_id:
         raise HTTPException(409, {"code": "MV_TIMELINE_REQUIRED", "message": "当前没有可用时间轴。"})
-    seg = db.scalar(
-        select(MVSegment).where(
-            MVSegment.timeline_revision_id == mv_proj.current_timeline_revision_id,
-            MVSegment.segment_key == segment_key,
-        )
-    )
+    scope = _CandidateScope(db, mv_proj)
+    seg = scope.segs_by_key.get(segment_key)
     if seg is None:
         raise HTTPException(404, {"code": "MV_SEGMENT_NOT_FOUND", "message": f"未找到片段 {segment_key}。"})
     job = db.get(MVRenderJob, job_id)
     if job is None or job.project_id != project_id or job.segment_key != segment_key:
         raise HTTPException(404, {"code": "MV_CANDIDATE_NOT_FOUND", "message": "未找到该候选片段。"})
-    if job.status != "PASSED" or not job.trimmed_video_path:
-        raise HTTPException(
-            409, {"code": "MV_CANDIDATE_NOT_READY", "message": "只能采纳已完成且通过帧数核验的候选片段。"}
-        )
-    if job.target_frames != seg.target_frames:
+    verdict = scope.verdict(seg, job)
+    if not verdict["selectable"]:
         raise HTTPException(
             409,
             {
-                "code": "MV_CANDIDATE_FRAME_MISMATCH",
-                "message": (
-                    f"该候选帧数（{job.target_frames}）与当前片段目标帧数"
-                    f"（{seg.target_frames}）不一致，请重拍。"
-                ),
+                "code": "MV_CANDIDATE_NOT_USABLE",
+                "message": f"该候选不能用于片段 {segment_key}：{' '.join(verdict['reasons'])}",
+                "segment_key": segment_key,
+                "validity": verdict,
             },
         )
 
     old_job_id = seg.active_candidate_job_id
     seg.active_candidate_job_id = job.id
+    seg.selection_facts_sha256 = scope.facts_sha(seg)
     seg.updated_at = utcnow()
+    db.flush()
 
-    invalidated_ids: list[str] = []
-    if old_job_id and old_job_id != job.id:
-        # Mark ONLY downstream jobs that directly depended on old_job_id as stale (BFS over continuity DAG)
-        frontier = [old_job_id]
-        visited: set[str] = set()
-        while frontier:
-            cur = frontier.pop(0)
-            if cur in visited:
-                continue
-            visited.add(cur)
-            dependants = db.scalars(
-                select(MVRenderJob).where(
-                    MVRenderJob.project_id == project_id,
-                    MVRenderJob.continuity_source_job_id == cur,
-                    MVRenderJob.stale.is_(False),
-                )
-            ).all()
-            for dep in dependants:
-                dep.stale = True
-                dep.updated_at = utcnow()
-                invalidated_ids.append(dep.id)
-                frontier.append(dep.id)
+    # Only takes that continued from the one just replaced lose their footing; an independent
+    # neighbour is untouched, and restoring an upstream selection restores its dependants.
+    invalidated_ids = _refresh_continuity_stale(db, scope)
 
     add_audit(
         db,
@@ -1470,6 +1859,7 @@ def select_segment_candidate(
             "job_id": job.id,
             "previous_job_id": old_job_id,
             "invalidated_dependants": invalidated_ids,
+            "historical_version_adopted": verdict["status"] == "superseded",
         },
         project_id=project_id,
     )
@@ -1478,7 +1868,64 @@ def select_segment_candidate(
         "segment_key": segment_key,
         "active_candidate_job_id": job.id,
         "invalidated_dependant_job_ids": invalidated_ids,
+        "validity": scope.verdict(seg, scope.job(job.id)),
     }
+
+
+def adopt_passed_candidate(db: Session, job: MVRenderJob) -> str | None:
+    """The Worker's first-candidate adoption, through the same adjudication as an explicit choice.
+
+    A finished take becomes its segment's selection only while that segment has nothing
+    deliverable selected, so a retake never silently replaces a take that is still current.
+    The system never marks a historical version as accepted: that stays a user decision.
+    Returns the adopted segment key, or ``None`` when nothing was adopted.
+    """
+    mv_proj = db.get(MVProject, job.project_id)
+    if mv_proj is None or job.status != "PASSED":
+        return None
+    scope = _CandidateScope(db, mv_proj)
+    seg = scope.segs_by_key.get(job.segment_key)
+    if seg is None:
+        return None
+    selected = scope.job(seg.active_candidate_job_id)
+    if selected is not None and scope.verdict(seg, selected)["deliverable"]:
+        return None
+    if not scope.verdict(seg, job)["selectable"]:
+        return None
+    seg.active_candidate_job_id = job.id
+    seg.selection_facts_sha256 = None
+    seg.updated_at = utcnow()
+    _refresh_continuity_stale(db, scope)
+    return seg.segment_key
+
+
+def continuity_source_problem(db: Session, job: MVRenderJob) -> str | None:
+    """Why ``job`` cannot take its continuity reference right now (``None`` when it can).
+
+    The Worker asks this before rendering.  The upstream take must be finished and must still
+    sit on its segment in the current timeline - the same placement rule every candidate is
+    judged by.  Whether it is the upstream's *selected* take is a question about the finished
+    candidate (``_CandidateScope.verdict``): a chain rendered inside one run is allowed to
+    continue from its own upstream, and becomes usable once that upstream is selected.
+    """
+    if job.continuity_mode == "independent" or not job.continuity_source_job_id:
+        return None
+    source = db.get(MVRenderJob, job.continuity_source_job_id)
+    if source is None:
+        return f"上游任务 {job.continuity_source_job_id} 的记录不存在。"
+    if source.status != "PASSED" or not source.trimmed_video_path:
+        return f"上游段 {source.segment_key} 的任务尚未完成（{source.status}）。"
+    mv_proj = db.get(MVProject, job.project_id)
+    if mv_proj is None:
+        return "MV 作品记录不存在。"
+    scope = _CandidateScope(db, mv_proj)
+    upstream = scope.segs_by_key.get(source.segment_key)
+    if upstream is None:
+        return f"上游段 {source.segment_key} 已不在当前时间轴中。"
+    reasons = scope.placement_reasons(upstream, source)
+    if reasons:
+        return f"上游段 {source.segment_key} 的任务与当前时间轴不一致：{' '.join(reasons)}"
+    return None
 
 
 def assemble_mv_delivery(
@@ -1508,14 +1955,27 @@ def assemble_mv_delivery(
     if not segs:
         raise HTTPException(409, {"code": "MV_SEGMENTS_EMPTY", "message": "时间轴没有任何片段。"})
 
+    scope = _CandidateScope(db, mv_proj, master=master, tl=tl, segs=list(segs))
     assembly_inputs: list[MVAssemblySegmentInput] = []
     selection_snapshot: list[dict[str, Any]] = []
     missing_keys: list[str] = []
+    not_current: list[dict[str, Any]] = []
+    seam_advisories: list[dict[str, Any]] = []
     for seg in segs:
-        cand_id = seg.active_candidate_job_id
-        job = db.get(MVRenderJob, cand_id) if cand_id else None
+        job = scope.job(seg.active_candidate_job_id)
         if job is None or job.status != "PASSED" or not job.trimmed_video_path:
             missing_keys.append(seg.segment_key)
+            continue
+        verdict = scope.verdict(seg, job)
+        if not verdict["deliverable"]:
+            not_current.append(
+                {
+                    "segment_key": seg.segment_key,
+                    "job_id": job.id,
+                    "status": verdict["status"],
+                    "reasons": verdict["reasons"],
+                }
+            )
             continue
         vid_abs = (settings.data_dir / job.trimmed_video_path).resolve()
         assembly_inputs.append(
@@ -1537,8 +1997,21 @@ def assemble_mv_delivery(
                 "end_frame": seg.end_frame,
                 "target_frames": seg.target_frames,
                 "trimmed_video_sha256": job.trimmed_video_sha256,
+                "historical_version_adopted": bool(verdict["changed_facts"]),
             }
         )
+        seam = job.seam_analysis_json if isinstance(job.seam_analysis_json, dict) else None
+        if seam and seam.get("review_note"):
+            seam_advisories.append(
+                {
+                    "segment_key": seg.segment_key,
+                    "job_id": job.id,
+                    "preroll_status": seam.get("preroll_status"),
+                    "detected_cut_frame": seam.get("detected_cut_frame"),
+                    "preroll_residual_frames": seam.get("preroll_residual_frames"),
+                    "review_note": seam.get("review_note"),
+                }
+            )
 
     if missing_keys:
         raise HTTPException(
@@ -1547,6 +2020,21 @@ def assemble_mv_delivery(
                 "code": "MV_TIMELINE_INCOMPLETE",
                 "message": f"以下时间轴片段尚未有选中的已完成成片，无法交付完整 MV：{', '.join(missing_keys)}",
                 "missing_segment_keys": missing_keys,
+            },
+        )
+    if not_current:
+        raise HTTPException(
+            409,
+            {
+                "code": "MV_CANDIDATE_NOT_CURRENT",
+                "message": (
+                    "以下片段当前采用的候选不是当前有效版本，不能进入成片："
+                    + "；".join(
+                        f"{item['segment_key']}（{' '.join(item['reasons'])}）" for item in not_current
+                    )
+                    + "。请重拍这些片段，或在成片页的候选列表中明确采纳历史版本。"
+                ),
+                "segments": not_current,
             },
         )
 
@@ -1588,6 +2076,9 @@ def assemble_mv_delivery(
             video_only_sha256=final_video_only_sha,
             expected_video_frames=tl.total_frames,
             master_path=master_abs,
+            # The ledger record is the authority: the candidates' mapping was built for the
+            # master it froze, so the file being muxed must still be exactly that master.
+            expected_master_sha256=master.sha256,
             output_dir=out_dir,
             output_stem=f"mv_v{next_ver:03d}_{delivery_profile}",
             delivery_profile=delivery_profile,
@@ -1597,7 +2088,10 @@ def assemble_mv_delivery(
             ffprobe_path=settings.ffprobe_path,
         )
     except MVTimelineError as exc:
-        raise HTTPException(500, {"code": exc.code, "message": exc.message, "details": exc.details}) from exc
+        # A master that no longer is what was imported is a conflict with the ledger, not a
+        # server fault: nothing is delivered until the master is imported again.
+        status = 409 if exc.code in _MV_MASTER_INTEGRITY_CODES else 500
+        raise HTTPException(status, {"code": exc.code, "message": exc.message, "details": exc.details}) from exc
 
     now = utcnow()
     delivery = MVDelivery(
@@ -1628,7 +2122,17 @@ def assemble_mv_delivery(
         measured_video_duration_s=receipt.measured_video_duration_s,
         measured_audio_duration_s=receipt.measured_audio_duration_s,
         duration_delta_s=receipt.duration_delta_s,
-        evidence_json={**receipt.evidence, "upscale": upscale_evidence},
+        evidence_json={
+            **receipt.evidence,
+            "upscale": upscale_evidence,
+            "master_id": master.id,
+            "timeline_revision_id": tl.id,
+            # Advisory only (P1-01): the frozen audio<->frame mapping was kept for every segment.
+            "seam_advisories": seam_advisories,
+            # Per-segment exposure alignment keeps a chained continuation from drifting dark;
+            # frames, duration and every audio byte stay untouched.
+            "exposure_alignment": concat_res.get("exposure_alignment") or [],
+        },
         created_at=now,
         updated_at=now,
     )
@@ -1686,7 +2190,9 @@ def _serialize_delivery(d: MVDelivery) -> dict[str, Any]:
     }
 
 
-def _serialize_job(job: MVRenderJob, attempts: list[MVJobAttempt] | None = None) -> dict[str, Any]:
+def _serialize_job(
+    job: MVRenderJob, attempts: list[MVJobAttempt] | None = None, validity: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return {
         "id": job.id,
         "run_id": job.run_id,
@@ -1733,7 +2239,10 @@ def _serialize_job(job: MVRenderJob, attempts: list[MVJobAttempt] | None = None)
         "elapsed_seconds": job.elapsed_seconds,
         "failure_code": job.failure_code,
         "failure_detail": job.failure_detail,
-        "stale": job.stale,
+        # With a verdict the adjudicated value is reported, so the workbench never shows a
+        # take as current here and as superseded in the segment's selection at the same time.
+        "stale": validity["dependency_broken"] if validity is not None else job.stale,
+        "seam_analysis": job.seam_analysis_json if isinstance(job.seam_analysis_json, dict) else None,
         "media_url": f"/api/v1/mv/projects/{job.project_id}/jobs/{job.id}/media" if job.trimmed_video_path else None,
         "attempts": [
             {
@@ -1748,6 +2257,7 @@ def _serialize_job(job: MVRenderJob, attempts: list[MVJobAttempt] | None = None)
             }
             for a in (attempts or [])
         ],
+        "validity": validity,
         "created_at": job.created_at.isoformat() + "Z",
         "updated_at": job.updated_at.isoformat() + "Z",
     }
@@ -1790,9 +2300,19 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
     ).all():
         attempts_by_job.setdefault(att.job_id, []).append(att)
 
+    # One adjudication pass: every candidate and every selected take of the current timeline
+    # is judged here, and the counts below are read off the same verdicts.
+    scope = _CandidateScope(db, mv_proj, master=current_master, tl=tl, segs=list(segs))
+    selection_by_key: dict[str, dict[str, Any] | None] = {
+        s.segment_key: (scope.verdict(s, scope.job(s.active_candidate_job_id)) if s.active_candidate_job_id else None)
+        for s in segs
+    }
     candidates_by_key: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
-        candidates_by_key.setdefault(j.segment_key, []).append(_serialize_job(j, attempts_by_job.get(j.id)))
+        seg = scope.segs_by_key.get(j.segment_key)
+        candidates_by_key.setdefault(j.segment_key, []).append(
+            _serialize_job(j, attempts_by_job.get(j.id), scope.verdict(seg, j) if seg is not None else None)
+        )
 
     runs = db.scalars(
         select(MVProductionRun)
@@ -1814,15 +2334,12 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
         .order_by(Asset.created_at.desc())
     ).all()
 
-    completed_seg_count = sum(
-        1
-        for s in segs
-        if s.active_candidate_job_id
-        and any(
-            c["id"] == s.active_candidate_job_id and c["status"] == "PASSED"
-            for c in candidates_by_key.get(s.segment_key, [])
-        )
-    )
+    def _selection_count(predicate) -> int:
+        return sum(1 for s in segs if predicate(selection_by_key.get(s.segment_key) or {}))
+
+    completed_seg_count = _selection_count(lambda verdict: verdict.get("deliverable"))
+    superseded_seg_count = _selection_count(lambda verdict: verdict.get("status") == "superseded")
+    invalid_seg_count = _selection_count(lambda verdict: verdict.get("status") == "invalid")
     if current_master is None:
         next_stage = "creative"
     elif not segs or any(not (s.reference_bindings_json or []) for s in segs):
@@ -1963,6 +2480,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
                         "seed": s.seed,
                         "locked_by_user": s.locked_by_user,
                         "active_candidate_job_id": s.active_candidate_job_id,
+                        "selection": selection_by_key.get(s.segment_key),
                         "revision": s.revision,
                         "candidates": candidates_by_key.get(s.segment_key, []),
                     }
@@ -1994,7 +2512,10 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
             "has_master": current_master is not None,
             "references_count": len(refs),
             "segments_count": len(segs),
+            # ``completed`` counts only takes the adjudication lets into the cut.
             "completed_segments": completed_seg_count,
+            "superseded_segments": superseded_seg_count,
+            "invalid_segments": invalid_seg_count,
             "deliveries_count": len(deliveries),
             "active_run_status": next((r.status for r in runs if r.status in MV_ACTIVE_RUN_STATUSES), None),
             "next_stage": next_stage,

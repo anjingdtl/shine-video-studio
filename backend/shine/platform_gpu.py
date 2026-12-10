@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -281,6 +283,63 @@ def read_m4_renderer_snapshot(data_dir: Path | str) -> dict[str, Any] | None:
         "lease_owner": lease_owner,
         "purpose": "m4",
     }
+
+
+_MV_RUNTIME_STATE_RELPATH = Path("mv") / "_runtime" / "runtime_state.json"
+_MV_JOB_NAME_RE = re.compile(r"Local\\ShineMVHandoff-[a-f0-9]{32}")
+
+
+def is_mv_renderer_gone_for_lease(data_dir: Path | str, lease_id: str) -> bool:
+    """Prove whether the MV managed renderer that owned ``lease_id`` has genuinely exited.
+
+    The MV runtime record (``mv/_runtime/runtime_state.json``) names the renderer's process,
+    its named Job Object and its port.  No record means no renderer is tracked; a record that
+    moved on to another lease leaves none behind for this one.  Any doubt - an unreadable
+    record, an unnameable Job Object, a live process, an occupied loopback port - returns
+    ``False``: uncertainty is never death, so the lease stays blocked for reconciliation.
+    """
+    if isinstance(data_dir, str) and data_dir.startswith("memory:"):
+        return False
+    state_path = Path(data_dir) / _MV_RUNTIME_STATE_RELPATH
+    if not state_path.is_file():
+        return True
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    if state.get("lease_id") not in (None, lease_id):
+        # The record already moved on to another lease; the old lease has no live renderer.
+        return True
+    job_name = str(state.get("job_name") or "")
+    if not _MV_JOB_NAME_RE.fullmatch(job_name):
+        return False  # a renderer that cannot be named cannot be proven gone
+
+    from shine.comfyops.installer import process_identity
+    from shine.comfyops.owned_process import named_group_active_processes
+    from shine.comfyops.renderer_supervisor import windows_port_listeners
+
+    pid, birth = state.get("pid"), state.get("birth_time")
+    if isinstance(pid, int) and isinstance(birth, str) and birth:
+        try:
+            if process_identity(pid) == birth:
+                return False
+        except Exception:  # noqa: BLE001 - an unreadable identity is not a death proof
+            return False
+    try:
+        if named_group_active_processes(job_name) > 0:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    port = state.get("port")
+    if isinstance(port, int) and os.name == "nt":
+        try:
+            if windows_port_listeners(port):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+    return True
 
 
 def _line_label(line: str) -> str:

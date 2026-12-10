@@ -4098,6 +4098,7 @@ class H3PromptCompiler:
         label_map: dict[str, str] = {}
         singer_label: str | None = None
         continuity_label: str | None = None
+        continuity_video_label: str | None = None
 
         for item in references:
             family = str(item.get("family") or "image").strip().lower()
@@ -4136,6 +4137,8 @@ class H3PromptCompiler:
                 defined_labels.add(label)
                 label_map[label] = asset_id or label
                 desc = name or "motion and staging reference"
+                if role in {"continuity", "prev_tail", "continuity_derivative"}:
+                    continuity_video_label = label
                 subject_lines.append(
                     f"{label} provides visual continuity and rhythm/motion reference ({desc})."
                 )
@@ -4191,9 +4194,14 @@ class H3PromptCompiler:
         use_internal_cut = continuity_mode == "internal_cut" and pre_s > 0.0
 
         continuity_clause = ""
-        if continuity_mode == "last_frame" and continuity_label:
+        if continuity_mode == "tail_context" and continuity_label:
+            motion_ref = ""
+            if continuity_video_label:
+                motion_ref = f"{continuity_video_label} supplies motion and rhythm continuity only; "
             continuity_clause = (
-                f"Opening from {continuity_label} at 00:00.000, continue forward smoothly without resetting posture. "
+                f"Opening from {continuity_label} at 00:00.000, continue forward smoothly without resetting posture, "
+                "holding that frame's exact composition, framing, lighting, and color grading at the cut; "
+                f"{motion_ref}no new camera angle, no re-framing, and no pose reset at 00:00.000. "
             )
 
         intent_clause = f"Visual direction: {intent_prose}. " if intent_prose else ""

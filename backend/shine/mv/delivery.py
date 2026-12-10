@@ -5,8 +5,9 @@ Non-negotiable audio invariants:
    is verified video-only and concatenated in exact frame order (hard cuts, zero
    crossfade/speed-change/frame-padding).
 2. Original user master audio is read ONCE in full and muxed with explicit stream
-   mapping (``-map 0:v:0 -map 1:a:0``). Master SHA-256 is verified identical before
-   and after assembly.
+   mapping (``-map 0:v:0 -map 1:a:0``). The master file must equal the SHA-256 frozen
+   with its ledger record at import - checked before anything is written and again after
+   the mux - and its first decoded sample must start on frame 0 of the delivered cut.
 3. Three explicit delivery profiles:
    - ``stream_copy`` (default): container chosen to stream-copy the original audio
      bitstream verbatim without re-encoding (MKV for FLAC/WAV/Opus/etc., MP4 for AAC/MP3).
@@ -34,6 +35,7 @@ from shine.mv.timeline import (
     MVTimelineError,
     count_decoded_video_frames,
     probe_music_master,
+    sample_mean_luma,
 )
 
 DELIVERY_PROFILES = ("stream_copy", "lossless_master", "high_quality_aac")
@@ -151,6 +153,8 @@ def _probe_streams(media_path: Path, *, ffprobe_path: str = "ffprobe") -> dict[s
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
         check=False,
     )
@@ -214,12 +218,38 @@ def concat_mv_video_segments(
     cmd: list[str] = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
+    exposure_alignment: list[dict[str, Any]] = []
+    target_luma: float | None = None
     for idx, seg in enumerate(ordered):
         cmd.extend(["-i", str(seg.video_path)])
+        mean_luma = sample_mean_luma(seg.video_path, ffmpeg_path=ffmpeg_path)
+        if idx == 0:
+            target_luma = mean_luma
+        luma_offset = 0.0
+        adjusted = False
+        if mean_luma is not None and target_luma is not None:
+            # The sampled mean is full-range gray; x264 candidates carry limited-range Y,
+            # so the plane offset is scaled by BT.601's 219/255 before it is applied.
+            gap = (target_luma - mean_luma) * 219.0 / 255.0
+            if abs(gap) >= 1.0:
+                luma_offset = max(-96.0, min(96.0, round(gap)))
+                adjusted = True
+        exposure_alignment.append(
+            {
+                "ordinal": seg.ordinal,
+                "source_mean_luma": round(mean_luma, 2) if mean_luma is not None else None,
+                "target_mean_luma": round(target_luma, 2) if target_luma is not None else None,
+                "luma_offset": luma_offset if adjusted else 0.0,
+                "applied": adjusted,
+            }
+        )
+        exposure_filter = (
+            f"lutyuv=y='clip(val+{int(luma_offset)},0,255)'," if adjusted else ""
+        )
         filter_parts.append(
             f"[{idx}:v:0]trim=start_frame=0:end_frame={seg.expected_frames},"
             f"setpts=PTS-STARTPTS,"
-            f"scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p[v{idx}]"
+            f"scale={width}:{height}:flags=lanczos,setsar=1,{exposure_filter}format=yuv420p[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
     filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ordered)}:v=1:a=0,setpts=N/({fps_expr})/TB[vout]")
@@ -246,7 +276,9 @@ def concat_mv_video_segments(
             str(tmp_path),
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, check=False
+    )
     if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
         tmp_path.unlink(missing_ok=True)
         raise MVTimelineError("MV_VIDEO_CONCAT_FAILED", f"MV 纯视频拼接失败：{proc.stderr.strip()[:240]}")
@@ -275,6 +307,7 @@ def concat_mv_video_segments(
         "height": measured_h,
         "fps": measured_fps,
         "duration_s": float(Fraction(measured_frames * fps_den, fps_num)),
+        "exposure_alignment": exposure_alignment,
     }
 
 
@@ -284,6 +317,7 @@ def mux_mv_with_master(
     video_only_sha256: str,
     expected_video_frames: int,
     master_path: Path,
+    expected_master_sha256: str,
     output_dir: Path,
     output_stem: str,
     delivery_profile: str = "stream_copy",
@@ -292,7 +326,15 @@ def mux_mv_with_master(
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
 ) -> MVAssemblyReceipt:
-    """Mux a verified video-only MV timeline once with the unmodified original music master."""
+    """Mux a verified video-only MV timeline once with the unmodified original music master.
+
+    ``expected_master_sha256`` is the hash frozen with the master's ledger record when it was
+    imported - the authority the candidates' audio<->frame mapping was built on.  The file on
+    disk must still equal it before anything is written and again after the mux.  Hashing the
+    file against itself would only show it stayed the same while this function ran; a master
+    replaced or rewritten since import would otherwise pass and be delivered against a mapping
+    made for different audio.
+    """
     profile = str(delivery_profile or "stream_copy").strip().lower()
     if profile not in DELIVERY_PROFILES:
         raise MVTimelineError(
@@ -306,6 +348,12 @@ def mux_mv_with_master(
 
     master_probe = probe_music_master(master_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
     master_sha_before = master_probe.sha256
+    if master_sha_before != expected_master_sha256:
+        raise MVTimelineError(
+            "MV_MASTER_HASH_MISMATCH",
+            "音乐母带文件与导入时冻结的权威哈希不一致，拒绝封装成片：文件可能已被替换或改写，请重新导入母带。",
+            {"expected_master_sha256": expected_master_sha256, "actual_master_sha256": master_sha_before},
+        )
     src_codec = master_probe.codec.lower()
 
     audio_args: list[str]
@@ -373,14 +421,16 @@ def mux_mv_with_master(
         *extra_flags,
         str(tmp_out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, check=False
+    )
     if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tmp_out.unlink(missing_ok=True)
         raise MVTimelineError("MV_MUX_FAILED", f"MV 母带封装失败：{proc.stderr.strip()[:240]}")
 
-    # Verify master unchanged on disk
+    # Verify the master on disk is still the one the record froze: after, as before.
     master_sha_after = _sha256_file(master_path)
-    if master_sha_after != master_sha_before:
+    if master_sha_after != expected_master_sha256:
         tmp_out.unlink(missing_ok=True)
         raise MVTimelineError("MV_MASTER_MUTATED", "封装后检测到原始音乐母带哈希变化，中止交付。")
 
@@ -415,6 +465,22 @@ def mux_mv_with_master(
                 f"成片音频采样率/声道 ({out_sr}Hz/{out_ch}ch) 与原母带 "
                 f"({master_probe.sample_rate}Hz/{master_probe.channels}ch) 不一致。"
             ),
+        )
+
+    # The mapping was built on the decoded master: its first sample sits on frame 0.  The mux
+    # must therefore start the audio at 0 - not at the source container's own start offset,
+    # which only describes padding in that container (an MP3's encoder delay, for instance).
+    frame_period = float(Fraction(fps_den, fps_num))
+    try:
+        audio_start_s = float(a_st.get("start_time"))
+    except (TypeError, ValueError):
+        audio_start_s = 0.0
+    if abs(audio_start_s) > frame_period:
+        tmp_out.unlink(missing_ok=True)
+        raise MVTimelineError(
+            "MV_DELIVERY_AUDIO_OFFSET",
+            f"成片音轨起点 {audio_start_s:.6f}s 偏离 0 超过一帧（{frame_period:.6f}s），封装引入了额外音画偏移。",
+            {"output_audio_start_s": audio_start_s, "frame_period_s": frame_period},
         )
 
     pcm_verified: bool | None = None
@@ -481,6 +547,7 @@ def mux_mv_with_master(
             "is_lossy_delivery": is_lossy_delivery,
             "source_codec": src_codec,
             "output_audio_codec": a_st.get("codec_name"),
+            "master_sha256_authoritative": expected_master_sha256,
             "source_start_time_s": master_probe.start_time_s,
             "output_audio_start_time_s": a_st.get("start_time"),
             "master_duration_s": master_probe.duration_s,

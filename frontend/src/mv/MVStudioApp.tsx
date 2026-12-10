@@ -39,9 +39,9 @@ const LOCK_LABELS: Record<MVAudioLockMode, string> = {
 };
 
 const CONT_LABELS: Record<MVContinuityMode, string> = {
-  internal_cut: '镜内切接续（默认 · 承接上镜尾帧 + 0.5s 镜内硬切）',
-  last_frame: '尾帧连续动作（无切镜延续）',
-  video_context: '视频上下文参考（实验）',
+  tail_context: '尾帧 + 视频上下文组合接续（默认首选 · 钉住上镜尾帧构图 · 上下文给运动）',
+  video_context: '视频上下文接续（备选 · 换机位/重新构图，保持人物与场景连续）',
+  internal_cut: '镜内切接续（备选 · 承接上镜尾帧 + 0.5s 镜内硬切）',
   independent: '独立物理切镜（显式断开重置）',
 };
 
@@ -50,6 +50,18 @@ const PROFILE_LABELS: Record<MVDeliveryProfile, string> = {
   lossless_master: '无损母带版（MKV / FLAC 校验 PCM）',
   high_quality_aac: '高品质发布版（MP4 / AAC 320kbps · 有损）',
 };
+
+/** Labels for a selected take the server did not judge `current`. */
+const SELECTION_LABELS: Record<string, string> = {
+  superseded: '版本已变化',
+  invalid: '候选已失效',
+  incomplete: '候选未完成',
+  missing: '待生产',
+};
+
+function isCurrent(selection: { status: string } | null | undefined): boolean {
+  return selection?.status === 'current';
+}
 
 function fmtTime(sec: number): string {
   const s = Math.max(0, sec);
@@ -87,6 +99,7 @@ export function MVStudioApp({
   const [overview, setOverview] = useState<MVOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [abandonArmed, setAbandonArmed] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -188,6 +201,15 @@ export function MVStudioApp({
     () => overview?.runs.find((r) => ['QUEUED', 'PENDING', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED'].includes(r.status)) ?? null,
     [overview],
   );
+  // A batch parked on an unknown submission is no longer active.  The server never resubmits
+  // it and refuses to resume it; only the user's explicit decision (cancel) may give it up.
+  const reviewRun = useMemo(
+    () => (!activeRun && overview?.runs[0]?.status === 'NEEDS_REVIEW' ? overview.runs[0] : null),
+    [overview, activeRun],
+  );
+  useEffect(() => {
+    setAbandonArmed(false);
+  }, [reviewRun?.id]);
   useEffect(() => {
     if (!activeRun) return;
     const timer = window.setInterval(() => {
@@ -365,7 +387,7 @@ export function MVStudioApp({
       segment_key: rightKey,
       start_sample: splitSample,
       end_sample: selectedDraft.end_sample,
-      continuity_mode: 'internal_cut',
+      continuity_mode: 'tail_context',
       continuity_source_segment_key: left.segment_key,
       locked_by_user: false,
     };
@@ -857,13 +879,23 @@ export function MVStudioApp({
                   {draftSegments.map((seg, idx) => {
                     const widthPct = ((seg.end_sample - seg.start_sample) / master.decoded_samples) * 100;
                     const serverSeg = timeline.segments.find((s) => s.segment_key === seg.segment_key);
-                    const hasDone = Boolean(serverSeg?.active_candidate_job_id);
+                    const selection = serverSeg?.selection ?? null;
+                    // Only the server's verdict marks a segment done, stale or invalid.
+                    const pillState = isCurrent(selection)
+                      ? 'done'
+                      : selection?.status === 'invalid'
+                        ? 'invalid'
+                        : selection && selection.status !== 'missing'
+                          ? 'stale'
+                          : '';
+                    const selectionLabel = selection ? SELECTION_LABELS[selection.status] : undefined;
                     return (
                       <button
                         key={seg.segment_key ?? idx}
                         type="button"
                         style={{ flex: `0 0 ${Math.max(4, widthPct)}%` }}
-                        className={`mv-seg-pill ${seg.segment_key === selectedSegKey ? 'selected' : ''} ${hasDone ? 'done' : ''}`}
+                        className={`mv-seg-pill ${seg.segment_key === selectedSegKey ? 'selected' : ''} ${pillState}`}
+                        title={selection?.reasons?.length ? selection.reasons.join(' ') : undefined}
                         onClick={() => {
                           setSelectedSegKey(seg.segment_key ?? '');
                           seekMaster(seg.start_sample / master.sample_rate);
@@ -874,6 +906,7 @@ export function MVStudioApp({
                         </strong>
                         <small>
                           {(seg.start_sample / master.sample_rate).toFixed(1)}s–{(seg.end_sample / master.sample_rate).toFixed(1)}s
+                          {selectionLabel ? ` · ${selectionLabel}` : ''}
                         </small>
                       </button>
                     );
@@ -1106,6 +1139,35 @@ export function MVStudioApp({
               <small style={{ opacity: 0.75 }}>
                 共用本机唯一 GPU 租约与受管 ComfyUI；请先在「② 排片」保存时间轴并绑定素材后开拍。
               </small>
+              {(overview.summary.superseded_segments ?? 0) > 0 && (
+                <div className="mv-advisory warn" data-testid="mv-summary-superseded">
+                  {(overview.summary.superseded_segments ?? 0)} 个片段的采用版本已因制片事实变更而待确认：可重拍，或在 ④ 成片与交付中明确采纳历史版本。
+                </div>
+              )}
+              {(overview.summary.invalid_segments ?? 0) > 0 && (
+                <div className="mv-advisory err" data-testid="mv-summary-invalid">
+                  {(overview.summary.invalid_segments ?? 0)} 个片段的采用候选已失效（母带、音乐区间或上游接续已变），需重拍后才能进入成片。
+                </div>
+              )}
+              {reviewRun && (
+                <div className="mv-advisory err" data-testid="mv-run-needs-review">
+                  该批次有 {reviewRun.jobs.filter((job) => job.status === 'NEEDS_REVIEW').length} 个任务已提交但结果未核对，
+                  系统不会自动重投，也不能直接恢复。请先在 ComfyUI 核对；如确认不再等待，可放弃这些未知结果并结束批次，再重拍相关片段。
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    data-testid="mv-run-abandon"
+                    style={{ marginLeft: 8 }}
+                    disabled={busy}
+                    onClick={() => {
+                      if (abandonArmed) void handleControlRun(reviewRun.id, 'cancel');
+                      else setAbandonArmed(true);
+                    }}
+                  >
+                    {abandonArmed ? '再次点击确认放弃' : '放弃未知结果并结束批次'}
+                  </button>
+                </div>
+              )}
             </div>
             <div className="mv-row">
               <button
@@ -1118,11 +1180,24 @@ export function MVStudioApp({
               </button>
               {activeRun && (
                 <>
-                  <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleControlRun(activeRun.id, 'pause')}>
-                    暂停后续提交
+                  {/* A pause or cancel already asked for waits for the current segment; asking again adds nothing. */}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    data-testid="mv-run-pause"
+                    disabled={busy || activeRun.status === 'PAUSE_REQUESTED' || activeRun.status === 'CANCEL_REQUESTED'}
+                    onClick={() => void handleControlRun(activeRun.id, 'pause')}
+                  >
+                    {activeRun.status === 'PAUSE_REQUESTED' ? '本段结束后暂停…' : '暂停后续提交'}
                   </button>
-                  <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleControlRun(activeRun.id, 'cancel')}>
-                    取消排队
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    data-testid="mv-run-cancel"
+                    disabled={busy || activeRun.status === 'CANCEL_REQUESTED'}
+                    onClick={() => void handleControlRun(activeRun.id, 'cancel')}
+                  >
+                    {activeRun.status === 'CANCEL_REQUESTED' ? '本段结束后取消…' : '取消批次'}
                   </button>
                 </>
               )}
@@ -1180,6 +1255,19 @@ export function MVStudioApp({
                             {latest.elapsed_seconds != null && <span style={{ marginLeft: 6, fontSize: '0.78rem' }}>{latest.elapsed_seconds.toFixed(1)}s</span>}
                             {latest.provider_job_id && <div style={{ fontSize: '0.72rem', opacity: 0.65 }}>prompt: {latest.provider_job_id.slice(0, 10)}…</div>}
                             {latest.failure_detail && <div style={{ color: '#f87171', fontSize: '0.78rem' }}>{latest.failure_code}: {latest.failure_detail}</div>}
+                            {seg.selection && !isCurrent(seg.selection) && (
+                              <div
+                                className={`mv-advisory ${seg.selection.status === 'invalid' ? 'err' : 'warn'}`}
+                                data-testid={`mv-selection-${seg.segment_key}`}
+                              >
+                                {SELECTION_LABELS[seg.selection.status]}：{seg.selection.reasons.join(' ')}
+                              </div>
+                            )}
+                            {activeCand?.seam_analysis?.review_note && (
+                              <div className="mv-advisory info" data-testid={`mv-seam-advisory-${seg.segment_key}`}>
+                                镜内切点：{activeCand.seam_analysis.review_note}
+                              </div>
+                            )}
                           </>
                         ) : (
                           <span style={{ opacity: 0.65 }}>未排产</span>
@@ -1274,23 +1362,45 @@ export function MVStudioApp({
                   <div key={seg.id} className="mv-meta-item">
                     <div className="mv-row" style={{ justifyContent: 'space-between' }}>
                       <b>#{seg.ordinal} {seg.segment_key} ({fmtTime(seg.start_s)}–{fmtTime(seg.end_s)} · {seg.target_frames}f)</b>
-                      <small>{passed.length} 个可用候选</small>
+                      <small>{passed.length} 个已完成候选</small>
                     </div>
+                    {seg.selection && !isCurrent(seg.selection) && seg.selection.status !== 'missing' && (
+                      <div className={`mv-advisory ${seg.selection.status === 'invalid' ? 'err' : 'warn'}`}>
+                        {SELECTION_LABELS[seg.selection.status]}：{seg.selection.reasons.join(' ')}
+                      </div>
+                    )}
                     <div className="mv-row" style={{ marginTop: 6 }}>
                       {passed.length === 0 ? (
                         <small style={{ opacity: 0.7 }}>尚未生成通过帧数核验的候选</small>
                       ) : (
                         passed.map((cand, idx) => {
                           const selected = cand.id === seg.active_candidate_job_id;
+                          // Whether a take is current, a historical version or unusable for this
+                          // segment is the server's verdict; the button only renders it.
+                          const validity = cand.validity ?? null;
+                          const changed = validity?.changed_facts?.length
+                            ? `（${validity.changed_facts.join('、')}）`
+                            : '';
+                          const label = !validity
+                            ? `候选 ${passed.length - idx} (seed ${cand.seed})`
+                            : validity.status === 'invalid'
+                              ? `不可用于当前片段 · 候选 ${passed.length - idx}`
+                              : validity.status === 'current'
+                                ? selected
+                                  ? `✓ 当前采用 · 候选 ${passed.length - idx} (seed ${cand.seed})`
+                                  : `当前版本可用 · 候选 ${passed.length - idx} (seed ${cand.seed})`
+                                : `${selected ? '✓ 已选 · ' : ''}历史版本${changed} · ${selected ? '确认采纳' : '采纳'}`;
                           return (
                             <button
                               key={cand.id}
                               type="button"
-                              className={selected ? 'btn-primary' : 'btn-secondary'}
-                              disabled={busy}
+                              className={selected && isCurrent(seg.selection) ? 'btn-primary' : 'btn-secondary'}
+                              disabled={busy || validity?.selectable !== true}
+                              title={validity?.reasons?.length ? validity.reasons.join(' ') : undefined}
+                              data-testid={`mv-candidate-${seg.segment_key}-${cand.id}`}
                               onClick={() => void handleSelectCandidate(seg.segment_key, cand.id)}
                             >
-                              {selected ? '✓ 当前采用 · ' : ''}候选 {passed.length - idx} (seed {cand.seed}{cand.stale ? ' · 上游已变更' : ''})
+                              {label}
                             </button>
                           );
                         })
@@ -1327,7 +1437,14 @@ export function MVStudioApp({
           </button>
           {timeline && overview.summary.completed_segments < overview.summary.segments_count && (
             <small style={{ opacity: 0.75 }}>
-              还差 {overview.summary.segments_count - overview.summary.completed_segments} 个片段未完成；完整覆盖整首母带后即可导出。
+              还有 {overview.summary.segments_count - overview.summary.completed_segments} 个片段没有当前有效的采用候选
+              {(overview.summary.superseded_segments ?? 0) > 0
+                ? `（其中 ${overview.summary.superseded_segments} 个是制片事实变更后的历史版本，可重拍或在上方采纳）`
+                : ''}
+              {(overview.summary.invalid_segments ?? 0) > 0
+                ? `（${overview.summary.invalid_segments} 个候选已失效，需重拍）`
+                : ''}
+              ；完整覆盖整首母带后即可导出。
             </small>
           )}
 

@@ -1,7 +1,21 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MVStudioApp } from '../mv/MVStudioApp';
-import { mvApi, type MVOverview } from '../mv/api';
+import { mvApi, type MVCandidateValidity, type MVOverview, type MVProductionRun } from '../mv/api';
+
+const CURRENT: MVCandidateValidity = {
+  status: 'current',
+  selectable: true,
+  deliverable: true,
+  placement_valid: true,
+  dependency_broken: false,
+  changed_facts: [],
+  reasons: [],
+};
+
+function validity(overrides: Partial<MVCandidateValidity>): MVCandidateValidity {
+  return { ...CURRENT, ...overrides };
+}
 
 function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
   return {
@@ -111,6 +125,7 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
           seed: 42,
           locked_by_user: false,
           active_candidate_job_id: 'job-1',
+          selection: CURRENT,
           revision: 1,
           candidates: [
             {
@@ -160,6 +175,8 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
               failure_code: null,
               failure_detail: null,
               stale: false,
+              validity: CURRENT,
+              seam_analysis: null,
               media_url: '/api/v1/mv/projects/mv-p1/jobs/job-1/media',
               attempts: [],
               created_at: '2026-12-09T12:01:00Z',
@@ -190,6 +207,7 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
           seed: 43,
           locked_by_user: false,
           active_candidate_job_id: 'job-2',
+          selection: CURRENT,
           revision: 1,
           candidates: [
             {
@@ -239,6 +257,8 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
               failure_code: null,
               failure_detail: null,
               stale: false,
+              validity: CURRENT,
+              seam_analysis: null,
               media_url: '/api/v1/mv/projects/mv-p1/jobs/job-2/media',
               attempts: [],
               created_at: '2026-12-09T12:02:00Z',
@@ -255,6 +275,8 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
       references_count: 1,
       segments_count: 2,
       completed_segments: 2,
+      superseded_segments: 0,
+      invalid_segments: 0,
       deliveries_count: 0,
       active_run_status: null,
       next_stage: 'deliver',
@@ -263,7 +285,7 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
     capabilities: {
       audio_lock_modes: ['latent_mask', 'add_guide', 'none'],
       performance_modes: ['singing', 'dance', 'narrative', 'plate'],
-      continuity_modes: ['independent', 'last_frame', 'video_context'],
+      continuity_modes: ['independent', 'tail_context', 'video_context'],
       delivery_profiles: ['stream_copy', 'lossless_master', 'high_quality_aac'],
       variants: ['h3-ref2va-int8-convrot'],
     },
@@ -330,5 +352,193 @@ describe('MVStudioApp (UI-01)', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /成片与交付/ })[0]);
     fireEvent.click(screen.getByRole('button', { name: /合成并导出高保真 MV 成片/ }));
     await waitFor(() => expect(deliverSpy).toHaveBeenCalledWith('mv-p1', expect.objectContaining({ delivery_profile: 'stream_copy' })));
+  });
+});
+
+// P1-02: the workbench renders the server's verdict and never re-derives it.
+describe('MVStudioApp candidate validity (server verdict)', () => {
+  function renderWith(ov: MVOverview) {
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    render(<MVStudioApp projectId="mv-p1" initialStage="deliver" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    return screen.findByTestId('mv-studio-app');
+  }
+
+  it('shows a superseded selection as a historical version and offers the one explicit adoption', async () => {
+    const ov = makeOverview();
+    const seg = ov.timeline!.segments[0];
+    const reasons = ['制片事实已变更（表演提示词），这是变更前的历史版本；可重拍，或明确采纳。'];
+    seg.selection = validity({ status: 'superseded', deliverable: false, changed_facts: ['表演提示词'], reasons });
+    seg.candidates[0].validity = validity({
+      status: 'superseded',
+      deliverable: false,
+      changed_facts: ['表演提示词'],
+      reasons,
+    });
+    ov.summary.completed_segments = 1;
+    ov.summary.superseded_segments = 1;
+    const selectSpy = vi.spyOn(mvApi, 'selectCandidate').mockResolvedValue({
+      segment_key: 'seg-01',
+      active_candidate_job_id: 'job-1',
+      invalidated_dependant_job_ids: [],
+      validity: CURRENT,
+      overview: makeOverview(),
+    });
+
+    await renderWith(ov);
+
+    // The verdict, its reason and the changed fact are shown as the server worded them.
+    expect(screen.getByTestId('mv-selection-seg-01').textContent).toContain('版本已变化：制片事实已变更（表演提示词）');
+    expect(screen.getByText(/1 个片段没有当前有效的采用候选/)).toBeTruthy();
+    // The cut cannot be exported while a selected take is not current.
+    expect((screen.getByRole('button', { name: /合成并导出高保真 MV 成片/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    const adopt = screen.getByTestId('mv-candidate-seg-01-job-1');
+    expect(adopt.textContent).toContain('历史版本（表演提示词） · 确认采纳');
+    fireEvent.click(adopt);
+    await waitFor(() => expect(selectSpy).toHaveBeenCalledWith('mv-p1', 'seg-01', 'job-1'));
+  });
+
+  it('shows an unselected take with current facts as usable, not as a historical version', async () => {
+    const ov = makeOverview();
+    const seg = ov.timeline!.segments[0];
+    seg.candidates.push({ ...seg.candidates[0], id: 'job-1b', seed: 43, validity: CURRENT });
+    seg.active_candidate_job_id = 'job-1b';
+    seg.selection = CURRENT;
+
+    await renderWith(ov);
+
+    expect(screen.getByTestId('mv-candidate-seg-01-job-1').textContent).toContain('当前版本可用');
+    expect(screen.getByTestId('mv-candidate-seg-01-job-1b').textContent).toContain('当前采用');
+  });
+
+  it('never offers a take that cannot sit on this segment (another master / interval)', async () => {
+    const ov = makeOverview();
+    const seg = ov.timeline!.segments[1];
+    seg.selection = null;
+    seg.active_candidate_job_id = null;
+    seg.candidates[0].validity = validity({
+      status: 'invalid',
+      selectable: false,
+      deliverable: false,
+      placement_valid: false,
+      reasons: ['候选对应的是另一版音乐母带，音画映射不适用于当前母带。'],
+    });
+    ov.summary.completed_segments = 1;
+
+    await renderWith(ov);
+
+    const unusable = screen.getByTestId('mv-candidate-seg-02-job-2');
+    expect(unusable.textContent).toContain('不可用于当前片段');
+    expect((unusable as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps showing the measured internal cut as review information, not as a blocker', async () => {
+    const ov = makeOverview();
+    ov.timeline!.segments[0].candidates[0].seam_analysis = {
+      preroll_status: 'trimmed_at_detected_cut',
+      detected_cut_frame: 20,
+      preroll_residual_frames: 8,
+      review_note: '实测镜内硬切比计划点晚 8 帧，片段开头保留了等量的上一镜画面；音画映射未改变。',
+    };
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    render(<MVStudioApp projectId="mv-p1" initialStage="produce" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+
+    const advisory = await screen.findByTestId('mv-seam-advisory-seg-01');
+    expect(advisory.textContent).toContain('比计划点晚 8 帧');
+    expect(advisory.textContent).toContain('音画映射未改变');
+    // An advisory cut measurement disables nothing: the segment is still current and production stays open.
+    expect(within(advisory.closest('tr')!).getByText('PASSED')).toBeTruthy();
+    expect((screen.getByRole('button', { name: /全曲一键开拍/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+// P2-05: batch controls follow the server's state machine; the page adds no state of its own.
+describe('MVStudioApp batch controls (server state machine)', () => {
+  function withRun(status: string, jobStatuses: string[]): MVOverview {
+    const ov = makeOverview();
+    const job = ov.timeline!.segments[0].candidates[0];
+    const run: MVProductionRun = {
+      id: 'run-1',
+      timeline_revision_id: 'tl-1',
+      scope_kind: 'all',
+      scope_segment_keys: [],
+      status,
+      worker_id: null,
+      lease_id: null,
+      error_code: null,
+      error_detail: null,
+      jobs: jobStatuses.map((jobStatus, index) => ({
+        ...job,
+        id: `job-${index + 1}`,
+        status: jobStatus,
+        failure_code: jobStatus === 'NEEDS_REVIEW' ? 'COMFY_SUBMISSION_UNCERTAIN' : null,
+        failure_detail: jobStatus === 'NEEDS_REVIEW' ? '提交结果未知' : null,
+      })),
+      created_at: '2026-12-10T12:00:00Z',
+      updated_at: '2026-12-10T12:00:00Z',
+    };
+    return { ...ov, runs: [run] };
+  }
+
+  async function renderProducing(ov: MVOverview) {
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    render(<MVStudioApp projectId="mv-p1" initialStage="produce" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    return screen.findByTestId('mv-studio-app');
+  }
+
+  it('offers no resume for a batch parked on an unknown submission, and abandons it only on a second explicit click', async () => {
+    const controlSpy = vi.spyOn(mvApi, 'controlRun').mockResolvedValue({
+      run_id: 'run-1',
+      status: 'CANCELLED',
+      overview: makeOverview(),
+    });
+    await renderProducing(withRun('NEEDS_REVIEW', ['PASSED', 'NEEDS_REVIEW', 'QUEUED']));
+
+    const advisory = screen.getByTestId('mv-run-needs-review');
+    expect(advisory.textContent).toContain('1 个任务已提交但结果未核对');
+    expect(advisory.textContent).toContain('不会自动重投');
+    expect(screen.queryByRole('button', { name: /恢复生产/ })).toBeNull();
+    expect(screen.queryByTestId('mv-run-pause')).toBeNull();
+    expect(screen.queryByTestId('mv-run-cancel')).toBeNull();
+
+    const abandon = screen.getByTestId('mv-run-abandon');
+    fireEvent.click(abandon);
+    expect(controlSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('mv-run-abandon').textContent).toContain('再次点击确认放弃');
+
+    fireEvent.click(screen.getByTestId('mv-run-abandon'));
+    await waitFor(() => expect(controlSpy).toHaveBeenCalledWith('mv-p1', 'run-1', 'cancel'));
+  });
+
+  it('disables a pause or a cancel that is already waiting for the current segment to finish', async () => {
+    await renderProducing(withRun('PAUSE_REQUESTED', ['RUNNING']));
+    const pause = screen.getByTestId('mv-run-pause') as HTMLButtonElement;
+    expect(pause.disabled).toBe(true);
+    expect(pause.textContent).toContain('本段结束后暂停');
+    expect((screen.getByTestId('mv-run-cancel') as HTMLButtonElement).disabled).toBe(false);
+
+    cleanup();
+    await renderProducing(withRun('CANCEL_REQUESTED', ['RUNNING']));
+    const cancel = screen.getByTestId('mv-run-cancel') as HTMLButtonElement;
+    expect(cancel.disabled).toBe(true);
+    expect(cancel.textContent).toContain('本段结束后取消');
+    expect((screen.getByTestId('mv-run-pause') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it.each(['QUEUED', 'RUNNING'])('offers pause and cancel while the batch is %s', async (status) => {
+    await renderProducing(withRun(status, ['QUEUED']));
+    expect((screen.getByTestId('mv-run-pause') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('mv-run-cancel') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: /恢复生产/ })).toBeNull();
+  });
+
+  it('offers only resume for a batch the user paused', async () => {
+    await renderProducing(withRun('PAUSED', ['PASSED', 'QUEUED']));
+    expect((screen.getByRole('button', { name: /恢复生产/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByTestId('mv-run-pause')).toBeNull();
+    expect(screen.queryByTestId('mv-run-abandon')).toBeNull();
   });
 });

@@ -8,6 +8,7 @@ submit-intent persistence.
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from shine.comfy.graph_compiler import (
     compile_mv_ref2va_workflow,
 )
 from shine.comfy.provider import (
+    ComfySubmission,
     PreparedSubmission,
     reconcile_submission,
     submit_prepared_prompt,
@@ -52,9 +54,31 @@ from shine.foundation.h3 import (
 from shine.media.seam import analyze_continuity_seam
 from shine.mv.timeline import (
     MVRenderWindowPlan,
-    count_decoded_video_frames,
     trim_and_strip_h3_video,
 )
+
+logger = logging.getLogger("shine.mv.driver")
+
+
+def _find_submission_by_identity(client: ComfyUIClient, graph_sha: str, idempotency_key: str) -> str | None:
+    """Find an already-queued MV prompt by the identity persisted before ``/prompt``.
+
+    Used only when the acknowledgement was lost.  It reads ComfyUI's history and queue and
+    never submits; ``None`` means the submission could not be matched and stays unknown.
+    """
+    try:
+        matched_id, state, _record = reconcile_submission(
+            client,
+            prompt_id=None,
+            prompt_graph_sha256=graph_sha,
+            idempotency_key=idempotency_key,
+        )
+    except ComfyError as exc:
+        logger.warning("mv_submission_identity_lookup_unavailable err=%s", exc.code)
+        return None
+    if matched_id is None or state == "ambiguous" or str(state).startswith("unavailable"):
+        return None
+    return str(matched_id)
 
 
 @dataclass(frozen=True)
@@ -120,14 +144,24 @@ def _resolve_internal_cut_trim(
     prev_video_path: Path,
     raw_video_path: Path,
     planned_start_frame: int,
-    target_frames: int,
     planned_pre_roll_s: float,
     render_duration_s: float,
     fps_float: float,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
 ) -> tuple[int, dict[str, Any]]:
-    """Run shared 7-stage Rule C hard-cut analysis for MV ``internal_cut`` and pick trim start."""
+    """Measure the real hard cut of an MV ``internal_cut`` opening next to the frozen trim.
+
+    The frozen music timeline is the only time fact: the driving WAV is sliced so the
+    segment's first master sample lands exactly on frame ``planned_start_frame``, and the
+    final cut muxes that master untouched.  The measured cut is therefore advisory and
+    never moves the trim start: advancing the trim would slide the kept video against an
+    unmoved master and offset every lip movement in the segment.
+
+    A cut that lands late only leaves a few inherited pre-roll frames at the head of the
+    kept window, and an undetected cut leaves the whole pre-roll.  Both are reported for
+    review; neither is auto-corrected (no speed change, no padding, no master shift).
+    """
     seam = analyze_continuity_seam(
         prev_video_path,
         raw_video_path,
@@ -138,17 +172,21 @@ def _resolve_internal_cut_trim(
         curr_fps=fps_float,
         ffmpeg_path=ffmpeg_path,
     )
-    raw_frames, _, _, _ = count_decoded_video_frames(raw_video_path, ffprobe_path=ffprobe_path)
-    effective_trim_start = planned_start_frame
-    if seam.preroll_status == "trimmed_at_detected_cut" and seam.detected_cut_frame is not None:
-        if seam.detected_cut_frame <= planned_start_frame:
-            # Cut already completed by planned_start -> keep exact planned_start for 0ms lip-sync drift.
-            effective_trim_start = planned_start_frame
-        elif raw_frames >= seam.detected_cut_frame + target_frames:
-            # Cut landed slightly late -> advance trim start to avoid pre-roll bleed while keeping exact frames.
-            effective_trim_start = seam.detected_cut_frame
-        else:
-            effective_trim_start = max(planned_start_frame, raw_frames - target_frames)
+    detected = (
+        seam.detected_cut_frame
+        if seam.preroll_status == "trimmed_at_detected_cut" and seam.detected_cut_frame is not None
+        else None
+    )
+    preroll_residual_frames = max(0, detected - planned_start_frame) if detected is not None else None
+    review_note: str | None = None
+    if detected is None:
+        review_note = "未检出可靠镜内硬切，片段开头可能保留上一镜的预热画面；音画映射未改变，请审片后决定是否重拍。"
+    elif preroll_residual_frames:
+        residual_s = preroll_residual_frames / fps_float if fps_float > 0 else 0.0
+        review_note = (
+            f"实测镜内硬切比计划点晚 {preroll_residual_frames} 帧（约 {residual_s:.3f} 秒），"
+            "片段开头保留了等量的上一镜画面；音画映射未改变，请审片后决定是否重拍。"
+        )
     seam_payload = {
         "preroll_status": seam.preroll_status,
         "planned_pre_roll_s": seam.planned_pre_roll_s,
@@ -163,9 +201,13 @@ def _resolve_internal_cut_trim(
         "delta_warmth_raw": seam.delta_warmth_raw,
         "delta_warmth_trimmed": seam.delta_warmth_trimmed,
         "planned_trim_start_frame": planned_start_frame,
-        "effective_trim_start_frame": effective_trim_start,
+        "effective_trim_start_frame": planned_start_frame,
+        # The audio<->frame mapping is frozen with the request; a measured cut never edits it.
+        "audio_video_mapping_locked": True,
+        "preroll_residual_frames": preroll_residual_frames,
+        "review_note": review_note,
     }
-    return effective_trim_start, seam_payload
+    return planned_start_frame, seam_payload
 
 
 def prepare_mv_submission(
@@ -407,7 +449,21 @@ class MVNativeDriver:
                     extra_data=spec.extra_data,
                 )
             except ComfySubmissionUncertain:
-                raise
+                # The ACK was lost, not necessarily the prompt.  The submit intent (graph hash
+                # and idempotency key) was persisted before the call, which is enough to find the
+                # original task in ComfyUI's queue or history - so the prompt is never sent twice.
+                # An ACK that cannot be recovered by identity stays unknown and is raised.
+                recovered_id = _find_submission_by_identity(client, final_graph_sha, current_idempotency_key)
+                if recovered_id is None:
+                    raise
+                logger.info("mv_submission_ack_recovered_by_identity prompt_id=%s", recovered_id)
+                submission = ComfySubmission(
+                    prompt_id=recovered_id,
+                    workflow_hash=current_compiled.recipe_sha256,
+                    uploaded_references=len(uploaded_refs),
+                    prompt_graph_sha256=final_graph_sha,
+                    idempotency_key=current_idempotency_key,
+                )
             except (ComfyPromptRejected, ComfyUnavailable, ComfyError) as exc:
                 return MVSegmentRenderReceipt(
                     status="failed",
@@ -531,6 +587,8 @@ class MVNativeDriver:
         tmp_raw.replace(raw_output_path)
         raw_sha = hashlib.sha256(raw_bytes).hexdigest()
 
+        # The frozen window plan owns the trim: frame ``trim_start_frame`` of the raw clip
+        # is where the segment's first master sample sits in the driving WAV.
         effective_trim_start = spec.window_plan.trim_start_frame
         seam_payload: dict[str, Any] | None = None
         if (
@@ -543,7 +601,6 @@ class MVNativeDriver:
                 prev_video_path=spec.prev_video_path,
                 raw_video_path=raw_output_path,
                 planned_start_frame=spec.window_plan.trim_start_frame,
-                target_frames=spec.window_plan.trim_frame_count,
                 planned_pre_roll_s=spec.planned_pre_roll_s,
                 render_duration_s=spec.window_plan.render_duration_s,
                 fps_float=fps_float,
