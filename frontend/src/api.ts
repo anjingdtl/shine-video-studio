@@ -2715,7 +2715,7 @@ export const applyShotAdoption = (body: {
   shots: Array<{ shot_id: string; status: string; from_revision?: number; to_revision?: number }>;
 }>('/asset-center/adoptions', json('POST', body));
 
-export type WorkflowKind = 'director7' | 'manual4';
+export type WorkflowKind = 'director7' | 'manual4' | 'mv';
 
 export type PlatformProject = {
   id: string;
@@ -2737,6 +2737,14 @@ export const createManual4Project = (payload: {
   max_shot_seconds?: number;
 }) =>
   api<PlatformProject>('/platform/manual4-projects', json('POST', payload));
+
+export const createMVProject = (payload: {
+  title: string;
+  description?: string;
+  song_language?: string;
+  max_segment_s?: number;
+}) =>
+  api<PlatformProject>('/platform/mv-projects', json('POST', payload));
 
 export type DeletionBlocker = { code: string; message: string; where: string };
 

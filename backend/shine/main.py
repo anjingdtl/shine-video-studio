@@ -612,10 +612,13 @@ def create_app(
     app.include_router(loras_router)
 
     from shine.manual4.api.router import router as manual4_router
+    from shine.mv import models as _mv_models  # noqa: F401 - register MV tables on Base.metadata
+    from shine.mv.api import router as mv_router
     from shine.platform_projects import router as platform_router
 
     app.include_router(platform_router)
     app.include_router(manual4_router)
+    app.include_router(mv_router)
 
     import re as _re
 
@@ -627,11 +630,11 @@ def create_app(
         if match:
             project_id = match.group(1)
             try:
-                from shine.platform_projects import WORKFLOW_MANUAL4, get_workflow_kind_if_known
+                from shine.platform_projects import WORKFLOW_MANUAL4, WORKFLOW_MV, get_workflow_kind_if_known
 
                 with app.state.session_factory() as db:
                     kind = get_workflow_kind_if_known(db, project_id)
-                if kind == WORKFLOW_MANUAL4:
+                if kind in {WORKFLOW_MANUAL4, WORKFLOW_MV}:
                     from fastapi.responses import JSONResponse
 
                     return JSONResponse(

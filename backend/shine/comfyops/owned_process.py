@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from shine.comfyops.isolated_stage import WindowsJob
 
-_NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4)?Handoff-[a-f0-9]{32}")
+_NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV)?Handoff-[a-f0-9]{32}")
 
 
 def inspect_named_group(name, pid, birth):

@@ -9429,7 +9429,7 @@
   ],
   "digests": {
     "api_contract": "fdffcbba50ba9a268a6d0ae8d1e4bb1f3ac71604d5ddff2399aac296ddb317b1",
-    "api_schema": "0f68a3593386e9d3de0f6ba5de34a9b7b87c510e860191891130e02312804416",
+    "api_schema": "26a517f11095611283557af6600f8fc523bba4749a2f6f5a491e622f6628063d",
     "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [
@@ -9917,6 +9917,36 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "GET /api/v1/manual4/system/status",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/deliveries/{}/media",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/jobs/{}/media",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/masters/{}/media",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/overview",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/references/{}/media",
       "status": "DISCOVERED"
     },
     {
@@ -10606,6 +10636,12 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "PATCH /api/v1/mv/projects/{}/settings",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/agent-routes/preview",
       "status": "DISCOVERED"
     },
@@ -11104,6 +11140,54 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/deliveries",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/master",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/references",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/runs",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/runs/{}/{}",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/segments/{}/select-candidate",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/timeline/apply-proposal",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/timeline/propose",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/operator/jobs/{}/abandon",
       "status": "DISCOVERED"
     },
@@ -11129,6 +11213,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/platform/manual4-projects",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/mv-projects",
       "status": "DISCOVERED"
     },
     {
@@ -12239,6 +12329,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "PUT /api/v1/manual4/projects/{}/storyboard/draft",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "PUT /api/v1/mv/projects/{}/timeline",
       "status": "DISCOVERED"
     },
     {

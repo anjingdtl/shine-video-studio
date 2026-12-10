@@ -266,11 +266,16 @@ export const auditEntityLabels: Record<string, string> = {
   relay_upscale_item: '接力放大条目', app_setting: '应用设置', setup_task: '环境准备任务',
   voice_runtime: '声音运行时', variant: '变体', tool_repair: '基础程序修复', artifact: '产物',
   style_lora: '风格 LoRA', system: '系统',
+  mv_project: 'MV 作品', mv_music_master: 'MV 音乐母带', mv_timeline_revision: 'MV 时间轴',
+  mv_segment: 'MV 片段', mv_production_run: 'MV 生产批次', mv_delivery: 'MV 成片交付',
 };
 
 /** 审计事件：精编过的事件名。键必须与后端实际写下的事件码一致。 */
 export const auditEventLabels: Record<string, string> = {
   PROJECT_CREATED: '创建项目', PROJECT_DELETED: '删除项目', PROJECT_LOCKS_RELEASED: '释放项目进程锁定', PROJECT_SETTINGS_UPDATED: '修改项目设置',
+  MV_PROJECT_CREATED: '创建 MV 项目', MV_MASTER_IMPORTED: '导入 MV 音乐母带', MV_REFERENCE_UPLOADED: '上传 MV 参考素材',
+  MV_TIMELINE_SAVED: '保存 MV 时间轴', MV_PRODUCTION_RUN_CREATED: '启动 MV 生产批次', MV_PRODUCTION_RUN_SETTLED: 'MV 生产批次结算',
+  MV_RUN_CONTROLLED: '控制 MV 生产批次', MV_CANDIDATE_SELECTED: '选用 MV 片段候选', MV_DELIVERY_ASSEMBLED: '封装 MV 交付成片',
   PROJECT_TERMINOLOGY_SAVED: '保存人名对照表',
   ASSET_UPLOADED: '上传素材', ASSET_APPROVED: '批准素材', ASSET_LOCKED: '锁定素材',
   ASSET_METADATA_UPDATED: '修改素材信息', ASSET_UNFROZEN: '解冻素材',

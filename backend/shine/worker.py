@@ -4978,6 +4978,18 @@ def _run_configured_once(session_factory, provider, worker_id, *, settings, comf
     )
     if series is not None:
         return f"series:{series}"
+    from shine.mv.worker import recover_mv_interrupted_runs, run_mv_production_once
+
+    if recover_mv_interrupted_runs(session_factory, worker_id):
+        return "mv-reconciled"
+    mv_ran = run_mv_production_once(
+        session_factory,
+        worker_id,
+        settings=settings,
+        heartbeat_fn=lambda: heartbeat(session_factory, worker_id, phase="mv_production"),
+    )
+    if mv_ran is not None:
+        return mv_ran
     from shine.director.creative import run_pending_creative_task
     from shine.materialprep.execution import run_pending_image_items
     from shine.materialprep.story import run_pending_story_task

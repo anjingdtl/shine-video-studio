@@ -36,7 +36,8 @@ logger = logging.getLogger("shine.platform")
 
 WORKFLOW_DIRECTOR7 = "director7"
 WORKFLOW_MANUAL4 = "manual4"
-WORKFLOW_KINDS = (WORKFLOW_DIRECTOR7, WORKFLOW_MANUAL4)
+WORKFLOW_MV = "mv"
+WORKFLOW_KINDS = (WORKFLOW_DIRECTOR7, WORKFLOW_MANUAL4, WORKFLOW_MV)
 
 router = APIRouter(prefix="/api/v1/platform", tags=["platform"])
 
@@ -218,10 +219,24 @@ class CreateManual4ProjectBody(BaseModel):
     max_shot_seconds: float = Field(default=15.0, ge=4.0, le=15.0)
 
 
+class CreateMVProjectBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    song_language: str = Field(default="Chinese", min_length=1, max_length=32)
+    width: int = Field(default=1344, ge=256, le=2048)
+    height: int = Field(default=768, ge=256, le=2048)
+    fps_num: int = Field(default=24, ge=1, le=240000)
+    fps_den: int = Field(default=1, ge=1, le=1001)
+    max_segment_s: float = Field(default=8.0, ge=4.0, le=10.0)
+    audio_lock_mode: Literal["latent_mask", "add_guide", "none"] = "latent_mask"
+
+
 class SwitchWorkflowBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    workflow_kind: Literal["director7", "manual4"]
+    workflow_kind: Literal["director7", "manual4", "mv"]
 
 
 @router.get("/projects")
@@ -269,7 +284,7 @@ def refuse_workflow_switch(project_id: str, body: SwitchWorkflowBody, db: Platfo
             status_code=409,
             detail={
                 "code": "WORKFLOW_SELECTION_IMMUTABLE",
-                "message": "作品生产线在创建时已锁定，禁止在七阶与四阶之间切换；请另建新作品。",
+                "message": "作品生产线在创建时已锁定，禁止在七阶、四阶与 MV 之间切换；请另建新作品。",
                 "project_id": project_id,
                 "current_workflow_kind": current["workflow_kind"],
                 "requested_workflow_kind": body.workflow_kind,
@@ -389,6 +404,32 @@ def delete_projects_route(body: ProjectDeletionBody, request: Request, actor: Op
             project_id, result["deleted"], result.get("files_deleted"),
         )
     return {"deleted": deleted, "refused": refused}
+
+
+@router.post("/mv-projects", status_code=201)
+def create_mv_project_route(
+    body: CreateMVProjectBody,
+    db: PlatformDB,
+    actor: Annotated[str, Depends(_require_loopback_operator)],
+) -> dict[str, Any]:
+    """Atomically register an MV Studio project in shine.db."""
+    from shine.mv.service import create_mv_project
+
+    _ = actor
+    res = create_mv_project(
+        db,
+        title=body.title,
+        description=body.description,
+        song_language=body.song_language,
+        width=body.width,
+        height=body.height,
+        fps_num=body.fps_num,
+        fps_den=body.fps_den,
+        max_segment_s=body.max_segment_s,
+        audio_lock_mode=body.audio_lock_mode,
+    )
+    db.commit()
+    return res
 
 
 @router.post("/manual4-projects", status_code=201)

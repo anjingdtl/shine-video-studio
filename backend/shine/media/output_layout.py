@@ -839,6 +839,19 @@ def _referenced_paths(db, project_id: str | None = None) -> set[str]:
         source = (provenance or {}).get("source") if isinstance(provenance, dict) else None
         if isinstance(source, dict) and source.get("storage_path"):
             paths.add(str(source["storage_path"]))
+    from shine.mv.models import MVDelivery, MVMusicMaster, MVRenderJob
+
+    for value in owned(MVMusicMaster, MVMusicMaster.storage_path):
+        if value:
+            paths.add(str(value))
+    for col in (MVRenderJob.driving_audio_path, MVRenderJob.raw_video_path, MVRenderJob.trimmed_video_path):
+        for value in owned(MVRenderJob, col):
+            if value:
+                paths.add(str(value))
+    for col in (MVDelivery.video_only_path, MVDelivery.output_path):
+        for value in owned(MVDelivery, col):
+            if value:
+                paths.add(str(value))
     return paths
 
 

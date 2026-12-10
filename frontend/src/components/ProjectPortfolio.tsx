@@ -5,6 +5,7 @@ import {
   type ProjectLockReleaseCounts, type ProjectLockReleaseResult, type StyleVersion, type WorkflowKind,
 } from '../api';
 import type { M4Overview } from '../manual4/api/client';
+import type { MVOverview } from '../mv/api';
 import { RequiredAction } from './RequiredAction';
 
 type ProjectRow = {
@@ -35,6 +36,13 @@ const M4_STAGE_LABELS: Record<string, string> = {
   materials: '② 素材生成',
   production: '③ 排片生产',
   delivery: '④ 产出成片',
+};
+
+const MV_STAGE_LABELS: Record<string, string> = {
+  creative: '① 音乐与创意',
+  timeline: '② 音乐导演与排片',
+  produce: '③ MV 独立制片',
+  deliver: '④ 成片与交付',
 };
 
 function valueOf<T>(result: PromiseSettledResult<T>, fallback: T): T {
@@ -149,6 +157,25 @@ export function ProjectPortfolio({
     });
     void Promise.all(projects.map(async (project): Promise<ProjectRow> => {
       const kind = workflowKinds?.[project.id] ?? 'director7';
+      if (kind === 'mv') {
+        try {
+          const ov = await api<MVOverview>(`/mv/projects/${project.id}/overview`);
+          return {
+            id: project.id,
+            title: project.title,
+            workflowKind: 'mv',
+            approvedAssets: Number(ov.summary.references_count ?? 0) + (ov.summary.has_master ? 1 : 0),
+            totalAssets: Number(ov.summary.references_count ?? 0) + (ov.summary.has_master ? 1 : 0),
+            styleVersion: null,
+            shots: Number(ov.summary.segments_count ?? 0),
+            outputs: Number(ov.summary.deliveries_count ?? 0),
+            nextStage: ov.summary.all_done ? null : ov.summary.next_stage,
+            state: 'ready',
+          };
+        } catch {
+          return { ...emptyRow(project, 'mv'), state: 'error' };
+        }
+      }
       if (kind === 'manual4') {
         try {
           const ov = await api<M4Overview>(`/manual4/projects/${project.id}/overview`);
@@ -331,6 +358,7 @@ export function ProjectPortfolio({
           >
             <option value="director7">AI 导演 · 七阶段</option>
             <option value="manual4">H3 自主制片 · 四阶段</option>
+            <option value="mv">Shine MV · 音乐驱动四阶段</option>
           </select>
         )}
         <input className="new-project-inline" value={projectTitle}
@@ -392,6 +420,7 @@ export function ProjectPortfolio({
                 <span className="portfolio-work-copy">
                   <b>{row.title}</b>
                   {row.workflowKind === 'manual4' && <em>H3 自主四阶</em>}
+                  {row.workflowKind === 'mv' && <em>MV 音乐驱动</em>}
                   {current && <em>当前作品</em>}
                 </span>
               </th>
@@ -404,7 +433,9 @@ export function ProjectPortfolio({
               <td>
                 {row.workflowKind === 'manual4'
                   ? <span className="portfolio-metric muted">人工直拍</span>
-                  : row.state === 'loading' ? <span className="portfolio-metric muted">读取中…</span>
+                  : row.workflowKind === 'mv'
+                    ? <span className="portfolio-metric muted">音乐驱动</span>
+                    : row.state === 'loading' ? <span className="portfolio-metric muted">读取中…</span>
                     : row.styleVersion
                       ? <span className="portfolio-badge ok"><Check size={10} />第 {row.styleVersion} 版</span>
                       : <span className="portfolio-badge pending">待冻结</span>}
@@ -428,7 +459,7 @@ export function ProjectPortfolio({
                   : row.state === 'error' ? <span className="portfolio-badge error">读取失败</span>
                     : row.nextStage
                       ? <span className="portfolio-next">
-                        {(row.workflowKind === 'manual4' ? M4_STAGE_LABELS : STAGE_LABELS)[row.nextStage] ?? row.nextStage}
+                        {(row.workflowKind === 'manual4' ? M4_STAGE_LABELS : row.workflowKind === 'mv' ? MV_STAGE_LABELS : STAGE_LABELS)[row.nextStage] ?? row.nextStage}
                       </span>
                       : <span className="portfolio-badge ok"><Check size={10} />全部完成</span>}
               </td>

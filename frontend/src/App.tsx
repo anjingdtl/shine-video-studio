@@ -41,6 +41,8 @@ import { CopilotSettingsPage } from './components/CopilotSettingsPage';
 import type { Asset, Project, WorkflowKind } from './api';
 import { Manual4App } from './manual4/Manual4App';
 import type { M4StageKey } from './manual4/api/client';
+import { MVStudioApp } from './mv/MVStudioApp';
+import type { MVStageKey } from './mv/api';
 import { CloudDivider, PlaqueHeader, ThemeWatermark } from './components/ornaments/GuofengOrnaments';
 import { ThemeSwitcher } from './components/ornaments/ThemeSwitcher';
 
@@ -96,8 +98,14 @@ function resolveHash(hash: string): {
   packageId?: string;
   produceFocus?: ProduceStageFocus;
   m4Stage?: M4StageKey;
+  mvStage?: MVStageKey;
 } {
   const raw = hash.replace(/^#/, '');
+  if (raw.startsWith('mv/') || raw === 'mv') {
+    const stageRaw = raw.startsWith('mv/') ? (raw.slice(3).split('?')[0] as MVStageKey) : 'creative';
+    const valid: MVStageKey[] = ['creative', 'timeline', 'produce', 'deliver'];
+    return { ui: 'director', page: 'creative', mvStage: valid.includes(stageRaw) ? stageRaw : 'creative' };
+  }
   if (raw.startsWith('m4/')) {
     const stageRaw = raw.slice(3).split('?')[0] as M4StageKey;
     const valid: M4StageKey[] = ['storyboard', 'materials', 'production', 'delivery'];
@@ -164,7 +172,7 @@ function App() {
     system, systemChecked, apiOnline, checkConnection, refreshWorkspace, production, profiles, routes, workflowProfiles, audit, preview, setPreview,
     notices, report, dismissNotice, busy, dataEpoch,
     loadAudit, refreshAll,
-    createProject, createManual4Project, removeProjects, releaseLocksForProjects,
+    createProject, createManual4Project, createMVProject, removeProjects, releaseLocksForProjects,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze,
     previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,
@@ -199,7 +207,7 @@ function App() {
       window.history.replaceState(null, '', '#d/materials');
       return;
     }
-    if (raw && !raw.startsWith('#d/') && !raw.startsWith('#a/') && !raw.startsWith('#m4/')) {
+    if (raw && !raw.startsWith('#d/') && !raw.startsWith('#a/') && !raw.startsWith('#m4/') && !raw.startsWith('#mv/')) {
       const route = resolveHash(raw);
       if (route.ui === 'director') {
         window.history.replaceState(null, '', `#d/${route.page}`);
@@ -213,10 +221,16 @@ function App() {
   const [directorPage, setDirectorPage] = useState<DirectorPage>(() => resolveHash(window.location.hash).page);
   const [retakeFocus, setRetakeFocus] = useState<{ episodeId: string; shotId: string }>();
   const [m4Stage, setM4Stage] = useState<M4StageKey | undefined>(() => resolveHash(window.location.hash).m4Stage);
+  const [mvStage, setMvStage] = useState<MVStageKey | undefined>(() => resolveHash(window.location.hash).mvStage);
   const [newWorkflowKind, setNewWorkflowKind] = useState<WorkflowKind>('director7');
   const currentWorkflowKind: WorkflowKind = projectId ? (workflowKinds[projectId] ?? 'director7') : 'director7';
   const isManual4 = currentWorkflowKind === 'manual4';
-  const director7Projects = (projects as Project[]).filter((row) => (workflowKinds[row.id] ?? 'director7') !== 'manual4');
+  const isMV = currentWorkflowKind === 'mv';
+  const isStandaloneLine = isManual4 || isMV;
+  const director7Projects = (projects as Project[]).filter((row) => {
+    const kind = workflowKinds[row.id] ?? 'director7';
+    return kind !== 'manual4' && kind !== 'mv';
+  });
   const handleSwitchProject = (nextId: string) => {
     setProjectId(nextId);
     const targetKind: WorkflowKind = nextId ? (workflowKinds[nextId] ?? 'director7') : 'director7';
@@ -228,6 +242,11 @@ function App() {
       setUi('director');
       setDirectorPage('creative');
       window.history.pushState(null, '', '#m4');
+    } else if (targetKind === 'mv') {
+      setMvStage('creative');
+      setUi('director');
+      setDirectorPage('creative');
+      window.history.pushState(null, '', '#mv/creative');
     } else {
       setUi('director');
       window.history.pushState(null, '', `#d/${directorPage}`);
@@ -246,6 +265,17 @@ function App() {
         setUi('director');
         setDirectorPage('creative');
         window.history.pushState(null, '', '#m4/storyboard');
+        window.scrollTo({ top: 0 });
+      }
+      return;
+    }
+    if (newWorkflowKind === 'mv') {
+      const created = await createMVProject();
+      if (created) {
+        setMvStage('creative');
+        setUi('director');
+        setDirectorPage('creative');
+        window.history.pushState(null, '', '#mv/creative');
         window.scrollTo({ top: 0 });
       }
       return;
@@ -318,9 +348,9 @@ function App() {
 
   /** 进入高级设置(审计追踪所在页)自动读一次最新操作记录,不必先手动点刷新。 */
   useEffect(() => {
-    if (directorPage !== 'advanced' || !projectId || isManual4) return;
+    if (directorPage !== 'advanced' || !projectId || isStandaloneLine) return;
     loadAudit(projectId, 0).catch((error: Error) => report(error.message, 'error'));
-  }, [directorPage, projectId, isManual4, loadAudit]);
+  }, [directorPage, projectId, isStandaloneLine, loadAudit]);
 
 
   /** 七阶段完成态：全部来自服务端 /journey，包含本次范围、版本和真实服务端状态。 */
@@ -329,11 +359,11 @@ function App() {
   const [journeyState, setJourneyState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [journeyError, setJourneyError] = useState('');
   const [journeyRetry, setJourneyRetry] = useState(0);
-  const journeyScope = projectId && !isManual4 ? `${projectId}::${directorPackageId ?? ''}` : '';
+  const journeyScope = projectId && !isStandaloneLine ? `${projectId}::${directorPackageId ?? ''}` : '';
   const journeyScopeRef = useRef('');
   const hasJourneyForScopeRef = useRef(false);
   useEffect(() => {
-    if (!projectId || isManual4) {
+    if (!projectId || isStandaloneLine) {
       journeyScopeRef.current = '';
       hasJourneyForScopeRef.current = false;
       setJourney(null);
@@ -370,18 +400,18 @@ function App() {
         setJourneyError(error instanceof Error ? error.message : String(error));
       });
     return () => { alive = false; };
-  }, [projectId, isManual4, dataEpoch, journeyRetry, directorPackageId, journeyScope]);
+  }, [projectId, isStandaloneLine, dataEpoch, journeyRetry, directorPackageId, journeyScope]);
   /** V2 统一只读投影：项目与按集状态都来自这一份聚合，前端不自行猜完成度。 */
   const [overview, setOverview] = useState<DirectorOverview | null>(null);
   useEffect(() => {
-    if (!projectId || isManual4) { setOverview(null); return; }
+    if (!projectId || isStandaloneLine) { setOverview(null); return; }
     let alive = true;
     setOverview((current) => (current && current.project_id === projectId ? current : null));
     getDirectorOverview(projectId, { packageId: directorPackageId })
       .then((row) => { if (alive) setOverview(row); })
       .catch(() => { if (alive) setOverview(null); });
     return () => { alive = false; };
-  }, [projectId, isManual4, dataEpoch, journeyRetry, directorPackageId]);
+  }, [projectId, isStandaloneLine, dataEpoch, journeyRetry, directorPackageId]);
   /** 生产还在推进 = 本次运行仍活跃，或还有排队/生成中的任务。
    *  推进期间按固定间隔跟读同一份权威投影（journey/overview），停止后再收敛读一次：
    *  ⑥ 的集卡、右轨与运行卡不能各自保留不同时刻的旧事实——后台拍完了，页面还写
@@ -407,7 +437,7 @@ function App() {
   }, [productionMoving, projectId]);
   /** 跟读只更新事实，不重置 loading 态：读失败保留上一次真实投影，手动重试另有入口。 */
   useEffect(() => {
-    if (!projectId || isManual4 || projectionEpoch === 0) return;
+    if (!projectId || isStandaloneLine || projectionEpoch === 0) return;
     let alive = true;
     getJourney(projectId, directorPackageId ? { packageId: directorPackageId } : undefined)
       .then((row) => { if (alive) { setJourney(row); setJourneyState('ready'); setJourneyError(''); } })
@@ -606,10 +636,11 @@ function App() {
       setUi('director');
       setDirectorPage(target.page);
       if (target.m4Stage) setM4Stage(target.m4Stage);
+      if (target.mvStage) setMvStage(target.mvStage);
       setDirectorPackageId(target.packageId);
       // 旧深链落到导演页后,地址栏统一成规范 #d/… 形式。
       const raw = window.location.hash;
-      if (raw && !raw.startsWith('#d/') && !raw.startsWith('#a/') && !raw.startsWith('#m4/')) {
+      if (raw && !raw.startsWith('#d/') && !raw.startsWith('#a/') && !raw.startsWith('#m4/') && !raw.startsWith('#mv/')) {
         window.history.replaceState(null, '', `#d/${target.page}`);
       }
       if (target.anchor) {
@@ -669,13 +700,13 @@ function App() {
           window.setTimeout(() => document.getElementById('image-capability')?.scrollIntoView({ block: 'start' }), 60);
         }}
         projects={director7Projects}
-        projectId={isManual4 ? '' : projectId}
-        projectAssets={isManual4 ? [] : (assets as Asset[])}
+        projectId={isStandaloneLine ? '' : projectId}
+        projectAssets={isStandaloneLine ? [] : (assets as Asset[])}
       />
       <ShineCopilot
         pageId={`assets-${assetPage}`}
         pageLabel="素材中心"
-        projectId={isManual4 ? undefined : (projectId || undefined)}
+        projectId={isStandaloneLine ? undefined : (projectId || undefined)}
         needsSetup={needsSetup}
       />
     </>;
@@ -708,7 +739,7 @@ function App() {
           <button type="button" onClick={() => goToAssets('home')}>
             <Images size={15} /><span>素材中心</span>
           </button>
-          {!isManual4 && <button type="button" className={directorPage === 'library' ? 'active' : ''}
+          {!isStandaloneLine && <button type="button" className={directorPage === 'library' ? 'active' : ''}
             onClick={() => goToDirectorPage('library')}>
             <Film size={15} /><span>成片库</span>
           </button>}
@@ -749,7 +780,9 @@ function App() {
               <span>工作区</span><span className="crumb-slash">/</span>
               <b>{isManual4 && directorPage !== 'projects' && directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot'
                 ? 'H3 自主制片 · 四阶段'
-                : DIRECTOR_PAGE_LABELS[directorPage]}</b>
+                : isMV && directorPage !== 'projects' && directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot'
+                  ? 'Shine MV · 音乐驱动四阶段'
+                  : DIRECTOR_PAGE_LABELS[directorPage]}</b>
             </nav>
             {project && (projects.length > 1
               ? <label className="project-switch">
@@ -793,7 +826,7 @@ function App() {
           {directorPage === 'setup' && <DirectorSetupPanel
             focusTab={setupFocusTab}
             project={project}
-            isManual4={isManual4}
+            isManual4={isStandaloneLine}
             projectId={projectId}
             projectTitle={projectTitle}
             setProjectTitle={setProjectTitle}
@@ -827,7 +860,7 @@ function App() {
               </button>,
             )}
             <PreferencesPanel />
-            {project && !isManual4 && <>
+            {project && !isStandaloneLine && <>
               <StageDock id="film-crew" title="影视制片团队与 H3 官方规范(高级)">
                 <FilmCrewPanel key={projectId} projectId={projectId} profiles={profiles} shots={shots} onRefresh={refreshAll} />
               </StageDock>
@@ -841,6 +874,7 @@ function App() {
               </StageDock>
             </>}
             {project && isManual4 && <div className="notice"><span>当前为四阶 H3 自主制片作品；制作审计与进度请查看四阶工作台。</span></div>}
+            {project && isMV && <div className="notice"><span>当前为 Shine MV 音乐驱动作品；时间轴、任务进度与导出历史请查看 MV 工作台。</span></div>}
           </div>}
 
           {directorPage === 'copilot' && <>
@@ -880,6 +914,7 @@ function App() {
                 >
                   <option value="director7">AI 导演 · 七阶段</option>
                   <option value="manual4">H3 自主制片 · 四阶段</option>
+                  <option value="mv">Shine MV · 音乐驱动四阶段</option>
                 </select>
                 <input value={projectTitle} onChange={(event) => setProjectTitle(event.target.value)} placeholder="给作品起个名字（如：巷口的灯）" onKeyDown={(event) => event.key === 'Enter' && void createProjectAndEnter()} />
                 <button className="btn-secondary" title="创建后直接进入第 1 阶段" disabled={busy || !projectTitle.trim()} onClick={() => void createProjectAndEnter()}>创建作品</button>
@@ -903,7 +938,7 @@ function App() {
           </section>}
 
           {project && <>
-            {/* 唯一的一条旅程：四阶作品挂载独立 Manual4App，七阶作品维持原样。 */}
+            {/* 唯一的一条旅程：四阶挂载 Manual4App，MV 挂载 MVStudioApp，七阶维持原样。 */}
             {isManual4 && directorPage !== 'projects' && directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot' && (
               <Manual4App
                 key={`m4-${projectId}`}
@@ -914,8 +949,18 @@ function App() {
                 onMessage={report}
               />
             )}
+            {isMV && directorPage !== 'projects' && directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot' && (
+              <MVStudioApp
+                key={`mv-${projectId}`}
+                projectId={projectId}
+                initialStage={mvStage}
+                onBackToProjects={() => goToDirectorPage('projects')}
+                onGoSetup={() => goToDirectorSetup('env')}
+                onMessage={report}
+              />
+            )}
 
-            {!isManual4 && directorPage !== 'setup' && directorPage !== 'projects' && directorPage !== 'advanced' && directorPage !== 'copilot' && <JourneyRail
+            {!isStandaloneLine && directorPage !== 'setup' && directorPage !== 'projects' && directorPage !== 'advanced' && directorPage !== 'copilot' && <JourneyRail
               stages={DIRECTOR_STAGES}
               currentPage={directorPage}
               activeStageId={activeDirectorStage?.id ?? null}
@@ -927,7 +972,7 @@ function App() {
               onNavigate={(stage) => goToDirectorPage(stage.page, stage.id)}
               onRetry={() => setJourneyRetry((n) => n + 1)}
             />}
-            {!isManual4 && <div className="demo-ribbon-slot" hidden={directorPage === 'setup' || directorPage === 'advanced' || directorPage === 'copilot'}><DemoRibbon production={production ?? {
+            {!isStandaloneLine && <div className="demo-ribbon-slot" hidden={directorPage === 'setup' || directorPage === 'advanced' || directorPage === 'copilot'}><DemoRibbon production={production ?? {
               mode: 'BLOCKED', label: '状态未知', detail: '暂无法确认制作环境。', action: null, code: null,
               render_provider: 'mock', runtime_status: 'NOT_ACTIVATED', renderer_online: false,
               worker_online: false, running_jobs: 0, series_active: 0,
@@ -939,11 +984,13 @@ function App() {
                   <PlaqueHeader as="h1" kicker="项目管理 · SHINE STUDIO" title={<>每一部作品，<em>都清清楚楚。</em></>} className="director-stage-plaque" />
                   <p>{isManual4
                     ? '当前选中的是四阶 H3 自主制片作品；点右侧按钮进入四阶段工作台。'
-                    : journeyState !== 'ready' || !journey
-                      ? heroGuidance.hint
-                      : '所有作品的进度和产出物都在这里；选中哪部就继续。'}</p>
+                    : isMV
+                      ? '当前选中的是 Shine MV 音乐驱动作品；点右侧按钮进入 MV 四阶段工作台。'
+                      : journeyState !== 'ready' || !journey
+                        ? heroGuidance.hint
+                        : '所有作品的进度和产出物都在这里；选中哪部就继续。'}</p>
                 </div>
-                <button className="btn-primary" disabled={!isManual4 && journeyState === 'loading' && !journey}
+                <button className="btn-primary" disabled={!isStandaloneLine && journeyState === 'loading' && !journey}
                   onClick={() => {
                     if (isManual4) {
                       setM4Stage(undefined);
@@ -952,10 +999,17 @@ function App() {
                       window.history.pushState(null, '', '#m4');
                       return;
                     }
+                    if (isMV) {
+                      setMvStage('creative');
+                      setUi('director');
+                      setDirectorPage('creative');
+                      window.history.pushState(null, '', '#mv/creative');
+                      return;
+                    }
                     if (journeyState === 'error') setJourneyRetry((n) => n + 1);
                     else goToDirectorPage(heroGuidance.page);
                   }}>
-                  {!isManual4 && journeyState === 'error' ? '重新读取进度' : '打开当前作品'}
+                  {!isStandaloneLine && journeyState === 'error' ? '重新读取进度' : '打开当前作品'}
                 </button>
                 <GuideTip>接着上次停下的那一步继续</GuideTip>
               </section>
@@ -985,6 +1039,13 @@ function App() {
                     window.history.pushState(null, '', '#m4');
                     return;
                   }
+                  if ((workflowKinds[id] ?? 'director7') === 'mv') {
+                    setMvStage('creative');
+                    setUi('director');
+                    setDirectorPage('creative');
+                    window.history.pushState(null, '', '#mv/creative');
+                    return;
+                  }
                   goToDirectorPage(nextStage?.page ?? 'creative');
                 }}
                 onCreate={() => void createProjectAndEnter()}
@@ -994,7 +1055,7 @@ function App() {
               />
             </div>}
 
-            {!isManual4 && <>
+            {!isStandaloneLine && <>
 
             <div className="director-page" id="creative" hidden={directorPage !== 'creative'}>
               <StageRailProvider stageId="script" stageLabel="第①步 · 创意与剧本" blockers={railBlockers('script')}>
@@ -1275,7 +1336,7 @@ function App() {
       <ShineCopilot
         pageId={directorPage}
         pageLabel={DIRECTOR_PAGE_LABELS[directorPage]}
-        projectId={isManual4 ? undefined : (projectId || undefined)}
+        projectId={isStandaloneLine ? undefined : (projectId || undefined)}
         needsSetup={needsSetup}
       />
 

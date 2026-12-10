@@ -123,7 +123,12 @@ def gpu_arbitrator_lock(data_dir: Path | str, timeout_s: float = 15.0):
 
 
 def _line_of_owner(owner: str) -> str:
-    return "manual4" if str(owner or "").startswith("m4:") else "director7"
+    raw = str(owner or "")
+    if raw.startswith("m4:"):
+        return "manual4"
+    if raw.startswith("mv:"):
+        return "mv"
+    return "director7"
 
 
 def inspect_gpu_status(platform_factory: sessionmaker, data_dir: Path | None = None) -> dict[str, Any]:
@@ -278,7 +283,15 @@ def read_m4_renderer_snapshot(data_dir: Path | str) -> dict[str, Any] | None:
     }
 
 
-def acquire_m4_gpu_lease(
+def _line_label(line: str) -> str:
+    if line == "director7":
+        return "七阶 AI 导演线"
+    if line == "mv":
+        return "MV 音乐驱动生产线"
+    return "四阶 H3 自主制片线"
+
+
+def _acquire_line_gpu_lease(
     platform_factory: sessionmaker,
     data_dir: Path,
     *,
@@ -289,9 +302,6 @@ def acquire_m4_gpu_lease(
 ) -> dict[str, Any]:
     """Atomically acquire an exclusive platform GPU lease via the unified ResourceScheduler."""
     from shine.comfyops.scheduler import ResourceScheduler
-
-    if not owner.startswith("m4:"):
-        raise ValueError("Manual4 lease owner must start with 'm4:'")
 
     scheduler = ResourceScheduler()
     deadline = time.monotonic() + max(0.0, wait_seconds)
@@ -344,7 +354,7 @@ def acquire_m4_gpu_lease(
 
         if time.monotonic() >= deadline or blocker_status == "RECONCILE_REQUIRED":
             code = "GPU_RECONCILE_REQUIRED" if blocker_status == "RECONCILE_REQUIRED" else "GPU_BUSY_OTHER_LINE"
-            line_label = "七阶 AI 导演线" if blocker_line == "director7" else "四阶 H3 自主制片线"
+            line_label = _line_label(blocker_line)
             action_hint = (
                 "请先完成待核对任务后再启动 GPU 生成。"
                 if blocker_status == "RECONCILE_REQUIRED"
@@ -364,6 +374,50 @@ def acquire_m4_gpu_lease(
                 },
             )
         time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+
+
+def acquire_m4_gpu_lease(
+    platform_factory: sessionmaker,
+    data_dir: Path,
+    *,
+    owner: str,
+    budget_mb: int = 16384,
+    priority: int = 10,
+    wait_seconds: float = 0.0,
+) -> dict[str, Any]:
+    """Atomically acquire an exclusive platform GPU lease via the unified ResourceScheduler."""
+    if not owner.startswith("m4:"):
+        raise ValueError("Manual4 lease owner must start with 'm4:'")
+    return _acquire_line_gpu_lease(
+        platform_factory,
+        data_dir,
+        owner=owner,
+        budget_mb=budget_mb,
+        priority=priority,
+        wait_seconds=wait_seconds,
+    )
+
+
+def acquire_mv_gpu_lease(
+    platform_factory: sessionmaker,
+    data_dir: Path,
+    *,
+    owner: str,
+    budget_mb: int = 16384,
+    priority: int = 10,
+    wait_seconds: float = 0.0,
+) -> dict[str, Any]:
+    """Atomically acquire an exclusive platform GPU lease for an MV Studio run."""
+    if not owner.startswith("mv:"):
+        raise ValueError("MV lease owner must start with 'mv:'")
+    return _acquire_line_gpu_lease(
+        platform_factory,
+        data_dir,
+        owner=owner,
+        budget_mb=budget_mb,
+        priority=priority,
+        wait_seconds=wait_seconds,
+    )
 
 
 def heartbeat_m4_gpu_lease(
@@ -408,6 +462,52 @@ def release_m4_gpu_lease(
                 return True
             if lease.status == "RECONCILE_REQUIRED" and not reconciled:
                 raise HTTPException(409, {"code": "M4_LEASE_RECONCILE_REQUIRED"})
+            ResourceScheduler().release(db, lease_id, owner, reconciled=reconciled)
+            return True
+
+
+def heartbeat_mv_gpu_lease(
+    platform_factory: sessionmaker,
+    data_dir: Path,
+    *,
+    lease_id: str,
+    owner: str,
+    ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+) -> None:
+    from shine.comfyops.scheduler import ResourceScheduler
+
+    _ = ttl_seconds
+    with gpu_arbitrator_lock(data_dir):
+        with platform_factory.begin() as db:
+            try:
+                ResourceScheduler().heartbeat(db, lease_id, owner)
+            except HTTPException as exc:
+                raise HTTPException(409, {"code": "MV_RESOURCE_LEASE_LOST"}) from exc
+
+
+def release_mv_gpu_lease(
+    platform_factory: sessionmaker,
+    data_dir: Path,
+    *,
+    lease_id: str,
+    owner: str,
+    reconciled: bool = False,
+) -> bool:
+    from shine.comfyops.scheduler import ResourceScheduler
+
+    if not owner.startswith("mv:"):
+        raise HTTPException(403, {"code": "MV_LEASE_OWNER_FORBIDDEN"})
+    with gpu_arbitrator_lock(data_dir):
+        with platform_factory.begin() as db:
+            lease = db.get(ResourceLease, lease_id)
+            if lease is None:
+                return False
+            if lease.owner != owner:
+                raise HTTPException(403, {"code": "MV_LEASE_OWNER_MISMATCH"})
+            if lease.status == "RELEASED":
+                return True
+            if lease.status == "RECONCILE_REQUIRED" and not reconciled:
+                raise HTTPException(409, {"code": "MV_LEASE_RECONCILE_REQUIRED"})
             ResourceScheduler().release(db, lease_id, owner, reconciled=reconciled)
             return True
 

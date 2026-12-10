@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ApiError, api, createManual4Project as apiCreateManual4Project, deleteProjects as apiDeleteProjects,
+  ApiError, api, createManual4Project as apiCreateManual4Project, createMVProject as apiCreateMVProject, deleteProjects as apiDeleteProjects,
   getPlatformProjects, json, noteSupervisorPort, releaseProjectLocks as apiReleaseProjectLocks, timeoutSignal,
   type AgentRoute, type Asset, type AuditPage, type Job, type Project, type ProjectDeletionResult,
   type ProjectLockReleaseResult, type PromptPreview, type ProviderProfile, type QCReport, type QualityGate,
@@ -163,7 +163,7 @@ export function useStudio() {
   }, []);
 
   const loadProject = useCallback(async (id: string) => {
-    if (workflowKindsRef.current[id] === 'manual4') {
+    if (workflowKindsRef.current[id] === 'manual4' || workflowKindsRef.current[id] === 'mv') {
       loadedProject.current = id;
       setAssets([]); setStyles([]); setShots([]); setJobs([]); setAudit(null); setWorkflowProfiles([]);
       return;
@@ -310,7 +310,7 @@ export function useStudio() {
   }, [checkConnection, loadProjects, projectsLoaded]);
 
   useEffect(() => {
-    if (!projectId || workflowKinds[projectId] === 'manual4') return;
+    if (!projectId || workflowKinds[projectId] === 'manual4' || workflowKinds[projectId] === 'mv') return;
     const timer = window.setInterval(() => {
       Promise.all([
         api<Job[]>(`/projects/${projectId}/jobs`),
@@ -358,6 +358,31 @@ export function useStudio() {
       setProjectTitle(''); setProjects((rows) => [asProject, ...rows]); setProjectId(created.id);
       createdId = created.id;
       report('四阶 H3 自主制片作品已建好。下一步：在「① 人工分镜书」导入或编辑分镜计划。');
+    });
+    return createdId;
+  }
+
+  async function createMVProject(): Promise<string | null> {
+    if (!projectTitle.trim()) return null;
+    let createdId: string | null = null;
+    await withBusy(async () => {
+      const created = await apiCreateMVProject({ title: projectTitle.trim(), description: '' });
+      const asProject: Project = {
+        id: created.id,
+        title: created.title,
+        description: created.description,
+        language: created.language,
+        created_at: created.created_at,
+        frozen_style_version_id: null,
+        style_draft: null,
+        allow_remote_review: false,
+        auto_repair_enabled: false,
+      };
+      workflowKindsRef.current = { ...workflowKindsRef.current, [created.id]: 'mv' };
+      setWorkflowKinds((prev) => ({ ...prev, [created.id]: 'mv' }));
+      setProjectTitle(''); setProjects((rows) => [asProject, ...rows]); setProjectId(created.id);
+      createdId = created.id;
+      report('Shine MV 作品已建好。下一步：在「① 音乐与创意」导入原始歌曲母带与人物参考图。');
     });
     return createdId;
   }
@@ -778,7 +803,7 @@ export function useStudio() {
     // loaders
     loadAudit, refreshAll,
     // actions
-    createProject, createManual4Project, removeProjects, releaseLocksForProjects, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
+    createProject, createManual4Project, createMVProject, removeProjects, releaseLocksForProjects, saveStyle, freezeStyle, uploadAsset, confirmAssets, patchAssetMetadata,
     createShot, saveBindings, adoptShotStyle, applyStyleToAllShots, refreshStyleFreeze, unlockAsset,
     setShotContinuity, previewShot, queueShot, togglePause, loadJobQC, loadJobGates,
     suggestRepair, applyRepair, recheckReview, updateProjectSettings, createProfile, testProfile,

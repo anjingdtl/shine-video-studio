@@ -4058,3 +4058,252 @@ class H3PromptCompiler:
             labels=dict(ctx.label_to_asset),
             warnings=ctx.warnings,
         )
+
+    def compile_mv(
+        self,
+        *,
+        director_prompt: str,
+        references: list[dict[str, Any]],
+        performance_mode: str = "singing",
+        audio_lock_mode: str = "latent_mask",
+        duration_s: float = 8.0,
+        director_intent: str = "",
+        continuity_mode: str = "independent",
+        pre_roll_s: float = 0.0,
+        song_language: str = "Chinese",
+    ) -> CompiledPrompt:
+        """Compile an MV Ref2VA prompt under the single H3PromptCompiler authority.
+
+        Strictly isolated from drama dialogue/silence contracts:
+        - ``singing`` describes natural vocal performance synchronized with the
+          locked input song track; never forces closed lips, never converts
+          lyrics into ``<d>`` dialogue tags, never asks H3 to compose a new song.
+        - ``dance`` / ``narrative`` / ``plate`` describe natural rhythm movement,
+          dramatic performance, or pure environment visuals without forcing singing.
+        - Preserves the user's natural director prompt verbatim while binding
+          official ``<Picture i>`` / ``<Video k>`` reference slots deterministically.
+        """
+        from shine.mv import MV_COMPILER_VERSION, MV_PERFORMANCE_MODES
+
+        perf = str(performance_mode or "singing").strip().lower()
+        if perf not in MV_PERFORMANCE_MODES:
+            raise PromptCompilationError("MV_PERFORMANCE_MODE_INVALID", f"不支持的 MV 表演模式：{performance_mode}")
+        if not references:
+            raise PromptCompilationError("H3_MODE_REFERENCE_MISMATCH", "MV Ref2VA 需要至少一个视觉参考素材。")
+
+        img_idx = 0
+        vid_idx = 0
+        subject_lines: list[str] = []
+        defined_labels: set[str] = set()
+        label_map: dict[str, str] = {}
+        singer_label: str | None = None
+        continuity_label: str | None = None
+
+        for item in references:
+            family = str(item.get("family") or "image").strip().lower()
+            role = str(item.get("role") or "subject").strip().lower()
+            name = str(item.get("name") or item.get("role_label") or "").strip()
+            asset_id = str(item.get("asset_id") or item.get("id") or "")
+            if family == "image":
+                img_idx += 1
+                label = f"<Picture {img_idx}>"
+                defined_labels.add(label)
+                label_map[label] = asset_id or label
+                if role in {"continuity", "last_frame", "continuity_derivative"}:
+                    continuity_label = label
+                    subject_lines.append(
+                        f"{label} is the exact opening frame inherited from the previous MV segment; "
+                        "continue seamlessly forward from this framing, lighting, posture, and wardrobe."
+                    )
+                elif role in {"scene", "location", "environment", "plate"}:
+                    desc = name or "the music video setting"
+                    subject_lines.append(
+                        f"{label} defines the environment, architecture, and lighting mood for {desc}."
+                    )
+                elif role in {"outfit", "prop", "costume"}:
+                    desc = name or "the featured outfit/prop"
+                    subject_lines.append(f"{label} defines {desc}, preserved consistently on screen.")
+                else:
+                    if singer_label is None:
+                        singer_label = label
+                    desc = name or "the lead performer"
+                    subject_lines.append(
+                        f"{label} is {desc}; preserve facial identity, hairstyle, skin tone, and outfit consistently."
+                    )
+            elif family == "video":
+                vid_idx += 1
+                label = f"<Video {vid_idx}>"
+                defined_labels.add(label)
+                label_map[label] = asset_id or label
+                desc = name or "motion and staging reference"
+                subject_lines.append(
+                    f"{label} provides visual continuity and rhythm/motion reference ({desc})."
+                )
+
+        if img_idx == 0 and vid_idx == 0:
+            raise PromptCompilationError("H3_MODE_REFERENCE_MISMATCH", "MV Ref2VA 需要至少一张参考图或一段参考视频。")
+
+        user_prose = strip_h3_markdown_formatting(str(director_prompt or "").strip())
+        intent_prose = strip_h3_markdown_formatting(str(director_intent or "").strip())
+        if not user_prose:
+            if perf == "singing":
+                who = singer_label or "<Picture 1>"
+                user_prose = (
+                    f"{who} sings expressively to the camera in sync with the locked song track, "
+                    "natural breath, subtle head and shoulder movement, expressive hand gestures, "
+                    "smooth cinematic camera push-in."
+                )
+            elif perf == "dance":
+                who = singer_label or "<Picture 1>"
+                user_prose = (
+                    f"{who} performs expressive dance choreography following the musical rhythm, "
+                    "fluid body movement, dynamic cinematic tracking camera."
+                )
+            elif perf == "plate":
+                user_prose = (
+                    "Atmospheric empty-stage scenic shot matching the music mood, subtle light shift "
+                    "and slow cinematic camera drift, no unreferenced performers."
+                )
+            else:
+                who = singer_label or "<Picture 1>"
+                user_prose = (
+                    f"{who} delivers an evocative narrative music-video moment with natural expression "
+                    "and smooth cinematic camera movement."
+                )
+
+        # Ensure primary subject reference is explicitly anchored if user omitted tags
+        used_in_prose = _used_labels(user_prose)
+        unresolved = used_in_prose - defined_labels
+        if unresolved:
+            raise PromptCompilationError(
+                "H3_UNRESOLVED_LABEL",
+                f"MV 提示词引用了未绑定的素材标签：{', '.join(sorted(unresolved))}",
+                {"labels": sorted(unresolved)},
+            )
+
+        anchor_prefix = ""
+        if not used_in_prose and singer_label and perf != "plate":
+            anchor_prefix = f"Featuring {singer_label}: "
+        elif not used_in_prose and defined_labels:
+            anchor_prefix = f"Using {sorted(defined_labels)[0]}: "
+
+        pre_s = round(max(0.0, float(pre_roll_s or 0.0)), 3)
+        use_internal_cut = continuity_mode == "internal_cut" and pre_s > 0.0
+
+        continuity_clause = ""
+        if continuity_mode == "last_frame" and continuity_label:
+            continuity_clause = (
+                f"Opening from {continuity_label} at 00:00.000, continue forward smoothly without resetting posture. "
+            )
+
+        intent_clause = f"Visual direction: {intent_prose}. " if intent_prose else ""
+        if perf == "singing":
+            perf_clause = (
+                f"The performer sings naturally in {canonical_spoken_language(song_language)} "
+                "with mouth movement, phrasing, breath, and emotional cadence synchronized to the locked input audio."
+            )
+            soundscape = (
+                "Synchronized vocal singing performance locked directly to the input music track; "
+                "natural lip movement matching the singing phrases and closed or relaxed lips "
+                "during instrumental pauses."
+            )
+            music_section = (
+                "Locked input song soundtrack governs rhythm, phrasing, and vocal timing throughout the clip."
+                if audio_lock_mode in {"latent_mask", "add_guide"}
+                else "Music-driven performance rhythm matching the segment mood."
+            )
+        elif perf == "dance":
+            perf_clause = (
+                "Natural rhythmic dance movement aligned to the musical beat; "
+                "natural closed or relaxed expression without scripted dialogue."
+            )
+            soundscape = "Locked music rhythm driving natural choreography and body motion."
+            music_section = (
+                "Locked input song soundtrack governs dance tempo and transitions."
+                if audio_lock_mode in {"latent_mask", "add_guide"}
+                else "Upbeat rhythmic music video performance."
+            )
+        elif perf == "plate":
+            perf_clause = "Pure atmospheric environment and lighting motion; no singing or dialogue."
+            soundscape = "Quiet atmospheric environment matching the musical mood."
+            music_section = "N/A"
+        else:
+            perf_clause = (
+                "Natural cinematic acting and expression aligned with the song emotion, "
+                "without singing unless directed."
+            )
+            soundscape = "Natural cinematic narrative performance aligned with the music atmosphere."
+            music_section = (
+                "Locked input song soundtrack guides emotional pacing."
+                if audio_lock_mode in {"latent_mask", "add_guide"}
+                else "N/A"
+            )
+
+        if use_internal_cut:
+            hold_ref = (
+                f"open directly on {continuity_label} (the preceding segment's final frame)"
+                if continuity_label
+                else "briefly hold the preceding segment's closing visual frame"
+            )
+            shot1_block = (
+                f"[Shot 1] From 0.00s to {pre_s:.2f}s, {hold_ref}, holding its exact framing, lighting, "
+                "color grading, and existing motion briefly with no new vocal phrasing or sudden movement."
+            )
+            cut_ts = _format_timestamp(pre_s)
+            if perf == "plate":
+                cut_intro = (
+                    f"[Shot 2] At {cut_ts}, a clean hard cut to an empty atmospheric frame "
+                    "with no characters visible."
+                )
+            else:
+                cut_intro = f"[Shot 2] At {cut_ts}, a clean hard cut to a new camera angle and shot composition."
+            cleaned_prose = re.sub(
+                r"^\[Shot\s+1\]\s*(?:At\s+\d{2}:\d{2}\.\d{3}:?\s*)?",
+                "",
+                user_prose,
+                flags=re.IGNORECASE,
+            )
+            detailed = (
+                f"{shot1_block}\n"
+                f"{cut_intro} {intent_clause}{anchor_prefix}{cleaned_prose} {perf_clause}"
+            ).strip()
+        elif re.search(r"\[Shot\s+1\]", user_prose, flags=re.IGNORECASE):
+            detailed = f"{continuity_clause}{intent_clause}{user_prose}\n{perf_clause}".strip()
+        else:
+            detailed = (
+                f"[Shot 1] At 00:00.000: {continuity_clause}{intent_clause}"
+                f"{anchor_prefix}{user_prose} {perf_clause}"
+            ).strip()
+
+        summary_text = (
+            f"A {duration_s:.2f}s music video segment ({perf} mode, audio lock: {audio_lock_mode}) "
+            f"using {', '.join(sorted(defined_labels))}."
+        )
+        retention_text = (
+            "Preserve exact performer facial identity, hair, wardrobe, and environment continuity from all bound "
+            "references throughout the entire segment."
+        )
+
+        sections = {
+            "subject_definitions": "\n".join(subject_lines),
+            "summary": summary_text,
+            "retention_analysis": retention_text,
+            "detailed_description": detailed,
+            "overall_soundscape": soundscape,
+            "non_diegetic_music": music_section,
+        }
+        prompt = "\n\n".join(f"{name}:\n{sections[name]}" for name in REF_SECTION_ORDER)
+        prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        return CompiledPrompt(
+            mode=GenerationMode.REF2VA,
+            compiler_version=MV_COMPILER_VERSION,
+            rule_version=RULE_VERSION,
+            skill_sha256=SKILL_SHA256,
+            base_rule_sha256=BASE_RULE_SHA256,
+            ref_rule_sha256=REF_RULE_SHA256,
+            sections=sections,
+            prompt=prompt,
+            prompt_sha256=prompt_sha256,
+            labels=label_map,
+            warnings=[],
+        )

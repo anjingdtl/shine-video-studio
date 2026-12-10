@@ -60,6 +60,8 @@ HEIGHT_DEFAULT = 768
 FPS = 24.0
 REF2VA_WORKFLOW_DEFINITION = "shine.ref2va.v1"
 FL2VA_WORKFLOW_DEFINITION = "shine.fl2va.v1"
+MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
+MV_AUDIO_LOCK_MODES = ("latent_mask", "add_guide", "none")
 INT8_VARIANT_ID = "h3-ref2va-int8-convrot"
 W6A8_VARIANT_ID = "ref2va-lowend-candidate"
 FL2VA_VARIANT_ID = "h3-fl2va-int8-convrot"
@@ -1810,3 +1812,348 @@ def is_low_vram_guard_variant(
         if unguarded.recipe_sha256 != guarded.recipe_sha256:
             return False
     return True
+
+
+def compile_mv_ref2va_workflow(
+    *,
+    image_count: int,
+    video_count: int = 0,
+    audio_lock_mode: str = "latent_mask",
+    first_frame_guide_slot: int | None = None,
+    variant_id: str = INT8_VARIANT_ID,
+    accelerator_id: str = "pdd8",
+    fps: float = FPS,
+    object_info: dict[str, Any] | None = None,
+    low_vram_attention: bool | None = None,
+    low_vram_decision: LowVramAttentionDecision | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
+    motion_loras: Sequence[MotionLoraSpec] = (),
+) -> CompiledWorkflow:
+    """Compile the dedicated MV Ref2VA graph with native ComfyUI Audio Latent Lock.
+
+    Audio lock modes (all built strictly from ComfyUI core + audited nodes, zero GPL copies):
+    - ``latent_mask`` (primary): ``VHS_LoadAudioUpload`` -> ``VAEEncodeAudio`` ->
+      ``SolidMask(0.0)`` + ``SetLatentNoiseMask`` -> ``LTXVConcatAVLatent`` ->
+      ``SamplerCustomAdvanced``. Keeps ``audio_denoise_mask = 0`` so MiniMax-H3
+      sees the clean encoded driving audio at timestep 1.0 across every denoising
+      step with zero extra attention tokens.
+    - ``add_guide`` (native guide fallback/comparison): injects the encoded driving
+      audio via ``MiniMaxH3AddGuide(frame_idx=0)`` into ``minimax_keyframes``.
+    - ``none``: pure visual Ref2VA (used for narrative/plate segments without driving audio).
+
+    Video output is strictly video-only (``CreateVideo`` omits ``audio`` and skips
+    ``VAEDecodeAudio``); the MV post-processor also runs ``ffmpeg -an`` to guarantee
+    H3 audio never enters candidates or deliveries.
+    """
+    lock_mode = str(audio_lock_mode or "latent_mask").strip().lower()
+    if lock_mode not in MV_AUDIO_LOCK_MODES:
+        raise GraphCompileError(
+            "MV_AUDIO_LOCK_MODE_UNKNOWN",
+            f"不支持的 MV 音频锁模式：{audio_lock_mode}。",
+            {"audio_lock_mode": audio_lock_mode, "allowed": list(MV_AUDIO_LOCK_MODES)},
+        )
+    if accelerator_id not in ACCELERATORS:
+        raise GraphCompileError(
+            "ACCELERATOR_UNKNOWN",
+            "未登记的加速配方，不能编译 MV 执行图。",
+            {"accelerator_id": accelerator_id, "known": sorted(ACCELERATORS)},
+        )
+    if ACCELERATORS[accelerator_id]["requires_pdd"] is None:
+        raise GraphCompileError(
+            "ACCELERATOR_UNVERIFIED",
+            "该加速配方尚未真机验收，不能用于 MV 生产编译。",
+            {"accelerator_id": accelerator_id},
+        )
+    if image_count < 1 and video_count < 1:
+        raise GraphCompileError(
+            "REF2VA_IMAGE_REFERENCE_REQUIRED",
+            "MV Ref2VA 每一段都必须至少绑定 1 张真实图片参考或 1 段真实视频参考，禁止纯文本 T2VA。",
+            {},
+        )
+    if image_count > IMAGE_REFERENCE_LIMIT:
+        raise GraphCompileError(
+            "IMAGE_REFERENCE_LIMIT_EXCEEDED",
+            f"图片参考超过官方上限 {IMAGE_REFERENCE_LIMIT} 张。",
+            {"image_count": image_count, "limit": IMAGE_REFERENCE_LIMIT},
+        )
+    if video_count > VIDEO_REFERENCE_LIMIT:
+        raise GraphCompileError(
+            "VIDEO_REFERENCE_LIMIT_EXCEEDED",
+            f"视频参考超过官方上限 {VIDEO_REFERENCE_LIMIT} 个。",
+            {"video_count": video_count, "limit": VIDEO_REFERENCE_LIMIT},
+        )
+    if image_count + video_count > TOTAL_REFERENCE_LIMIT:
+        raise GraphCompileError(
+            "TOTAL_REFERENCE_LIMIT_EXCEEDED",
+            f"参考素材总数超过官方上限 {TOTAL_REFERENCE_LIMIT}。",
+            {"total": image_count + video_count, "limit": TOTAL_REFERENCE_LIMIT},
+        )
+    guide_slot: int | None = None
+    if first_frame_guide_slot is not None:
+        guide_slot = int(first_frame_guide_slot)
+        if guide_slot < 1 or guide_slot > image_count:
+            raise GraphCompileError(
+                "FIRST_FRAME_GUIDE_SLOT_INVALID",
+                f"尾帧续接首帧引导槽位 {guide_slot} 超出图片参考范围 1..{image_count}。",
+                {"first_frame_guide_slot": guide_slot, "image_count": image_count},
+            )
+
+    variant = variant_id or INT8_VARIANT_ID
+    if variant not in VARIANT_ACCELERATORS:
+        raise GraphCompileError(
+            "VARIANT_RECIPE_UNVERIFIED",
+            "该模型变体尚无完整的已审核动态配方。",
+            {"variant_id": variant_id},
+        )
+    candidate = variant == W6A8_VARIANT_ID
+    if candidate and accelerator_id not in VARIANT_ACCELERATORS[variant]:
+        raise GraphCompileError("VARIANT_RECIPE_UNVERIFIED", "该候选模型仅登记 native20 单采配方。")
+
+    normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
+    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=variant)
+    checkpoint, candidate_digest = _candidate_weights() if candidate else (UNET_BASELINE, None)
+    steps = int(ACCELERATORS[accelerator_id]["steps"])
+    if low_vram_attention is not None:
+        effective_low_vram = bool(low_vram_attention)
+    elif low_vram_decision is not None:
+        effective_low_vram = bool(low_vram_decision.enabled)
+    else:
+        effective_low_vram = True
+
+    graph, model_out_ref = _model_stack(
+        checkpoint,
+        sage_attention=accelerator_id != "pdd8",
+        lowend=candidate,
+        low_vram_attention=effective_low_vram,
+        style_loras=normalized_loras,
+        motion_loras=normalized_motion_loras,
+        legacy_realism_lora=False,
+    )
+    sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
+        accelerator_id,
+        steps,
+        model_out_ref=model_out_ref,
+    )
+    graph.update(sampling)
+
+    graph.update({
+        "20": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
+        "21": {"class_type": "VAELoader", "inputs": {"vae_name": W6A8_VIDEO_VAE if candidate else VIDEO_VAE}},
+        "22": {"class_type": "VAELoader", "inputs": {"vae_name": AUDIO_VAE}},
+    })
+    parameter_map: dict[str, str] = {
+        "positive_prompt": "31.inputs.prompt",
+        "frame_count": "31.inputs.length",
+        "seed": "51.inputs.noise_seed",
+        "width": "31.inputs.width",
+        "height": "31.inputs.height",
+        "fps": "56.inputs.fps",
+    }
+
+    reference_inputs: dict[str, Any] = {}
+    for index in range(image_count):
+        node_id = str(40 + index)
+        graph[node_id] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": f"shine-mv-ref-{index + 1}.png"},
+        }
+        reference_inputs[f"ref_images.ref_image_{index}"] = [node_id, 0]
+        parameter_map[f"reference_image_{index + 1}"] = f"{node_id}.inputs.image"
+    for index in range(video_count):
+        node_id = str(26 + index)
+        graph[node_id] = {
+            "class_type": "VHS_LoadVideo",
+            "inputs": {
+                "video": f"shine-mv-video-{index + 1}.mp4",
+                "force_rate": float(fps),
+                "custom_width": 0,
+                "custom_height": 0,
+                "frame_load_cap": 0,
+                "skip_first_frames": 0,
+                "select_every_nth": 1,
+                "format": "None",
+            },
+        }
+        reference_inputs[f"ref_videos.ref_video_{index}"] = [node_id, 0]
+        parameter_map[f"reference_video_{index + 1}"] = f"{node_id}.inputs.video"
+
+    graph["31"] = {
+        "class_type": "MiniMaxH3ReferenceToVideo",
+        "inputs": {
+            "clip": ["20", 0],
+            "vae": ["21", 0],
+            "audio_vae": ["22", 0],
+            **reference_inputs,
+            "prompt": "",
+            "width": WIDTH_DEFAULT,
+            "height": HEIGHT_DEFAULT,
+            "length": 124,
+            "ref_image_size": "match",
+        },
+    }
+
+    positive_cond_ref: list[Any] = ["31", 0]
+    sampler_latent_ref: list[Any] = ["31", 1]
+
+    if guide_slot is not None:
+        graph["32"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": list(positive_cond_ref),
+                "vae": ["21", 0],
+                "latent": ["31", 1],
+                "image": [str(40 + guide_slot - 1), 0],
+                "frame_idx": 0,
+            },
+        }
+        positive_cond_ref = ["32", 0]
+
+    if lock_mode in {"latent_mask", "add_guide"}:
+        graph["29"] = {
+            "class_type": "VHS_LoadAudioUpload",
+            "inputs": {"audio": "shine-mv-driving.wav", "start_time": 0.0, "duration": 0.0},
+        }
+        parameter_map["driving_audio"] = "29.inputs.audio"
+        if lock_mode == "latent_mask":
+            graph["33"] = {
+                "class_type": "VAEEncodeAudio",
+                "inputs": {"audio": ["29", 0], "vae": ["22", 0]},
+            }
+            graph["34"] = {
+                "class_type": "SolidMask",
+                "inputs": {"value": 0.0, "width": 64, "height": 2},
+            }
+            graph["35"] = {
+                "class_type": "SetLatentNoiseMask",
+                "inputs": {"samples": ["33", 0], "mask": ["34", 0]},
+            }
+            graph["36"] = {
+                "class_type": "LTXVConcatAVLatent",
+                "inputs": {"video_latent": ["31", 1], "audio_latent": ["35", 0]},
+            }
+            sampler_latent_ref = ["36", 0]
+        else:
+            graph["33"] = {
+                "class_type": "MiniMaxH3AddGuide",
+                "inputs": {
+                    "positive": list(positive_cond_ref),
+                    "audio_vae": ["22", 0],
+                    "latent": ["31", 1],
+                    "audio": ["29", 0],
+                    "frame_idx": 0,
+                },
+            }
+            positive_cond_ref = ["33", 0]
+
+    graph.update({
+        "50": {
+            "class_type": "BasicGuider",
+            "inputs": {"model": guider_model_input, "conditioning": list(positive_cond_ref)},
+        },
+        "51": {"class_type": "RandomNoise", "inputs": {"noise_seed": 77}},
+        "52": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "53": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["51", 0],
+                "guider": ["50", 0],
+                "sampler": ["52", 0],
+                "sigmas": sampler_sigmas_input,
+                "latent_image": list(sampler_latent_ref),
+            },
+        },
+        "54": {"class_type": "VAEDecode", "inputs": {"samples": ["53", 0], "vae": ["21", 0]}},
+        "56": {
+            "class_type": "CreateVideo",
+            "inputs": {
+                "images": ["54", 0],
+                "fps": float(fps),
+                "bit_depth": "auto",
+                "color_space": "sRGB",
+                "codec": "h264",
+            },
+        },
+        "57": {
+            "class_type": "SaveVideo",
+            "inputs": {
+                "video": ["56", 0],
+                "filename_prefix": "shine/mv-ref2va",
+                "format": "mp4",
+                "codec": {"codec": "h264"},
+            },
+        },
+    })
+
+    media_transfers: dict[str, Any] = {}
+    if image_count:
+        media_transfers["image"] = dict(IMAGE_TRANSFER)
+    if video_count:
+        media_transfers["video"] = dict(VIDEO_TRANSFER)
+    if lock_mode in {"latent_mask", "add_guide"}:
+        media_transfers["audio"] = dict(AUDIO_TRANSFER)
+
+    compiler_version = "shine.mv_graph_compiler.v1"
+    recipe_payload: dict[str, Any] = {
+        "definition": MV_WORKFLOW_DEFINITION,
+        "compiler": compiler_version,
+        "variant_id": variant,
+        "checkpoint_id": checkpoint,
+        "accelerator_id": accelerator_id,
+        "steps": steps,
+        "audio_lock_mode": lock_mode,
+        "image_count": image_count,
+        "video_count": video_count,
+        "first_frame_guide_slot": guide_slot,
+        "style_loras": [spec.canonical_dict() for spec in normalized_loras],
+        "motion_loras": [spec.canonical_dict() for spec in normalized_motion_loras],
+    }
+    if candidate_digest:
+        recipe_payload["variant_recipe_sha256"] = candidate_digest
+    recipe_sha256 = graph_hash(recipe_payload)
+
+    validate_graph(graph)
+    required_nodes = sorted({node["class_type"] for node in graph.values()})
+    validated_against = None
+    if object_info is not None:
+        validated_against = validate_against_object_info(graph, parameter_map, object_info)
+
+    model_identity = {
+        "model_family": "MiniMax-H3",
+        "pipeline": "mv",
+        "definition": MV_WORKFLOW_DEFINITION,
+        "generation_mode": "Ref2VA",
+        "audio_lock_mode": lock_mode,
+        "variant_id": variant,
+        "variant_verified": variant in (None, "", INT8_VARIANT_ID),
+        "accelerator_id": accelerator_id,
+        "graph_version": compiler_version,
+        "first_frame_guide_slot": guide_slot,
+        "reference_slots": sorted(k for k in parameter_map if k.startswith("reference_") or k == "driving_audio"),
+        "media_transfer_families": sorted(media_transfers),
+        "video_only_output": True,
+        "recipe_sha256": recipe_sha256,
+        "low_vram_attention": effective_low_vram,
+    }
+    return CompiledWorkflow(
+        graph=graph,
+        parameter_map=parameter_map,
+        media_transfers=media_transfers,
+        required_nodes=required_nodes,
+        mode="Ref2VA",
+        checkpoint_id=checkpoint,
+        variant_id=variant,
+        accelerator_id=accelerator_id,
+        second_pass=None,
+        graph_sha256=graph_hash(graph),
+        recipe_sha256=recipe_sha256,
+        model_identity=model_identity,
+        reference_counts={
+            "image": image_count,
+            "audio": 1 if lock_mode in {"latent_mask", "add_guide"} else 0,
+            "video": video_count,
+        },
+        validated_against=validated_against,
+        style_loras=normalized_loras,
+        compiler_version=compiler_version,
+        motion_loras=normalized_motion_loras,
+    )

@@ -556,6 +556,18 @@ def release_managed_processes_guarded(factory, *, actor: str, reason: str,
                 })
             finally:
                 engine.dispose()
+        if isinstance(data_dir, Path):
+            from shine.mv.managed_renderer import reconcile_mv_renderer
+
+            try:
+                mv_res = reconcile_mv_renderer(factory, data_dir, interrupt=interrupt)
+                if mv_res.get("reconciled"):
+                    report["stopped"].append({"kind": "renderer", "id": "comfyui-mv", "outcome": "stopped"})
+            except Exception as exc:  # noqa: BLE001
+                report["refused"].append({
+                    "id": "comfyui-mv", "outcome": "unverified",
+                    "reason": getattr(exc, "detail", None) or str(exc),
+                })
     return report
 
 

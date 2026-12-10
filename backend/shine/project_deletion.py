@@ -146,6 +146,8 @@ _TASK_SETTLED_OUTCOMES = frozenset({
 #: added later - keeps the work undeletable until it is classified here.
 _M4_RUN_IDLE_STATUSES = frozenset({"QUEUED", "PENDING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"})
 _M4_JOB_IDLE_STATUSES = frozenset({"QUEUED", "PASSED", "FAILED", "BLOCKED", "CANCELLED"})
+_MV_RUN_IDLE_STATUSES = frozenset({"QUEUED", "PENDING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"})
+_MV_JOB_IDLE_STATUSES = frozenset({"QUEUED", "PASSED", "FAILED", "BLOCKED", "CANCELLED"})
 
 
 class DeletionRefused(Exception):
@@ -210,7 +212,9 @@ def _project_leases(db: Session, project_id: str, m4: Session | None) -> list[Re
     or by the id of one of its jobs and items embedded in the owner's name.
     """
     lease_ids: set[str] = set()
-    for model in (ProductionSeries, MaterialItem, MaterialImageAttempt):
+    from shine.mv.models import MVProductionRun
+
+    for model in (ProductionSeries, MaterialItem, MaterialImageAttempt, MVProductionRun):
         lease_ids.update(db.scalars(
             select(model.lease_id).where(model.project_id == project_id, model.lease_id.is_not(None))
         ).all())
@@ -224,6 +228,8 @@ def _project_leases(db: Session, project_id: str, m4: Session | None) -> list[Re
         ).all())
     owners: list[str] = [f"h3:{job_id}" for job_id in
                          db.scalars(select(Job.id).where(Job.project_id == project_id)).all()]
+    owners.extend(f"mv:{run_id}" for run_id in
+                  db.scalars(select(MVProductionRun.id).where(MVProductionRun.project_id == project_id)).all())
     owners.extend(f"image:{item_id}:%" for item_id in
                   db.scalars(select(MaterialItem.id).where(MaterialItem.project_id == project_id)).all())
     owners.extend(f"relayvsr:{item_id}" for item_id in
@@ -404,6 +410,23 @@ def project_locks(db: Session, project_id: str, *, m4: Session | None = None) ->
 
     if m4 is not None:
         locks.extend(_m4_blockers(m4, project_id))
+
+    from shine.mv.models import MVProductionRun, MVRenderJob
+
+    mv_runs_busy = count(select(MVProductionRun.id).where(
+        MVProductionRun.project_id == project_id,
+        MVProductionRun.status.not_in(tuple(_MV_RUN_IDLE_STATUSES)),
+    ))
+    mv_jobs_busy = count(select(MVRenderJob.id).where(
+        MVRenderJob.project_id == project_id,
+        MVRenderJob.status.not_in(tuple(_MV_JOB_IDLE_STATUSES)),
+    ))
+    if mv_runs_busy or mv_jobs_busy:
+        locks.append(_blocker(
+            "MV_PRODUCTION_IN_FLIGHT",
+            f"这部 MV 作品有 {mv_runs_busy + mv_jobs_busy} 项制片任务正在执行或等待核对。",
+            "MV 独立制片",
+        ))
     return locks
 
 
@@ -586,7 +609,11 @@ def _remove_named_dirs(dirs: list[Path]) -> list[str]:
 
 
 def _named_dirs(root: Path, data_dir: Path, m4_root: Path | None, project_id: str) -> list[Path]:
-    dirs = [root / "artifacts" / project_id, Path(data_dir) / "evidence" / project_id]
+    dirs = [
+        root / "artifacts" / project_id,
+        Path(data_dir) / "evidence" / project_id,
+        Path(data_dir) / "mv" / project_id,
+    ]
     if m4_root is not None:
         dirs.append(Path(m4_root) / "projects" / project_id)
     return dirs
@@ -660,6 +687,7 @@ def _release_project_locks_in_session(
         "relays": 0,
         "delegations": 0,
         "m4_items": 0,
+        "mv_items": 0,
         "leases": 0,
     }
 
@@ -936,6 +964,37 @@ def _release_project_locks_in_session(
                 m4_attempt.status = "FAILED"
                 m4_attempt.error_code = reason
                 counts["m4_items"] += 1
+
+    # 10b. MV Studio production runs, jobs, and attempts.
+    from shine.mv.models import MVJobAttempt, MVProductionRun, MVRenderJob
+
+    for mv_run in db.scalars(select(MVProductionRun).where(MVProductionRun.project_id == project_id)).all():
+        if mv_run.status not in _MV_RUN_IDLE_STATUSES or mv_run.worker_id or mv_run.lease_owner:
+            if mv_run.status not in _MV_RUN_IDLE_STATUSES:
+                mv_run.status = "CANCELLED"
+            mv_run.worker_id = None
+            mv_run.lease_owner = None
+            mv_run.error_code = reason
+            mv_run.updated_at = now
+            counts["mv_items"] += 1
+    mv_jobs = db.scalars(select(MVRenderJob).where(MVRenderJob.project_id == project_id)).all()
+    mv_job_ids = [job.id for job in mv_jobs]
+    for mv_job in mv_jobs:
+        if mv_job.status not in _MV_JOB_IDLE_STATUSES:
+            mv_job.status = "CANCELLED"
+            mv_job.failure_code = reason
+            mv_job.state_version = int(mv_job.state_version or 0) + 1
+            mv_job.updated_at = now
+            counts["mv_items"] += 1
+    if mv_job_ids:
+        for mv_att in db.scalars(select(MVJobAttempt).where(
+            MVJobAttempt.job_id.in_(tuple(mv_job_ids)),
+            MVJobAttempt.status.not_in(tuple(_M4_ATTEMPT_TERMINAL)),
+        )).all():
+            mv_att.status = "FAILED"
+            mv_att.error_code = reason
+            mv_att.updated_at = now
+            counts["mv_items"] += 1
 
     # 11. Project GPU leases not held by an unstopped managed stack.
     if not skip_all_leases:

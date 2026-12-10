@@ -601,3 +601,17 @@ Shine 把 LMS Sharpness LoRA 作为可选、默认关闭的二次精修配方接
   `CATALOG_COMPONENT_CHANGED`。权重钉点、校验回执（`component_identity` 只含修订与文件）与冻结图哈希
   （`lms_recipe_identity()` 不含许可）都不含许可字段，所以已核验的字节不需要重新下载。
 - 权重不随安装包分发。是否放开由用户决定，见 [验收报告](ACCEPTANCE_20261205_H3_LMS_SHARPNESS.md) 第 10 节。
+
+## 2026-12-09 Shine MV Studio V1.0 原生 Audio Lock 与社区工作流核实
+
+Shine MV Studio 的音频锁（Audio Lock）完全使用本机 ComfyUI 核心与已安装受管 `relay-core` 内置节点实现，**零 GPL 第三方代码复制到主仓库，不新增额外权重或自定义节点包**：
+
+- **核心节点来源与源码核对**：
+  - 本机基础 ComfyUI `v0.42.1`（commit `63be2f9b8`）与受管 `relay-core`（commit `2f8943324e1eae89a5ee6c7db93602299246b5f1`）均内置完整链路：
+    `VHS_LoadAudioUpload`（复用既有 `ComfyUI-VideoHelperSuite`）→ `VAEEncodeAudio`（`comfy_extras/nodes_audio.py`）→ `SolidMask(value=0.0, width=64, height=2)` + `SetLatentNoiseMask`（`comfy_extras/nodes_mask.py` / `nodes.py`）→ `LTXVConcatAVLatent`（`comfy_extras/nodes_lt.py`）→ `SamplerCustomAdvanced`（`MiniMaxH3Model._forward` 对 `audio_denoise_mask == 0` 的行直接钳制到干净时间步 `1.0` 并由 `scale_latent_inpaint` 保持原音频 latent 不重采样）。
+  - 可选备选档位 `add_guide` 使用同源内置 `MiniMaxH3AddGuide`（`comfy_extras/nodes_minimax_h3.py`），通过多参考音频潜变量引导。
+  - 输出阶段复用内置 `LTXVSeparateAVLatent` + `VAEDecode` + `CreateVideo`（省略可选 `audio` 输入，不调用 `VAEDecodeAudio`）+ `SaveVideo`，从根源上保证 H3 推理输出即无音轨。
+- **社区工作流与许可边界**：
+  - 方案调研阶段参考了社区关于 MiniMax-H3 Audio Latent Mask / AddGuide 思路与工作流原理，但 Shine 侧全部按 ComfyUI 公开节点接口独立编译（`backend/shine/comfy/graph_compiler.py::compile_mv_ref2va_workflow`），未复制任何第三方 GPL 源码、脚本或模板 JSON。
+  - 底层权重与 ComfyUI 许可边界沿用既有 H3 Ref2VA 登记，无新增模型下载项。
+- **验证边界**：详见 [Shine MV Studio V1.0 验收报告](acceptance/ACCEPTANCE_20261209_SHINE_MV_STUDIO_V1.md)。
