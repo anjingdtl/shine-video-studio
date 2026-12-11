@@ -1113,8 +1113,13 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             next_first_job_id = next_src.id
             next_first_shot_id = next_src.shot_id
     if (source_slots or next_first_job_id) and not offline:
-        from shine.media.continuity import prepare_continuity_artifact
+        from shine.h3.mode_policy import HELD_TAIL_MODES
+        from shine.media.continuity import LATENT_TAIL_MODE, prepare_continuity_artifact
+        from shine.services import continuity_refusal
 
+        # A shot that continues the previous one takes that take's own final latent rows, never a
+        # frame of it.  The other continuity modes keep deriving from the source's pixels.
+        derivative_mode = LATENT_TAIL_MODE if mode in HELD_TAIL_MODES else mode
         try:
             for role_slot, src_id in source_slots:
                 art_id = prepare_continuity_artifact(
@@ -1122,7 +1127,7 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
                     settings,
                     project_id,
                     src_id,
-                    mode,
+                    derivative_mode,
                     start_s=start_s if role_slot in {"primary", "scene_anchor"} else None,
                     end_s=end_s if role_slot in {"primary", "scene_anchor"} else None,
                     role_slot=role_slot if mode == "same_scene_cut" else None,
@@ -1139,7 +1144,7 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
                     "next_first_frame",
                 )
         except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(409, continuity_refusal(str(exc))) from exc
 
     with session_factory.begin() as db:
         series = db.get(ProductionSeries, series_id)

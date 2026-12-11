@@ -199,11 +199,11 @@ def test_it01_master_import_versions_optimistic_lock_and_locked_segments(tmp_pat
     assert ov["master"]["version_no"] == 1
     assert ov["master"]["decoded_samples"] == 48000 * 11
     assert len(ov["timeline"]["segments"]) >= 2
-    # Default continuity: seg-01 is independent; seg-02+ continue from the previous 2-15 s
-    # video context so the first frame already moves.  A still tail frame or an in-shot hard
-    # cut stays an explicit per-segment choice.
+    # Default continuity: seg-01 is independent; seg-02+ continue from the previous segment by
+    # holding its final moments as latents, so the join adds no generation to the chain (the
+    # still-pinned, context-only and in-shot-cut modes stay explicit per-segment choices).
     assert ov["timeline"]["segments"][0]["continuity_mode"] == "independent"
-    assert ov["timeline"]["segments"][1]["continuity_mode"] == "tail_context"
+    assert ov["timeline"]["segments"][1]["continuity_mode"] == "latent_hold"
     assert (
         ov["timeline"]["segments"][1]["continuity_source_segment_key"]
         == ov["timeline"]["segments"][0]["segment_key"]
@@ -254,10 +254,11 @@ def test_it01_master_import_versions_optimistic_lock_and_locked_segments(tmp_pat
     assert new_segs[0]["prompt_text"] == "User custom locked prompt for seg 1"
     assert new_segs[0]["locked_by_user"] is True
 
-    # Settings reject max_segment_s outside [4.0, 10.0] (never stretch to 15s)
+    # Settings reject max_segment_s outside the policy range: inside it a segment is a legal
+    # (plain or context-window) take, beyond it the whole clip would no longer fit the policy.
     bad_max = client.patch(
         f"/api/v1/mv/projects/{mv_id}/settings",
-        json={"max_segment_s": 15.0},
+        json={"max_segment_s": 25.0},
         headers=_LOCAL_HEADERS,
     )
     assert bad_max.status_code == 400

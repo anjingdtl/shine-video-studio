@@ -184,7 +184,9 @@ def _selected_cut_timing(db, project_id: str, episode_id: str) -> dict[str, Any]
             length = round(out_s - in_s, 3)
             if shot_id and length > 0:
                 clips[shot_id] = {"start_s": round(offset, 3), "in_s": round(in_s, 3),
-                                  "duration_s": length}
+                                  "duration_s": length,
+                                  # Seconds of the cut head that repeated the previous take's held tail.
+                                  "held_tail_s": round(float(clip.get("held_tail_s") or 0.0), 3)}
                 offset += length
         if clips:
             return {"order_id": order.id, "version": order.version, "clips": clips}
@@ -257,7 +259,10 @@ def compile_episode_subtitle_track(db, project, episode_id: str, *, actor: str =
     for shot in ordered:
         if basis == "actual":
             clip = cut["clips"][shot["shot_id"]]
-            base, source_in = float(clip["start_s"]), float(clip["in_s"])
+            base = float(clip["start_s"])
+            # 台词写在镜头自己的时间线上。接拍镜的成片开头是上一镜尾段的重复帧，交付时被剪掉，
+            # 不属于这一镜，所以要从剪辑入点里扣掉它。
+            source_in = float(clip["in_s"]) - float(clip.get("held_tail_s") or 0.0)
             duration = float(clip["duration_s"])
         else:
             from shine.director.contracts import planned_seconds, shot_pre_roll_seconds

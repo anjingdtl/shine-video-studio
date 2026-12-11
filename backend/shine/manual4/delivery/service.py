@@ -542,13 +542,15 @@ def assemble_episode_delivery(
                 },
             )
         dur = float(chosen.measured_duration_s or sh.target_seconds)
+        # A take that continues the previous shot opens with that shot's real tail (kept as
+        # latents so the join adds no generation); it was already shown, so it is cut here.
         clip = M4ClipSpec(
             job_id=chosen.id,
             shot_id=sh.id,
             shot_code=sh.shot_code,
             storage_path=chosen.output_storage_path,
             expected_sha256=chosen.output_sha256,
-            in_s=0.0,
+            in_s=float(chosen.hold_overlap_frames or 0) / 24.0,
             out_s=dur,
             target_width=int(chosen.measured_width or 1344),
             target_height=int(chosen.measured_height or 768),

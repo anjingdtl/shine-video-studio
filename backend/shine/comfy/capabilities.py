@@ -109,8 +109,14 @@ def profile_metadata(graph, mode, parameter_map, media_transfers):
         isinstance(node, dict) and node.get("class_type") == "MiniMaxH3ImageToVideo"
         for node in (graph or {}).values()
     )
-    has_soft = mode in {"Ref2VA", "I2VA", "FL2VA"} and has_image_slot
-    has_hard = mode in {"I2VA", "FL2VA"} and has_image_slot and has_fl2va_node
+    has_soft = mode in {"Ref2VA", "I2VA", "L2VA", "FL2VA"} and has_image_slot
+    # A held tail keeps the previous shot's own latents exactly, which is the hard anchor the
+    # keyframe nodes used to be the only way to get.
+    has_latent_hold = mode == "Ref2VA" and "hold_latent" in parameter_map and any(
+        isinstance(node, dict) and node.get("class_type") == "ReplaceVideoLatentFrames"
+        for node in (graph or {}).values()
+    )
+    has_hard = (mode in {"I2VA", "L2VA", "FL2VA"} and has_image_slot and has_fl2va_node) or has_latent_hold
     has_video_ref = (
         mode == "Ref2VA"
         and any(k.startswith("reference_video_") for k in parameter_map)
@@ -135,7 +141,11 @@ def profile_metadata(graph, mode, parameter_map, media_transfers):
         "graph_version": "registered-api-v1",
         "source": "registered_graph_and_explicit_mapping",
         "continuity_modes": continuity_modes,
-        "hard_continuity": "VERIFIED_NATIVE_FL2VA" if has_hard else "PENDING_HARD_CONTINUITY_TEST",
+        "hard_continuity": (
+            "VERIFIED_LATENT_HOLD" if has_latent_hold
+            else "VERIFIED_NATIVE_FL2VA" if has_hard
+            else "PENDING_HARD_CONTINUITY_TEST"
+        ),
         "video_reference": (
             "VERIFIED_TRANSFER" if has_video_ref
             else "SUPPORTED_NODE_UNVERIFIED_TRANSFER" if mode == "Ref2VA"

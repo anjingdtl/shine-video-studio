@@ -25,22 +25,55 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from shine.comfy.vram_guard import H3_FRAME_GRID
+
 # MiniMax-H3 audio VAE native rate (verified in ComfyUI comfy_extras/nodes_minimax_h3.py)
 H3_AUDIO_VAE_SAMPLE_RATE = 32000
 H3_AUDIO_VAE_CHANNELS = 2
 H3_MIN_FRAMES = 5
-# Personal-GPU MV segment duration policy: target 4.0..10.0s (default 8.0s).
-# Max target 10.0s (240f at 24fps) + 0.5s internal_cut pre-roll (12f) -> 252f -> 260f (17*15+5).
+# Personal-GPU MV segment duration policy: target 4.0..24.0s (default 8.0s).
+# One plain pass covers a 10.0s target (240f at 24fps) + 0.5s internal_cut pre-roll (12f) -> 252f
+# -> 260f (17*15+5).  A longer segment is one take sampled through overlapping context windows
+# (``MiniMaxH3ContextWindows``): per-step VRAM is then bounded by the window, and what still
+# grows with the take is host RAM (the clip is decoded and encoded whole).  24s (583 frames) is
+# the longest take rendered through on a 16GB card with 32GB of RAM (2026-12-10, free RAM fell
+# to about 4.5GB while decoding); longer takes are not verified, so the cap stops there.
 MV_MIN_SEGMENT_S = 4.0
-MV_MAX_SEGMENT_S = 10.0
+MV_MAX_SEGMENT_S = 24.0
 MV_DEFAULT_MAX_SEGMENT_S = 8.0
 MV_INTERNAL_CUT_PREROLL_S = 0.5
-# Auto-arranged segments continue from the previous take's real final frame *and* its clip:
-# the still pins the opening composition so a cut is not re-framed, and the clip keeps motion
-# (and exposure) flowing so the opening does not hold on a static frame.  In-shot hard cuts,
-# still-frame-only and context-only continuation remain explicit per-segment choices.
-MV_DEFAULT_CONTINUITY_MODE = "tail_context"
 H3_HARD_MAX_FRAMES = 260
+# One window is what a 16GB-class card already renders in a single pass, and the overlap is
+# the node's own default; both sit on H3's 17k+5 grid so windows start on a latent chunk.
+MV_CONTEXT_WINDOW_FRAMES = 226  # 17*13+5
+MV_CONTEXT_OVERLAP_FRAMES = 39  # 17*2+5
+# Windows sampled jointly at every step each read the same noise as their own framing, and the
+# blend re-frames the shot where they meet (2026-12-10: a 24 s take jumped shot size at both
+# window boundaries).  The leading steps therefore run window by window, each keeping the whole
+# overlap of the window before it, and only then does the take finish jointly.
+MV_CONTEXT_SEQUENTIAL_STEPS = 4
+MV_CONTEXT_CARRY_FRAMES = MV_CONTEXT_OVERLAP_FRAMES
+# A windowed take keeps one renderer busy far longer than a single pass; the poll budget
+# grows with the clip so a healthy long take is never abandoned as a timeout.
+MV_POLL_TIMEOUT_BASE_S = 600.0
+MV_POLL_TIMEOUT_PER_FRAME_S = 5.0
+MV_POLL_TIMEOUT_MIN_S = 1200.0
+# Auto-arranged segments continue from the previous take by holding its final moments as
+# latents (``latent_hold``): the model never re-renders those frames, so the join adds no
+# generation to the chain.  Guiding a new pass with the previous take's pixels instead makes
+# every segment one step towards the model's idealised face: three same-prompt, same-seed
+# 8s takes went natural -> retouched -> waxy (2026-12-10), while two held joins kept the
+# skin texture of the first take and their seams were continuous.  The still-pinned
+# (``tail_context``), context-only, in-shot-cut and still-less modes remain explicit choices.
+MV_DEFAULT_CONTINUITY_MODE = "latent_hold"
+# The count is the overlap the official context windows use, and a whole number of latent chunks.
+# What is held is the upstream take's own final latents (the last ``MV_LATENT_HOLD_FRAMES``
+# frames it rendered, saved when it rendered), never a re-encoding of its pixels: a VAE
+# encode->decode round trip of those frames came back about 4 luma darker and put a step on
+# every join (2026-12-11, measured on a 9-take chain).
+MV_LATENT_HOLD_FRAMES = 39  # 17*2+5
+#: The most frames any continuity mode may render before a segment's first master sample.
+MV_MAX_PRE_ROLL_FRAMES = 48  # 2.0s at 24 fps
 
 
 def align_h3_frames(frame_count: int) -> int:
@@ -48,6 +81,50 @@ def align_h3_frames(frame_count: int) -> int:
     n = max(H3_MIN_FRAMES, int(frame_count))
     rem = (n - 5) % 17
     return n if rem == 0 else n + (17 - rem)
+
+
+def mv_pre_roll_s(continuity_mode: str, *, fps_num: int = 24, fps_den: int = 1) -> float:
+    """Seconds of the upstream's tail a continuity mode renders before the segment's first master sample."""
+    if continuity_mode == "internal_cut":
+        return MV_INTERNAL_CUT_PREROLL_S
+    if continuity_mode == "latent_hold":
+        return MV_LATENT_HOLD_FRAMES * fps_den / float(fps_num)
+    return 0.0
+
+
+def mv_hold_pre_roll_frames(upstream_pad_frames: int) -> int:
+    """Frames a ``latent_hold`` take renders before its own first master sample.
+
+    The held tail is the upstream's last ``MV_LATENT_HOLD_FRAMES`` *rendered* frames.  The
+    upstream's grid padding is rendered but never delivered, so those frames lie inside this
+    segment's own span: the take holds them as well and generates only where the upstream
+    render ended, which keeps the master clock exact.
+    """
+    pad = int(upstream_pad_frames)
+    if not 0 <= pad <= H3_FRAME_GRID - 1:
+        raise MVTimelineError(
+            "MV_HOLD_UPSTREAM_INVALID",
+            f"上游任务的帧格补齐帧数 {pad} 超出 0..{H3_FRAME_GRID - 1}，无法确定钉住续写的预热帧数。",
+            {"upstream_pad_frames": pad},
+        )
+    return MV_LATENT_HOLD_FRAMES - pad
+
+
+def latent_tail_rows(path: Path) -> int | None:
+    """Temporal length of the ``latent_tensor`` stored in a ComfyUI ``.latent`` file.
+
+    Reads the safetensors header only (8-byte little-endian header size, then JSON).  ``None``
+    means the file is not a readable 5-D latent tensor.
+    """
+    try:
+        with Path(path).open("rb") as handle:
+            size = int.from_bytes(handle.read(8), "little")
+            if not 0 < size <= 64 * 1024 * 1024:
+                return None
+            shape = json.loads(handle.read(size))["latent_tensor"]["shape"]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+    return int(shape[2]) if isinstance(shape, list) and len(shape) == 5 else None
 
 
 class MVTimelineError(ValueError):
@@ -115,6 +192,24 @@ class MVRenderWindowPlan:
     fps_den: int
     render_duration_s: float
     target_duration_s: float
+
+    @property
+    def context_window(self) -> bool:
+        """Whether this window is one take sampled through ``MiniMaxH3ContextWindows``.
+
+        One plain pass is bounded by ``H3_HARD_MAX_FRAMES``; anything longer is still a
+        single sampling run, only through overlapping windows.  The rule reads nothing but
+        the frozen ``render_frames``, so a Worker that rebuilds the plan from the ledger
+        reaches the same verdict the plan was admitted under.
+        """
+        return self.render_frames > H3_HARD_MAX_FRAMES
+
+    @property
+    def poll_timeout_s(self) -> float:
+        return max(
+            MV_POLL_TIMEOUT_MIN_S,
+            MV_POLL_TIMEOUT_BASE_S + MV_POLL_TIMEOUT_PER_FRAME_S * self.render_frames,
+        )
 
 
 @dataclass(frozen=True)
@@ -323,14 +418,16 @@ def plan_mv_render_window(
     min_render_frames: int = H3_MIN_FRAMES,
     pre_roll_s: float = 0.0,
 ) -> MVRenderWindowPlan:
-    """Single MV adjudicator mapping a segment's ``target_frames`` (+ optional ``internal_cut`` pre-roll)
-    to H3's ``17k+5`` grid within personal-GPU ``[4.0, 10.0]s`` bounds.
+    """Single MV adjudicator mapping a segment's ``target_frames`` (+ optional pre-roll)
+    to H3's ``17k+5`` grid within the ``MV_MIN_SEGMENT_S..MV_MAX_SEGMENT_S`` bounds.
 
-    - ``target_frames`` must stay within ``max_segment_s`` (strictly capped at 10.0s).
-    - When ``pre_roll_s > 0`` (e.g. 0.5s for ``internal_cut``), prepends ``pre_roll_frames``
-      to ``render_frames``, sets ``trim_start_frame = pre_roll_frames``, and keeps
+    - ``target_frames`` must stay within ``max_segment_s`` (itself capped at ``MV_MAX_SEGMENT_S``).
+    - When ``pre_roll_s > 0`` (0.5s for ``internal_cut``, the held tail for ``latent_hold``), prepends
+      ``pre_roll_frames`` to ``render_frames``, sets ``trim_start_frame = pre_roll_frames``, and keeps
       ``trim_frame_count = target_frames`` so the final trimmed clip matches the master
       timeline frame-for-frame with zero lip-sync drift.
+    - A window longer than one plain pass (``H3_HARD_MAX_FRAMES``) is one take sampled
+      through context windows; it is refused only beyond the segment bound.
     - ``pad_audio_frames = render_frames - (pre_roll_frames + target_frames)`` pads tail
       silence strictly on the driving WAV copy.
     """
@@ -343,32 +440,44 @@ def plan_mv_render_window(
             f"单段上限必须在 [{MV_MIN_SEGMENT_S:.1f}, {MV_MAX_SEGMENT_S:.1f}] 秒范围内，当前为 {max_segment_s}。",
         )
     pre_s = max(0.0, float(pre_roll_s or 0.0))
-    if pre_s > 2.0:
-        raise MVTimelineError("MV_PREROLL_INVALID", f"镜内切预热时长必须在 [0.0, 2.0] 秒范围内，当前为 {pre_s}。")
     pre_roll_frames = int(round(pre_s * float(fps))) if pre_s > 0.0 else 0
+    # A pre-roll is a number of frames (12 for an in-shot cut, 39 for a held tail), so the bound
+    # is one too: two seconds' worth at the model's native 24 fps, whatever the project's fps.
+    if pre_roll_frames > MV_MAX_PRE_ROLL_FRAMES:
+        raise MVTimelineError(
+            "MV_PREROLL_INVALID",
+            f"接续预热必须在 [0, {MV_MAX_PRE_ROLL_FRAMES}] 帧范围内，当前为 {pre_roll_frames} 帧。",
+            {"pre_roll_frames": pre_roll_frames, "max_pre_roll_frames": MV_MAX_PRE_ROLL_FRAMES},
+        )
 
-    # Strict user/personal-GPU target cap (4..10s, allowing +1 frame rounding tolerance from ceiling total frames)
+    # The target cap allows the one frame a fractional-second ceiling can add.
     user_target_cap = int(math.ceil(float(Fraction(max_segment_s).limit_denominator(1000) * fps)))
     if target_frames > user_target_cap:
         raise MVTimelineError(
             "MV_SEGMENT_EXCEEDS_MAX_DURATION",
             (
                 f"该段目标帧数 {target_frames} 超出当前单段上限 {user_target_cap} 帧"
-                f"（{max_segment_s:.1f}s），请拆分该段或将单段上限调至 4–10 秒内的合适值。"
+                f"（{max_segment_s:.1f}s），请拆分该段或将单段上限调至 4–{MV_MAX_SEGMENT_S:.0f} 秒内的合适值。"
             ),
             {"target_frames": target_frames, "max_frames": user_target_cap, "max_segment_s": max_segment_s},
         )
     effective_min = align_h3_frames(max(H3_MIN_FRAMES, int(min_render_frames)))
     total_needed = pre_roll_frames + target_frames
     render_frames = align_h3_frames(max(effective_min, total_needed))
-    if render_frames > H3_HARD_MAX_FRAMES:
+    long_take_cap = align_h3_frames(user_target_cap + pre_roll_frames)
+    if render_frames > long_take_cap:
         raise MVTimelineError(
             "MV_SEGMENT_EXCEEDS_MAX_DURATION",
             (
                 f"对齐 H3 17k+5 帧格（含 {pre_roll_frames} 帧镜内切预热）后需要 {render_frames} 帧，"
-                f"超出个人显卡安全上限 {H3_HARD_MAX_FRAMES} 帧，请将该段控制在 10 秒以内。"
+                f"超出单段上限 {max_segment_s:.1f} 秒（{long_take_cap} 帧），请拆分该段。"
             ),
-            {"target_frames": target_frames, "render_frames": render_frames, "hard_max_frames": H3_HARD_MAX_FRAMES},
+            {
+                "target_frames": target_frames,
+                "render_frames": render_frames,
+                "max_frames": long_take_cap,
+                "max_segment_s": max_segment_s,
+            },
         )
     pad_frames = max(0, render_frames - total_needed)
     return MVRenderWindowPlan(
@@ -400,33 +509,6 @@ def _parse_int_or_none(val: Any) -> int | None:
         return parsed if parsed > 0 else None
     except (TypeError, ValueError):
         return None
-
-
-_LUMA_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
-
-
-def sample_mean_luma(path: Path, *, ffmpeg_path: str = "ffmpeg") -> float | None:
-    """Mean luma of evenly sampled frames (2/s; a still image counts as its one frame),
-    shared by render-side continuity exposure normalization and delivery-side alignment."""
-    executable = shutil.which(ffmpeg_path)
-    if not executable or not Path(path).is_file():
-        return None
-    is_image = Path(path).suffix.lower() in _LUMA_IMAGE_SUFFIXES
-    sample_filter = "scale=8:8:flags=area,format=gray" if is_image else (
-        "fps=2,scale=8:8:flags=area,format=gray"
-    )
-    cmd = [executable, "-v", "error", "-i", str(path), "-vf", sample_filter]
-    if is_image:
-        cmd += ["-frames:v", "1"]
-    cmd += ["-f", "rawvideo", "-"]
-    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
-    if proc.returncode != 0 or not proc.stdout:
-        return None
-    frame_bytes = 8 * 8
-    frames = len(proc.stdout) // frame_bytes
-    if frames <= 0:
-        return None
-    return sum(proc.stdout[: frames * frame_bytes]) / (frames * frame_bytes)
 
 
 def probe_music_master(
@@ -570,8 +652,10 @@ def slice_driving_audio(
     - Reads ``master_path`` read-only; never modifies or normalizes the master.
     - Uses ``atrim=start_sample=S:end_sample=E,asetpts=PTS-STARTPTS`` on the
       decoded master before resampling to H3 Audio VAE's native 32 kHz stereo.
-    - Pads tail silence strictly when ``render_frames > target_frames`` so the
-      driving WAV covers the full ``render_frames`` H3 grid exactly.
+    - Covers the full ``render_frames`` H3 grid exactly.  The grid padding past the segment's
+      end is driven by the master samples that really follow it, because a ``latent_hold``
+      continuation keeps and delivers those very frames; only where the master itself ends is
+      what is left silent.
     """
     if not master_path.is_file():
         raise MVTimelineError("MV_MASTER_FILE_MISSING", f"音乐母带文件缺失：{master_path.name}")
@@ -617,8 +701,13 @@ def slice_driving_audio(
     )
     final_out_samples = max(render_out_samples, target_out_samples, 1)
 
+    # ``atrim`` past the end of the master simply yields fewer samples, so the last segment of a
+    # song gets silence for its padding without the master's length having to be known here.
+    tail_src_samples = int(
+        round(float(Fraction(max(0, int(window_plan.pad_audio_frames)) * source_sample_rate, fps)))
+    )
     filters = [
-        f"atrim=start_sample={eff_start_sample}:end_sample={end_sample}",
+        f"atrim=start_sample={eff_start_sample}:end_sample={end_sample + tail_src_samples}",
         "asetpts=PTS-STARTPTS",
         f"aresample={output_sample_rate}:async=0",
         f"aformat=sample_fmts=s16:channel_layouts={'stereo' if output_channels == 2 else 'mono'}",

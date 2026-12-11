@@ -90,54 +90,47 @@ def _manifest_with_continuity() -> list[ReferenceManifestItem]:
     ]
 
 
-def test_mode_policy_keeps_internal_cut_last_frame_in_ref2va_and_preserves_continuous_i2va():
-    # Even when fl2va_ready=True, no audio, no video, no new cast:
-    # internal_cut MUST stay Ref2VA (+ first-frame Guide), never auto-routed to I2VA!
-    res_internal = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["林晚"],
-        previous_visible_subjects=["林晚"],
-        has_audio_reference=False,
-        has_video_reference=False,
-        subject_count=1,
-        picture_count=2,
-        scene_picture_count=1,
-        continuity_mode="last_frame",
-        continuity_boundary_kind="internal_cut",
-        has_continuity_source=True,
-    )
-    assert res_internal.mode == GenerationMode.REF2VA
-    assert res_internal.source == "auto"
-    assert res_internal.reason_code == "AUTO_INTERNAL_CUT_CONTINUITY_REF2VA"
+def test_mode_policy_routes_every_continued_opening_to_the_held_tail():
+    # A shot that continues the previous one holds that shot's own final latent rows in Ref2VA,
+    # whether the boundary is an in-shot cut or an unbroken take, and whatever else it binds.
+    # Its final frame is never taken as a picture to re-draw (that made a chain drift one
+    # generation per shot), so no boundary kind routes to I2VA / FL2VA any more.
+    def continued(boundary_kind: str):
+        return resolve_shot_generation_mode(
+            fl2va_ready=True,
+            visible_subjects=["林晚"],
+            previous_visible_subjects=["林晚"],
+            has_audio_reference=False,
+            has_video_reference=False,
+            subject_count=1,
+            picture_count=2,
+            scene_picture_count=1,
+            continuity_mode="last_frame",
+            continuity_boundary_kind=boundary_kind,
+            has_continuity_source=True,
+        )
 
-    # Safe continuous last_frame (boundary_kind='continuous') preserves auto I2VA!
-    res_cont = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["林晚"],
-        previous_visible_subjects=["林晚"],
-        has_audio_reference=False,
-        has_video_reference=False,
-        subject_count=1,
-        picture_count=2,
-        scene_picture_count=1,
-        continuity_mode="last_frame",
-        continuity_boundary_kind="continuous",
-        has_continuity_source=True,
-    )
-    assert res_cont.mode == GenerationMode.I2VA
-    assert res_cont.reason_code == "AUTO_CONTINUITY_I2VA"
+    for boundary_kind in ("internal_cut", "continuous"):
+        res = continued(boundary_kind)
+        assert res.mode == GenerationMode.REF2VA
+        assert res.source == "auto"
+        assert res.reason_code == "AUTO_CONTINUITY_LATENT_HOLD"
+        assert res.holds_tail_latent is True
+        assert res.uses_continuity_first_frame is False
+        assert res.blocked_code is None
 
-    # Explicit user override I2VA on internal_cut when fl2va_ready=False refuses
-    # with STRATEGY_BLOCKED (no silent downgrade).
-    res_blocked = resolve_shot_generation_mode(
-        explicit_mode="I2VA",
-        fl2va_ready=False,
-        continuity_mode="last_frame",
-        continuity_boundary_kind="internal_cut",
-        has_continuity_source=True,
-    )
-    assert res_blocked.mode == GenerationMode.I2VA
-    assert res_blocked.blocked_code == "STRATEGY_BLOCKED"
+    # An explicit keyframe override on a continued opening is refused by name (with or without
+    # the FL2VA pack), never silently dropped.
+    for ready in (True, False):
+        res_blocked = resolve_shot_generation_mode(
+            explicit_mode="I2VA",
+            fl2va_ready=ready,
+            continuity_mode="last_frame",
+            continuity_boundary_kind="internal_cut",
+            has_continuity_source=True,
+        )
+        assert res_blocked.mode == GenerationMode.I2VA
+        assert res_blocked.blocked_code == "LATENT_HOLD_REQUIRES_REF2VA"
 
 
 def test_ref2va_guide_slot_and_compiled_graph_wire_continuity_png_to_frame_zero():

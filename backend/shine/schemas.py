@@ -79,6 +79,10 @@ STYLE_BIBLE_FIELDS = (
 #: setting keeps H3's own 15-second ceiling exactly as before.
 DEFAULT_MAX_SHOT_SECONDS = 10.0
 
+#: The longest timeline one take is generated on: the 15 seconds a shot may plan, plus its
+#: technical head (at most 3 seconds of pre-roll and the previous take's held tail).
+H3_MODEL_TIMELINE_MAX_S = 20.0
+
 
 class StyleBible(APIModel):
     # Omit unset settings to keep the canonical hash of older snapshots.
@@ -215,7 +219,11 @@ class ContinuitySettings(APIModel):
     carry_prev_tail: bool = False
     blocking_anchor: str = Field(default="", max_length=240)
     boundary_kind: Literal["continuous", "internal_cut", "independent"] | None = None
-    pre_roll_s: float | None = Field(default=None, ge=0.0, le=3.0, allow_inf_nan=False)
+    pre_roll_s: float | None = Field(default=None, ge=0.0, le=5.0, allow_inf_nan=False)
+    #: Frames of the previous shot's real tail this shot opens with (latent hold): kept as the
+    #: latents it was sampled with, rendered as context and cut at delivery like a pre-roll.
+    #: Only a frozen request names them; a shot's own plan never does.
+    held_tail_frames: int | None = Field(default=None, ge=0, le=64)
     reference_start_s: float | None = Field(default=None, ge=0)
     reference_end_s: float | None = Field(default=None, gt=0)
     notes: str = Field(default="", max_length=500)
@@ -253,6 +261,8 @@ class ContinuitySettings(APIModel):
                 data.pop("boundary_kind", None)
             if self.pre_roll_s is None:
                 data.pop("pre_roll_s", None)
+            if self.held_tail_frames is None:
+                data.pop("held_tail_frames", None)
         return data
 
     @model_validator(mode="after")
@@ -263,7 +273,10 @@ class ContinuitySettings(APIModel):
         if self.pre_roll_s is not None and self.pre_roll_s > 0:
             if self.mode != ContinuityMode.LAST_FRAME:
                 raise ValueError("continuity pre_roll_s requires last_frame mode")
-            if self.boundary_kind not in (None, "internal_cut"):
+            # An unbroken continuation has a pre-roll only when it opens on a held tail.
+            if self.boundary_kind not in (None, "internal_cut") and not (
+                self.boundary_kind == "continuous" and self.held_tail_frames
+            ):
                 raise ValueError("continuity pre_roll_s is only valid for internal_cut boundaries")
         return self
 
@@ -710,7 +723,7 @@ class TemporalBeat(APIModel):
 class ShotSpec(APIModel):
     schema_version: Literal["1.0"] = "1.0"
     story_beat: str = Field(min_length=1, max_length=2000)
-    duration_target_s: float = Field(ge=4, le=15)
+    duration_target_s: float = Field(ge=4, le=H3_MODEL_TIMELINE_MAX_S)
     shot_priority: Literal["A", "B", "C"] = "B"
     style_version_id: str = Field(default="", max_length=36)
     director_style_resolution_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -751,7 +764,7 @@ class ShotSpec(APIModel):
     #: off-screen included.  Absent on a shot that states none.
     world: ShotWorld | None = None
     #: Optional per-shot generation mode override (None / "auto" -> mode_policy router).
-    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "L2VA", "FL2VA"] | None = None
     motion_lora_preset: str = Field(default="auto", max_length=80)
     #: Optional FL2VA tail-frame continuity bridge to the succeeding shot's frame 0.
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
@@ -796,6 +809,10 @@ class ShotSpec(APIModel):
         from shine.comfyops.loras import validate_motion_lora_preset
 
         validate_motion_lora_preset(self.motion_lora_preset)
+        # A shot plans at most H3's 15 seconds.  The previous take's held tail ahead of the plan is
+        # that take's own rows, not more shot: only a request that names one may run past it.
+        if self.duration_target_s > 15.0 + 1e-6 and not self.continuity.held_tail_frames:
+            raise ValueError("duration_target_s must be at most 15 seconds")
         if any(line.end_s > self.duration_target_s for line in self.dialogue):
             raise ValueError("dialogue must fit inside the target shot duration")
         pre_roll_s = float(self.continuity.pre_roll_s or 0.0)
@@ -1200,11 +1217,17 @@ class RenderRequest(APIModel):
     excluded_features: list[dict] = Field(default_factory=list, max_length=16)
     motion_loras: list[MotionLoraSpec] = Field(default_factory=list, max_length=MAX_MOTION_LORAS)
     seed: int | None = Field(default=None, ge=0)
-    expected_duration_s: float = Field(ge=4, le=15)
+    expected_duration_s: float = Field(ge=4, le=H3_MODEL_TIMELINE_MAX_S)
     output_width: int | None = Field(default=None, ge=256, le=2048)
     output_height: int | None = Field(default=None, ge=256, le=2048)
     self_review_scope: Literal["full", "basic"] = "full"
     basic_review_resolution: BasicReviewResolution | None = None
+    #: The take writes its own final latent rows for the shot that continues from it.
+    tail_latent: bool = False
+    #: The shot continues the previous one by holding that take's own final latent rows
+    #: (``artifact_id`` of its ``latent_tail`` derivative, ``source_job_id``, ``sha256``,
+    #: ``frames``).  ``expected_duration_s`` and ``shot_spec`` already include the held head.
+    hold_latent: dict | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_motion_loras(self, handler):
@@ -1212,6 +1235,10 @@ class RenderRequest(APIModel):
         if isinstance(data, dict):
             if not self.motion_loras:
                 data.pop("motion_loras", None)
+            if not self.tail_latent:
+                data.pop("tail_latent", None)
+            if self.hold_latent is None:
+                data.pop("hold_latent", None)
             if self.mode_resolution is None:
                 data.pop("mode_resolution", None)
             if not self.excluded_features:

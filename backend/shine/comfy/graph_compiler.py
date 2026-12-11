@@ -23,7 +23,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from shine.comfy.vram_guard import LowVramAttentionDecision
+from shine.comfy.latent_tail import (
+    H3_HARD_MAX_FRAMES,
+    LATENT_TRANSFER,
+    TAIL_LATENT_FRAMES,
+    TAIL_LATENT_ROWS,
+)
+from shine.comfy.vram_guard import (
+    H3_FRAME_GRID,
+    H3_FRAME_GRID_OFFSET,
+    LowVramAttentionDecision,
+    video_latent_frames,
+)
 from shine.comfy.workflow import (
     graph_hash,
     validate_against_object_info,
@@ -182,6 +193,35 @@ VIDEO_TRANSFER = {
     "subfolder": "shine",
     "style": "multipart",
     "required_node_classes": ["VHS_LoadVideo"],
+}
+MV_TAIL_LATENT_ROWS = TAIL_LATENT_ROWS
+MV_TAIL_LATENT_PREFIX = "shine/mv-tail"
+TAIL_LATENT_PREFIX = "shine/h3-tail"
+#: Placeholders the prepared submission replaces with the uploaded file's name; never submitted.
+MV_HOLD_LATENT_NAME = "shine/mv-hold.latent"
+TAIL_HOLD_LATENT_NAME = "shine/h3-tail-hold.latent"
+#: The windows a take longer than one plain pass is sampled through (ComfyUI >= 0.44.0).  One
+#: window is what a 16GB-class card renders in a single pass and the overlap is the node's own
+#: default; both sit on the 17k+5 grid so windows start on a latent chunk.  The leading steps run
+#: window by window, each keeping the whole overlap of the window before it: sampled jointly at
+#: every step, neighbouring windows each read the same noise as their own framing and the blend
+#: re-frames the shot where they meet (2026-12-10: a 24 s take jumped shot size at both window
+#: boundaries).  MV, the seven-stage and the four-stage lines all use this one value.
+CONTEXT_WINDOW_FRAMES = 226  # 17*13+5
+CONTEXT_WINDOW_OVERLAP_FRAMES = TAIL_LATENT_FRAMES
+CONTEXT_WINDOW_SEQUENTIAL_STEPS = 4
+#: Node ids of the tail-latent nodes in each compiler.  The MV graph keeps the ids it was
+#: verified with; the Ref2VA graph stays clear of the ids its second-pass stages use (54-66,
+#: 70-86).
+MV_TAIL_NODE_IDS = {
+    "separate": "66", "cut": "67", "save": "68",
+    "hold_separate": "69", "load": "70", "replace": "71",
+    "keep": "60", "regen": "61", "batch": "62", "mask": "63", "set_mask": "64", "concat": "36",
+}
+REF2VA_TAIL_NODE_IDS = {
+    "separate": "90", "cut": "91", "save": "92",
+    "hold_separate": "93", "load": "94", "replace": "95",
+    "keep": "96", "regen": "97", "batch": "98", "mask": "99", "set_mask": "89", "concat": "88",
 }
 
 #: Accelerator recipes the compiler can legally build today.  ``turbo4`` is a
@@ -485,6 +525,117 @@ def validate_motion_lora_specs(
     return tuple(normalized)
 
 
+#: The one node that samples a whole take jointly through overlapping context windows
+#: (ComfyUI >= 0.44.0).  A renderer without it is refused by name, never downgraded.
+H3_CONTEXT_WINDOWS_NODE = "MiniMaxH3ContextWindows"
+MV_CONTEXT_WINDOWS_NODE_ID = "58"
+#: MiniMax-H3's frame grid (``17k + 5``): every window, overlap and carry must sit on it.
+CONTEXT_WINDOW_MIN_FRAMES = 22
+#: An overlap of this many frames or more leaves a window with nothing to generate.
+CONTEXT_WINDOW_MIN_FREE_FRAMES = 17
+CONTEXT_WINDOW_FUSE_METHODS = ("pyramid", "relative", "flat", "overlap-linear")
+
+
+def validate_context_window_spec(spec: ContextWindowSpec | None) -> ContextWindowSpec | None:
+    """Refuse a window the node would silently clamp, and normalize what is legal."""
+    if spec is None:
+        return None
+    length = int(spec.context_length)
+    overlap = int(spec.context_overlap)
+    for name, value in (("context_length", length), ("context_overlap", overlap)):
+        if value < H3_FRAME_GRID_OFFSET or (value - H3_FRAME_GRID_OFFSET) % H3_FRAME_GRID:
+            raise GraphCompileError(
+                "CONTEXT_WINDOW_GRID_INVALID",
+                f"长镜头窗口参数 {name}={value} 帧不在 H3 的 17k+5 帧格上。",
+                {"context_length": length, "context_overlap": overlap},
+            )
+    if length < CONTEXT_WINDOW_MIN_FRAMES or length - overlap < CONTEXT_WINDOW_MIN_FREE_FRAMES:
+        raise GraphCompileError(
+            "CONTEXT_WINDOW_INVALID",
+            (
+                f"长镜头窗口需满足：窗口不小于 {CONTEXT_WINDOW_MIN_FRAMES} 帧，"
+                f"且重叠后至少留出 {CONTEXT_WINDOW_MIN_FREE_FRAMES} 帧给新内容（当前窗口 {length}、重叠 {overlap}）。"
+            ),
+            {"context_length": length, "context_overlap": overlap},
+        )
+    fuse_method = str(spec.fuse_method)
+    if fuse_method not in CONTEXT_WINDOW_FUSE_METHODS:
+        raise GraphCompileError(
+            "CONTEXT_WINDOW_FUSE_UNKNOWN",
+            f"未登记的长镜头窗口融合方式：{fuse_method}。",
+            {"fuse_method": fuse_method, "allowed": list(CONTEXT_WINDOW_FUSE_METHODS)},
+        )
+    sequential_steps = int(spec.sequential_steps)
+    if sequential_steps < 0:
+        raise GraphCompileError(
+            "CONTEXT_WINDOW_SEQUENTIAL_INVALID",
+            f"长镜头窗口的逐窗续接步数不能为负（当前 {sequential_steps}）。",
+            {"sequential_steps": sequential_steps},
+        )
+    carry = int(spec.carry_frames)
+    if carry < H3_FRAME_GRID_OFFSET or (carry - H3_FRAME_GRID_OFFSET) % H3_FRAME_GRID or carry > overlap:
+        raise GraphCompileError(
+            "CONTEXT_WINDOW_CARRY_INVALID",
+            (
+                f"长镜头窗口的续接帧数须在 H3 的 17k+5 帧格上且不超过重叠帧数"
+                f"（当前续接 {carry} 帧，重叠 {overlap} 帧）。"
+            ),
+            {"carry_frames": carry, "context_overlap": overlap},
+        )
+    return ContextWindowSpec(
+        context_length=length, context_overlap=overlap,
+        fuse_method=fuse_method, freenoise=bool(spec.freenoise),
+        sequential_steps=sequential_steps, carry_frames=carry,
+    )
+
+
+@dataclass(frozen=True)
+class ContextWindowSpec:
+    """One take sampled as a whole through ``MiniMaxH3ContextWindows``.
+
+    The whole clip shares one noise and one sampler pass: at every step each window
+    is denoised and fused with its neighbours.  Nothing is ever re-rendered from a
+    previous take's pixels, which is what made chained takes drift one generation per
+    segment (2026-12-10: three same-prompt, same-seed takes went natural -> retouched
+    -> waxy).  Per-step VRAM is bounded by the window, not by the clip.
+
+    ``sequential_steps`` (ComfyUI >= 0.48.0) samples that many leading steps window
+    by window instead, each window keeping the previous window's last
+    ``carry_frames`` fixed, and only then finishes the whole clip jointly.  Sampled
+    jointly at every step, neighbouring windows interpret the same noise as different
+    framings and the blend re-frames the shot at each window boundary (2026-12-10: a
+    24 s take jumped shot size at frames 187 and 374).  A value of 0 samples every
+    step jointly.
+    """
+
+    context_length: int
+    context_overlap: int
+    fuse_method: str = "pyramid"
+    freenoise: bool = True
+    sequential_steps: int = 0
+    carry_frames: int = H3_FRAME_GRID_OFFSET
+
+    def canonical_dict(self) -> dict[str, Any]:
+        return {
+            "context_length": int(self.context_length),
+            "context_overlap": int(self.context_overlap),
+            "fuse_method": self.fuse_method,
+            "freenoise": bool(self.freenoise),
+            "sequential_steps": int(self.sequential_steps),
+            "carry_frames": int(self.carry_frames),
+        }
+
+
+def default_context_window() -> ContextWindowSpec:
+    """The one window spec a take longer than one plain pass is sampled through."""
+    return ContextWindowSpec(
+        context_length=CONTEXT_WINDOW_FRAMES,
+        context_overlap=CONTEXT_WINDOW_OVERLAP_FRAMES,
+        sequential_steps=CONTEXT_WINDOW_SEQUENTIAL_STEPS,
+        carry_frames=CONTEXT_WINDOW_OVERLAP_FRAMES,
+    )
+
+
 @dataclass(frozen=True)
 class SecondPassSpec:
     """Parameters of the true second sampling stage.
@@ -545,7 +696,7 @@ class CompiledWorkflow:
 
     def execution_identity(self) -> dict[str, Any]:
         """The frozen execution snapshot fields persisted with the attempt."""
-        is_fl2va = self.mode in {"I2VA", "FL2VA"}
+        is_fl2va = self.mode in {"I2VA", "L2VA", "FL2VA"}
         payload: dict[str, Any] = {
             "definition": FL2VA_WORKFLOW_DEFINITION if is_fl2va else REF2VA_WORKFLOW_DEFINITION,
             "compiler": self.compiler_version or _recipe_version(self.variant_id),
@@ -817,6 +968,137 @@ def _lms_second_pass_nodes(spec: SecondPassSpec) -> dict[str, Any]:
     }
 
 
+def _resolve_latent_hold(
+    hold_latent_frames: int | None,
+    render_frames: int | None,
+    *,
+    first_frame_guide_slot: int | None,
+) -> tuple[int, int] | None:
+    """Check a held tail against its render window: ``(held rows, total rows)``, or ``None``."""
+    if not hold_latent_frames:
+        return None
+    hold = int(hold_latent_frames)
+    if render_frames is None or first_frame_guide_slot is not None:
+        raise GraphCompileError(
+            "LATENT_HOLD_INVALID",
+            "钉住续写需要渲染窗口帧数，且不能再同时使用首帧引导槽位。",
+            {"hold_latent_frames": hold, "render_frames": render_frames},
+        )
+    hold_latents = video_latent_frames(hold)
+    total_latents = video_latent_frames(int(render_frames))
+    if (hold - H3_FRAME_GRID_OFFSET) % H3_FRAME_GRID or not 0 < hold_latents < total_latents:
+        raise GraphCompileError(
+            "LATENT_HOLD_INVALID",
+            (
+                f"钉住续写的保留帧数 {hold} 必须落在 H3 的 17k+5 帧格上，"
+                f"并且短于渲染窗口的 {render_frames} 帧。"
+            ),
+            {"hold_latent_frames": hold, "render_frames": int(render_frames)},
+        )
+    return hold_latents, total_latents
+
+
+def _tail_save_nodes(ids: dict[str, str], sampler_ref: list[Any], prefix: str) -> dict[str, Any]:
+    """Write the sampler's last ``TAIL_LATENT_ROWS`` video rows (``SaveLatent``).
+
+    They are what the take that continues from this one holds, kept exactly as they were
+    sampled.  The sampler's output is joint video+audio in every graph, so the video stream is
+    split out before its last rows are cut.
+    """
+    return {
+        ids["separate"]: {
+            "class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": list(sampler_ref)},
+        },
+        ids["cut"]: {
+            "class_type": "LatentCut",
+            "inputs": {
+                "samples": [ids["separate"], 0],
+                "dim": "t",
+                "index": -TAIL_LATENT_ROWS,
+                "amount": TAIL_LATENT_ROWS,
+            },
+        },
+        ids["save"]: {
+            "class_type": "SaveLatent",
+            "inputs": {"samples": [ids["cut"], 0], "filename_prefix": prefix},
+        },
+    }
+
+
+def _latent_hold_nodes(
+    ids: dict[str, str],
+    *,
+    empty_av_ref: list[Any],
+    hold_latents: int,
+    total_latents: int,
+    hold_name: str,
+    audio_ref: list[Any],
+) -> tuple[dict[str, Any], str]:
+    """Put the upstream's saved tail at the head of this take's video latent and keep it.
+
+    ``empty_av_ref`` is the take's own empty joint latent, which no frame can be replaced in;
+    its video stream is split out, receives the held rows and carries noise mask 0 on them.
+    Everything after them carries 1 and is sampled from noise.  ``audio_ref`` is the audio
+    stream the take is given.  The returned name is the node whose output 0 feeds the sampler.
+    """
+    nodes = {
+        ids["hold_separate"]: {
+            "class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": list(empty_av_ref)},
+        },
+        ids["load"]: {"class_type": "LoadLatent", "inputs": {"latent": hold_name}},
+        ids["replace"]: {
+            "class_type": "ReplaceVideoLatentFrames",
+            "inputs": {"destination": [ids["hold_separate"], 0], "source": [ids["load"], 0], "index": 0},
+        },
+        # The mask carries one value per latent frame and the sampler resizes it onto the
+        # token grid.
+        ids["keep"]: {
+            "class_type": "EmptyImage", "inputs": {"width": 1, "height": 1, "batch_size": hold_latents, "color": 0},
+        },
+        ids["regen"]: {
+            "class_type": "EmptyImage", "inputs": {
+                "width": 1, "height": 1, "batch_size": total_latents - hold_latents, "color": 0xFFFFFF,
+            },
+        },
+        ids["batch"]: {
+            "class_type": "ImageBatch", "inputs": {"image1": [ids["keep"], 0], "image2": [ids["regen"], 0]},
+        },
+        ids["mask"]: {"class_type": "ImageToMask", "inputs": {"image": [ids["batch"], 0], "channel": "red"}},
+        ids["set_mask"]: {
+            "class_type": "SetLatentNoiseMask",
+            "inputs": {"samples": [ids["replace"], 0], "mask": [ids["mask"], 0]},
+        },
+        ids["concat"]: {
+            "class_type": "LTXVConcatAVLatent",
+            "inputs": {"video_latent": [ids["set_mask"], 0], "audio_latent": list(audio_ref)},
+        },
+    }
+    return nodes, ids["concat"]
+
+
+def _context_window_nodes(node_id: str, model_ref: list[Any], window: ContextWindowSpec) -> dict[str, Any]:
+    """Wrap the accelerated model in ``MiniMaxH3ContextWindows`` right before the guider.
+
+    The whole take stays one sampling run; per-step VRAM is bounded by the window.  The sigmas
+    keep coming from the accelerator's own output.
+    """
+    return {
+        node_id: {
+            "class_type": H3_CONTEXT_WINDOWS_NODE,
+            "inputs": {
+                "model": list(model_ref),
+                "context_length": window.context_length,
+                "context_overlap": window.context_overlap,
+                "fuse_method": window.fuse_method,
+                "freenoise": window.freenoise,
+                "split_conds_to_windows": False,
+                "sequential_steps": window.sequential_steps,
+                "carry_frames": window.carry_frames,
+            },
+        }
+    }
+
+
 def compile_ref2va_workflow(
     *,
     variant_id: str = INT8_VARIANT_ID,
@@ -833,6 +1115,10 @@ def compile_ref2va_workflow(
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
     _legacy_realism_lora: bool = False,
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
+    context_window: ContextWindowSpec | None = None,
 ) -> CompiledWorkflow:
     """Compile one shot's Ref2VA execution graph from audited recipes.
 
@@ -840,6 +1126,13 @@ def compile_ref2va_workflow(
     share the ref_images group).  The generated ``parameter_map`` uses the
     positional ``reference_image_N`` / ``reference_audio_N`` form so the
     provider's existing slot resolver keeps working for any cast mix.
+
+    ``tail_latent`` makes the take write its final ``TAIL_LATENT_ROWS`` video
+    latent rows, which the shot that continues from it holds.  A take that
+    continues (``hold_latent_frames`` with its window's ``render_frames``)
+    keeps those rows from the renderer instead of re-drawing the previous
+    shot's final frame, and always writes its own tail as well.  A window
+    longer than one plain pass is sampled through ``context_window``.
     """
     if accelerator_id not in ACCELERATORS:
         raise GraphCompileError(
@@ -919,6 +1212,16 @@ def compile_ref2va_workflow(
                 "二采 latent 倍率必须在 [1.0, 2.0] 区间。",
                 {"latent_scale": second_pass.latent_scale},
             )
+    # A request frozen before tails were kept compiles exactly the graph it was frozen with.
+    hold = _resolve_latent_hold(hold_latent_frames, render_frames, first_frame_guide_slot=first_frame_guide_slot)
+    # Saving a tail and holding one are independent: a take nobody continues from saves nothing,
+    # even when it holds the previous take's rows.
+    saves_tail = bool(tail_latent)
+    if context_window is None and render_frames is not None and int(render_frames) > H3_HARD_MAX_FRAMES:
+        # One plain pass is bounded; a longer take is still one sampling run, only windowed.
+        context_window = default_context_window()
+    window = validate_context_window_spec(context_window)
+    ids = REF2VA_TAIL_NODE_IDS
 
     variant = variant_id or INT8_VARIANT_ID
     if variant not in VARIANT_ACCELERATORS:
@@ -960,6 +1263,9 @@ def compile_ref2va_workflow(
         model_out_ref=model_out_ref,
     )
     graph.update(sampling)
+    if window is not None:
+        graph.update(_context_window_nodes("87", guider_model_input, window))
+        guider_model_input = ["87", 0]
 
     # Loaders: text encoder, both VAEs, the frame-grid length expression and
     # one LoadImage per image reference starting at node 40.
@@ -1048,6 +1354,24 @@ def compile_ref2va_workflow(
         }
         positive_cond_ref = ["32", 0]
 
+    sampler_latent_ref: list[Any] = ["31", 1]
+    if saves_tail:
+        graph.update(_tail_save_nodes(ids, ["53", 0], TAIL_LATENT_PREFIX))
+        parameter_map["tail_latent_prefix"] = f"{ids['save']}.inputs.filename_prefix"
+    if hold is not None:
+        hold_nodes, concat_id = _latent_hold_nodes(
+            ids,
+            empty_av_ref=["31", 1],
+            hold_latents=hold[0],
+            total_latents=hold[1],
+            hold_name=TAIL_HOLD_LATENT_NAME,
+            # Nothing locks the audio: the take's own empty audio stream stays and is sampled.
+            audio_ref=[ids["hold_separate"], 1],
+        )
+        graph.update(hold_nodes)
+        sampler_latent_ref = [concat_id, 0]
+        parameter_map["hold_latent"] = f"{ids['load']}.inputs.latent"
+
     graph.update({
         "50": {
             "class_type": "BasicGuider",
@@ -1062,7 +1386,7 @@ def compile_ref2va_workflow(
                 "guider": ["50", 0],
                 "sampler": ["52", 0],
                 "sigmas": sampler_sigmas_input,
-                "latent_image": ["31", 1],
+                "latent_image": list(sampler_latent_ref),
             },
         },
     })
@@ -1182,10 +1506,17 @@ def compile_ref2va_workflow(
         media_transfers["audio"] = dict(AUDIO_TRANSFER)
     if video_count:
         media_transfers["video"] = dict(VIDEO_TRANSFER)
+    if hold is not None:
+        media_transfers["latent"] = dict(LATENT_TRANSFER)
 
-    compiler_version = "shine.graph_compiler.v4-lms" if lms else _recipe_version(
+    # A graph that keeps a tail, holds one or is windowed is a newer recipe than the one a
+    # request frozen before those existed names; the suffix keeps the two recipe hashes apart.
+    tail_marks = [mark for mark, on in (
+        ("tail", saves_tail), ("hold", hold is not None), ("window", window is not None),
+    ) if on]
+    compiler_version = ("shine.graph_compiler.v4-lms" if lms else _recipe_version(
         variant, legacy_realism_lora=_legacy_realism_lora,
-    )
+    )) + (f"+{'-'.join(tail_marks)}" if tail_marks else "")
     recipe_payload: dict[str, Any] = {
         "compiler": compiler_version,
         "variant_id": variant_id,
@@ -1225,6 +1556,14 @@ def compile_ref2va_workflow(
         recipe_payload["first_frame_guide_slot"] = guide_slot
     if candidate_digest:
         recipe_payload["variant_recipe_sha256"] = candidate_digest
+    if saves_tail:
+        recipe_payload["tail_latent"] = TAIL_LATENT_ROWS
+    if hold is not None:
+        recipe_payload["latent_hold"] = {
+            "hold_frames": int(hold_latent_frames or 0), "render_frames": int(render_frames or 0),
+        }
+    if window is not None:
+        recipe_payload["context_windows"] = window.canonical_dict()
     recipe_sha256 = graph_hash(recipe_payload)
 
     validate_graph(graph)
@@ -1243,6 +1582,8 @@ def compile_ref2va_workflow(
         continuity_modes.append("first_frame_guide_continuity")
     if video_count:
         continuity_modes.append("video_reference_continuity")
+    if hold is not None:
+        continuity_modes.append("latent_hold")
     model_identity = {
         "model_family": "MiniMax-H3",
         "generation_mode": "Ref2VA",
@@ -1255,6 +1596,9 @@ def compile_ref2va_workflow(
         "source": "per_shot_compiled_recipe",
         "continuity_modes": continuity_modes,
         **({"first_frame_guide_slot": guide_slot} if guide_slot is not None else {}),
+        **({"tail_latent_rows": TAIL_LATENT_ROWS} if saves_tail else {}),
+        **({"latent_hold": dict(recipe_payload["latent_hold"])} if hold is not None else {}),
+        **({"context_windows": window.canonical_dict()} if window is not None else {}),
         "reference_slots": sorted(k for k in parameter_map if k.startswith("reference_")),
         **({"video_soundtracks": list(soundtrack_slots)} if soundtrack_slots else {}),
         "media_transfer_families": sorted(media_transfers),
@@ -1311,10 +1655,10 @@ def compile_fl2va_workflow(
     encodes keyframes through native ``MiniMaxH3ImageToVideo``.
     """
     mode = str(generation_mode or "I2VA").strip()
-    if mode not in {"I2VA", "FL2VA"}:
+    if mode not in {"I2VA", "FL2VA", "L2VA"}:
         raise GraphCompileError(
             "FL2VA_MODE_INVALID",
-            f"compile_fl2va_workflow 仅支持 I2VA / FL2VA，收到 {mode}。",
+            f"compile_fl2va_workflow 仅支持 I2VA / FL2VA / L2VA，收到 {mode}。",
             {"generation_mode": mode},
         )
     variant = variant_id or FL2VA_VARIANT_ID
@@ -1351,8 +1695,11 @@ def compile_fl2va_workflow(
     lora_name = acc.get("lora_name")
     lora_strength = float(acc.get("lora_strength") or 1.0)
     cfg_val = float(acc.get("cfg") or 1.0)
-    has_last_frame = mode == "FL2VA"
-    image_count = 2 if has_last_frame else 1
+    # The official FL2VA family takes zero, one or two keyframes: a first frame, a last frame, or
+    # both.  A shot that must end on the next shot's first frame needs only the last one.
+    has_first_frame = mode in {"I2VA", "FL2VA"}
+    has_last_frame = mode in {"FL2VA", "L2VA"}
+    image_count = int(has_first_frame) + int(has_last_frame)
 
     graph: dict[str, Any] = {
         "10": {"class_type": "UNETLoader", "inputs": {"unet_name": FL2VA_UNET, "weight_dtype": "default"}},
@@ -1420,7 +1767,6 @@ def compile_fl2va_workflow(
             "class_type": "ComfyMathExpression",
             "inputs": {"expression": LENGTH_EXPRESSION, "values.a": 7.0},
         },
-        "40": {"class_type": "LoadImage", "inputs": {"image": "shine-first-frame.png"}},
     })
     parameter_map: dict[str, str] = {
         "positive_prompt": "31.inputs.prompt",
@@ -1428,7 +1774,6 @@ def compile_fl2va_workflow(
         "seed": "51.inputs.noise_seed",
         "width": "31.inputs.width",
         "height": "31.inputs.height",
-        "reference_image_1": "40.inputs.image",
     }
     encode_inputs: dict[str, Any] = {
         "clip": ["20", 0],
@@ -1437,12 +1782,19 @@ def compile_fl2va_workflow(
         "width": WIDTH_DEFAULT,
         "height": HEIGHT_DEFAULT,
         "length": ["30", 1],
-        "first_frame": ["40", 0],
     }
+    slot = 0
+    if has_first_frame:
+        graph["40"] = {"class_type": "LoadImage", "inputs": {"image": "shine-first-frame.png"}}
+        encode_inputs["first_frame"] = ["40", 0]
+        slot += 1
+        parameter_map["reference_image_1"] = "40.inputs.image"
     if has_last_frame:
-        graph["41"] = {"class_type": "LoadImage", "inputs": {"image": "shine-last-frame.png"}}
-        encode_inputs["last_frame"] = ["41", 0]
-        parameter_map["reference_image_2"] = "41.inputs.image"
+        last_id = "41" if has_first_frame else "40"
+        graph[last_id] = {"class_type": "LoadImage", "inputs": {"image": "shine-last-frame.png"}}
+        encode_inputs["last_frame"] = [last_id, 0]
+        slot += 1
+        parameter_map[f"reference_image_{slot}"] = f"{last_id}.inputs.image"
 
     graph["31"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": encode_inputs}
 
@@ -1571,6 +1923,19 @@ def compile_fl2va_workflow(
     )
 
 
+def _resolver_tail(
+    tail_latent: bool, hold_latent_frames: int | None, render_frames: int | None,
+) -> dict[str, Any]:
+    """The latent-tail arguments a frozen graph was compiled with; nothing for a graph without."""
+    if not tail_latent and not hold_latent_frames:
+        return {}
+    return {
+        "tail_latent": bool(tail_latent),
+        "hold_latent_frames": hold_latent_frames,
+        "render_frames": render_frames,
+    }
+
+
 def resolve_frozen_graph_execution_form(
     frozen_graph_sha256: str | None,
     *,
@@ -1584,12 +1949,16 @@ def resolve_frozen_graph_execution_form(
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> tuple[bool, bool, int | None] | None:
     """Resolve ``(low_vram_attention, legacy_realism_lora, guide_slot)`` for a frozen hash."""
     if not frozen_graph_sha256:
         return None
     normalized_loras = tuple(style_loras or ())
-    if generation_mode in {"I2VA", "FL2VA"}:
+    tail = _resolver_tail(tail_latent, hold_latent_frames, render_frames)
+    if generation_mode in {"I2VA", "FL2VA", "L2VA"}:
         for form in (True, False):
             if (
                 compile_fl2va_workflow(
@@ -1623,6 +1992,7 @@ def resolve_frozen_graph_execution_form(
                     low_vram_attention=form,
                     first_frame_guide_slot=candidate_guide,
                     **identity,
+                    **tail,
                 ).graph_sha256
                 == frozen_graph_sha256
             ):
@@ -1636,6 +2006,7 @@ def resolve_frozen_graph_execution_form(
                         first_frame_guide_slot=candidate_guide,
                         _legacy_realism_lora=True,
                         **identity,
+                        **tail,
                     ).graph_sha256
                     == frozen_graph_sha256
                 ):
@@ -1656,6 +2027,9 @@ def resolve_frozen_graph_form(
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> tuple[bool, bool] | None:
     """Resolve ``(low_vram_attention, legacy_realism_lora)`` for a frozen graph hash."""
     resolved = resolve_frozen_graph_execution_form(
@@ -1670,6 +2044,9 @@ def resolve_frozen_graph_form(
         first_frame_guide_slot=first_frame_guide_slot,
         style_loras=style_loras,
         motion_loras=motion_loras,
+        tail_latent=tail_latent,
+        hold_latent_frames=hold_latent_frames,
+        render_frames=render_frames,
     )
     return (resolved[0], resolved[1]) if resolved is not None else None
 
@@ -1687,6 +2064,9 @@ def low_vram_attention_form_of_graph(
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> bool | None:
     """Name which ``MiniMaxLowVRAMAttention`` form a frozen graph hash is."""
     resolved = resolve_frozen_graph_form(
@@ -1701,6 +2081,9 @@ def low_vram_attention_form_of_graph(
         first_frame_guide_slot=first_frame_guide_slot,
         style_loras=style_loras,
         motion_loras=motion_loras,
+        tail_latent=tail_latent,
+        hold_latent_frames=hold_latent_frames,
+        render_frames=render_frames,
     )
     return resolved[0] if resolved is not None else None
 
@@ -1719,12 +2102,16 @@ def is_low_vram_guard_variant(
     first_frame_guide_slot: int | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> bool:
     """Verify ``actual_graph_sha256`` is the exact LowVRAM-enabled variant of this shot."""
     if not actual_graph_sha256:
         return False
     normalized_loras = tuple(style_loras or ())
-    if generation_mode in {"I2VA", "FL2VA"}:
+    tail = _resolver_tail(tail_latent, hold_latent_frames, render_frames)
+    if generation_mode in {"I2VA", "L2VA", "FL2VA"}:
         if expected_graph_sha256 is not None:
             resolved = resolve_frozen_graph_execution_form(
                 expected_graph_sha256,
@@ -1775,6 +2162,9 @@ def is_low_vram_guard_variant(
             first_frame_guide_slot=first_frame_guide_slot,
             style_loras=normalized_loras,
             motion_loras=motion_loras,
+            tail_latent=tail_latent,
+            hold_latent_frames=hold_latent_frames,
+            render_frames=render_frames,
         )
         if resolved is None:
             return False
@@ -1792,6 +2182,7 @@ def is_low_vram_guard_variant(
         style_loras=normalized_loras,
         motion_loras=motion_loras,
         _legacy_realism_lora=legacy_mode,
+        **tail,
     )
     if actual_graph_sha256 != guarded.graph_sha256:
         return False
@@ -1808,6 +2199,7 @@ def is_low_vram_guard_variant(
             style_loras=normalized_loras,
             motion_loras=motion_loras,
             _legacy_realism_lora=legacy_mode,
+            **tail,
         )
         if unguarded.recipe_sha256 != guarded.recipe_sha256:
             return False
@@ -1828,6 +2220,9 @@ def compile_mv_ref2va_workflow(
     low_vram_decision: LowVramAttentionDecision | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    context_window: ContextWindowSpec | None = None,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> CompiledWorkflow:
     """Compile the dedicated MV Ref2VA graph with native ComfyUI Audio Latent Lock.
 
@@ -1841,6 +2236,17 @@ def compile_mv_ref2va_workflow(
       audio via ``MiniMaxH3AddGuide(frame_idx=0)`` into ``minimax_keyframes``.
     - ``none``: pure visual Ref2VA (used for narrative/plate segments without driving audio).
 
+    A ``context_window`` samples the whole segment as one take through overlapping
+    windows (``MiniMaxH3ContextWindows``); without it the segment is one plain pass.
+
+    Every take saves its final ``MV_TAIL_LATENT_ROWS`` video latent rows (``SaveLatent``).
+    ``hold_latent_frames`` continues from the upstream take without re-rendering it: the
+    upstream's saved rows are placed at the head of this take's video latent
+    (``LoadLatent`` -> ``ReplaceVideoLatentFrames``) and carry noise mask 0 (keep), while
+    everything after them carries 1 (regenerate).  They are the upstream's own latents, not a
+    re-encoding of its pixels: a video -> VAE encode -> decode round trip of the same frames
+    came back about 4 luma darker and put a step on every join (2026-12-11).
+
     Video output is strictly video-only (``CreateVideo`` omits ``audio`` and skips
     ``VAEDecodeAudio``); the MV post-processor also runs ``ffmpeg -an`` to guarantee
     H3 audio never enters candidates or deliveries.
@@ -1852,6 +2258,12 @@ def compile_mv_ref2va_workflow(
             f"不支持的 MV 音频锁模式：{audio_lock_mode}。",
             {"audio_lock_mode": audio_lock_mode, "allowed": list(MV_AUDIO_LOCK_MODES)},
         )
+    window = validate_context_window_spec(context_window)
+    window = validate_context_window_spec(context_window)
+    resolved_hold = _resolve_latent_hold(
+        hold_latent_frames, render_frames, first_frame_guide_slot=first_frame_guide_slot,
+    )
+    hold_latents, total_latents = resolved_hold if resolved_hold is not None else (None, None)
     if accelerator_id not in ACCELERATORS:
         raise GraphCompileError(
             "ACCELERATOR_UNKNOWN",
@@ -1935,6 +2347,11 @@ def compile_mv_ref2va_workflow(
         model_out_ref=model_out_ref,
     )
     graph.update(sampling)
+    if window is not None:
+        # The windows wrap the accelerated model right before the guider; the sigmas keep
+        # coming from the accelerator's own output.
+        graph.update(_context_window_nodes(MV_CONTEXT_WINDOWS_NODE_ID, guider_model_input, window))
+        guider_model_input = [MV_CONTEXT_WINDOWS_NODE_ID, 0]
 
     graph.update({
         "20": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
@@ -2045,6 +2462,39 @@ def compile_mv_ref2va_workflow(
             }
             positive_cond_ref = ["33", 0]
 
+    # Every take saves its own final latents, so the take that continues from it holds the real
+    # ones.  Re-encoding its pixels instead (video -> VAE encode -> decode) came back about 4 luma
+    # darker at every brightness level and put a step on every join (2026-12-11).
+    # Node 31's latent is joint video+audio in every audio mode, and so is the sampler's output:
+    # the video stream is split out before its last rows are cut and written.
+    graph.update(_tail_save_nodes(MV_TAIL_NODE_IDS, ["53", 0], MV_TAIL_LATENT_PREFIX))
+    parameter_map["tail_latent_prefix"] = "68.inputs.filename_prefix"
+
+    hold: dict[str, int] | None = None
+    if hold_latents is not None and total_latents:
+        # The upstream's real tail latents take the head of this take's video latent and carry
+        # noise mask 0 (keep); everything after them carries 1 and is regenerated from noise.
+        # Node 31's latent is joint video+audio (a nested tensor, in which no frame can be
+        # replaced), so it is split first and the tail goes into its video stream.
+        if lock_mode == "latent_mask":
+            # The locked driving audio replaces the empty audio stream, as in a plain take.
+            audio_ref: list[Any] = ["35", 0]
+        else:
+            # Nothing locks the audio: the take's own empty audio stream stays and is generated.
+            audio_ref = ["69", 1]
+        hold_nodes, concat_id = _latent_hold_nodes(
+            MV_TAIL_NODE_IDS,
+            empty_av_ref=["31", 1],
+            hold_latents=hold_latents,
+            total_latents=total_latents,
+            hold_name=MV_HOLD_LATENT_NAME,
+            audio_ref=audio_ref,
+        )
+        graph.update(hold_nodes)
+        sampler_latent_ref = [concat_id, 0]
+        parameter_map["hold_latent"] = "70.inputs.latent"
+        hold = {"hold_frames": int(hold_latent_frames or 0), "render_frames": int(render_frames or 0)}
+
     graph.update({
         "50": {
             "class_type": "BasicGuider",
@@ -2089,10 +2539,12 @@ def compile_mv_ref2va_workflow(
         media_transfers["image"] = dict(IMAGE_TRANSFER)
     if video_count:
         media_transfers["video"] = dict(VIDEO_TRANSFER)
+    if hold is not None:
+        media_transfers["latent"] = dict(LATENT_TRANSFER)
     if lock_mode in {"latent_mask", "add_guide"}:
         media_transfers["audio"] = dict(AUDIO_TRANSFER)
 
-    compiler_version = "shine.mv_graph_compiler.v1"
+    compiler_version = "shine.mv_graph_compiler.v2"
     recipe_payload: dict[str, Any] = {
         "definition": MV_WORKFLOW_DEFINITION,
         "compiler": compiler_version,
@@ -2107,6 +2559,10 @@ def compile_mv_ref2va_workflow(
         "style_loras": [spec.canonical_dict() for spec in normalized_loras],
         "motion_loras": [spec.canonical_dict() for spec in normalized_motion_loras],
     }
+    if window is not None:
+        recipe_payload["context_windows"] = window.canonical_dict()
+    if hold is not None:
+        recipe_payload["latent_hold"] = hold
     if candidate_digest:
         recipe_payload["variant_recipe_sha256"] = candidate_digest
     recipe_sha256 = graph_hash(recipe_payload)
@@ -2133,6 +2589,8 @@ def compile_mv_ref2va_workflow(
         "video_only_output": True,
         "recipe_sha256": recipe_sha256,
         "low_vram_attention": effective_low_vram,
+        **({"context_windows": window.canonical_dict()} if window is not None else {}),
+        **({"latent_hold": dict(hold)} if hold is not None else {}),
     }
     return CompiledWorkflow(
         graph=graph,

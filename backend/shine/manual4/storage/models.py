@@ -339,6 +339,13 @@ class M4Job(M4Base):
     qc_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: This take's own final latent rows, exactly as they were sampled: what a ``last_frame``
+    #: shot that follows holds instead of re-drawing this take's final frame.
+    tail_latent_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tail_latent_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: Frames at this take's head that are the previous shot's real tail.  They are rendered
+    #: (the model needs them as context) and cut at delivery, never shown twice.
+    hold_overlap_frames: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=m4_utcnow, onupdate=m4_utcnow, nullable=False)
 

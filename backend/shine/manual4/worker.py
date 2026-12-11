@@ -27,6 +27,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
+from shine.comfy.latent_tail import TAIL_LATENT_CONTENT_TYPE, tail_latent_upload_name
 from shine.config import Settings
 from shine.foundation.h3 import (
     FL2VA_DEFAULT_ACCELERATOR_ID,
@@ -54,7 +55,6 @@ from shine.foundation.h3 import (
     extract_continuity_still_frame,
     extract_continuity_video_segment,
     extract_first_frame_png,
-    extract_last_frame_png,
     extract_video_output,
     format_comfy_history_error,
     low_vram_threshold_from_env,
@@ -574,6 +574,25 @@ def _fail_job_precheck(
     return status
 
 
+def _shift_dialogue(dialogue: Any, seconds: float) -> list[dict[str, Any]]:
+    """The shot's dialogue on the model's timeline: ``seconds`` later than on the shot's own.
+
+    A take that continues the previous shot opens with that shot's held tail, so everything the
+    shot says starts after it.  Lines without numeric bounds are passed through unchanged.
+    """
+    if not seconds:
+        return list(dialogue or [])
+    shifted: list[dict[str, Any]] = []
+    for line in dialogue or []:
+        if not isinstance(line, dict):
+            continue
+        start, end = line.get("start_s"), line.get("end_s")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            line = {**line, "start_s": float(start) + seconds, "end_s": float(end) + seconds}
+        shifted.append(line)
+    return shifted
+
+
 def _execute_single_job(
     m4_factory: sessionmaker,
     m4_root: Path,
@@ -589,12 +608,12 @@ def _execute_single_job(
     settings: Any = None,
 ) -> str:
     # 1. Verify frozen prompt + reference integrity + continuity dependency BEFORE I/O or renderer
-    prev_video_rel: str | None = None
-    prev_output_sha: str | None = None
+    prev_tail_rel: str | None = None
+    prev_tail_sha: str | None = None
+    hold_overlap_frames = 0
     next_video_rel: str | None = None
     next_output_sha: str | None = None
     same_scene_sources: list[tuple[str, str, str]] = []
-    job_continuity_mode = "cut"
     exec_gen = int(run_info.get("execution_generation", 2) or 2)
     with m4_factory.begin() as db:
         run = db.get(M4ProductionRun, run_info["id"])
@@ -641,23 +660,26 @@ def _execute_single_job(
             job.updated_at = m4_utcnow()
             return "FAILED"
 
-        job_continuity_mode = job.continuity_mode
         if job.continuity_mode == "last_frame" and job.previous_job_id:
             prev_job = db.get(M4Job, job.previous_job_id)
-            if (
-                prev_job is None
-                or prev_job.status != "PASSED"
-                or not prev_job.output_storage_path
-                or not prev_job.output_sha256
-            ):
+            if prev_job is None or prev_job.status != "PASSED":
                 job.status = "BLOCKED"
                 job.failure_code = "M4_CONTINUITY_SOURCE_NOT_PASSED"
                 job.failure_detail = "前一衔接镜头未通过质检，禁止推测或强行衔接。"
                 job.state_version += 1
                 job.updated_at = m4_utcnow()
                 return "BLOCKED"
-            prev_video_rel = prev_job.output_storage_path
-            prev_output_sha = prev_job.output_sha256
+            # The continuation holds the previous take's own final latent rows.  A take rendered
+            # before tails were kept has none, and its pixels are never re-drawn in their place.
+            prev_tail_rel = prev_job.tail_latent_path
+            prev_tail_sha = prev_job.tail_latent_sha256
+            if video_stub is None and (not prev_tail_rel or not prev_tail_sha):
+                job.status = "BLOCKED"
+                job.failure_code = "M4_CONTINUITY_SOURCE_TAIL_MISSING"
+                job.failure_detail = "上一镜成片没有可用的尾段潜变量（由旧版本渲染），无法钉住续写；请重拍上一镜。"
+                job.state_version += 1
+                job.updated_at = m4_utcnow()
+                return "BLOCKED"
         elif job.continuity_mode == "same_scene_cut":
             eff_anchor_id = getattr(job, "anchor_job_id", None) or job.previous_job_id
             if eff_anchor_id:
@@ -734,6 +756,7 @@ def _execute_single_job(
         attempt_no_base = int(job.attempt_count)
         idempotency_key = _attempt_idempotency_key(job.idempotency_key, attempt_no_base + 1)
         target_seconds = float(snap_item["target_seconds"])
+        hold_overlap_frames = int(getattr(job, "hold_overlap_frames", 0) or 0)
         width = int(snap_item["width"])
         height = int(snap_item["height"])
         seed = int(snap_item["seed"])
@@ -746,6 +769,11 @@ def _execute_single_job(
             if isinstance(raw_upscale, dict) and raw_upscale.get("enabled")
             else None
         )
+
+    # The held head comes first on the model's timeline: the take is that much longer, and the
+    # shot's own speech starts that much later.
+    hold_seconds = hold_overlap_frames / 24.0
+    render_seconds = target_seconds + hold_seconds
 
     # 2. Disk I/O, SHA checks & FFmpeg continuity extraction OUTSIDE any SQLite transaction
     h3_refs: list[H3ReferenceInput] = []
@@ -792,46 +820,28 @@ def _execute_single_job(
                 (f"reference_image_{idx + 1}", upload_name, raw, item["content_type"])
             )
 
-        if prev_video_rel is not None and prev_output_sha is not None:
-            prev_video_path = safe_m4_path(m4_root, prev_video_rel)
-            if not prev_video_path.is_file() or sha256_bytes(prev_video_path.read_bytes()) != prev_output_sha:
+        hold_latent_ref: H3ReferenceInput | None = None
+        if prev_tail_rel is not None and prev_tail_sha is not None:
+            # The previous take's final rows exactly as they were sampled: nothing is extracted
+            # or encoded again, so the join adds no generation to the chain.
+            tail_path = safe_m4_path(m4_root, prev_tail_rel)
+            if not tail_path.is_file() or sha256_bytes(tail_path.read_bytes()) != prev_tail_sha:
                 return _fail_job_precheck(
                     m4_factory,
                     job_id,
                     expected_state_ver=expected_state_ver,
                     status="FAILED",
                     code="M4_CONTINUITY_SOURCE_SHA_MISMATCH",
-                    detail="前一衔接成片缺失或校验和变化，拒绝续帧。",
+                    detail="上一镜的尾段潜变量缺失或校验和变化，拒绝接拍。",
                 )
-            frame_png = safe_m4_path(m4_root, f"projects/{run_info['project_id']}/continuity/c_{job_id}.png")
-            ffmpeg_bin = (getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg"
-            extract_last_frame_png(prev_video_path, frame_png, ffmpeg_path=ffmpeg_bin)
-            raw_frame = frame_png.read_bytes()
-            frame_sha = sha256_bytes(raw_frame)
-            h3_refs.append(
-                H3ReferenceInput(
-                    family="image",
-                    path=frame_png,
-                    filename=frame_png.name,
-                    content_type="image/png",
-                    sha256=frame_sha,
-                    role_label="last_frame_continuity",
-                )
+            hold_latent_ref = H3ReferenceInput(
+                family="latent",
+                path=tail_path,
+                filename=tail_latent_upload_name(job.previous_job_id or job_id),
+                content_type=TAIL_LATENT_CONTENT_TYPE,
+                sha256=prev_tail_sha,
+                role_label="tail_latent",
             )
-            continuity_slot = len(img_items) + 1
-            ref_files_to_upload.append(
-                (f"reference_image_{continuity_slot}", frame_png.name, raw_frame, "image/png")
-            )
-            continuity_ref_item = {
-                "use_as": "image",
-                "family": "scene",
-                "role_label": "last_frame_continuity",
-                "entity_name": "last_frame_continuity",
-                "h3_label": f"<Picture {continuity_slot}>",
-                "image_slot": continuity_slot,
-                "frame_role": "first_frame",
-                "sha256": frame_sha,
-            }
 
         if next_video_rel is not None and next_output_sha is not None:
             next_video_path = safe_m4_path(m4_root, next_video_rel)
@@ -1047,7 +1057,7 @@ def _execute_single_job(
         )
 
         shot_generation_mode = str(snap_item.get("generation_mode") or "Ref2VA").strip()
-        is_fl2va_shot = shot_generation_mode in {"I2VA", "FL2VA"}
+        is_fl2va_shot = shot_generation_mode in {"I2VA", "FL2VA", "L2VA"}
         eff_variant_id = str(snap_item.get("variant_id") or (FL2VA_VARIANT_ID if is_fl2va_shot else variant_id))
         eff_accelerator_id = str(
             snap_item.get("accelerator_id") or (FL2VA_DEFAULT_ACCELERATOR_ID if is_fl2va_shot else accelerator_id)
@@ -1095,15 +1105,8 @@ def _execute_single_job(
                     for item in raw_style_loras
                 )
 
-        guide_slot = (
-            None
-            if is_fl2va_shot
-            else (
-                (len(img_items) + 1)
-                if (job_continuity_mode == "last_frame" and prev_video_rel is not None)
-                else None
-            )
-        )
+        # A shot that continues the previous one adds no picture slot: it holds that shot's tail.
+        guide_slot = None
         total_vid_count = len(vid_items) + len(continuity_video_items)
         user_video_soundtracks = tuple(
             idx for idx, item in enumerate(vid_items) if item.get("soundtrack")
@@ -1117,7 +1120,7 @@ def _execute_single_job(
             stub_decision = decide_low_vram_attention(
                 width=width,
                 height=height,
-                duration_s=target_seconds,
+                duration_s=render_seconds,
                 image_count=stub_img_count,
                 audio_count=0 if is_fl2va_shot else len(aud_items) + len(user_video_soundtracks),
                 video_count=0 if is_fl2va_shot else total_vid_count,
@@ -1153,6 +1156,8 @@ def _execute_single_job(
     # 3. Execute external call OUTSIDE SQLite write transaction, persisting intent right before /prompt
     attempt_id: str | None = None
     out_bytes = b""
+    tail_bytes: bytes | None = None
+    tail_sha: str | None = None
     out_filename = f"{snap_item['shot_code']}.mp4"
     is_mock_run = video_stub is not None
     prompt_id = ""
@@ -1266,12 +1271,12 @@ def _execute_single_job(
                 job_id=job_id,
                 shot_code=snap_item["shot_code"],
                 prompt_text=prompt_text,
-                duration_s=target_seconds,
+                duration_s=render_seconds,
                 width=width,
                 height=height,
                 seed=seed,
                 references=ref_files_to_upload,
-                has_continuity_frame=prev_video_rel is not None,
+                has_continuity_frame=False,
             )
             out_bytes = stub_res["bytes"] if isinstance(stub_res, dict) else bytes(stub_res)
             is_mock_run = bool(stub_res.get("is_mock", True)) if isinstance(stub_res, dict) else True
@@ -1294,43 +1299,48 @@ def _execute_single_job(
                         ref_by_ver[ver_id] = ref_obj
                 first_ver_id = next((k for k, v in shot_frame_roles.items() if v == "first_frame"), None)
                 last_ver_id = next((k for k, v in shot_frame_roles.items() if v == "last_frame"), None)
-                chosen_first_ref = (
-                    cont_h3_ref
-                    if (uses_continuity_first and cont_h3_ref is not None)
-                    else (
-                        ref_by_ver.get(first_ver_id) if first_ver_id else None
-                    )
-                    or (img_h3_refs[0] if img_h3_refs else None)
-                )
-                if chosen_first_ref is None:
-                    raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", f"{shot_generation_mode} 缺少可用首帧图片。")
-                eff_refs = [chosen_first_ref]
-                if shot_generation_mode == "FL2VA":
-                    if uses_continuity_last and next_first_h3_ref is not None:
-                        eff_last_frame_ref = next_first_h3_ref
-                    else:
-                        eff_last_frame_ref = ref_by_ver.get(last_ver_id) if last_ver_id else (
-                            img_h3_refs[1] if len(img_h3_refs) >= 2 else None
-                        )
+                if uses_continuity_last and next_first_h3_ref is not None:
+                    eff_last_frame_ref = next_first_h3_ref
+                elif last_ver_id:
+                    eff_last_frame_ref = ref_by_ver.get(last_ver_id)
+                if shot_generation_mode == "L2VA":
+                    # A keyframe mode never takes a reference picture as a keyframe: this take only
+                    # has to end on the given picture, so it carries no first frame at all.
                     if eff_last_frame_ref is None:
+                        raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "尾帧模式缺少尾帧图片。")
+                    eff_refs = []
+                else:
+                    chosen_first_ref = (
+                        cont_h3_ref
+                        if (uses_continuity_first and cont_h3_ref is not None)
+                        else (ref_by_ver.get(first_ver_id) if first_ver_id else None)
+                    )
+                    if chosen_first_ref is None:
+                        raise H3ExecutionError(
+                            "FL2VA_FRAME_SLOT_MISSING", f"{shot_generation_mode} 缺少可用首帧图片。",
+                        )
+                    eff_refs = [chosen_first_ref]
+                    if shot_generation_mode == "FL2VA" and eff_last_frame_ref is None:
                         raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "FL2VA 缺少尾帧图片。")
             h3_req = H3ExecutionRequest(
                 generation_mode=shot_generation_mode,  # type: ignore[arg-type]
                 last_frame_reference=eff_last_frame_ref,
                 prompt_text=prompt_text,
                 prompt_sha256=str(snap_item["prompt_sha256"]),
-                duration_s=target_seconds,
+                duration_s=render_seconds,
                 width=width,
                 height=height,
                 seed=seed,
                 references=eff_refs,
+                hold_latent=hold_latent_ref,
+                tail_latent=bool(snap_item.get("tail_latent")),
                 variant_id=eff_variant_id,
                 accelerator_id=eff_accelerator_id,
                 second_pass=shot_second_pass_spec,
                 idempotency_key=idempotency_key,
                 recipe_sha256=snap_item.get("recipe_sha256"),
                 extra_data={"shine_line": "manual4", "job_id": job_id, "run_id": run_info["id"]},
-                dialogue=list(snap_item.get("dialogue") or []),
+                dialogue=_shift_dialogue(snap_item.get("dialogue"), hold_seconds),
                 reference_manifest=[
                     *[r for r in ref_items if not r.get("is_continuity_slot")],
                     *([continuity_ref_item] if continuity_ref_item else []),
@@ -1377,6 +1387,8 @@ def _execute_single_job(
                 )
             out_filename = safe_m4_filename(receipt.output_filename or out_filename)
             out_bytes = receipt.output_bytes
+            tail_bytes = receipt.tail_latent_bytes
+            tail_sha = receipt.tail_latent_sha256
             prompt_id = receipt.prompt_id or prompt_id
             submitted_graph_sha = receipt.prompt_graph_sha256
 
@@ -1460,12 +1472,22 @@ def _execute_single_job(
         out_filename,
         out_bytes,
     )
+    tail_rel: str | None = None
+    if tail_bytes:
+        tail_rel, tail_sha, _tail_abs = store_m4_bytes(
+            m4_root,
+            run_info["project_id"],
+            "continuity",
+            f"tail_{job_id}.latent",
+            tail_bytes,
+        )
+
     expect_audio = len(aud_items) > 0
     if is_mock_run:
         qc = run_m4_technical_qc(
             abs_out,
             expectations=M4TechnicalExpectations(
-                duration_s=target_seconds,
+                duration_s=render_seconds,
                 duration_tolerance_s=1.0,
                 expect_audio=expect_audio,
                 expected_fps=24.0,
@@ -1477,7 +1499,7 @@ def _execute_single_job(
     else:
         qc = evaluate_h3_technical_qc(
             abs_out,
-            duration_s=target_seconds,
+            duration_s=render_seconds,
             duration_tolerance_s=1.0,
             expect_audio=expect_audio,
             ffprobe_path=(getattr(settings, "ffprobe_path", "ffprobe") if settings else None) or "ffprobe",
@@ -1500,6 +1522,9 @@ def _execute_single_job(
             j_row.measured_height = qc["height"]
             j_row.measured_fps = qc["fps"]
             j_row.qc_result = qc
+            if tail_rel:
+                j_row.tail_latent_path = tail_rel
+                j_row.tail_latent_sha256 = tail_sha
             j_row.failure_code = (
                 None
                 if final_status == "PASSED"

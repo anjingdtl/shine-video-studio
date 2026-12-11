@@ -11,12 +11,12 @@ Single-source-of-truth invariants:
 from __future__ import annotations
 
 MV_PIPELINE_KIND = "mv"
-MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.1.0"
+MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.2.0"
 MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
 
 MV_PERFORMANCE_MODES = ("singing", "dance", "narrative", "plate")
 MV_AUDIO_LOCK_MODES = ("latent_mask", "add_guide", "none")
-MV_CONTINUITY_MODES = ("tail_context", "video_context", "internal_cut", "independent")
+MV_CONTINUITY_MODES = ("latent_hold", "tail_context", "video_context", "internal_cut", "independent")
 
 __all__ = [
     "MV_AUDIO_LOCK_MODES",

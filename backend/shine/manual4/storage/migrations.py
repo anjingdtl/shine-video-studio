@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from shine.manual4.storage.db import M4Base, make_m4_session_factory
 from shine.manual4.storage.models import M4SchemaMeta, m4_utcnow
 
-MANUAL4_SCHEMA_VERSION = "5"
+MANUAL4_SCHEMA_VERSION = "6"
 MANUAL4_RUNTIME_VERSION = "manual4-runtime/2.0"
 
 _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
@@ -32,6 +32,12 @@ _INCREMENTAL_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("m4_production_runs", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
     ("m4_jobs", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
     ("m4_jobs", "anchor_job_id", "VARCHAR(36)"),
+    ("m4_jobs", "tail_latent_path", "TEXT"),
+    ("m4_jobs", "tail_latent_sha256", "VARCHAR(64)"),
+    ("m4_jobs", "hold_overlap_frames", "INTEGER NOT NULL DEFAULT 0"),
+    ("m4_jobs", "tail_latent_path", "TEXT"),
+    ("m4_jobs", "tail_latent_sha256", "VARCHAR(64)"),
+    ("m4_jobs", "hold_overlap_frames", "INTEGER NOT NULL DEFAULT 0"),
     ("m4_job_attempts", "execution_generation", "INTEGER NOT NULL DEFAULT 1"),
 )
 

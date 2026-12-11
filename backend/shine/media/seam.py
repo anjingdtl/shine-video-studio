@@ -36,6 +36,11 @@ _BACKTRACK_MATCH_MAE_CEILING = 20.0
 # Rule C: Internal-cut pre-roll (last_frame + boundary_kind="internal_cut", pre_roll_s > 0).
 # Detect the real decoded hard-cut frame around planned_pre_roll_s; never blind-cut
 # fixed 0.5s when no reliable hard cut is observed (e.g. dissolve, flash, or huge drift).
+
+# Held tail: a shot that continues the previous one opens on that take's own final latent rows
+# (held_tail_frames in the frozen request).  They render the previous shot's last frames again
+# exactly, so the head they form is a known duplicate: it is cut at its known length, and on an
+# internal-cut shot the pre-roll after it is still looked for by Rule C.
 _PREROLL_SEARCH_BEFORE_S = 0.35
 _PREROLL_SEARCH_AFTER_S = 0.90
 _PREROLL_MAX_DEVIATION_S = 0.85
@@ -75,6 +80,7 @@ class SeamAnalysis:
     cut_deviation_s: float | None = None
     cut_confidence: float | None = None
     preroll_status: str | None = None
+    held_tail_frames: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -111,6 +117,8 @@ class SeamAnalysis:
             payload["cut_confidence"] = self.cut_confidence
         if self.preroll_status is not None:
             payload["preroll_status"] = self.preroll_status
+        if self.held_tail_frames:
+            payload["held_tail_frames"] = self.held_tail_frames
         return payload
 
 
@@ -280,6 +288,7 @@ def analyze_continuity_seam(
     boundary_kind: str | None = None,
     planned_pre_roll_s: float = 0.0,
     curr_duration_s: float = 0.0,
+    held_tail_frames: int = 0,
     curr_fps: float = 24.0,
     first_dialogue_start_s: float | None = None,
     first_story_cut_s: float | None = None,
@@ -288,6 +297,10 @@ def analyze_continuity_seam(
 ) -> SeamAnalysis:
     """Measure boundary continuity metrics and compute a safe ``in_s`` trim if needed."""
     eff_fps = float(curr_fps) if curr_fps and curr_fps > 0 else 24.0
+    # A held tail is the previous take's own final rows, rendered again exactly.  Its length is
+    # known, so the head it forms is cut at that length and never searched for.
+    held_frames = max(0, int(held_tail_frames or 0))
+    held_seconds = round(held_frames / eff_fps, 3)
     is_internal_cut = (
         continuity_mode == "last_frame"
         and str(boundary_kind or "").strip().lower() == "internal_cut"
@@ -312,6 +325,7 @@ def analyze_continuity_seam(
             boundary_kind=boundary_kind if is_internal_cut else None,
             planned_pre_roll_s=planned_p,
             preroll_status="unavailable" if is_internal_cut else None,
+            held_tail_frames=held_frames,
         )
 
     prev_end = prev_frames[-1]
@@ -355,6 +369,20 @@ def analyze_continuity_seam(
         else:
             preroll_status = status
             trim_reason = f"preroll_{status}"
+            if held_frames and curr_duration_s - held_seconds >= _MIN_REMAINING_S:
+                # The pre-roll stays for review, but the held tail ahead of it repeats frames the
+                # previous shot already delivered: that head is never kept.
+                trimmed_frames = held_frames
+                recommended_in_s = held_seconds
+                trim_reason = "trim_held_tail"
+    elif (held_frames and not user_locked_cut
+          and curr_duration_s - held_seconds >= _MIN_REMAINING_S):
+        # An unbroken continuation opens on the previous take's own final rows: a duplicate of what
+        # the previous shot already delivered, cut at its known length.
+        trimmed_frames = held_frames
+        recommended_in_s = held_seconds
+        trim_reason = "trim_held_tail"
+        preroll_status = "held_tail_trimmed"
     elif continuity_mode == "last_frame" and not user_locked_cut and curr_duration_s > _MIN_REMAINING_S:
         max_trim_s = min(_MAX_AUTO_TRIM_S, max(0.0, curr_duration_s - _MIN_REMAINING_S))
         if first_dialogue_start_s is not None:
@@ -421,6 +449,7 @@ def analyze_continuity_seam(
         cut_deviation_s=cut_deviation_s,
         cut_confidence=cut_confidence,
         preroll_status=preroll_status,
+        held_tail_frames=held_frames,
     )
 
 
@@ -433,7 +462,12 @@ def apply_seam_analysis_to_edl(
     locked_shot_ids: set[str] | frozenset[str] = frozenset(),
     ffmpeg_path: str = "ffmpeg",
 ) -> list[dict[str, Any]]:
-    """Inspect all adjacent cuts in an EDL, trim safe overlaps on ``last_frame``, return telemetry."""
+    """Inspect all adjacent cuts in an EDL, trim safe overlaps on ``last_frame``, return telemetry.
+
+    A clip whose take opened on a held tail gets ``held_tail_s``: how many seconds of its cut head
+    sat ahead of the shot's own timeline.  The subtitles, whose lines are written on that timeline,
+    read that number instead of guessing.
+    """
     report: list[dict[str, Any]] = []
     if len(clips) < 2:
         return report
@@ -452,6 +486,11 @@ def apply_seam_analysis_to_edl(
         mode = str(continuity.get("mode") or "cut").lower()
         b_kind = str(continuity.get("boundary_kind") or "").strip().lower() or None
         planned_pre = float(continuity.get("pre_roll_s") or 0.0)
+        # Only a real take holds a tail; a mock or simulated clip has no such head.
+        held_frames = int(continuity.get("held_tail_frames") or 0) if (
+            str(getattr(curr_job, "provider", "comfyui") or "comfyui") == "comfyui"
+        ) else 0
+        held_seconds = round(held_frames / float(fps_map.get(curr_clip.get("artifact_id") or "") or 24.0), 3)
         dialogue = sorted(
             (line for line in (spec.get("dialogue") or []) if isinstance(line, dict)),
             key=lambda row: float(row.get("start_s") or 0.0),
@@ -474,12 +513,16 @@ def apply_seam_analysis_to_edl(
             boundary_kind=b_kind,
             planned_pre_roll_s=planned_pre,
             curr_duration_s=float(curr_clip.get("out_s") or 0.0),
+            held_tail_frames=held_frames,
             curr_fps=float(fps_map.get(curr_clip.get("artifact_id") or "") or 24.0),
             first_dialogue_start_s=first_dialogue,
             first_story_cut_s=first_story_cut,
             user_locked_cut=shot_id in locked_shot_ids,
             ffmpeg_path=ffmpeg_path,
         )
+        undetected = analysis.preroll_status not in {
+            None, "trimmed_at_detected_cut", "user_locked_cut", "held_tail_trimmed",
+        }
         if (
             analysis.status == "measured"
             and analysis.recommended_in_s > float(curr_clip.get("in_s") or 0.0)
@@ -493,14 +536,18 @@ def apply_seam_analysis_to_edl(
                 )
             elif analysis.trim_reason == "dedupe_anchored_opening_frame":
                 note = f"；已跳过 {analysis.trimmed_frames} 帧接缝重复首帧"
+            elif analysis.trim_reason == "trim_held_tail":
+                note = f"；已剪除 {analysis.recommended_in_s:.3f}s 钉住续写的保留段"
+                if undetected:
+                    note += f"；未检出可靠预卷硬切（{analysis.preroll_status}），预卷保留原片待复核"
             else:
                 note = f"；已修剪 {analysis.recommended_in_s:.3f}s 接缝回溯段"
+            if held_frames and analysis.trim_reason in {"trim_internal_cut_preroll", "trim_held_tail"}:
+                # How much of the cut head sat ahead of the shot's own timeline.  The subtitles
+                # read this one number; nothing recomputes it from the frames.
+                curr_clip["held_tail_s"] = held_seconds
             curr_clip["reason"] = f"{curr_clip.get('reason', '')}{note}"
-        elif (
-            analysis.status == "measured"
-            and analysis.preroll_status is not None
-            and analysis.preroll_status not in {"trimmed_at_detected_cut", "user_locked_cut"}
-        ):
+        elif analysis.status == "measured" and undetected:
             curr_clip["reason"] = (
                 f"{curr_clip.get('reason', '')}；未检出可靠预卷硬切（{analysis.preroll_status}），保留原片待复核"
             )

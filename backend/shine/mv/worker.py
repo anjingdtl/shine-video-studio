@@ -19,8 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -30,6 +28,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.orm import sessionmaker
 
 from shine.comfy.client import ComfySubmissionUncertain
+from shine.comfy.vram_guard import video_latent_frames
 from shine.config import Settings
 from shine.foundation.h3 import (
     H3ExecutionError,
@@ -52,7 +51,12 @@ from shine.mv.service import (
     continuity_source_problem,
     mv_project_root,
 )
-from shine.mv.timeline import MVRenderWindowPlan, MVTimelineError, sample_mean_luma
+from shine.mv.timeline import (
+    MV_LATENT_HOLD_FRAMES,
+    MVRenderWindowPlan,
+    MVTimelineError,
+    latent_tail_rows,
+)
 from shine.platform_gpu import inspect_gpu_status
 from shine.services import add_audit
 
@@ -220,89 +224,45 @@ def _claim_mv_run(session_factory: sessionmaker, worker_id: str) -> tuple[str, s
         return run.id, run.project_id
 
 
-def _continuity_chain_root(db, job: MVRenderJob) -> MVRenderJob:
-    """The first take of this continuity chain: its look is the established look."""
-    seen: set[str] = set()
-    current = job
-    while current.id not in seen:
-        seen.add(current.id)
-        if not current.continuity_source_job_id:
-            return current
-        upstream = db.get(MVRenderJob, current.continuity_source_job_id)
-        if upstream is None:
-            return current
-        current = upstream
-    return current
-
-
-def _continuity_target_luma(db, job: MVRenderJob, settings: Settings) -> float | None:
-    root = _continuity_chain_root(db, job)
-    if root.trimmed_video_path is None:
-        return None
-    root_video = (settings.data_dir / root.trimmed_video_path).resolve()
-    return sample_mean_luma(root_video, ffmpeg_path=settings.ffmpeg_path)
-
-
-def _normalize_image_exposure(
-    src: Path, target_luma: float, out: Path, *, ffmpeg_path: str
-) -> int | None:
-    """Shift a tail PNG's exposure toward the chain's established luma (RGB 0-255 units)."""
-    mean = sample_mean_luma(src, ffmpeg_path=ffmpeg_path)
-    if mean is None or abs(target_luma - mean) < 1.0:
-        return None
-    offset = int(round(max(-96.0, min(96.0, target_luma - mean))))
-    executable = shutil.which(ffmpeg_path)
-    if not executable:
-        return None
-    expr = f"clip(val+{offset},0,255)"
-    proc = subprocess.run(
-        [
-            executable, "-v", "error", "-y", "-i", str(src),
-            "-vf", f"format=rgb24,lutrgb=r='{expr}':g='{expr}':b='{expr}'",
-            "-frames:v", "1", str(out),
-        ],
-        capture_output=True,
-        timeout=120,
-        check=False,
+def _held_tail_latent(settings: Settings, src_job: MVRenderJob) -> H3ReferenceInput:
+    """The upstream take's own final latent rows, exactly as its renderer saved them."""
+    rel = src_job.tail_latent_path
+    path = (settings.data_dir / rel).resolve() if rel else None
+    if path is None or not path.is_file():
+        raise H3ExecutionError(
+            "MV_HOLD_SOURCE_LATENT_MISSING",
+            "上游任务没有保存尾段潜变量（它早于钉住续写功能渲染，或渲染器未保存），无法原样续写。请重拍上游段。",
+        )
+    if (
+        not src_job.tail_latent_sha256
+        or latent_tail_rows(path) != video_latent_frames(MV_LATENT_HOLD_FRAMES)
+    ):
+        raise H3ExecutionError(
+            "MV_HOLD_SOURCE_LATENT_INVALID",
+            "上游任务的尾段潜变量与钉住续写需要的不一致，无法原样续写。请重拍上游段。",
+        )
+    return H3ReferenceInput(
+        family="latent",
+        path=path,
+        # One name per project, replaced by every take: the renderer offers no way to delete an
+        # upload, and a name per take would leave one file in its input root for every join.
+        filename=f"shine_mv_hold_{src_job.project_id[:8]}.latent",
+        content_type="application/octet-stream",
+        sha256=str(src_job.tail_latent_sha256),
+        role_label="Previous Segment Tail Latent",
     )
-    if proc.returncode != 0 or not out.is_file():
-        return None
-    return offset
-
-
-def _normalize_video_exposure(
-    src: Path, target_luma: float, out: Path, *, ffmpeg_path: str
-) -> int | None:
-    """Shift a context MP4's limited-range Y toward the chain's established luma."""
-    mean = sample_mean_luma(src, ffmpeg_path=ffmpeg_path)
-    if mean is None or abs(target_luma - mean) < 1.0:
-        return None
-    offset = int(round(max(-96.0, min(96.0, (target_luma - mean) * 219.0 / 255.0))))
-    executable = shutil.which(ffmpeg_path)
-    if not executable:
-        return None
-    proc = subprocess.run(
-        [
-            executable, "-v", "error", "-y", "-i", str(src),
-            "-vf", f"lutyuv=y='clip(val+{offset},0,255)',format=yuv420p",
-            "-an", "-c:v", "libx264", "-crf", "15", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            str(out),
-        ],
-        capture_output=True,
-        timeout=300,
-        check=False,
-    )
-    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-        return None
-    return offset
 
 
 def _build_job_references(
     db,
     settings: Settings,
     job: MVRenderJob,
-) -> tuple[list[H3ReferenceInput], int | None, Path | None]:
-    """Assemble hash-verified reference inputs plus optional real tail-frame / video continuity."""
+) -> tuple[list[H3ReferenceInput], int | None, Path | None, H3ReferenceInput | None]:
+    """Assemble the references plus whatever the continuity mode takes from the upstream take.
+
+    The last element is the ``latent_hold`` tail: the upstream take's own final latent rows, kept
+    as they were sampled, so the take continues after them instead of drawing them again.
+    """
     refs: list[H3ReferenceInput] = []
     for item in job.reference_manifest_json or []:
         path = Path(str(item["path"]))
@@ -319,10 +279,8 @@ def _build_job_references(
 
     first_frame_guide_slot: int | None = None
     prev_video_path: Path | None = None
-    if (
-        job.continuity_mode in {"internal_cut", "video_context", "tail_context"}
-        and job.continuity_source_job_id
-    ):
+    hold_latent: H3ReferenceInput | None = None
+    if job.continuity_mode != "independent" and job.continuity_source_job_id:
         # The upstream take must still sit on its segment in the current timeline.
         problem = continuity_source_problem(db, job)
         if problem is not None:
@@ -335,21 +293,16 @@ def _build_job_references(
         src_video = (settings.data_dir / src_job.trimmed_video_path).resolve()
         prev_video_path = src_video
         cont_dir = mv_project_root(settings, job.project_id) / "continuity" / job.id
-        target_luma = _continuity_target_luma(db, job, settings)
+        if job.continuity_mode == "latent_hold":
+            hold_latent = _held_tail_latent(settings, src_job)
+        # Both derivatives go to H3 exactly as the upstream take ended.  The guide exists so the
+        # opening frame equals the upstream's real final frame; shifting it toward any other
+        # exposure turns the cut it is meant to hide into a visible brightness step (measured
+        # 2026-12-10: pulling an 80-luma final frame to the chain root's 59-luma mean put a
+        # -24 luma step on the cut).
         if job.continuity_mode in {"internal_cut", "tail_context"}:
             tail_png = cont_dir / f"tail_from_{src_job.id[:8]}.png"
             extract_last_frame_png(src_video, tail_png, ffmpeg_path=settings.ffmpeg_path)
-            if target_luma is not None:
-                normalized = cont_dir / f"tail_from_{src_job.id[:8]}_exposure.png"
-                offset = _normalize_image_exposure(
-                    tail_png, target_luma, normalized, ffmpeg_path=settings.ffmpeg_path
-                )
-                if offset is not None:
-                    logger.info(
-                        "mv_continuity_exposure_normalized job=%s mode=%s reference=tail offset=%s target=%.2f",
-                        job.id, job.continuity_mode, offset, target_luma,
-                    )
-                    tail_png = normalized
             tail_sha = hashlib.sha256(tail_png.read_bytes()).hexdigest()
             refs.append(
                 H3ReferenceInput(
@@ -371,17 +324,6 @@ def _build_job_references(
                 ffmpeg_path=settings.ffmpeg_path,
                 ffprobe_path=settings.ffprobe_path,
             )
-            if target_luma is not None:
-                normalized = cont_dir / f"ctx_from_{src_job.id[:8]}_exposure.mp4"
-                offset = _normalize_video_exposure(
-                    ctx_mp4, target_luma, normalized, ffmpeg_path=settings.ffmpeg_path
-                )
-                if offset is not None:
-                    logger.info(
-                        "mv_continuity_exposure_normalized job=%s mode=%s reference=context offset=%s target=%.2f",
-                        job.id, job.continuity_mode, offset, target_luma,
-                    )
-                    ctx_mp4 = normalized
             ctx_sha = hashlib.sha256(ctx_mp4.read_bytes()).hexdigest()
             refs.append(
                 H3ReferenceInput(
@@ -394,7 +336,7 @@ def _build_job_references(
                     soundtrack=False,
                 )
             )
-    return refs, first_frame_guide_slot, prev_video_path
+    return refs, first_frame_guide_slot, prev_video_path, hold_latent
 
 
 def _record_run_settled(db, run: MVProductionRun, jobs: list[MVRenderJob]) -> None:
@@ -502,7 +444,7 @@ def run_mv_production_once(
                 attempt_id = att.id
 
                 try:
-                    refs, guide_slot, prev_video_path = _build_job_references(db, settings, job)
+                    refs, guide_slot, prev_video_path, hold_latent = _build_job_references(db, settings, job)
                 except H3ExecutionError as exc:
                     job.status = "FAILED"
                     job.failure_code = exc.code
@@ -547,6 +489,8 @@ def run_mv_production_once(
                     continuity_mode=job.continuity_mode,
                     prev_video_path=prev_video_path,
                     planned_pre_roll_s=planned_pre_roll_s,
+                    hold_latent=hold_latent,
+                    job_id=job.id,
                     variant_id=job.variant_id,
                     accelerator_id=job.accelerator_id,
                     idempotency_key=att.idempotency_key,
@@ -671,6 +615,7 @@ def run_mv_production_once(
                     on_before_submit=_on_before_submit,
                     on_submitted=_on_submitted,
                     on_heartbeat=heartbeat_fn,
+                    poll_timeout_s=window_plan.poll_timeout_s,
                 )
             except ComfySubmissionUncertain as exc:
                 # The ACK could not be recovered by identity: the prompt may or may not be
@@ -715,6 +660,9 @@ def run_mv_production_once(
                         j.raw_video_sha256 = receipt.raw_video_sha256
                         j.trimmed_video_path = receipt.trimmed_video_path.relative_to(settings.data_dir).as_posix()
                         j.trimmed_video_sha256 = receipt.trimmed_video_sha256
+                        if receipt.tail_latent_path is not None and receipt.tail_latent_path.is_file():
+                            j.tail_latent_path = receipt.tail_latent_path.relative_to(settings.data_dir).as_posix()
+                            j.tail_latent_sha256 = receipt.tail_latent_sha256
                         j.measured_frames = receipt.measured_frames
                         j.measured_width = receipt.measured_width
                         j.measured_height = receipt.measured_height

@@ -28,6 +28,8 @@ MAX_BATCH_SHOT_LIMIT = 50
 CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT = "continuous_internal_cut"
 CONTINUITY_POLICY_LEGACY = "legacy"
 DEFAULT_INTERNAL_CUT_PREROLL_S = 0.5
+#: The frame rate every H3 shot is rendered at; a held tail is counted in frames.
+H3_MODEL_FPS = 24.0
 
 
 class PackagePolicyContract(APIModel):
@@ -243,18 +245,43 @@ def shot_boundary_kind(shot_or_spec: Any) -> str:
     return "independent" if mode == "cut" else mode
 
 
+def shot_hold_seconds(shot_or_spec: Any) -> float:
+    """Single projection of the held tail ahead of a shot on the model's timeline (seconds).
+
+    A shot that continues the previous one opens with that shot's real tail, kept as the latents
+    it was sampled with.  The model needs it as context, so it is rendered and then cut at
+    delivery exactly like a pre-roll.  Shots that start on a cut hold nothing.
+    """
+    spec = _spec_of(shot_or_spec)
+    frames = None
+    if spec is None:
+        raw = getattr(shot_or_spec, "spec", shot_or_spec)
+        cont = raw.get("continuity") if isinstance(raw, dict) and isinstance(raw.get("continuity"), dict) else {}
+        frames = cont.get("held_tail_frames")
+    else:
+        frames = spec.continuity.held_tail_frames
+    return round(int(frames or 0) / H3_MODEL_FPS, 3)
+
+
 def shot_pre_roll_seconds(shot_or_spec: Any) -> float:
-    """Single projection of a shot's planned technical pre-roll P (seconds)."""
+    """Single projection of a shot's technical pre-roll P (seconds): the head the story starts after.
+
+    An unbroken continuation has no pre-roll of its own.  One that opens on a held tail carries
+    that tail as its pre-roll, and an in-shot cut carries the cut's pre-roll on top of the tail.
+    Historical shots carry no ``pre_roll_s`` (P == 0), so E == G == duration_target_s.
+    """
     spec = _spec_of(shot_or_spec)
     if spec is None:
         raw = getattr(shot_or_spec, "spec", shot_or_spec)
         cont = raw.get("continuity") if isinstance(raw, dict) and isinstance(raw.get("continuity"), dict) else {}
         if str(cont.get("mode") or "").strip().lower() != "last_frame":
             return 0.0
-        if str(cont.get("boundary_kind") or "").strip().lower() == "continuous":
+        if str(cont.get("boundary_kind") or "").strip().lower() == "continuous" and not cont.get("held_tail_frames"):
             return 0.0
         return round(max(0.0, float(cont.get("pre_roll_s") or 0.0)), 3)
-    if spec.continuity.mode.value != "last_frame" or spec.continuity.boundary_kind == "continuous":
+    if spec.continuity.mode.value != "last_frame":
+        return 0.0
+    if spec.continuity.boundary_kind == "continuous" and not spec.continuity.held_tail_frames:
         return 0.0
     return round(max(0.0, float(spec.continuity.pre_roll_s or 0.0)), 3)
 
@@ -279,6 +306,7 @@ def planned_seconds(shot: Any) -> float:
     Historical shots carry no pre_roll_s (P == 0), so E == G == duration_target_s.
     Internal-cut continuity shots exclude the discarded technical pre-roll P so
     episode planning, shot tables, progress and delivery budgets stay on one truth.
+    A shot that opens on a held tail counts that tail as pre-roll too.
     """
     gen_s = generation_seconds(shot)
     if gen_s <= 0.0:
@@ -287,27 +315,16 @@ def planned_seconds(shot: Any) -> float:
     return round(max(0.0, gen_s - pre_s), 3)
 
 
-def retime_shot_spec_preroll(
+def _shift_shot_timeline(
     spec: ShotSpec,
     *,
-    target_pre_roll_s: float,
-    max_shot_seconds: float | None = None,
-    boundary_kind: str | None = None,
-    mode: str | None = None,
+    delta: float,
+    pre_roll_s: float,
+    boundary_kind: str | None,
+    mode: str | None,
+    held_tail_frames: int | None = None,
 ) -> ShotSpec:
-    """Single authoritative story <-> model timeline converter (t_model = t_story + P).
-
-    Shifts duration_target_s, dialogue, timeline, internal_cuts, and blocking
-    state_changes by ``delta = target_pre_roll_s - current_pre_roll_s`` in one
-    step, refusing any physical length outside [4.0, min(15.0, max_shot_seconds)].
-    """
-    cur_p = shot_pre_roll_seconds(spec)
-    new_p = round(max(0.0, float(target_pre_roll_s)), 3)
-    delta = round(new_p - cur_p, 3)
-    new_gen_s = round(float(spec.duration_target_s) + delta, 3)
-    cap = min(15.0, float(max_shot_seconds)) if max_shot_seconds is not None else 15.0
-    if new_gen_s < 4.0 - 1e-6 or new_gen_s > cap + 1e-6:
-        raise ValueError(f"SHOT_DURATION_OUT_OF_RANGE:{new_gen_s:.3f}:cap={cap:.3f}")
+    """Move a shot's whole model timeline by ``delta`` in one step and name its pre-roll."""
 
     def _shift(t: float) -> float:
         return round(max(0.0, float(t) + delta), 3)
@@ -333,21 +350,112 @@ def retime_shot_spec_preroll(
             ]
         })
     cont_patch: dict[str, Any] = {
-        "pre_roll_s": new_p if new_p > 0.0 else None,
+        "pre_roll_s": pre_roll_s if pre_roll_s > 0.0 else None,
     }
     if boundary_kind is not None:
         cont_patch["boundary_kind"] = boundary_kind
     if mode is not None:
         cont_patch["mode"] = mode
+    if held_tail_frames is not None:
+        cont_patch["held_tail_frames"] = int(held_tail_frames)
     new_cont = spec.continuity.model_copy(update=cont_patch)
     return spec.model_copy(update={
-        "duration_target_s": new_gen_s,
+        "duration_target_s": round(float(spec.duration_target_s) + delta, 3),
         "dialogue": new_dialogue,
         "timeline": new_timeline,
         "internal_cuts": new_cuts,
         "blocking": new_blocking,
         "continuity": new_cont,
     })
+
+
+def retime_shot_spec_preroll(
+    spec: ShotSpec,
+    *,
+    target_pre_roll_s: float,
+    max_shot_seconds: float | None = None,
+    boundary_kind: str | None = None,
+    mode: str | None = None,
+) -> ShotSpec:
+    """Single authoritative story <-> model timeline converter (t_model = t_story + P).
+
+    Shifts duration_target_s, dialogue, timeline, internal_cuts, and blocking
+    state_changes by ``delta = target_pre_roll_s - current_pre_roll_s`` in one
+    step, refusing any physical length outside [4.0, min(15.0, max_shot_seconds)].
+    """
+    cur_p = shot_pre_roll_seconds(spec)
+    new_p = round(max(0.0, float(target_pre_roll_s)), 3)
+    delta = round(new_p - cur_p, 3)
+    new_gen_s = round(float(spec.duration_target_s) + delta, 3)
+    cap = min(15.0, float(max_shot_seconds)) if max_shot_seconds is not None else 15.0
+    if new_gen_s < 4.0 - 1e-6 or new_gen_s > cap + 1e-6:
+        raise ValueError(f"SHOT_DURATION_OUT_OF_RANGE:{new_gen_s:.3f}:cap={cap:.3f}")
+    return _shift_shot_timeline(
+        spec, delta=delta, pre_roll_s=new_p, boundary_kind=boundary_kind, mode=mode,
+    )
+
+
+def retime_shot_spec_for_hold(spec: ShotSpec, hold_seconds: float) -> ShotSpec:
+    """Put a held tail ahead of a shot on the model's timeline (t_model = t_story + P + H).
+
+    The previous shot's kept tail comes first, so dialogue, timeline, story cuts and
+    state changes all move behind it and the take is that much longer.  The story keeps
+    its own length: the director's cap limits the story, not the held head.  The boundary
+    kind is written explicitly, since the tail gives even an unbroken continuation a pre-roll.
+    """
+    hold = round(max(0.0, float(hold_seconds)), 3)
+    if hold <= 0.0 or spec.continuity.held_tail_frames:
+        # Nothing to put ahead of the shot, or the tail is already ahead of it.
+        return spec
+    frames = int(round(hold * H3_MODEL_FPS))
+    anchored = spec.model_copy(update={"continuity": spec.continuity.model_copy(update={
+        "boundary_kind": shot_boundary_kind(spec),
+        "held_tail_frames": frames,
+    })})
+    return _shift_shot_timeline(
+        anchored, delta=hold, pre_roll_s=round(shot_pre_roll_seconds(anchored) + hold, 3),
+        boundary_kind=None, mode=None, held_tail_frames=frames,
+    )
+
+
+def shot_holds_tail(shot_or_spec: Any) -> bool:
+    """Whether a take of this shot opens on the previous take's own final latent rows.
+
+    Read off the shot's plan alone: a shot that continues the previous one has no other way to
+    continue (its final frame is never drawn again from a picture), and a shot that starts on a
+    cut holds nothing.
+    """
+    from shine.h3.mode_policy import HELD_TAIL_MODES
+
+    spec = _spec_of(shot_or_spec)
+    if spec is not None:
+        continuity = spec.continuity
+        return continuity.mode.value in HELD_TAIL_MODES and bool(
+            continuity.previous_job_id or continuity.previous_shot_id
+        )
+    raw = getattr(shot_or_spec, "spec", shot_or_spec)
+    continuity = raw.get("continuity") if isinstance(raw, dict) else None
+    if not isinstance(continuity, dict):
+        return False
+    return str(continuity.get("mode") or "").strip().lower() in HELD_TAIL_MODES and bool(
+        continuity.get("previous_job_id") or continuity.get("previous_shot_id")
+    )
+
+
+def request_shot_spec(shot_or_spec: Any) -> Any:
+    """The spec a take of this shot is generated from.
+
+    The plan's own timeline with the held tail ahead of it (``t_model = t_plan + P + H``).  It is
+    the one converter every reader of the model's clock goes through: the compiler, the
+    manual-prompt editor, the seam trim and the request the Worker executes.  A shot that holds
+    nothing is returned as it is.
+    """
+    spec = _spec_of(shot_or_spec)
+    if spec is None or not shot_holds_tail(spec):
+        return shot_or_spec
+    from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+
+    return retime_shot_spec_for_hold(spec, TAIL_LATENT_FRAMES / H3_MODEL_FPS)
 
 
 def episode_video_seconds(shots: Iterable[Any], *, target_seconds: float) -> float:

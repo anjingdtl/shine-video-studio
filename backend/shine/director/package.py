@@ -895,6 +895,12 @@ def _compiled_shot_blockers(
 
     compiler = H3PromptCompiler()
     problems: list[dict[str, Any]] = []
+    generations_by_shot = {
+        str(entry.get("shot_id") or ""): entry.get("generation")
+        for episode in episodes
+        for entry in (episode.manifest or {}).get("shots", [])
+        if isinstance(entry.get("generation"), dict)
+    }
     for episode in episodes:
         entries = (episode.manifest or {}).get("shots", [])
         ep_shot_ids = [str(entry.get("shot_id") or "") for entry in entries]
@@ -1005,6 +1011,38 @@ def _compiled_shot_blockers(
 
                 dep_ids = shot_continuity_dependency_ids(shot, ep_shot_ids, db=db)
                 if dep_ids or spec.continuity.mode.value != "same_scene_cut":
+                    from shine.director.contracts import shot_holds_tail
+
+                    if frozen_gen is not None and shot_holds_tail(spec):
+                        frozen_resolution = (
+                            frozen_gen.get("mode_resolution")
+                            if isinstance(frozen_gen.get("mode_resolution"), dict) else {}
+                        )
+                        if (str(frozen_gen.get("mode") or "") != GenerationMode.REF2VA.value
+                                or not frozen_resolution.get("holds_tail_latent")):
+                            problems.append(_blocker(
+                                "CONTINUITY_ROUTE_RETIRED",
+                                f"镜头「{shot.name}」的导演包合同还是按旧的接拍方式（把上一镜末帧当首帧重画）"
+                                "冻结的，该方式已被钉住续写取代，请重新生成导演包。",
+                                shot_id=shot.id,
+                            ))
+                            continue
+                        # A continuation holds the previous take's own tail.  A shot taken in a
+                        # keyframe mode keeps none, so these two frozen contracts cannot both run.
+                        source_shot_id = spec.continuity.previous_shot_id or (dep_ids[-1] if dep_ids else None)
+                        source_mode = str((generations_by_shot.get(source_shot_id) or {}).get("mode") or "")
+                        if source_mode in {"I2VA", "FL2VA"}:
+                            source_shot = db.get(Shot, source_shot_id)
+                            source_name = getattr(source_shot, "name", None) or source_shot_id
+                            problems.append(_blocker(
+                                "CONTINUITY_SOURCE_KEYFRAME_MODE",
+                                f"镜头「{shot.name}」接拍自「{source_name}」，但「{source_name}」按 {source_mode}"
+                                "（关键帧模式）拍摄，没有接拍所需的尾段潜变量。"
+                                f"请把「{source_name}」改为 Ref2VA，或把「{shot.name}」改为硬切。",
+                                shot_id=shot.id,
+                                source_shot_id=source_shot_id,
+                            ))
+                            continue
                     is_fl2va_continuity = (
                         shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
                     )

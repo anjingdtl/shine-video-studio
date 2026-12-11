@@ -1,16 +1,20 @@
-"""A later series must continue an earlier one with real derived media.
+"""A later series must continue an earlier one with the earlier take's own tail.
 
 Evidence level
 ---------------
 ``OFFLINE_VERIFIED``.  The physical ComfyUI process and the H3 inference are
-replaced by a fake renderer that returns synthetic test footage.  Every other
-path is the product's own: the resident Worker's scheduling entry, the series
-claim, the batch plan, the source resolution, the FFmpeg derivation of the
-preceding shot's final frame, the request manifest, the preproduction gate
-and the reference upload to the renderer.
+replaced by a fake renderer that returns synthetic test footage and a synthetic
+latent tail.  Every other path is the product's own: the resident Worker's
+scheduling entry, the series claim, the batch plan, the source resolution, the
+ledger record of each take's tail, the request the continuation freezes, the
+preproduction gate and the upload of the held tail to the renderer.
+
+A shot that continues the previous one holds that take's own final latent rows.
+Nothing is derived from the previous shot's pixels, so no frame of it is bound
+as a picture and no reference slot is reserved for it.
 
 Nothing here may be read as a real H3 result: the bytes the renderer returns
-are a test pattern, and the derived frame is a frame of that pattern.
+are a test pattern, and the tail it saves is a tensor of the right shape only.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -35,7 +40,7 @@ from tests.conftest import (
     upload_asset,
 )
 from tests.fake_http import FakeComfyServer
-from tests.test_director_long_form import LOCAL, _confirm_package
+from tests.test_director_long_form import LOCAL
 from tests.test_director_worker_integration import _install_render_boundary
 
 GRAPH = {
@@ -92,7 +97,7 @@ def _chained_studio(client, *, shots: int):
             "profile": profile, "subject": subject}
 
 
-def _plan_and_run(client, studio, *, target_seconds: int, batch_limit: int = 1):
+def _confirm_plan(client, studio, *, target_seconds: int) -> None:
     plan = client.post(
         f"/api/v1/projects/{studio['project']}/episode-plans",
         json={"target_seconds": target_seconds, "tolerance_seconds": 0},
@@ -104,21 +109,143 @@ def _plan_and_run(client, studio, *, target_seconds: int, batch_limit: int = 1):
         json={}, headers=LOCAL,
     )
     assert confirmed.status_code == 200, confirmed.text
-    package = client.post(
-        f"/api/v1/projects/{studio['project']}/director-packages",
-        json={
-            "workflow_profile_id": studio["profile"]["id"],
-            "generation_mode": "Ref2VA",
-            "policy": {"batch_shot_limit": batch_limit, "split_continuity": True},
-        },
-        headers=LOCAL,
-    )
-    assert package.status_code == 201, package.text
-    _confirm_package(client, package.json()["id"])
-    response = client.post(f"/api/v1/projects/{studio['project']}/production-runs",
-                            json={"package_id": package.json()["id"]}, headers=LOCAL)
-    assert response.status_code == 201, response.text
-    return response.json()
+
+
+def _strategy_run(factory, studio, settings, *, batch_limit: int) -> dict:
+    """The strategy-bound package frozen from the confirmed plan, and the run dispatched from it.
+
+    A continuation is held by the per-shot compiled graph, which is how a film is shot; a
+    registered static graph has no node that keeps a tail and cannot continue a shot.
+    """
+    from shine.director.package import build_package, confirm_package
+    from shine.models import Project
+    from shine.production.runner import create_run
+    from shine.strategy import DEFAULT_STRATEGY
+
+    with factory.begin() as db:
+        project = db.get(Project, studio["project"])
+        package = build_package(
+            db, project, settings=settings, strategy=DEFAULT_STRATEGY.model_dump(mode="json"),
+            policy={"batch_shot_limit": batch_limit, "split_continuity": True},
+        )
+        confirm_package(db, package, actor="local-user")
+        run, _created = create_run(db, package, idempotency_key=uuid4().hex, actor="local-user")
+        return {"id": run.id, "package_id": package.id}
+
+
+def _stub_strategy_blockers(monkeypatch) -> None:
+    """The machine's installed weights are not what these tests are about."""
+    import shine.strategy as shine_strategy
+
+    # Every caller imports the adjudicator from ``shine.strategy`` inside its own function, so
+    # this one attribute is the whole surface.  No other module re-exports it.
+    monkeypatch.setattr(shine_strategy, "strategy_blockers", lambda *args, **kwargs: [])
+
+
+def _renderer_that_keeps_tails(monkeypatch, fake_comfy) -> bytes:
+    """Make the fake renderer answer like one whose graphs save each take's tail.
+
+    It lists the node classes of the compiled graph, reports a saved latent next to every video and
+    serves that file; the held tail goes to the input root, where ``LoadLatent`` lists files.
+    """
+    from shine.comfy.client import ComfyUIClient
+    from shine.comfy.graph_compiler import compile_ref2va_workflow
+    from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+    from shine.strategy import DEFAULT_STRATEGY
+    from tests.mv_closeout_support import latent_tail_bytes
+    from tests.test_strategy_worker_submission import _compiled_object_info
+
+    tail = latent_tail_bytes()
+    graph = compile_ref2va_workflow(
+        image_count=1, accelerator_id=DEFAULT_STRATEGY.accelerator_id, low_vram_attention=True,
+        tail_latent=True, hold_latent_frames=TAIL_LATENT_FRAMES, render_frames=192,
+    ).graph
+    fake_comfy.extra_object_info = _compiled_object_info(graph)
+    history_of = fake_comfy._history_record
+
+    def history(prompt_id):
+        record = history_of(prompt_id)
+        if record is None or not record["outputs"]:
+            return record
+        # A renderer saves a tail only when the graph it was given asks for one.
+        graph = record.get("prompt") or {}
+        if any(str(node.get("class_type")) == "SaveLatent" for node in graph.values()):
+            record["outputs"]["92"] = {"latents": [{
+                "filename": "take_00001_.latent", "subfolder": "shine/h3-tail/take", "type": "output",
+            }]}
+        return record
+
+    monkeypatch.setattr(fake_comfy, "_history_record", history)
+    view, upload = ComfyUIClient.view, ComfyUIClient.upload_file
+    served: dict[float, bytes] = {}
+
+    def _asked_seconds() -> float | None:
+        """The length the graph that was just submitted asked the renderer for."""
+        for body in reversed(fake_comfy.submitted_prompts):
+            graph = body.get("prompt") or {}
+            for node in graph.values():
+                inputs = node.get("inputs") or {}
+                if node.get("class_type") == "ComfyMathExpression" and "values.a" in inputs:
+                    return float(inputs["values.a"])
+                if isinstance(inputs.get("duration"), (int, float)):
+                    return float(inputs["duration"])
+        return None
+
+    def view_or_tail(self, filename, **kwargs):
+        if filename.endswith(".latent"):
+            return tail
+        # A take that holds the previous one is rendered that much longer, so the renderer
+        # answers with the length it was asked for instead of one fixed clip.
+        asked = _asked_seconds()
+        if asked is None:
+            return view(self, filename, **kwargs)
+        if asked not in served:
+            served[asked] = make_test_video_bytes(duration_s=asked)
+        return served[asked]
+
+    def upload_reference(self, filename, content, **kwargs):
+        response = upload(self, filename, content, **kwargs)
+        return {**response, "subfolder": ""} if filename.endswith(".latent") else response
+
+    monkeypatch.setattr(ComfyUIClient, "view", view_or_tail)
+    monkeypatch.setattr(ComfyUIClient, "upload_file", upload_reference)
+    return tail
+
+
+def _bindings_with(client, project_id: str, shot_id: str, *, pictures: int) -> list[dict]:
+    """The shot's own bindings followed by ``pictures`` approved reference pictures."""
+    bindings = [{key: row[key] for key in ("asset_id", "use_as", "role", "ordinal")}
+                for row in client.get(f"/api/v1/shots/{shot_id}/bindings").json()]
+    for ordinal in range(1, pictures + 1):
+        asset = upload_asset(client, project_id, content=PNG + bytes([ordinal]), filename=f"ref-{ordinal}.png")
+        approve_lock(client, asset["id"])
+        bindings.append({"asset_id": asset["id"], "use_as": "picture", "ordinal": ordinal})
+    return bindings
+
+
+def _drive(factory, worker, run, *, real, ticks: int, until: str) -> None:
+    for _ in range(ticks):
+        worker.run_configured_once(factory, None, "worker-continuity", settings=real)
+        with factory() as db:
+            if db.get(ProductionRun, run["id"]).status == until:
+                break
+
+
+def _assert_holds_the_preceding_take(db, job: Job, source: Job) -> None:
+    """``job`` continues ``source`` by holding that take's own tail and binds no picture of it."""
+    manifest = job.request.get("reference_manifest") or []
+    assert not [ref for ref in manifest if ref.get("role") == "continuity_derivative"]
+    hold = job.request["hold_latent"]
+    assert hold["source_job_id"] == source.id
+    assert hold["sha256"] == source.tail_latent_sha256
+    assert hold["frames"] == 39
+    artifact = db.get(MediaArtifact, hold["artifact_id"])
+    assert artifact.artifact_kind == "continuity" and artifact.is_mock is False
+    assert artifact.content_type == "application/x-safetensors"
+    assert artifact.provenance["kind"] == "continuity_derivative_v1"
+    assert artifact.provenance["mode"] == "latent_tail"
+    assert artifact.provenance["source"]["job_id"] == source.id
+    assert artifact.provenance["source"]["shot_id"] == source.shot_id
 
 
 @pytest.fixture
@@ -130,11 +257,51 @@ def fake_comfy():
         server.stop()
 
 
-@pytest.mark.parametrize(("batch_limit", "remove_picture"), [(1, False), (2, False), (1, True)])
-def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
-    api, monkeypatch, fake_comfy, batch_limit, remove_picture,
-):
-    from shine import services, worker
+def test_a_continued_shot_takes_one_reference_slot_for_the_shot_it_continues(api, monkeypatch, fake_comfy):
+    """Eight references of its own plus the continuation fill the limit exactly."""
+    from shine import worker
+
+    client, factory, settings = api
+    if not _has_ffmpeg(settings):
+        pytest.skip("FFmpeg/FFprobe is not installed")
+    real = replace(settings, render_provider="comfyui")
+    fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
+    tail = _renderer_that_keeps_tails(monkeypatch, fake_comfy)
+    _stub_strategy_blockers(monkeypatch)
+    studio = _chained_studio(client, shots=2)
+    first, second = [row["id"] for row in studio["shots"]]
+    saved = client.put(f"/api/v1/shots/{second}/bindings", headers=LOCAL,
+                       json={"bindings": _bindings_with(client, studio["project"], second, pictures=7)})
+    assert saved.status_code == 200, saved.text
+    _confirm_plan(client, studio, target_seconds=12)
+    monkeypatch.setattr("shine.worker._managed_recipe", lambda _s: {"renderer": {"instance_id": "i"}})
+    renders: list[str] = []
+    _install_render_boundary(monkeypatch, fake_comfy, renders)
+    run = _strategy_run(factory, studio, real, batch_limit=1)
+
+    readiness = client.get(f"/api/v1/director-packages/{run['package_id']}/readiness").json()
+    assert not any(row["code"] == "H3_REFERENCE_LIMIT" for row in readiness["blockers"]), readiness["blockers"]
+    _drive(factory, worker, run, real=real, ticks=100, until="COMPLETED")
+
+    assert client.get(f"/api/v1/production-runs/{run['id']}").json()["status"] == "COMPLETED"
+    assert len(renders) == 2
+    with factory() as db:
+        source = db.scalar(select(Job).where(Job.shot_id == first))
+        final = db.scalar(select(Job).where(Job.shot_id == second))
+        assert final.status == "PASSED"
+        # The continuation occupies one slot of the budget but binds no reference of its own.
+        assert len(final.request["reference_manifest"]) == 8
+        _assert_holds_the_preceding_take(db, final, source)
+        # The first take wrote its own tail because the second shot continues from it.
+        assert source.tail_latent_sha256 == hashlib.sha256(tail).hexdigest()
+        assert (settings.data_dir / source.tail_latent_path).read_bytes() == tail
+    assert sum(upload["filename"].startswith("shine_tail_") for upload in fake_comfy.uploads) == 1
+
+
+@pytest.mark.parametrize("batch_limit", [1, 2])
+def test_reference_limit_is_visible_and_the_original_run_can_resume(api, monkeypatch, fake_comfy, batch_limit):
+    """Ten references of its own are over the limit by themselves, and the run resumes once one goes."""
+    from shine import worker
     from shine.comfyops.production_series import mark_series_released
 
     client, factory, settings = api
@@ -142,23 +309,17 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
         pytest.skip("FFmpeg/FFprobe is not installed")
     real = replace(settings, render_provider="comfyui")
     fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
-    shot_count = 3 if remove_picture else 2
-    studio = _chained_studio(client, shots=shot_count)
+    _renderer_that_keeps_tails(monkeypatch, fake_comfy)
+    _stub_strategy_blockers(monkeypatch)
+    studio = _chained_studio(client, shots=3)
     first, second = [row["id"] for row in studio["shots"][:2]]
-    bindings = client.get(f"/api/v1/shots/{second}/bindings").json()
-    bindings = [{key: row[key] for key in ("asset_id", "use_as", "role", "ordinal")} for row in bindings]
-    picture_slots = {f"reference_picture_{index}": "" for index in range(1, 9)}
-    for ordinal in range(1, 9):
-        asset = upload_asset(client, studio["project"], content=PNG + bytes([ordinal]), filename=f"ref-{ordinal}.png")
-        approve_lock(client, asset["id"])
-        bindings.append({"asset_id": asset["id"], "use_as": "picture", "ordinal": ordinal})
+    bindings = _bindings_with(client, studio["project"], second, pictures=8)
+    assert len(bindings) == 9
     saved = client.put(f"/api/v1/shots/{second}/bindings", json={"bindings": bindings}, headers=LOCAL)
     assert saved.status_code == 200, saved.text
-    studio["profile"] = register_workflow_profile(client, mode="Ref2VA", graph={
-        **GRAPH, "1": {**GRAPH["1"], "inputs": {**GRAPH["1"]["inputs"], **picture_slots}},
-    }, parameter_map={**PARAM_MAP, **{key: f"1.inputs.{key}" for key in picture_slots}})
+    _confirm_plan(client, studio, target_seconds=18)
 
-    renders = []
+    renders: list[str] = []
     monkeypatch.setattr("shine.worker._managed_recipe", lambda _s: {"renderer": {"instance_id": "i"}})
     _install_render_boundary(monkeypatch, fake_comfy, renders)
     render = worker._run_managed_loop
@@ -173,22 +334,21 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
         return shots
 
     monkeypatch.setattr(worker, "_run_managed_loop", render_and_record_release)
-    # Recreate a run started before the package reserved the preceding frame.
-    # The real request compiler and both worker loops are still in use.
+    # Recreate a run started before the package reserved the continuation's slot: the real request
+    # compiler and both worker loops are still in use, only the pre-flight gate is the old one.
+    from shine import services
+
     with monkeypatch.context() as legacy:
         legacy.setattr(services, "validate_shot_reference_capacity", lambda *args, **kwargs: None)
-        run = _plan_and_run(client, studio, target_seconds=shot_count * 6, batch_limit=batch_limit)
-        url = f"/api/v1/production-runs/{run['id']}"
-        for _ in range(100):
-            worker.run_configured_once(factory, None, "worker-reference-limit", settings=real)
-            with factory() as db:
-                if db.get(ProductionRun, run["id"]).status == "NEEDS_REVIEW":
-                    break
+        run = _strategy_run(factory, studio, real, batch_limit=batch_limit)
+    url = f"/api/v1/production-runs/{run['id']}"
+    _drive(factory, worker, run, real=real, ticks=100, until="NEEDS_REVIEW")
     assert len(renders) == 1
     readiness = client.get(f"/api/v1/director-packages/{run['package_id']}/readiness").json()
     assert not readiness["startable"]
     issue = next(row for row in readiness["blockers"] if row["code"] == "H3_REFERENCE_LIMIT")
     assert issue["shot_id"] == second
+    # The continuation occupies one reference slot like any other reference does.
     assert issue["details"] == {"family": "image", "actual": 10, "limit": 9, "reserved": 1}
 
     blocked = client.get(url).json()
@@ -202,10 +362,6 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
         assert item.job_id is None and item.status == "BLOCKED" and item.shot_id == second
         original = db.scalar(select(Job).where(Job.shot_id == first))
         first_job_id, first_artifact_id = original.id, original.artifact_id
-        # The reported pre-upgrade run still has a PENDING item and the
-        # exception was stringified on the series instead of naming the shot.
-        item.status, item.failure_code = "PENDING", None
-        item.series.failure_code = "SERIES_ITEM_JOB_BLOCKED:{'code': 'H3_REFERENCE_LIMIT'}"
 
     denied = client.post(f"{url}/resume", json={}, headers=LOCAL).json()
     assert denied["status"] == "NEEDS_REVIEW" and denied["blockers"][0] == notice
@@ -217,15 +373,11 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
 
     selection = {"expected_state_version": blocked["state_version"]}
     removed_asset_id = bindings[1]["asset_id"]
-    if remove_picture:
-        selection["remove_reference"] = {"shot_id": second, "asset_id": removed_asset_id}
-        wrong_target = {"remove_reference": {"shot_id": first, "asset_id": removed_asset_id}}
-        wrong_type = {"remove_reference": {"shot_id": second, "asset_id": bindings[0]["asset_id"]}}
-        assert client.post(f"{url}/resume", json={**selection, **wrong_type}, headers=LOCAL).status_code == 409
-        assert len(client.get(f"/api/v1/shots/{second}/bindings").json()) == 9
-    else:
-        selection["cut_shot_id"] = second
-        wrong_target = {"cut_shot_id": first}
+    selection["remove_reference"] = {"shot_id": second, "asset_id": removed_asset_id}
+    wrong_target = {"remove_reference": {"shot_id": first, "asset_id": removed_asset_id}}
+    wrong_type = {"remove_reference": {"shot_id": second, "asset_id": bindings[0]["asset_id"]}}
+    assert client.post(f"{url}/resume", json={**selection, **wrong_type}, headers=LOCAL).status_code == 409
+    assert len(client.get(f"/api/v1/shots/{second}/bindings").json()) == 9
     wrong_shot = client.post(f"{url}/resume", json={**selection, **wrong_target}, headers=LOCAL)
     assert wrong_shot.status_code == 409
     wrong_version = client.post(f"{url}/resume", json={**selection, "expected_state_version": 0}, headers=LOCAL)
@@ -235,28 +387,24 @@ def test_last_frame_reference_limit_is_visible_and_the_original_run_can_resume(
     assert resumed.json()["status"] == "RUNNING"
     assert client.post(f"{url}/resume", json=selection, headers=LOCAL).status_code == 409
 
-    for _ in range(100):
-        worker.run_configured_once(factory, None, "worker-reference-limit", settings=real)
-        with factory() as db:
-            if db.get(ProductionRun, run["id"]).status == "COMPLETED":
-                break
+    _drive(factory, worker, run, real=real, ticks=100, until="COMPLETED")
     assert client.get(url).json()["status"] == "COMPLETED"
-    assert len(renders) == shot_count
+    assert len(renders) == 3
     with factory() as db:
         assert db.get(Job, first_job_id).artifact_id == first_artifact_id
+        source = db.get(Job, first_job_id)
         final = db.scalar(select(Job).where(Job.shot_id == second))
         assert final.status == "PASSED"
         manifest = final.request["reference_manifest"]
-        assert len(manifest) == 9
-        assert final.request["shot_spec"]["continuity"]["mode"] == ("last_frame" if remove_picture else "cut")
-        if remove_picture:
-            assert removed_asset_id not in {ref["asset_id"] for ref in manifest}
-            assert removed_asset_id not in db.get(Shot, second).spec["required_asset_ids"]
-            derived, = [ref for ref in manifest if ref.get("role") == "continuity_derivative"]
-            assert db.get(MediaArtifact, derived["asset_id"]).provenance["source"]["job_id"] == first_job_id
+        # The held tail takes a slot in the budget but is not a reference of its own.
+        assert len(manifest) == 8
+        assert removed_asset_id not in {ref["asset_id"] for ref in manifest}
+        assert removed_asset_id not in db.get(Shot, second).spec["required_asset_ids"]
+        assert final.request["shot_spec"]["continuity"]["mode"] == "last_frame"
+        _assert_holds_the_preceding_take(db, final, source)
 
 
-def test_a_later_series_binds_the_earlier_series_real_media(api, monkeypatch, fake_comfy):
+def test_a_later_series_binds_the_earlier_series_real_tail(api, monkeypatch, fake_comfy):
     """Four chained shots, one shot per batch: three of them cross a series."""
     from shine import worker
 
@@ -265,19 +413,16 @@ def test_a_later_series_binds_the_earlier_series_real_media(api, monkeypatch, fa
         pytest.skip("FFmpeg/FFprobe is not installed")
     real = replace(settings, render_provider="comfyui")
     fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
-
+    tail = _renderer_that_keeps_tails(monkeypatch, fake_comfy)
+    _stub_strategy_blockers(monkeypatch)
     studio = _chained_studio(client, shots=4)
-    run = _plan_and_run(client, studio, target_seconds=24)
+    _confirm_plan(client, studio, target_seconds=24)
+    run = _strategy_run(factory, studio, real, batch_limit=1)
 
     monkeypatch.setattr("shine.worker._managed_recipe", lambda _s: {"renderer": {"instance_id": "i"}})
     render_calls: list[str] = []
     _install_render_boundary(monkeypatch, fake_comfy, render_calls)
-
-    for _ in range(300):
-        worker.run_configured_once(factory, None, "worker-continuity", settings=real)
-        with factory() as db:
-            if db.get(ProductionRun, run["id"]).status == "COMPLETED":
-                break
+    _drive(factory, worker, run, real=real, ticks=300, until="COMPLETED")
 
     with factory() as db:
         state = db.get(ProductionRun, run["id"])
@@ -298,48 +443,42 @@ def test_a_later_series_binds_the_earlier_series_real_media(api, monkeypatch, fa
             )
         ).all())
 
-    assert state.status == "COMPLETED", state.status
-    assert len(batches) == 4, "the chain must be split into one batch per shot"
-    assert len(series) == 4, "every batch owns its own production series"
-    assert len(render_calls) == 4, "the renderer was asked for one shot per batch"
+        assert state.status == "COMPLETED", state.status
+        assert len(batches) == 4, "the chain must be split into one batch per shot"
+        assert len(series) == 4, "every batch owns its own production series"
+        assert len(render_calls) == 4, "the renderer was asked for one shot per batch"
 
-    shot_ids = [shot["id"] for shot in studio["shots"]]
-    for index, shot_id in enumerate(shot_ids):
-        job = jobs[shot_id]
-        assert job.status == "PASSED", (shot_id, job.status, job.failure_code)
-        manifest = job.request.get("reference_manifest") or []
-        refs = [ref for ref in manifest if ref.get("role") == "continuity_derivative"]
-        if index == 0:
-            assert refs == [], "the first shot of the film continues nothing"
-            continue
-        assert len(refs) == 1, "a continuation carries exactly one derived reference"
-        derived = refs[0]
-        assert derived["content_type"] == "image/png"
-        # The derived reference points at the job that really produced the
-        # preceding shot, never at an unrelated or newer take.
-        source_job = jobs[shot_ids[index - 1]]
-        artifact = next(a for a in derivatives if a.id == derived["asset_id"])
-        assert artifact.provenance["source"]["job_id"] == source_job.id
-        assert artifact.provenance["source"]["shot_id"] == shot_ids[index - 1]
-        assert artifact.provenance["mode"] == "last_frame"
-        assert artifact.is_mock is False
-        assert derived["label"] in job.request["compiled_prompt"], (
-            "the compiled prompt must name the derived reference"
-        )
+        shot_ids = [shot["id"] for shot in studio["shots"]]
+        for index, shot_id in enumerate(shot_ids):
+            job = jobs[shot_id]
+            assert job.status == "PASSED", (shot_id, job.status, job.failure_code)
+            # A take writes its own tail exactly when a later shot continues from it, and the
+            # bytes are the ones the renderer saved.
+            if index < len(shot_ids) - 1:
+                assert job.request["tail_latent"] is True
+                assert job.tail_latent_sha256 == hashlib.sha256(tail).hexdigest()
+                assert (settings.data_dir / job.tail_latent_path).read_bytes() == tail
+            else:
+                # The last shot of the film is continued by nobody: it renders the graph it
+                # always rendered.
+                assert not job.request.get("tail_latent", False)
+                assert job.tail_latent_path is None
+                continue
+            if index == 0:
+                # The first shot of the film continues nothing, so it holds no tail.
+                assert not job.request.get("hold_latent")
+                continue
+            # The held tail is the job that really produced the preceding shot, never an
+            # unrelated or a newer take.
+            _assert_holds_the_preceding_take(db, job, jobs[shot_ids[index - 1]])
 
-    # The derived bytes are real decoded frames, not the master's image.
-    assert len(derivatives) == 3
-    for artifact in derivatives:
-        payload = (settings.data_dir / artifact.storage_path).read_bytes()
-        assert payload.startswith(b"\x89PNG\r\n\x1a\n"), "the derivative must be a real PNG frame"
-        assert hashlib.sha256(payload).hexdigest() == artifact.sha256
+        assert len(derivatives) == 3
+        for artifact in derivatives:
+            payload = (settings.data_dir / artifact.storage_path).read_bytes()
+            assert hashlib.sha256(payload).hexdigest() == artifact.sha256
 
-    # The renderer really received the derived reference bytes.
-    uploaded = {upload["filename"] for upload in fake_comfy.uploads}
-    for artifact in derivatives:
-        assert f"shine_{artifact.id}.png" in uploaded, (
-            "the derived reference was never uploaded to the renderer"
-        )
+    # The renderer really received each held tail.
+    assert sum(upload["filename"].startswith("shine_tail_") for upload in fake_comfy.uploads) == 3
 
 
 def test_a_continuation_without_a_passed_source_never_renders(api, monkeypatch, fake_comfy):

@@ -67,7 +67,7 @@ def test_tail_context_binds_tail_frame_guide_and_context_clip(tmp_path: Path) ->
         studio.finish_job(source)
         db.flush()
 
-        refs, guide_slot, prev_video = _build_job_references(db, studio.settings, job)
+        refs, guide_slot, prev_video, hold = _build_job_references(db, studio.settings, job)
 
         images = [ref for ref in refs if ref.family == "image"]
         videos = [ref for ref in refs if ref.family == "video"]
@@ -76,6 +76,7 @@ def test_tail_context_binds_tail_frame_guide_and_context_clip(tmp_path: Path) ->
         assert [ref.role_label for ref in videos] == ["Previous Segment Context Clip"]
         assert videos[0].soundtrack is False
         assert prev_video is not None and prev_video.is_file()
+        assert hold is None
         assert all(ref.path.is_file() for ref in refs)
 
         seg = db.scalar(

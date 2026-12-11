@@ -207,9 +207,11 @@ def manual_status_for(db, shot: Shot, row: ShotPromptRevision) -> str | None:
     so identical references and identical quoted facts imply the identical mode:
     the cheap comparison is also the exact one.
     """
+    from shine.director.contracts import request_shot_spec
     from shine.services import manifest_from_shot_bindings
 
-    spec = _spec_of(shot)
+    # The timeline the request is compiled on: a continued shot's sits behind its held tail.
+    spec = request_shot_spec(_spec_of(shot))
     manifest = manifest_from_shot_bindings(db, shot)
     if list(row.reference_set or []) != reference_signature(manifest):
         return REASON_REFERENCES_CHANGED
@@ -619,10 +621,13 @@ def _prompt_preview_body(db, project, shot: Shot):
 
 def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False) -> dict[str, Any]:
     """The prompt a person would edit: the compiler's preview plus the frozen row."""
+    # The timeline the prompt is written on: a continued shot's sits behind its held tail, so the
+    # dialogue and the duration the editor shows are the ones the compiler and the request use.
+    from shine.director.contracts import request_shot_spec
     from shine.media.continuity import resolve_next_first_frame_source
     from shine.services import make_render_request
 
-    spec = _spec_of(shot)
+    spec = request_shot_spec(_spec_of(shot))
     frozen = _latest(db, shot.id, "FROZEN")
     _next_job, next_first_info = resolve_next_first_frame_source(db, project.id, shot)
     payload: dict[str, Any] = {
@@ -748,7 +753,9 @@ def save_shot_prompt(
         db, project, shot, _prompt_preview_body(db, project, shot),
         ignore_manual_prompt=True, require_ref2va=True)
     manifest = request.reference_manifest
-    spec = _spec_of(shot)
+    # Read off the request itself: a continued shot's lines sit behind its held tail on the
+    # timeline the render speaks them on.
+    spec = request.shot_spec
     references = reference_signature(manifest)
     content = content_signature(spec)
     sections = split_h3_sections(text, mode)

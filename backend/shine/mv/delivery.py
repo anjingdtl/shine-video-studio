@@ -35,7 +35,6 @@ from shine.mv.timeline import (
     MVTimelineError,
     count_decoded_video_frames,
     probe_music_master,
-    sample_mean_luma,
 )
 
 DELIVERY_PROFILES = ("stream_copy", "lossless_master", "high_quality_aac")
@@ -218,38 +217,17 @@ def concat_mv_video_segments(
     cmd: list[str] = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
-    exposure_alignment: list[dict[str, Any]] = []
-    target_luma: float | None = None
+    # Segments are joined exactly as rendered.  Shifting each one's mean luma toward the first
+    # segment's (the 2026-12-10 close-out fix for a chain that drifted dark every segment) puts
+    # a step on every join whose neighbours merely differ in framing: a held continuation is
+    # seamless by construction, and three such 8s takes of one shot measured mean luma 62.6 /
+    # 56.8 / 65.4 as the camera moved in.  The drift itself ended with the held continuation.
     for idx, seg in enumerate(ordered):
         cmd.extend(["-i", str(seg.video_path)])
-        mean_luma = sample_mean_luma(seg.video_path, ffmpeg_path=ffmpeg_path)
-        if idx == 0:
-            target_luma = mean_luma
-        luma_offset = 0.0
-        adjusted = False
-        if mean_luma is not None and target_luma is not None:
-            # The sampled mean is full-range gray; x264 candidates carry limited-range Y,
-            # so the plane offset is scaled by BT.601's 219/255 before it is applied.
-            gap = (target_luma - mean_luma) * 219.0 / 255.0
-            if abs(gap) >= 1.0:
-                luma_offset = max(-96.0, min(96.0, round(gap)))
-                adjusted = True
-        exposure_alignment.append(
-            {
-                "ordinal": seg.ordinal,
-                "source_mean_luma": round(mean_luma, 2) if mean_luma is not None else None,
-                "target_mean_luma": round(target_luma, 2) if target_luma is not None else None,
-                "luma_offset": luma_offset if adjusted else 0.0,
-                "applied": adjusted,
-            }
-        )
-        exposure_filter = (
-            f"lutyuv=y='clip(val+{int(luma_offset)},0,255)'," if adjusted else ""
-        )
         filter_parts.append(
             f"[{idx}:v:0]trim=start_frame=0:end_frame={seg.expected_frames},"
             f"setpts=PTS-STARTPTS,"
-            f"scale={width}:{height}:flags=lanczos,setsar=1,{exposure_filter}format=yuv420p[v{idx}]"
+            f"scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
     filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ordered)}:v=1:a=0,setpts=N/({fps_expr})/TB[vout]")
@@ -307,7 +285,6 @@ def concat_mv_video_segments(
         "height": measured_h,
         "fps": measured_fps,
         "duration_s": float(Fraction(measured_frames * fps_den, fps_num)),
-        "exposure_alignment": exposure_alignment,
     }
 
 

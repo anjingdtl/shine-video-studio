@@ -325,7 +325,7 @@ def unfreeze_shot_prompt(project_id: str, shot_id: str, actor: Operator, db: DBS
 
 
 class ShotGenerationModeBody(APIModel):
-    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "L2VA", "FL2VA"] | None = None
     motion_lora_preset: str | None = Field(default=None, max_length=80)
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
 

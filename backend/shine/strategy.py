@@ -146,7 +146,7 @@ class GenerationStrategy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     schema_version: Literal["1"] = "1"
-    generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
+    generation_mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"] = "Ref2VA"
     model_variant_id: str = Field(default="h3-ref2va-int8-convrot", max_length=64)
     # Schema 1 also reads partial strategies persisted by older series.
     accelerator_id: str = Field(default="pdd8", max_length=32)
@@ -184,7 +184,7 @@ class GenerationStrategy(BaseModel):
 
     def for_shot_mode(self, mode: Literal["Ref2VA", "I2VA", "FL2VA"]) -> GenerationStrategy:
         """Project a project/series-level strategy onto one concrete shot mode."""
-        if mode not in {"Ref2VA", "I2VA", "FL2VA"}:
+        if mode not in {"Ref2VA", "I2VA", "L2VA", "FL2VA"}:
             raise ValueError(f"STRATEGY_MODE_UNSUPPORTED: unsupported shot mode {mode}")
         if mode == "Ref2VA":
             if self.generation_mode == "Ref2VA":
@@ -284,14 +284,14 @@ def project_strategy_for_shot_mode(
       per shot with explicit ``excluded_features`` and warnings rather than
       blocking the whole batch or pretending they ran.
     """
-    if mode not in {"Ref2VA", "I2VA", "FL2VA"}:
+    if mode not in {"Ref2VA", "I2VA", "L2VA", "FL2VA"}:
         raise ValueError(f"STRATEGY_MODE_UNSUPPORTED: unsupported shot mode {mode}")
 
     effective = strategy.for_shot_mode(mode)
     excluded: list[dict[str, object]] = []
     warnings: list[str] = []
 
-    if mode in {"I2VA", "FL2VA"}:
+    if mode in {"I2VA", "L2VA", "FL2VA"}:
         if strategy.second_pass.enabled:
             recipe_id = strategy.second_pass.recipe_id
             if recipe_id == LMS_SECOND_PASS_RECIPE:
@@ -766,7 +766,7 @@ def strategy_blockers(strategy: GenerationStrategy, db, settings=None) -> list[d
     falls back to another variant, accelerator or backend.
     """
     blockers: list[dict] = []
-    if strategy.generation_mode in {"I2VA", "FL2VA"}:
+    if strategy.generation_mode in {"I2VA", "L2VA", "FL2VA"}:
         if strategy.model_variant_id != FL2VA_VARIANT_ID:
             blockers.append({
                 "code": "MODEL_VARIANT_MODE_MISMATCH",

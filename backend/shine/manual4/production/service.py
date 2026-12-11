@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.comfy.latent_tail import TAIL_LATENT_FRAMES, hold_render_frames
 from shine.foundation.h3 import (
     LMS_SECOND_PASS_RECIPE,
     MAX_AUDIO_SLOTS,
@@ -185,7 +186,7 @@ def _serialize_run(
 def _m4_shot_mode_settings(shot: M4Shot) -> tuple[str | None, dict[str, str], str]:
     span = shot.source_span if isinstance(shot.source_span, dict) else {}
     raw_override = str(span.get("generation_mode_override") or "").strip()
-    override = raw_override if raw_override in {"Ref2VA", "I2VA", "FL2VA"} else None
+    override = raw_override if raw_override in {"Ref2VA", "I2VA", "L2VA", "FL2VA"} else None
     raw_roles = span.get("frame_roles") if isinstance(span.get("frame_roles"), dict) else {}
     frame_roles = {
         str(k): str(v)
@@ -272,7 +273,10 @@ def _resolve_m4_shot_mode(
         has_audio_reference=bool(aud_items),
         has_video_reference=bool(vid_items),
         subject_count=len(char_imgs),
-        picture_count=len(img_items) - len(char_imgs),
+        picture_count=len([
+            m for m in img_items
+            if str(m.get("family") or "").lower() != "continuity" and m not in char_imgs
+        ]),
         scene_picture_count=len(scene_imgs),
         first_frame_bound=first_id is not None,
         last_frame_bound=last_id is not None,
@@ -1260,8 +1264,25 @@ def _build_snapshot_payload(
             effective_strategy_sha256,
             (shot_mode, eff_strategy.model_dump(mode="json"), shot_resolved_loras),
         )
-        extra_last_frame = 1 if (has_continuity_source and not is_fl2va_shot) else 0
-        guide_slot = (img_count + 1) if (has_continuity_source and not is_fl2va_shot) else None
+        # A shot that continues the previous one holds that shot's own final latent rows: no
+        # picture slot is added, and its render carries the held head before its own seconds.
+        # A real Ref2VA take writes its own rows only when the next shot continues from it, so a
+        # shot nobody continues from renders the graph it always rendered.
+        hold_frames = TAIL_LATENT_FRAMES if mode_res.holds_tail_latent else 0
+        continued_from = next_sh_obj is not None and next_sh_obj.continuity_mode == "last_frame"
+        extra_last_frame = 0
+        guide_slot = None
+        tail_inputs: dict[str, Any] = {
+            "tail_latent": provider == "comfyui" and not is_fl2va_shot and bool(continued_from),
+            **(
+                {
+                    "hold_latent_frames": hold_frames,
+                    "render_frames": hold_render_frames(round(float(sh.target_seconds) * 24)),
+                }
+                if hold_frames
+                else {}
+            ),
+        }
         user_video_slots = [
             idx
             for idx, item in enumerate(
@@ -1289,6 +1310,7 @@ def _build_snapshot_payload(
                 first_frame_guide_slot=guide_slot,
                 style_loras=shot_resolved_loras,
                 motion_loras=motion_loras,
+                **tail_inputs,
             )
         except M4GraphCompileError as exc:
             raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
@@ -1350,6 +1372,8 @@ def _build_snapshot_payload(
                 "tail_continuity_mode": tail_cm,
                 "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
                 "uses_continuity_last_frame": bool(mode_res.uses_continuity_last_frame),
+                "latent_hold_frames": hold_frames,
+                "tail_latent": tail_inputs["tail_latent"],
                 "next_first_frame_job_id": (
                     next_first_job.id if mode_res.uses_continuity_last_frame and next_first_job is not None else None
                 ),
@@ -1446,6 +1470,8 @@ def _build_snapshot_payload(
                     "reference_manifest_sha256": i["reference_manifest_sha256"],
                     "recipe_sha256": i["recipe_sha256"],
                     "uses_continuity_last_frame": bool(i.get("uses_continuity_last_frame")),
+                    "latent_hold_frames": i.get("latent_hold_frames", 0),
+                    "tail_latent": bool(i.get("tail_latent")),
                     "next_first_frame_job_id": i.get("next_first_frame_job_id"),
                 }
                 for i in items
@@ -1676,6 +1702,7 @@ def create_production_run(
             anchor_job_id=eff_anchor_job_id,
             provider=provider,
             execution_generation=2,
+            hold_overlap_frames=int(item.get("latent_hold_frames") or 0),
             status="QUEUED",
             state_version=1,
         )

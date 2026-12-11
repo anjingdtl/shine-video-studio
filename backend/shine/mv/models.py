@@ -285,6 +285,10 @@ class MVRenderJob(Base):
     raw_video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     trimmed_video_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     trimmed_video_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The take's own final video latent rows (ComfyUI ``SaveLatent``), written once at
+    # completion.  A ``latent_hold`` continuation holds exactly these, never a re-encoding.
+    tail_latent_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    tail_latent_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     measured_frames: Mapped[int | None] = mapped_column(Integer, nullable=True)
     measured_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     measured_height: Mapped[int | None] = mapped_column(Integer, nullable=True)

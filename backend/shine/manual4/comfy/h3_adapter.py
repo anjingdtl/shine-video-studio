@@ -89,6 +89,9 @@ def compile_m4_h3_workflow(
     low_vram_attention: bool | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
 ) -> CompiledWorkflow:
     """Single mode-aware graph compiler adapter for Manual4 (Ref2VA / I2VA / FL2VA)."""
     _ = (aspect_ratio, resolution_scale)
@@ -107,6 +110,9 @@ def compile_m4_h3_workflow(
             low_vram_attention=low_vram_attention,
             style_loras=style_loras,
             motion_loras=motion_loras,
+            tail_latent=tail_latent,
+            hold_latent_frames=hold_latent_frames,
+            render_frames=render_frames,
         )
     except (GraphCompileError, H3ExecutionError) as exc:
         code_map = {

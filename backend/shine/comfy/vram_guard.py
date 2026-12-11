@@ -78,17 +78,24 @@ def low_vram_threshold_from_env(
     return value
 
 
+#: MiniMax-H3's temporal frame grid: every clip is ``17k + 5`` frames, and its video latent
+#: ``5k + 2`` rows.  One definition for the window planner, the graph compiler and this module.
+H3_FRAME_GRID = 17
+H3_FRAME_GRID_OFFSET = 5
+H3_LATENT_ROWS_PER_GRID = 5
+
+
 def align_h3_frame_count(duration_s: float, *, fps: float = 24.0) -> int:
     """Mirror ``graph_compiler.LENGTH_EXPRESSION`` on the 17k+5 frame grid at 24 fps."""
-    raw = max(5, round(float(duration_s) * fps))
-    return raw + (5 - (raw % 17)) % 17
+    raw = max(H3_FRAME_GRID_OFFSET, round(float(duration_s) * fps))
+    return raw + (H3_FRAME_GRID_OFFSET - (raw % H3_FRAME_GRID)) % H3_FRAME_GRID
 
 
 def video_latent_frames(frame_count: int) -> int:
     """Mirror ``comfy_extras.nodes_minimax_h3.video_latent_t`` (17k+5 -> 5k+2)."""
-    if frame_count <= 5:
+    if frame_count <= H3_FRAME_GRID_OFFSET:
         return 2
-    return ((frame_count - 5) // 17) * 5 + 2
+    return ((frame_count - H3_FRAME_GRID_OFFSET) // H3_FRAME_GRID) * H3_LATENT_ROWS_PER_GRID + 2
 
 
 def estimate_h3_attention_tokens(

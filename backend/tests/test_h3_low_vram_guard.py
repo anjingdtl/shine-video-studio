@@ -343,7 +343,14 @@ class _ScriptedOOMComfyClient:
         self.output_bytes = b"\x00\x00\x00\x18ftypmp42fake-h3-video"
 
     def object_info(self) -> dict[str, Any]:
-        cw = compile_h3_ref2va_graph(image_count=4, audio_count=2, low_vram_attention=True)
+        # A take another shot continues from writes its own final latent rows, so the renderer
+        # this fake stands for has the tail nodes too.
+        from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+
+        cw = compile_h3_ref2va_graph(
+            image_count=4, audio_count=2, low_vram_attention=True,
+            tail_latent=True, hold_latent_frames=TAIL_LATENT_FRAMES, render_frames=192,
+        )
         return _compiled_object_info(cw.graph)
 
     def upload_file(self, filename: str, content: bytes, **_kwargs) -> dict[str, Any]:

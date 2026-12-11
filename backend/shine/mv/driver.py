@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,7 +25,10 @@ from shine.comfy.client import (
     ComfyWorkflowError,
 )
 from shine.comfy.graph_compiler import (
+    H3_CONTEXT_WINDOWS_NODE,
     INT8_VARIANT_ID,
+    MV_TAIL_LATENT_PREFIX,
+    ContextWindowSpec,
     MotionLoraSpec,
     StyleLoraSpec,
     compile_mv_ref2va_workflow,
@@ -42,6 +46,7 @@ from shine.comfy.vram_guard import (
     extract_comfy_history_error,
     format_comfy_history_error,
     is_cuda_oom_error,
+    video_latent_frames,
 )
 from shine.comfy.workflow import apply_parameters, graph_hash
 from shine.foundation.h3 import (
@@ -53,11 +58,29 @@ from shine.foundation.h3 import (
 )
 from shine.media.seam import analyze_continuity_seam
 from shine.mv.timeline import (
+    MV_CONTEXT_CARRY_FRAMES,
+    MV_CONTEXT_OVERLAP_FRAMES,
+    MV_CONTEXT_SEQUENTIAL_STEPS,
+    MV_CONTEXT_WINDOW_FRAMES,
+    MV_LATENT_HOLD_FRAMES,
     MVRenderWindowPlan,
+    latent_tail_rows,
     trim_and_strip_h3_video,
 )
 
 logger = logging.getLogger("shine.mv.driver")
+
+
+def _context_window_spec(plan: MVRenderWindowPlan) -> ContextWindowSpec | None:
+    """The windows a windowed take is sampled through (``None`` for one plain pass)."""
+    if not plan.context_window:
+        return None
+    return ContextWindowSpec(
+        context_length=MV_CONTEXT_WINDOW_FRAMES,
+        context_overlap=MV_CONTEXT_OVERLAP_FRAMES,
+        sequential_steps=MV_CONTEXT_SEQUENTIAL_STEPS,
+        carry_frames=MV_CONTEXT_CARRY_FRAMES,
+    )
 
 
 def _find_submission_by_identity(client: ComfyUIClient, graph_sha: str, idempotency_key: str) -> str | None:
@@ -99,6 +122,10 @@ class MVSegmentRenderSpec:
     continuity_mode: str = "independent"
     prev_video_path: Path | None = None
     planned_pre_roll_s: float = 0.0
+    #: ``latent_hold`` only: the upstream take's own final latent rows, kept as they are.
+    hold_latent: H3ReferenceInput | None = None
+    #: Names the folder the take's own final latent rows are saved under.
+    job_id: str | None = None
     variant_id: str = INT8_VARIANT_ID
     accelerator_id: str = "pdd8"
     idempotency_key: str = ""
@@ -124,6 +151,8 @@ class MVSegmentRenderReceipt:
     raw_video_sha256: str | None = None
     trimmed_video_path: Path | None = None
     trimmed_video_sha256: str | None = None
+    tail_latent_path: Path | None = None
+    tail_latent_sha256: str | None = None
     measured_frames: int | None = None
     measured_width: int | None = None
     measured_height: int | None = None
@@ -262,13 +291,16 @@ def _upload_media_bytes(
     raw: bytes,
     content_type: str,
 ) -> str:
+    # A transfer may name the input root on purpose (``""``: a node that lists only that folder),
+    # which is a declared choice, not a missing one.
+    subfolder = str(transfer["subfolder"]) if "subfolder" in transfer else "shine"
     if hasattr(client, "upload_file"):
         res = client.upload_file(
             filename,
             raw,
             upload_path=str(transfer.get("upload_path") or "/upload/image"),
             field_name=str(transfer.get("field_name") or "image"),
-            subfolder=str(transfer.get("subfolder") or "shine"),
+            subfolder=subfolder,
             content_type=content_type or "application/octet-stream",
             style=str(transfer.get("style") or "multipart"),
         )
@@ -278,13 +310,48 @@ def _upload_media_bytes(
             raw,
             upload_path=str(transfer.get("upload_path") or "/upload/image"),
             field_name=str(transfer.get("field_name") or "image"),
-            subfolder=str(transfer.get("subfolder") or "shine"),
+            subfolder=subfolder,
             content_type=content_type or "application/octet-stream",
         )
     remote_name = str(res.get("name") or filename)
     if res.get("subfolder"):
         remote_name = f"{res['subfolder']}/{remote_name}"
     return remote_name
+
+
+def _safe_name(value: str) -> str:
+    """``value`` reduced to characters a folder name may hold (a job id or an idempotency key)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")[:80] or "take"
+
+
+def _save_tail_latent(
+    client: ComfyUIClient, history_record: dict[str, Any], out_dir: Path
+) -> tuple[Path | None, str | None]:
+    """Fetch the take's own final latent rows (``SaveLatent``) into its candidate folder.
+
+    They are what a ``latent_hold`` continuation holds.  A take whose tail was not saved with
+    the expected shape is still a valid take; it just cannot be continued from, so ``None`` is
+    returned and the continuation refuses by name.
+    """
+    for node_output in (history_record.get("outputs") or {}).values():
+        for item in node_output.get("latents") or []:
+            data = client.view(
+                str(item["filename"]),
+                subfolder=str(item.get("subfolder") or ""),
+                file_type=str(item.get("type") or "output"),
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / "tail_latent.latent"
+            tmp_path = out_dir / "tail_latent.tmp"
+            tmp_path.write_bytes(data)
+            if latent_tail_rows(tmp_path) != video_latent_frames(MV_LATENT_HOLD_FRAMES):
+                tmp_path.unlink(missing_ok=True)
+                logger.warning("mv_tail_latent_unexpected_shape bytes=%s", len(data))
+                return None, None
+            tmp_path.replace(out_path)
+            return out_path, hashlib.sha256(data).hexdigest()
+    logger.warning("mv_tail_latent_not_saved")
+    return None, None
 
 
 class MVNativeDriver:
@@ -349,10 +416,25 @@ class MVNativeDriver:
             object_info = client.object_info()
 
         fps_float = spec.window_plan.fps_num / float(spec.window_plan.fps_den)
+        window_spec = _context_window_spec(spec.window_plan)
+        # The held tail is always the upstream's last MV_LATENT_HOLD_FRAMES rendered frames.  The
+        # window plan's pre-roll only says how many of them precede this segment's first master
+        # sample; the rest are the upstream's undelivered padding, which lies inside this span.
+        hold_inputs: dict[str, Any] = (
+            {"hold_latent_frames": MV_LATENT_HOLD_FRAMES, "render_frames": spec.window_plan.render_frames}
+            if spec.hold_latent is not None
+            else {}
+        )
+        # Per-step VRAM is bounded by the window, not by the whole take.
+        attention_duration_s = (
+            window_spec.context_length / fps_float
+            if window_spec is not None
+            else spec.window_plan.render_duration_s
+        )
         decision = decide_low_vram_attention(
             width=spec.width,
             height=spec.height,
-            duration_s=spec.window_plan.render_duration_s,
+            duration_s=attention_duration_s,
             image_count=len(images),
             audio_count=1 if lock_mode == "add_guide" else 0,
             video_count=len(videos),
@@ -373,16 +455,42 @@ class MVNativeDriver:
             low_vram_decision=decision,
             style_loras=spec.style_loras,
             motion_loras=spec.motion_loras,
+            context_window=window_spec,
+            **hold_inputs,
         )
         validation = compiled.validated_against or {}
         if validation.get("missing_nodes") or validation.get("missing_inputs"):
+            # The sequential inputs only exist from 0.48.0; an older renderer is short of the
+            # same capability, not of an unrelated node.
+            window_short = window_spec is not None and (
+                H3_CONTEXT_WINDOWS_NODE in validation.get("missing_nodes", [])
+                or any(
+                    item.get("class_type") == H3_CONTEXT_WINDOWS_NODE
+                    for item in validation.get("missing_inputs", [])
+                )
+            )
+            if window_short:
+                raise H3ExecutionError(
+                    "STRATEGY_BLOCKED",
+                    (
+                        "本机 ComfyUI 的 MiniMaxH3ContextWindows 节点或其逐窗续接输入不可用："
+                        "超过一次采样上限的长镜头段需要 ComfyUI 0.48.0 或更高版本。"
+                        "请升级 ComfyUI，或把该段拆分到 10 秒以内。"
+                    ),
+                    {
+                        "missing_nodes": validation.get("missing_nodes"),
+                        "missing_inputs": validation.get("missing_inputs"),
+                    },
+                )
             raise H3ExecutionError(
                 "H3_WORKFLOW_NODES_UNAVAILABLE",
                 f"本机 ComfyUI 缺少 MV 执行所需节点或输入：{validation}",
                 {"validation": validation},
             )
 
-        uploaded_refs: dict[str, str] = {}
+        uploaded_refs: dict[str, str] = {
+            "tail_latent_prefix": f"{MV_TAIL_LATENT_PREFIX}/{_safe_name(spec.job_id or spec.idempotency_key)}",
+        }
         img_idx = 0
         vid_idx = 0
         for ref, raw in loaded_refs:
@@ -411,6 +519,22 @@ class MVNativeDriver:
                 content_type="audio/wav",
             )
             uploaded_refs["driving_audio"] = remote_audio
+
+        if spec.hold_latent is not None:
+            latent = spec.hold_latent
+            if not latent.path.is_file():
+                raise H3ExecutionError("REFERENCE_FILE_MISSING", f"钉住续写的上游尾段潜变量缺失：{latent.filename}")
+            raw = latent.path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != latent.sha256:
+                raise H3ExecutionError(
+                    "REFERENCE_SHA_MISMATCH", f"钉住续写的上游尾段潜变量校验和变化：{latent.filename}"
+                )
+            transfer = compiled.media_transfers.get("latent")
+            if not isinstance(transfer, dict):
+                raise H3ExecutionError("PENDING_WORKFLOW_MAPPING", "缺少钉住续写尾段潜变量的上传适配器配置。")
+            uploaded_refs["hold_latent"] = _upload_media_bytes(
+                client, transfer, filename=latent.filename, raw=raw, content_type="application/octet-stream"
+            )
 
         current_compiled = compiled
         current_decision = decision
@@ -527,7 +651,7 @@ class MVNativeDriver:
                     current_decision = decide_low_vram_attention(
                         width=spec.width,
                         height=spec.height,
-                        duration_s=spec.window_plan.render_duration_s,
+                        duration_s=attention_duration_s,
                         image_count=len(images),
                         audio_count=1 if lock_mode == "add_guide" else 0,
                         video_count=len(videos),
@@ -547,6 +671,8 @@ class MVNativeDriver:
                         low_vram_decision=current_decision,
                         style_loras=spec.style_loras,
                         motion_loras=spec.motion_loras,
+                        context_window=window_spec,
+                        **hold_inputs,
                     )
                     current_idempotency_key = f"{spec.idempotency_key}:lowvram-fallback"
                     continue
@@ -586,6 +712,7 @@ class MVNativeDriver:
         tmp_raw.write_bytes(raw_bytes)
         tmp_raw.replace(raw_output_path)
         raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        tail_latent_path, tail_latent_sha = _save_tail_latent(client, history_rec, raw_output_path.parent)
 
         # The frozen window plan owns the trim: frame ``trim_start_frame`` of the raw clip
         # is where the segment's first master sample sits in the driving WAV.
@@ -627,6 +754,8 @@ class MVNativeDriver:
             raw_video_sha256=raw_sha,
             trimmed_video_path=trimmed_output_path,
             trimmed_video_sha256=str(trimmed["sha256"]),
+            tail_latent_path=tail_latent_path,
+            tail_latent_sha256=tail_latent_sha,
             measured_frames=int(trimmed["frames"]),
             measured_width=int(trimmed["width"]),
             measured_height=int(trimmed["height"]),

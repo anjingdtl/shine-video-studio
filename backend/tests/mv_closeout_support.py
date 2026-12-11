@@ -8,6 +8,7 @@ data directory, so the Worker's real scheduling, settlement and lease code runs 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import subprocess
 import wave
@@ -73,6 +74,21 @@ def make_clip(path: Path, *, frames: int, color: str) -> Path:
         check=True,
     )
     return path
+
+
+TAIL_LATENT_ROWS = 12  # what one take saves: as many rows as 39 frames occupy (17*2+5 -> 5*2+2)
+
+
+def latent_tail_bytes(*, rows: int = TAIL_LATENT_ROWS) -> bytes:
+    """A minimal ComfyUI ``.latent`` (safetensors): one ``[1, 4, rows, 2, 2]`` float32 tensor."""
+    header = json.dumps(
+        {
+            "latent_tensor": {"dtype": "F32", "shape": [1, 4, rows, 2, 2], "data_offsets": [0, rows * 16 * 4]},
+            "__metadata__": {"prompt": "{}"},
+        }
+    ).encode("utf-8")
+    header += b" " * ((-8 - len(header)) % 8)  # the data must start at a multiple of 8
+    return len(header).to_bytes(8, "little") + header + bytes(rows * 16 * 4)
 
 
 def _ordered_jobs(db: Session, run_id: str) -> list[MVRenderJob]:
@@ -198,6 +214,11 @@ class MVStudio:
         job.trimmed_video_path = clip.relative_to(self.settings.data_dir).as_posix()
         job.trimmed_video_sha256 = hashlib.sha256(clip.read_bytes()).hexdigest()
         job.measured_frames = job.target_frames
+        # The Worker also keeps the take's own final latent rows; a latent_hold continues from them.
+        tail = clip.parent / "tail_latent.latent"
+        tail.write_bytes(latent_tail_bytes())
+        job.tail_latent_path = tail.relative_to(self.settings.data_dir).as_posix()
+        job.tail_latent_sha256 = hashlib.sha256(tail.read_bytes()).hexdigest()
         return clip
 
     def shoot(self, *, keys: list[str] | None = None) -> list[str]:
@@ -311,6 +332,7 @@ class FakeComfy:
         self.object_info_error: Exception | None = None
         self.on_poll: Any = None  # callable(prompt_id), invoked on every poll of an unfinished prompt
         self.fail_view_for: set[str] = set()
+        self.bad_tail_latent = False  # the renderer saves a tail of the wrong shape
         self._clips: dict[tuple[int, bool], bytes] = {}
 
     def object_info(self):
@@ -352,13 +374,24 @@ class FakeComfy:
         return next(s for s in self.submissions if s.prompt_id == prompt_id)
 
     def _record(self, sub: _Submission) -> dict[str, Any]:
+        outputs: dict[str, Any] = {
+            "57": {"videos": [{"filename": f"{sub.prompt_id}.mp4", "subfolder": "shine", "type": "output"}]}
+        }
+        # Every MV graph saves the take's final latent rows; the history lists that file too.
+        for node_id, node in sub.graph.items():
+            if node.get("class_type") == "SaveLatent":
+                outputs[node_id] = {
+                    "latents": [{
+                        "filename": "tail_00001_.latent",
+                        "subfolder": str(node["inputs"]["filename_prefix"]).removeprefix("shine/"),
+                        "type": "output",
+                    }]
+                }
         return {
             "status": {"status_str": "success"},
             "prompt": [0, sub.prompt_id, sub.graph, sub.extra_data, []],
             "extra_data": sub.extra_data,
-            "outputs": {
-                "57": {"videos": [{"filename": f"{sub.prompt_id}.mp4", "subfolder": "shine", "type": "output"}]}
-            },
+            "outputs": outputs,
         }
 
     def history(self, prompt_id=None):
@@ -379,6 +412,8 @@ class FakeComfy:
         return {"queue_running": [], "queue_pending": pending}
 
     def view(self, filename, *, subfolder="", file_type="output"):
+        if filename.endswith(".latent"):
+            return latent_tail_bytes(rows=3 if self.bad_tail_latent else TAIL_LATENT_ROWS)
         prompt_id = filename.removesuffix(".mp4")
         sub = self.submission(prompt_id)
         if prompt_id in self.fail_view_for:

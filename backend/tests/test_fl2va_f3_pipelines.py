@@ -246,7 +246,12 @@ def test_f3_manual4_mode_override_frame_roles_and_snapshot_compilation(studio, m
     assert hashlib.sha256(draft_prompt.encode("utf-8")).hexdigest() == item["prompt_sha256"]
 
 
-def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(studio, monkeypatch):
+def test_f3_manual4_fl2va_bridges_next_first_frame_on_a_cut_shot_end_to_end(studio, monkeypatch):
+    """The tail-frame bridge belongs to a shot that starts on a cut.
+
+    A shot that continues the previous one holds that take's own tail in Ref2VA, so a keyframe
+    mode on it is refused by name instead of silently dropping the continuation.
+    """
     import shutil
     import subprocess
 
@@ -310,18 +315,36 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
         fr_sh = client.post(f"/api/v1/manual4/projects/{pid}/shots/{sh['id']}/prompt/freeze", headers=LOCAL)
         assert fr_sh.status_code == 200, fr_sh.text
 
-    # Before s3 has a PASSED video, s2 in FL2VA + last_frame blocks with FL2VA_FRAME_SLOT_MISSING
-    opt_before = client.put(
-        f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options",
-        headers=LOCAL,
-        json={"continuity_mode": "last_frame", "generation_mode_override": "FL2VA"},
-    )
-    assert opt_before.status_code == 200, opt_before.text
-    s2_before = opt_before.json()["state"]["episodes"][0]["shots"][1]
+    options = f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options"
+
+    def _s2(response):
+        assert response.status_code == 200, response.text
+        return response.json()["state"]["episodes"][0]["shots"][1]
+
+    # A shot that continues the previous one cannot be taken in a keyframe mode, and its tail
+    # frame cannot be pinned onto the next shot's first frame.
+    held = _s2(client.put(options, headers=LOCAL, json={
+        "continuity_mode": "last_frame", "generation_mode_override": "FL2VA",
+    }))
+    assert held["mode_resolution"]["blocked_code"] == "LATENT_HOLD_REQUIRES_REF2VA"
+    pinned = _s2(client.put(options, headers=LOCAL, json={
+        "continuity_mode": "last_frame", "generation_mode_override": "auto",
+        "tail_continuity_mode": "next_first_frame",
+    }))
+    assert pinned["mode_resolution"]["blocked_code"] == "TAIL_FRAME_ANCHOR_UNSUPPORTED_WITH_LATENT_HOLD"
+    assert pinned["mode_resolution"]["holds_tail_latent"] is True
+
+    # On a shot that starts on a cut, the take only has to end on the next shot's first frame:
+    # that is the official last-frame-only configuration, not a first+last pair.
+    s2_before = _s2(client.put(options, headers=LOCAL, json={
+        "continuity_mode": "cut", "generation_mode_override": "L2VA",
+        "tail_continuity_mode": "next_first_frame",
+    }))
     assert s2_before["next_first_frame_source"]["has_next_shot"] is True
     assert s2_before["next_first_frame_source"]["available"] is False
     assert s2_before["next_first_frame_source"]["shot_code"] == s3["shot_code"]
     assert s2_before["mode_resolution"]["blocked_code"] == "FL2VA_FRAME_SLOT_MISSING"
+    assert s2_before["mode_resolution"]["uses_continuity_first_frame"] is False
     assert s2_before["mode_resolution"]["uses_continuity_last_frame"] is False
 
     # Re-freeze s2 prompt after continuity_mode change
@@ -367,7 +390,6 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
                 return out
             return _fn
 
-        monkeypatch.setattr(m4_worker, "extract_last_frame_png", _fake_extract(b"L"))
         monkeypatch.setattr(m4_worker, "extract_first_frame_png", _fake_extract(b"F"))
     mp4_by_code = {s1["shot_code"]: s1_bytes, s3["shot_code"]: s3_bytes}
     res_13 = execute_next_m4_run(
@@ -380,14 +402,14 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
     )
     assert res_13 is not None
 
-    # Now s3 has a current PASSED video -> s2 automatically resolves FL2VA tail frame from s3!
+    # Now s3 has a current PASSED video, so s2's last frame is s3's first frame.
     st_after = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
     s2_after = st_after["episodes"][0]["shots"][1]
     s3_job_id = st_after["episodes"][0]["shots"][2]["latest_job"]["id"]
     assert s2_after["next_first_frame_source"]["available"] is True
     assert s2_after["next_first_frame_source"]["job_id"] == s3_job_id
     assert s2_after["mode_resolution"]["blocked_code"] is None
-    assert s2_after["mode_resolution"]["uses_continuity_first_frame"] is True
+    assert s2_after["mode_resolution"]["uses_continuity_first_frame"] is False
     assert s2_after["mode_resolution"]["uses_continuity_last_frame"] is True
 
     # Manual opt-out ("off") restores FL2VA_FRAME_SLOT_MISSING block
@@ -399,16 +421,36 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
     assert opt_off["tail_continuity_mode"] == "off"
     assert opt_off["mode_resolution"]["blocked_code"] == "FL2VA_FRAME_SLOT_MISSING"
 
-    # Manual "next_first_frame" works even under generation_mode_override="auto"
+    # Automatic routing never drops a bound character reference for a keyframe mode: this shot
+    # still binds one, so it stays Ref2VA.  The bridge is the explicit choice made above.
     opt_manual = client.put(
         f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options",
         headers=LOCAL,
         json={"generation_mode_override": "auto", "tail_continuity_mode": "next_first_frame"},
     ).json()["state"]["episodes"][0]["shots"][1]
     assert opt_manual["tail_continuity_mode"] == "next_first_frame"
-    assert opt_manual["resolved_generation_mode"] == "FL2VA"
-    assert opt_manual["mode_resolution"]["uses_continuity_first_frame"] is True
-    assert opt_manual["mode_resolution"]["uses_continuity_last_frame"] is True
+    assert opt_manual["resolved_generation_mode"] == "Ref2VA"
+    assert opt_manual["mode_resolution"]["holds_tail_latent"] is False
+    back_to_keyframe = client.put(
+        f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options",
+        headers=LOCAL,
+        json={"generation_mode_override": "L2VA"},
+    ).json()["state"]["episodes"][0]["shots"][1]
+    assert back_to_keyframe["resolved_generation_mode"] == "L2VA"
+    assert back_to_keyframe["mode_resolution"]["uses_continuity_last_frame"] is True
+    # First + last needs both keyframes; this shot has no first frame, so it is refused by name.
+    wants_both = client.put(
+        f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options",
+        headers=LOCAL,
+        json={"generation_mode_override": "FL2VA"},
+    ).json()["state"]["episodes"][0]["shots"][1]
+    assert wants_both["mode_resolution"]["blocked_code"] == "FL2VA_FRAME_SLOT_MISSING"
+    # Back to the configuration this shot really has: it ends on the next shot's first frame.
+    assert client.put(
+        f"/api/v1/manual4/projects/{pid}/shots/{s2['id']}/render-options",
+        headers=LOCAL,
+        json={"generation_mode_override": "L2VA"},
+    ).status_code == 200
 
     # Snapshot freezes next_first_frame_job_id and uses_continuity_last_frame
     snap = client.post(
@@ -418,13 +460,15 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
     )
     assert snap.status_code == 200, snap.text
     snap_item = snap.json()["items"][0]
-    assert snap_item["generation_mode"] == "FL2VA"
-    assert snap_item["uses_continuity_first_frame"] is True
+    assert snap_item["generation_mode"] == "L2VA"
+    assert snap_item["uses_continuity_first_frame"] is False
     assert snap_item["uses_continuity_last_frame"] is True
+    assert snap_item.get("tail_latent") is False  # a keyframe-mode take keeps no tail
     assert snap_item["next_first_frame_job_id"] == s3_job_id
     assert snap_item["next_first_frame_shot_code"] == s3["shot_code"]
 
-    # Worker extracts BOTH prev tail frame and next first frame PNGs
+    # The Worker takes exactly one frame from elsewhere: the next shot's first frame.  Nothing is
+    # extracted from the previous shot, so the only other reference is the shot's own picture.
     run_2 = client.post(
         f"/api/v1/manual4/projects/{pid}/production/runs",
         headers=LOCAL,
@@ -447,13 +491,17 @@ def test_f3_manual4_fl2va_bridges_prev_tail_and_next_first_frame_end_to_end(stud
     )
     assert res_2 is not None
     ref_slots = {slot: raw for slot, _fname, raw, _ct in captured_refs}
-    assert "reference_image_2" in ref_slots and ref_slots["reference_image_2"].startswith(b"\x89PNG\r\n\x1a\n")
     assert "next_first_frame_continuity" in ref_slots
     assert ref_slots["next_first_frame_continuity"].startswith(b"\x89PNG\r\n\x1a\n")
-    assert ref_slots["reference_image_2"] != ref_slots["next_first_frame_continuity"]
+    assert "reference_image_2" not in ref_slots
+    assert all(
+        raw == png_header + b"hero"
+        for slot, raw in ref_slots.items() if slot != "next_first_frame_continuity"
+    )
 
 
-def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, monkeypatch):
+def test_f3_seven_stage_fl2va_bridges_next_first_frame_on_a_cut_shot(studio, monkeypatch):
+    """The tail-frame bridge belongs to a shot that starts on a cut; a continued shot holds its tail."""
     import shutil
     import subprocess
     from uuid import uuid4
@@ -483,8 +531,10 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
             json={"bindings": [{"asset_id": scene_asset["id"], "use_as": "picture", "role": "location", "ordinal": 0}]},
         )
         assert resp_bind.status_code == 200, resp_bind.text
+    options = f"/api/v1/projects/{project_id}/director/storyboard/shots/{s2['id']}/generation-mode"
 
-    # Configure s2 with last_frame continuity from s1 and manual FL2VA override
+    # A shot that continues the previous one holds that take's own tail in Ref2VA: a keyframe
+    # mode on it is refused by name, and automatic routing answers Ref2VA.
     with factory.begin() as db:
         s2_row = db.get(Shot, s2["id"])
         spec2 = ShotSpec.model_validate(s2_row.spec)
@@ -493,17 +543,29 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
                 update={"mode": ContinuityMode.LAST_FRAME, "previous_shot_id": s1["id"]}
             ),
         }).model_dump(mode="json")
+    refused = client.put(options, headers=LOCAL, json={"generation_mode_override": "FL2VA"}).json()
+    assert refused["next_first_frame_source"]["has_next_shot"] is True
+    assert refused["blocked"]["code"] == "LATENT_HOLD_REQUIRES_REF2VA"
+    held = client.put(options, headers=LOCAL, json={"generation_mode_override": "auto"}).json()
+    assert held.get("blocked") is None
+    assert held["mode"] == "Ref2VA"
+    assert held["mode_resolution"]["holds_tail_latent"] is True
 
-    before = client.put(
-        f"/api/v1/projects/{project_id}/director/storyboard/shots/{s2['id']}/generation-mode",
-        headers=LOCAL,
-        json={"generation_mode_override": "FL2VA"},
-    ).json()
+    # On a shot that starts on a cut, FL2VA bridges to the next shot's first frame once it exists.
+    with factory.begin() as db:
+        s2_row = db.get(Shot, s2["id"])
+        spec2 = ShotSpec.model_validate(s2_row.spec)
+        s2_row.spec = spec2.model_copy(update={
+            "continuity": spec2.continuity.model_copy(
+                update={"mode": ContinuityMode.CUT, "previous_shot_id": None}
+            ),
+        }).model_dump(mode="json")
+    before = client.put(options, headers=LOCAL, json={"generation_mode_override": "FL2VA"}).json()
     assert before["next_first_frame_source"]["has_next_shot"] is True
     assert before["next_first_frame_source"]["available"] is False
     assert before["blocked"]["code"] == "FL2VA_FRAME_SLOT_MISSING"
 
-    # Seed real PASSED videos for s1 and s3 (with FFmpeg if present, else stubbed media bytes)
+    # Seed a real PASSED video for s3 (FFmpeg is required for real continuity frame extraction)
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
         def _real_mp4(fname: str, color: str) -> bytes:
@@ -517,7 +579,6 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
             ]
             assert subprocess.run(cmd, check=False).returncode == 0
             return out_p.read_bytes()
-        mp4_1 = _real_mp4("s7_1.mp4", "navy")
         mp4_3 = _real_mp4("s7_3.mp4", "white")
     else:
         pytest.skip("ffmpeg required for 7-stage real continuity frame extraction test")
@@ -545,16 +606,15 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
             db.add_all([job, att, art])
             return jid
 
-    j1_id = _seed_passed_job(s1["id"], mp4_1)
     j3_id = _seed_passed_job(s3["id"], mp4_3)
 
-    # Now s2 prompt view automatically resolves FL2VA using s1 tail + s3 first frame!
+    # Now s2's prompt view resolves FL2VA with s3's first frame as its last frame.
     after = client.get(f"/api/v1/projects/{project_id}/director/storyboard/shots/{s2['id']}/prompt").json()
     assert after.get("blocked") is None
     assert after["mode"] == "FL2VA"
     assert after["next_first_frame_source"]["available"] is True
     assert after["next_first_frame_source"]["job_id"] == j3_id
-    assert after["mode_resolution"]["uses_continuity_first_frame"] is True
+    assert after["mode_resolution"]["uses_continuity_first_frame"] is False
     assert after["mode_resolution"]["uses_continuity_last_frame"] is True
 
     # Manual toggle to "off" blocks; back to "next_first_frame" under "auto" routes to FL2VA
@@ -572,13 +632,11 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
         json={"generation_mode_override": "auto", "tail_continuity_mode": "next_first_frame"},
     ).json()
     assert manual_view["mode"] == "FL2VA"
-    assert manual_view["mode_resolution"]["uses_continuity_first_frame"] is True
+    assert manual_view["mode_resolution"]["uses_continuity_first_frame"] is False
     assert manual_view["mode_resolution"]["uses_continuity_last_frame"] is True
 
-    # Derive real PNGs & create a ProductionSeries item job for s2
-    prev_art_id = prepare_continuity_artifact(factory, settings, project_id, j1_id, "last_frame")
+    # Derive the next shot's first frame & create a ProductionSeries item job for s2
     next_art_id = prepare_continuity_artifact(factory, settings, project_id, j3_id, "next_first_frame")
-    assert prev_art_id != next_art_id
 
     from shine.comfyops import setup_summary as ss
     from shine.models import ProductionSeriesItem
@@ -622,6 +680,9 @@ def test_f3_seven_stage_fl2va_bridges_prev_tail_and_next_first_frame(studio, mon
         assert req_dict["generation_mode"] == "FL2VA"
         refs = req_dict["reference_manifest"]
         assert len(refs) == 2
-        assert refs[0]["frame_role"] == "first_frame" and refs[0]["asset_id"] == prev_art_id
+        assert refs[0]["asset_id"] == scene_asset["id"] and refs[0]["asset_id"] != next_art_id
         assert refs[1]["frame_role"] == "last_frame" and refs[1]["asset_id"] == next_art_id
         assert refs[0]["sha256"] != refs[1]["sha256"]
+        # A shot that starts on a cut holds nothing, and a keyframe-mode take keeps no tail.
+        assert not req_dict.get("hold_latent")
+        assert not req_dict.get("tail_latent", False)

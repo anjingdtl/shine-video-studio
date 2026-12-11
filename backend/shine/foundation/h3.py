@@ -39,10 +39,12 @@ from shine.comfy.graph_compiler import (
     LMS_SECOND_PASS_RECIPE,
     MAX_STYLE_LORAS,
     STANDARD_SECOND_PASS_RECIPE,
+    TAIL_LATENT_PREFIX,
     TOTAL_REFERENCE_LIMIT,
     VARIANT_ACCELERATORS,
     VIDEO_REFERENCE_LIMIT,
     CompiledWorkflow,
+    ContextWindowSpec,
     GraphCompileError,
     MotionLoraSpec,
     SecondPassSpec,
@@ -54,6 +56,14 @@ from shine.comfy.graph_compiler import (
     resolve_frozen_graph_execution_form,
     resolve_frozen_graph_form,
     validate_style_lora_trigger_word,
+)
+from shine.comfy.latent_tail import (
+    TAIL_LATENT_FRAMES,
+    fetch_tail_latent,
+    safe_name,
+    tail_latent_upload_name,
+    upload_reference,
+    upload_tail_latent,
 )
 from shine.comfy.provider import (
     PreparedSubmission,
@@ -217,7 +227,7 @@ class H3ExecutionError(RuntimeError):
 
 @dataclass(frozen=True)
 class H3ReferenceInput:
-    family: str  # "image" | "audio" | "video"
+    family: str  # "image" | "audio" | "video" | "latent"
     path: Path
     filename: str
     content_type: str
@@ -257,6 +267,12 @@ class H3ExecutionRequest:
     motion_loras: tuple[MotionLoraSpec, ...] = ()
     generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
     last_frame_reference: H3ReferenceInput | None = None
+    #: The previous shot's own final latent rows, kept as they were sampled.  The take puts them
+    #: at the head of its timeline and samples only what follows them, so the join adds no
+    #: generation to the chain.  ``duration_s`` already includes the held head.
+    hold_latent: H3ReferenceInput | None = None
+    #: The take writes its own final latent rows for whatever continues from it.
+    tail_latent: bool = False
 
 
 @dataclass(frozen=True)
@@ -273,6 +289,9 @@ class H3ExecutionReceipt:
     error_details: dict[str, Any] | None = None
     low_vram_attention_used: bool | None = None
     oom_fallback_triggered: bool = False
+    #: The take's own final latent rows as the renderer saved them (``None`` when none usable).
+    tail_latent_bytes: bytes | None = None
+    tail_latent_sha256: str | None = None
 
 
 def verified_variants_catalog() -> list[dict[str, Any]]:
@@ -330,6 +349,25 @@ def render_reference_counts(manifest: Iterable) -> ReferenceCounts:
     }
 
 
+def request_tail_inputs(*, tail_latent: bool, hold_latent: bool, duration_s: float) -> dict[str, Any]:
+    """The latent-tail arguments the graph of one request is compiled with.
+
+    Keeping a tail and holding one are two separate things: a take writes its own final rows only
+    when a later shot continues from it, and a take holds rows only when it continues from an
+    earlier one.  A take that holds but is continued by nobody saves nothing, so it renders the
+    graph without the save nodes.  The frame count is derived from the request's own length here
+    and nowhere else, so the request builder, the Worker and the form resolvers compile one and
+    the same graph.  A request that neither keeps nor holds compiles its original graph.
+    """
+    if not tail_latent and not hold_latent:
+        return {}
+    return {
+        "tail_latent": bool(tail_latent),
+        "hold_latent_frames": TAIL_LATENT_FRAMES if hold_latent else None,
+        "render_frames": align_h3_frame_count(duration_s),
+    }
+
+
 def continuity_first_frame_guide_slot(manifest: Iterable, continuity_mode: str | None) -> int | None:
     """Return the 1-based image slot to wire into ``MiniMaxH3AddGuide(frame_idx=0)``.
 
@@ -370,8 +408,16 @@ def compile_h3_ref2va_graph(
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
     _legacy_realism_lora: bool = False,
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
+    context_window: ContextWindowSpec | None = None,
 ) -> CompiledWorkflow:
-    """Compile the single Ref2VA definition for the frozen reference layout."""
+    """Compile the single Ref2VA definition for the frozen reference layout.
+
+    ``tail_latent`` / ``hold_latent_frames`` are the latent-hold continuity a frozen request
+    names; a request frozen before it existed names neither and compiles its original graph.
+    """
     try:
         return compile_ref2va_workflow(
             variant_id=variant_id,
@@ -388,6 +434,10 @@ def compile_h3_ref2va_graph(
             style_loras=style_loras,
             motion_loras=motion_loras,
             _legacy_realism_lora=_legacy_realism_lora,
+            tail_latent=tail_latent,
+            hold_latent_frames=hold_latent_frames,
+            render_frames=render_frames,
+            context_window=context_window,
         )
     except GraphCompileError as exc:
         if exc.code == "REF2VA_IMAGE_REFERENCE_REQUIRED":
@@ -442,10 +492,14 @@ def compile_h3_graph(
     style_loras: Sequence[StyleLoraSpec] = (),
     motion_loras: Sequence[MotionLoraSpec] = (),
     _legacy_realism_lora: bool = False,
+    tail_latent: bool = False,
+    hold_latent_frames: int | None = None,
+    render_frames: int | None = None,
+    context_window: ContextWindowSpec | None = None,
 ) -> CompiledWorkflow:
     """Single mode-aware graph compilation facade for both Ref2VA and I2VA/FL2VA."""
     mode = str(generation_mode or "Ref2VA").strip()
-    if mode in {"I2VA", "FL2VA"}:
+    if mode in {"I2VA", "FL2VA", "L2VA"}:
         return compile_h3_fl2va_graph(
             generation_mode=mode,
             variant_id=variant_id or FL2VA_VARIANT_ID,
@@ -472,6 +526,10 @@ def compile_h3_graph(
         style_loras=style_loras,
         motion_loras=motion_loras,
         _legacy_realism_lora=_legacy_realism_lora,
+        tail_latent=tail_latent,
+        hold_latent_frames=hold_latent_frames,
+        render_frames=render_frames,
+        context_window=context_window,
     )
 
 
@@ -749,27 +807,34 @@ class ComfyH3Executor:
             )
 
         mode = str(request.generation_mode or "Ref2VA").strip()
-        is_fl2va = mode in {"I2VA", "FL2VA"}
+        is_fl2va = mode in {"I2VA", "FL2VA", "L2VA"}
         images = [r for r in request.references if r.family == "image"]
         audios = [] if is_fl2va else [r for r in request.references if r.family == "audio"]
         videos = [] if is_fl2va else [r for r in request.references if r.family == "video"]
         video_soundtracks = tuple(idx for idx, ref in enumerate(videos) if ref.soundtrack)
         if is_fl2va:
-            if request.last_frame_reference is not None:
-                if not images:
+            if mode == "L2VA":
+                # A take that only has to end on a given picture: no first frame exists, and no
+                # reference picture may stand in for one.
+                if request.last_frame_reference is None:
+                    raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "尾帧模式缺少尾帧参考图。")
+                images = [request.last_frame_reference]
+            else:
+                if request.last_frame_reference is not None:
+                    if not images:
+                        raise H3ExecutionError(
+                            "FL2VA_FRAME_SLOT_MISSING",
+                            f"{mode} 缺少首帧参考图。",
+                        )
+                    images = [images[0], request.last_frame_reference]
+                expected_images = 2 if mode == "FL2VA" else 1
+                if len(images) < expected_images:
                     raise H3ExecutionError(
                         "FL2VA_FRAME_SLOT_MISSING",
-                        f"{mode} 缺少首帧参考图。",
+                        f"{mode} 需要 {expected_images} 张关键帧图（首帧{'与尾帧' if mode == 'FL2VA' else ''}），"
+                        f"当前仅提供 {len(images)} 张。",
                     )
-                images = [images[0], request.last_frame_reference]
-            expected_images = 2 if mode == "FL2VA" else 1
-            if len(images) < expected_images:
-                raise H3ExecutionError(
-                    "FL2VA_FRAME_SLOT_MISSING",
-                    f"{mode} 需要 {expected_images} 张关键帧图（首帧{'与尾帧' if mode == 'FL2VA' else ''}），"
-                    f"当前仅提供 {len(images)} 张。",
-                )
-            images = images[:expected_images]
+                images = images[:expected_images]
 
         # Read and verify all reference bytes BEFORE touching ComfyUI or transactions.
         loaded_refs: list[tuple[H3ReferenceInput, bytes]] = []
@@ -834,6 +899,19 @@ class ComfyH3Executor:
             force_low_vram_attention=request.force_low_vram_attention,
             video_ref_duration_s=avg_video_ref_duration,
         )
+        # Latent-hold continuity (Ref2VA only): the take keeps the previous shot's own final
+        # latent rows at the head of its timeline and samples only what follows.  Its duration
+        # already includes that held head, and it writes its own tail for the shot that follows.
+        holds_tail = request.hold_latent is not None
+        if holds_tail and is_fl2va:
+            raise H3ExecutionError(
+                "LATENT_HOLD_REQUIRES_REF2VA",
+                "钉住续写只支持 Ref2VA：I2VA / FL2VA 没有可保留的上一镜潜变量。",
+            )
+        tail_inputs = request_tail_inputs(
+            tail_latent=bool(request.tail_latent), hold_latent=holds_tail,
+            duration_s=request.duration_s,
+        )
         compiled = compile_h3_graph(
             generation_mode=mode,
             image_count=len(images),
@@ -849,6 +927,7 @@ class ComfyH3Executor:
             low_vram_decision=decision,
             style_loras=request.style_loras,
             motion_loras=request.motion_loras,
+            **tail_inputs,
         )
         if request.recipe_sha256 and compiled.recipe_sha256 != request.recipe_sha256:
             raise H3ExecutionError(
@@ -871,28 +950,9 @@ class ComfyH3Executor:
             transfer = compiled.media_transfers.get(ref.family)
             if not isinstance(transfer, dict):
                 raise H3ExecutionError("PENDING_WORKFLOW_MAPPING", f"缺少 {ref.family} 上传适配器配置。")
-            if hasattr(client, "upload_file"):
-                res = client.upload_file(
-                    ref.filename,
-                    raw,
-                    upload_path=str(transfer.get("upload_path") or "/upload/image"),
-                    field_name=str(transfer.get("field_name") or "image"),
-                    subfolder=str(transfer.get("subfolder") or "shine"),
-                    content_type=ref.content_type or str(transfer.get("content_type") or "application/octet-stream"),
-                    style=str(transfer.get("style") or "multipart"),
-                )
-            else:
-                res = client.upload_image(
-                    ref.filename,
-                    raw,
-                    upload_path=str(transfer.get("upload_path") or "/upload/image"),
-                    field_name=str(transfer.get("field_name") or "image"),
-                    subfolder=str(transfer.get("subfolder") or "shine"),
-                    content_type=ref.content_type or str(transfer.get("content_type") or "application/octet-stream"),
-                )
-            remote_name = str(res.get("name") or ref.filename)
-            if res.get("subfolder"):
-                remote_name = f"{res['subfolder']}/{remote_name}"
+            remote_name = upload_reference(
+                client, transfer, filename=ref.filename, raw=raw, content_type=ref.content_type,
+            )
             if ref.family == "image":
                 img_idx += 1
                 uploaded_names[f"reference_image_{img_idx}"] = remote_name
@@ -902,6 +962,29 @@ class ComfyH3Executor:
             elif ref.family == "video":
                 vid_idx += 1
                 uploaded_names[f"reference_video_{vid_idx}"] = remote_name
+
+        if "tail_latent_prefix" in compiled.parameter_map:
+            # Each take writes its tail under its own name, so nothing overwrites another take's.
+            uploaded_names["tail_latent_prefix"] = (
+                f"{TAIL_LATENT_PREFIX}/{safe_name(request.idempotency_key or request.prompt_sha256[:16])}"
+            )
+        if request.hold_latent is not None:
+            latent = request.hold_latent
+            if not latent.path.is_file():
+                raise H3ExecutionError(
+                    "REFERENCE_FILE_MISSING", f"钉住续写的上一镜尾段潜变量缺失：{latent.filename}",
+                )
+            raw = latent.path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != latent.sha256:
+                raise H3ExecutionError(
+                    "REFERENCE_SHA_MISMATCH", f"钉住续写的上一镜尾段潜变量校验和变化：{latent.filename}",
+                )
+            transfer = compiled.media_transfers.get("latent")
+            if not isinstance(transfer, dict):
+                raise H3ExecutionError("PENDING_WORKFLOW_MAPPING", "缺少钉住续写尾段潜变量的上传适配器配置。")
+            uploaded_names["hold_latent"] = upload_tail_latent(
+                client, filename=latent.filename or tail_latent_upload_name(request.idempotency_key), raw=raw,
+            )
 
         effective_prompt = request.prompt_text
         if request.normalize_audio_prompt:
@@ -1020,6 +1103,7 @@ class ComfyH3Executor:
                             low_vram_decision=current_decision,
                             style_loras=request.style_loras,
                             motion_loras=request.motion_loras,
+                            **tail_inputs,
                         )
                         fb_validation = current_compiled.validated_against or {}
                         if fb_validation["missing_nodes"] or fb_validation["missing_inputs"]:
@@ -1084,6 +1168,11 @@ class ComfyH3Executor:
             ffmpeg_path=request.ffmpeg_path,
         )
         out_sha = hashlib.sha256(out_bytes).hexdigest()
+        # A take whose renderer saved no usable tail is still a valid take: it just cannot be
+        # continued from, and the continuation refuses by name.  So the fetch is allowed to
+        # answer nothing here.
+        fetched_tail = fetch_tail_latent(client, history_rec) if tail_inputs else None
+        tail_bytes, tail_sha = fetched_tail if fetched_tail else (None, None)
         return H3ExecutionReceipt(
             status="completed",
             prompt_id=prompt_id,
@@ -1094,6 +1183,8 @@ class ComfyH3Executor:
             model_identity=current_compiled.model_identity,
             low_vram_attention_used=current_decision.enabled,
             oom_fallback_triggered=fallback_triggered,
+            tail_latent_bytes=tail_bytes,
+            tail_latent_sha256=tail_sha,
         )
 
 
@@ -1369,6 +1460,7 @@ __all__ = [
     "low_vram_attention_form_of_graph",
     "low_vram_threshold_from_env",
     "prepare_renderer_unet_family",
+    "request_tail_inputs",
     "reconcile_submission",
     "record_renderer_unet_family",
     "recover_relayvsr_x2_output",

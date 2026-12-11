@@ -18,6 +18,7 @@ def artifact_suffix(content_type: str) -> str:
         "audio/mpeg": ".mp3",
         "image/png": ".png",
         "image/jpeg": ".jpg",
+        "application/x-safetensors": ".latent",
     }.get(content_type, ".bin")
 
 

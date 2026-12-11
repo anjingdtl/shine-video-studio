@@ -3,7 +3,7 @@ import { api, json } from '../api';
 export type MVStageKey = 'creative' | 'timeline' | 'produce' | 'deliver';
 export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
 export type MVAudioLockMode = 'latent_mask' | 'add_guide' | 'none';
-export type MVContinuityMode = 'tail_context' | 'video_context' | 'internal_cut' | 'independent';
+export type MVContinuityMode = 'latent_hold' | 'tail_context' | 'video_context' | 'internal_cut' | 'independent';
 export type MVDeliveryProfile = 'stream_copy' | 'lossless_master' | 'high_quality_aac';
 
 export type MVReferenceBinding = {
@@ -300,6 +300,8 @@ export type MVOverview = {
     audio_lock_modes: MVAudioLockMode[];
     performance_modes: MVPerformanceMode[];
     continuity_modes: MVContinuityMode[];
+    /** The join a new segment gets when nothing else is chosen (what a split's right half uses). */
+    default_continuity_mode: MVContinuityMode;
     delivery_profiles: MVDeliveryProfile[];
     variants: string[];
   };

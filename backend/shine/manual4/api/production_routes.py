@@ -56,7 +56,7 @@ class M4ShotOptionsBody(BaseModel):
     anchor_shot_id: str | None = None
     carry_prev_tail: bool | None = None
     blocking_anchor: str | None = None
-    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "FL2VA"] | None = None
+    generation_mode_override: Literal["auto", "Ref2VA", "I2VA", "L2VA", "FL2VA"] | None = None
     motion_lora_preset: str | None = Field(default=None, max_length=80)
     frame_roles: dict[str, Literal["first_frame", "last_frame"] | None] | None = None
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None

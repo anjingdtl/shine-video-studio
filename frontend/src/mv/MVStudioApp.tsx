@@ -39,7 +39,8 @@ const LOCK_LABELS: Record<MVAudioLockMode, string> = {
 };
 
 const CONT_LABELS: Record<MVContinuityMode, string> = {
-  tail_context: '尾帧 + 视频上下文组合接续（默认首选 · 钉住上镜尾帧构图 · 上下文给运动）',
+  latent_hold: '钉住续写（默认 · 上镜尾段原样保留，只续写后面的画面 · 连拍多段人物不变形）',
+  tail_context: '尾帧 + 视频上下文组合接续（上镜尾帧钉构图 + 上下文给运动 · 连续多段会逐代美颜化）',
   video_context: '视频上下文接续（备选 · 换机位/重新构图，保持人物与场景连续）',
   internal_cut: '镜内切接续（备选 · 承接上镜尾帧 + 0.5s 镜内硬切）',
   independent: '独立物理切镜（显式断开重置）',
@@ -382,12 +383,13 @@ export function MVStudioApp({
     }
     const left: MVSegmentPayload = { ...selectedDraft, end_sample: splitSample };
     const rightKey = `seg-${Math.random().toString(36).slice(2, 8)}`;
+    // The two halves were one shot, so the right one continues from the left by the default join.
     const right: MVSegmentPayload = {
       ...selectedDraft,
       segment_key: rightKey,
       start_sample: splitSample,
       end_sample: selectedDraft.end_sample,
-      continuity_mode: 'tail_context',
+      continuity_mode: overview.capabilities.default_continuity_mode,
       continuity_source_segment_key: left.segment_key,
       locked_by_user: false,
     };
@@ -762,11 +764,11 @@ export function MVStudioApp({
               </select>
             </label>
             <label className="mv-field">
-              <span>单段最大时长 (4–10 秒，推荐 6–8 秒)</span>
+              <span>单段最大时长 (4–24 秒；超过 10 秒的段按长镜头一次采样，更慢但中途没有接缝)</span>
               <input
                 type="number"
                 min={4}
-                max={10}
+                max={24}
                 step={0.5}
                 value={maxSegmentS}
                 onChange={(e) => setMaxSegmentS(Number(e.target.value))}

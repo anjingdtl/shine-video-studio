@@ -354,25 +354,13 @@ def shot_continuity_guide_slot(
     shot: M4Shot,
     manifest: list[dict[str, Any]],
 ) -> int | None:
-    """Return the runtime ``<Picture N>`` guide slot when ``last_frame`` chains from a prior shot."""
-    if shot.continuity_mode != "last_frame":
-        return None
-    has_prev = (
-        m4_db.scalar(
-            select(M4Shot.id)
-            .where(
-                M4Shot.storyboard_revision_id == shot.storyboard_revision_id,
-                M4Shot.episode_id == shot.episode_id,
-                M4Shot.shot_no < shot.shot_no,
-            )
-            .limit(1)
-        )
-        is not None
-    )
-    if not has_prev:
-        return None
-    img_count = sum(1 for item in manifest if item.get("use_as") == "image")
-    return img_count + 1
+    """The ``<Picture N>`` slot of a continued opening, which no shot has any more.
+
+    A ``last_frame`` shot used to carry the previous shot's final frame as one more picture.
+    It now holds that shot's own final latent rows instead, so nothing is added to the pictures
+    and no label in the prompt names the previous shot.
+    """
+    return None
 
 
 def manifest_digest(manifest: list[dict[str, Any]]) -> str:
@@ -1093,7 +1081,7 @@ def update_shot_render_options(
             span["motion_lora_preset"] = motion_lora_preset
     if generation_mode_override is not None:
         norm_mode = generation_mode_override.strip()
-        if norm_mode not in {"auto", "Ref2VA", "I2VA", "FL2VA"}:
+        if norm_mode not in {"auto", "Ref2VA", "I2VA", "L2VA", "FL2VA"}:
             raise HTTPException(
                 422,
                 {"code": "M4_GENERATION_MODE_INVALID", "message": f"不支持的生成模式：{norm_mode}"},

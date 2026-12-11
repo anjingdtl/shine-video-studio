@@ -53,20 +53,32 @@ def _style() -> StyleBible:
     )
 
 
-def test_f1_mode_policy_admission_allows_controlled_fl2va_and_forbids_t2va_l2va():
+def test_f1_mode_policy_admission_allows_keyframe_modes_and_forbids_t2va():
+    """H3's keyframe family takes a first frame, a last frame or both; only text-only is refused."""
     assert ALLOWED_GENERATION_MODES == frozenset({
         GenerationMode.REF2VA,
         GenerationMode.I2VA,
+        GenerationMode.L2VA,
         GenerationMode.FL2VA,
     })
-    for ok_mode in (GenerationMode.REF2VA, GenerationMode.I2VA, GenerationMode.FL2VA):
+    for ok_mode in (
+        GenerationMode.REF2VA, GenerationMode.I2VA, GenerationMode.L2VA, GenerationMode.FL2VA,
+    ):
         assert allows(ok_mode) is True
         require_project_mode(ok_mode)
-    for bad_mode in (GenerationMode.T2VA, GenerationMode.L2VA):
-        assert allows(bad_mode) is False
-        with pytest.raises(ModePolicyError) as exc:
-            require_project_mode(bad_mode)
-        assert exc.value.code == "PROJECT_REQUIRES_REF2VA"
+    assert allows(GenerationMode.T2VA) is False
+    with pytest.raises(ModePolicyError) as exc:
+        require_project_mode(GenerationMode.T2VA)
+    assert exc.value.code == "PROJECT_REQUIRES_REF2VA"
+
+    # A last-frame take needs a last frame; with none it is refused by name, never run as text-only.
+    without_last = resolve_shot_generation_mode(explicit_mode=GenerationMode.L2VA, fl2va_ready=True)
+    assert without_last.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
+    with_last = resolve_shot_generation_mode(
+        explicit_mode=GenerationMode.L2VA, fl2va_ready=True,
+        tail_continuity_mode="next_first_frame", has_next_first_frame_source=True,
+    )
+    assert with_last.blocked_code is None and with_last.uses_continuity_last_frame is True
 
 
 def test_f1_auto_routing_requires_local_fl2va_ready():
@@ -101,60 +113,53 @@ def test_f1_auto_routing_empty_scene_enters_i2va_when_ready():
 
 
 def test_f1_auto_routing_continuity_safety_guards():
-    # Safe tail continuation (no audio, no new cast) -> I2VA
-    safe = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin"],
-        previous_visible_subjects=["Lin", "Chen"],
-        has_audio_reference=False,
+    # Every shot that continues the previous one holds that shot's own final latent rows in
+    # Ref2VA, whatever else it binds: the previous shot's final frame is never a picture to
+    # re-draw (that re-drawing is what made a chain drift one generation per shot).
+    def continued(**extra):
+        return resolve_shot_generation_mode(**{
+            "fl2va_ready": True,
+            "visible_subjects": ["Lin"],
+            "previous_visible_subjects": ["Lin"],
+            "continuity_mode": "last_frame",
+            "has_continuity_source": True,
+            **extra,
+        })
+
+    safe = continued()
+    assert safe.mode == GenerationMode.REF2VA
+    assert safe.source == "auto"
+    assert safe.reason_code == "AUTO_CONTINUITY_LATENT_HOLD"
+    assert safe.holds_tail_latent is True
+    assert safe.uses_continuity_first_frame is False
+    assert safe.blocked_code is None
+
+    # A bound last-frame picture stays what it is in Ref2VA, a reference; it is no anchor.
+    bound_last = continued(last_frame_bound=True, last_frame_asset_id="asset-tail")
+    assert bound_last.mode == GenerationMode.REF2VA
+    assert bound_last.holds_tail_latent is True
+    assert bound_last.last_frame_asset_id == "asset-tail"
+    assert bound_last.warning and "参考图" in bound_last.warning
+
+    # Audio reference, video reference and a newly entering performer change nothing.
+    for extra in ({"has_audio_reference": True}, {"has_video_reference": True}, {"visible_subjects": ["Lin", "Stranger"]}):
+        guarded = continued(**extra)
+        assert guarded.mode == GenerationMode.REF2VA
+        assert guarded.reason_code == "AUTO_CONTINUITY_LATENT_HOLD"
+        assert guarded.holds_tail_latent is True
+        assert guarded.ignores_audio_references is False
+        assert guarded.ignores_subject_references is False
+
+    # The rule does not depend on the FL2VA option pack.
+    without_fl2va = resolve_shot_generation_mode(
+        fl2va_ready=False,
         continuity_mode="last_frame",
         has_continuity_source=True,
     )
-    assert safe.mode == GenerationMode.I2VA
-    assert safe.reason_code == "AUTO_CONTINUITY_I2VA"
-    assert safe.uses_continuity_first_frame is True
+    assert without_fl2va.holds_tail_latent is True
+    assert without_fl2va.reason_code == "AUTO_CONTINUITY_LATENT_HOLD"
 
-    # Safe tail continuation + explicit FrameRole.LAST -> FL2VA
-    dual = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin"],
-        previous_visible_subjects=["Lin"],
-        has_audio_reference=False,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-        last_frame_bound=True,
-        last_frame_asset_id="asset-tail",
-    )
-    assert dual.mode == GenerationMode.FL2VA
-    assert dual.reason_code == "AUTO_CONTINUITY_FL2VA"
-    assert dual.uses_continuity_first_frame is True
-    assert dual.last_frame_asset_id == "asset-tail"
-
-    # Audio reference present -> 100% stays Ref2VA
-    with_audio = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin"],
-        previous_visible_subjects=["Lin"],
-        has_audio_reference=True,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-    )
-    assert with_audio.mode == GenerationMode.REF2VA
-    assert with_audio.reason_code == "AUTO_CONTINUITY_KEEP_REF2VA_AUDIO"
-
-    # New entering character not in frame 0 -> 100% stays Ref2VA
-    new_cast = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin", "Stranger"],
-        previous_visible_subjects=["Lin"],
-        has_audio_reference=False,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-    )
-    assert new_cast.mode == GenerationMode.REF2VA
-    assert new_cast.reason_code == "AUTO_CONTINUITY_KEEP_REF2VA_NEW_CAST"
-
-    # same_scene_cut -> 100% stays Ref2VA
+    # same_scene_cut starts on a cut: Ref2VA, and nothing is held.
     same_scene = resolve_shot_generation_mode(
         fl2va_ready=True,
         visible_subjects=["Lin"],
@@ -165,6 +170,7 @@ def test_f1_auto_routing_continuity_safety_guards():
     )
     assert same_scene.mode == GenerationMode.REF2VA
     assert same_scene.reason_code == "AUTO_SAME_SCENE_CUT_REF2VA"
+    assert same_scene.holds_tail_latent is False
 
 
 def test_f1_explicit_override_warns_on_ignored_refs_and_blocks_missing_weights():
@@ -203,108 +209,90 @@ def test_f1_explicit_override_warns_on_ignored_refs_and_blocks_missing_weights()
 
 
 def test_f1_fl2va_next_first_frame_continuity_auto_manual_and_off():
-    # Explicit FL2VA + default tail_continuity_mode="auto" auto-uses next shot's first frame
-    auto_next = resolve_shot_generation_mode(
-        explicit_mode="FL2VA",
+    # A continued opening is a held tail in Ref2VA.  Keyframe modes have no tail to hold, so an
+    # explicit I2VA/FL2VA override on a shot that continues the previous one is refused by name
+    # instead of silently dropping the continuation.
+    for mode in ("I2VA", "FL2VA"):
+        for tail_mode in ("auto", "next_first_frame", "off"):
+            overridden = resolve_shot_generation_mode(
+                explicit_mode=mode,
+                fl2va_ready=True,
+                continuity_mode="last_frame",
+                has_continuity_source=True,
+                first_frame_bound=True,
+                last_frame_bound=True,
+                tail_continuity_mode=tail_mode,
+                has_next_first_frame_source=True,
+                next_shot_code="ep02-s07",
+            )
+            assert overridden.source == "explicit"
+            assert overridden.mode.value == mode
+            assert overridden.blocked_code == "LATENT_HOLD_REQUIRES_REF2VA"
+            assert overridden.blocked_message and "Ref2VA" in overridden.blocked_message
+    # Explicit Ref2VA on the same shot is the mode the continuation runs in.
+    explicit_ref2va = resolve_shot_generation_mode(
+        explicit_mode="Ref2VA",
         fl2va_ready=True,
         continuity_mode="last_frame",
         has_continuity_source=True,
-        tail_continuity_mode="auto",
-        has_next_first_frame_source=True,
-        next_shot_code="ep02-s07",
     )
-    assert auto_next.mode == GenerationMode.FL2VA
-    assert auto_next.blocked_code is None
-    assert auto_next.uses_continuity_first_frame is True
-    assert auto_next.uses_continuity_last_frame is True
-    assert "ep02-s07" in auto_next.reason
+    assert explicit_ref2va.mode == GenerationMode.REF2VA
+    assert explicit_ref2va.blocked_code is None
 
-    # Explicit FL2VA + auto + explicit bound FrameRole.LAST -> bound asset wins
-    bound_wins = resolve_shot_generation_mode(
-        explicit_mode="FL2VA",
+    # Pinning this shot's last frame onto the next shot's first frame needs FL2VA, which cannot
+    # hold a tail: the two requests are refused together, never one of them dropped.
+    pinned = resolve_shot_generation_mode(
         fl2va_ready=True,
+        visible_subjects=["Lin"],
+        previous_visible_subjects=["Lin"],
         continuity_mode="last_frame",
         has_continuity_source=True,
-        last_frame_bound=True,
-        last_frame_asset_id="asset-last",
-        tail_continuity_mode="auto",
-        has_next_first_frame_source=True,
-        next_shot_code="ep02-s07",
-    )
-    assert bound_wins.blocked_code is None
-    assert bound_wins.uses_continuity_last_frame is False
-    assert bound_wins.last_frame_asset_id == "asset-last"
-
-    # Explicit FL2VA + manual tail_continuity_mode="next_first_frame" overrides bound FrameRole.LAST
-    manual_next = resolve_shot_generation_mode(
-        explicit_mode="FL2VA",
-        fl2va_ready=True,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-        last_frame_bound=True,
-        last_frame_asset_id="asset-last",
         tail_continuity_mode="next_first_frame",
         has_next_first_frame_source=True,
         next_shot_code="ep02-s07",
     )
-    assert manual_next.blocked_code is None
-    assert manual_next.uses_continuity_last_frame is True
-    assert manual_next.last_frame_asset_id is None
+    assert pinned.mode == GenerationMode.REF2VA
+    assert pinned.blocked_code == "TAIL_FRAME_ANCHOR_UNSUPPORTED_WITH_LATENT_HOLD"
+    assert pinned.blocked_message and "尾帧" in pinned.blocked_message
 
-    # Explicit FL2VA + tail_continuity_mode="off" refuses auto-bridging next shot
-    opted_out = resolve_shot_generation_mode(
-        explicit_mode="FL2VA",
+    # The same opt-in on a shot that starts on a cut still bridges to the next shot's first frame.
+    cut_bridge = resolve_shot_generation_mode(
         fl2va_ready=True,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-        tail_continuity_mode="off",
+        continuity_mode="cut",
+        first_frame_bound=True,
+        tail_continuity_mode="next_first_frame",
         has_next_first_frame_source=True,
         next_shot_code="ep02-s07",
     )
-    assert opted_out.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
-    assert opted_out.uses_continuity_last_frame is False
+    assert cut_bridge.mode == GenerationMode.FL2VA
+    assert cut_bridge.reason_code == "AUTO_EXPLICIT_FIRST_LAST_FL2VA"
+    assert cut_bridge.uses_continuity_last_frame is True
 
-    # Explicit FL2VA + manual next_first_frame when next shot not rendered yet -> blocks with shot code
+    explicit_bridge = resolve_shot_generation_mode(
+        explicit_mode="FL2VA",
+        fl2va_ready=True,
+        continuity_mode="cut",
+        first_frame_bound=True,
+        tail_continuity_mode="next_first_frame",
+        has_next_first_frame_source=True,
+        next_shot_code="ep02-s07",
+    )
+    assert explicit_bridge.blocked_code is None
+    assert explicit_bridge.uses_continuity_last_frame is True
+    assert "ep02-s07" in explicit_bridge.reason
+
+    # ...and refuses by name when that next shot has no passed take to take a frame from.
     missing_next_video = resolve_shot_generation_mode(
         explicit_mode="FL2VA",
         fl2va_ready=True,
-        continuity_mode="last_frame",
-        has_continuity_source=True,
+        continuity_mode="cut",
+        first_frame_bound=True,
         tail_continuity_mode="next_first_frame",
         has_next_first_frame_source=False,
         next_shot_code="ep02-s07",
     )
     assert missing_next_video.blocked_code == "FL2VA_FRAME_SLOT_MISSING"
     assert missing_next_video.blocked_message and "ep02-s07" in missing_next_video.blocked_message
-
-    # Auto mode + tail_continuity_mode="auto" keeps I2VA untouched (no surprise FL2VA hijack)
-    untouched_auto = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin"],
-        previous_visible_subjects=["Lin"],
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-        tail_continuity_mode="auto",
-        has_next_first_frame_source=True,
-        next_shot_code="ep02-s07",
-    )
-    assert untouched_auto.mode == GenerationMode.I2VA
-    assert untouched_auto.uses_continuity_last_frame is False
-
-    # Auto mode + explicit tail_continuity_mode="next_first_frame" enters FL2VA
-    explicit_tail_auto = resolve_shot_generation_mode(
-        fl2va_ready=True,
-        visible_subjects=["Lin"],
-        previous_visible_subjects=["Lin"],
-        continuity_mode="last_frame",
-        has_continuity_source=True,
-        tail_continuity_mode="next_first_frame",
-        has_next_first_frame_source=True,
-        next_shot_code="ep02-s07",
-    )
-    assert explicit_tail_auto.mode == GenerationMode.FL2VA
-    assert explicit_tail_auto.uses_continuity_first_frame is True
-    assert explicit_tail_auto.uses_continuity_last_frame is True
 
 
 def _ref(

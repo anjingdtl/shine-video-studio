@@ -2085,6 +2085,30 @@ def _load_comfy_context(
             raise ComfyReferenceError(
                 str(exc), details={"label": item.label, "asset_id": item.asset_id},
             ) from exc
+    # The held tail is not a manifest reference either: it is the previous take's own final latent
+    # rows, loaded under their own identity and checked against what the frozen request names.
+    if request.hold_latent:
+        from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+        from shine.media.continuity import LATENT_TAIL_MODE, load_continuity_reference
+
+        hold = request.hold_latent
+        artifact_id = str(hold.get("artifact_id") or "")
+        source_job_id = str(hold.get("source_job_id") or "")
+        if not artifact_id or not source_job_id or int(hold.get("frames") or 0) != TAIL_LATENT_FRAMES:
+            raise ComfyReferenceError(
+                "The request names no usable held tail",
+                details={"artifact_id": artifact_id, "source_job_id": source_job_id},
+            )
+        try:
+            held = load_continuity_reference(db, job.project_id, artifact_id, source_job_id, LATENT_TAIL_MODE)
+        except ValueError as exc:
+            raise ComfyReferenceError(str(exc), details={"artifact_id": artifact_id}) from exc
+        if held.sha256 != str(hold.get("sha256") or ""):
+            raise ComfyReferenceError(
+                "The held tail changed after the request was frozen",
+                details={"artifact_id": held.id, "expected": hold.get("sha256"), "actual": held.sha256},
+            )
+        assets[held.id] = held
     # A stored request names the path its reference had when the job was
     # created.  Moving the output root changes that path without changing the
     # bytes or the asset identity, so the in-memory request is pointed at the
@@ -2250,6 +2274,8 @@ def _finalize_comfy_attempt(
     digest: str
     byte_size: int
     content_type: str
+    tail_relative: str | None = None
+    tail_sha256: str | None = None
     if artifact_path is None:
         result = service.poll(prompt_id)
         if result.status != "completed" or result.content is None or not result.content_type:
@@ -2300,6 +2326,16 @@ def _finalize_comfy_attempt(
         )
         content_type = result.content_type
         artifact_path = root / relative
+        if result.tail_latent_bytes:
+            # The take's own final rows, exactly as they were sampled: what the shot that continues
+            # from it holds.  They belong to this take and not to the output library.
+            from shine.comfy.latent_tail import write_tail_latent
+
+            data_dir = Path(settings.data_dir)
+            tail_sha256 = write_tail_latent(
+                result.tail_latent_bytes, data_dir / "continuity-tails" / job_id / "tail.latent",
+            )
+            tail_relative = f"continuity-tails/{job_id}/tail.latent"
         stored_digest = _file_digest(artifact_path)
         if stored_digest != digest:
             with session_factory.begin() as db:
@@ -2371,6 +2407,11 @@ def _finalize_comfy_attempt(
             add_audit(db, "comfy-worker", "COMFY_OUTPUT_PERSISTED", "job", job_id,
                       {"attempt_id": attempt_id, "artifact_id": artifact.id, "sha256": digest},
                       project_id=project_id)
+        if tail_relative and not collected_job.tail_latent_path:
+            collected_job.tail_latent_path = tail_relative
+            collected_job.tail_latent_sha256 = tail_sha256
+            add_audit(db, "comfy-worker", "COMFY_TAIL_LATENT_PERSISTED", "job", job_id,
+                      {"attempt_id": attempt_id, "sha256": tail_sha256}, project_id=project_id)
 
     if request.self_review_scope == "basic" and not request.shot_spec.characters:
         semantic_reviewer = None
@@ -2753,6 +2794,7 @@ def _run_comfy_job(
             evaluate_style_lora_selection,
             is_low_vram_guard_variant,
             render_reference_counts,
+            request_tail_inputs,
             resolve_frozen_graph_execution_form,
         )
         from shine.strategy import GenerationStrategy
@@ -2832,6 +2874,14 @@ def _run_comfy_job(
                 if is_fl2va_job
                 else continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
             )
+            # The tail arguments come from the frozen request itself, so the graph compiled here is
+            # the one the request builder recorded the hash of.  Saving a tail and holding one are
+            # separate: the request says which of the two this take does.
+            tail_inputs = request_tail_inputs(
+                tail_latent=bool(request.tail_latent),
+                hold_latent=request.hold_latent is not None,
+                duration_s=request.expected_duration_s,
+            )
             low_vram_decision = decide_low_vram_attention(
                 width=request.output_width,
                 height=request.output_height,
@@ -2857,6 +2907,7 @@ def _run_comfy_job(
                 style_loras=resolved_loras,
                 motion_loras=motion_loras,
                 **ref_counts,
+                **tail_inputs,
             )
             if resolved_form is None and frozen_specs and resolved_loras != frozen_specs:
                 resolved_form = resolve_frozen_graph_execution_form(
@@ -2869,6 +2920,7 @@ def _run_comfy_job(
                     style_loras=frozen_specs,
                     motion_loras=motion_loras,
                     **ref_counts,
+                    **tail_inputs,
                 )
             frozen_form = resolved_form[0] if resolved_form is not None else None
             legacy_realism_lora = resolved_form[1] if resolved_form is not None else False
@@ -2890,6 +2942,7 @@ def _run_comfy_job(
                 motion_loras=motion_loras,
                 _legacy_realism_lora=legacy_realism_lora,
                 **ref_counts,
+                **tail_inputs,
             )
             hash_matches = profile.graph_sha256 == request.workflow_profile_hash
             if (
@@ -2912,6 +2965,7 @@ def _run_comfy_job(
                     motion_loras=motion_loras,
                     _legacy_realism_lora=legacy_realism_lora,
                     **ref_counts,
+                    **tail_inputs,
                 )
                 hash_matches = frozen_profile.graph_sha256 == request.workflow_profile_hash
                 if not hash_matches and is_oom_fallback_attempt and low_vram_decision.enabled:
@@ -2926,6 +2980,7 @@ def _run_comfy_job(
                         style_loras=frozen_specs,
                         motion_loras=motion_loras,
                         **ref_counts,
+                        **tail_inputs,
                     )
             if not hash_matches and is_oom_fallback_attempt and low_vram_decision.enabled:
                 hash_matches = is_low_vram_guard_variant(
@@ -2939,6 +2994,7 @@ def _run_comfy_job(
                     style_loras=resolved_loras,
                     motion_loras=motion_loras,
                     **ref_counts,
+                    **tail_inputs,
                 )
             if not hash_matches or profile.checkpoint_id != request.model_checkpoint_id:
                 raise GraphCompileError(

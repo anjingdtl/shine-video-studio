@@ -2,6 +2,11 @@
 
 This module does not create or approve an Asset.  Its caller must persist the
 returned bytes as a MediaArtifact with the source job and hash in its lineage.
+
+One continuity reference is not derived from pixels at all: ``latent_tail`` is the source
+take's own final latent rows, kept as they were sampled.  The shot that continues from it holds
+them, and the join adds no generation to the chain; re-drawing the final frame from a picture
+is what made a chain drift one step per shot (measured 2026-12-10/11).
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from shine.comfy.latent_tail import TAIL_LATENT_FRAMES, TAIL_LATENT_ROWS, is_tail_latent
 from shine.media.probe import probe_file
 
 
@@ -100,6 +106,7 @@ def load_continuity_reference(
             "next_first_frame": "image/png",
             "video_reference": "video/mp4",
             "audio_reference": "audio/wav",
+            LATENT_TAIL_MODE: LATENT_TAIL_CONTENT_TYPE,
         }.get(mode)
         if not expected_type or artifact.content_type != expected_type:
             raise ValueError("CONTINUITY_DERIVATIVE_INVALID")
@@ -683,6 +690,32 @@ def find_continuity_artifact(
     return None
 
 
+#: The derivative that is the source take's own final latent rows (what a continued shot holds).
+LATENT_TAIL_MODE = "latent_tail"
+LATENT_TAIL_CONTENT_TYPE = "application/x-safetensors"
+
+
+def _read_tail_latent(path: Path, expected_sha256: str, source_sha256: str) -> ContinuityMedia:
+    """The source take's tail from the ledger's own path, checked against the ledger's digest.
+
+    The file is not derived here and never re-encoded: it is what the renderer saved, and a file
+    that is not exactly the held rows is refused rather than trimmed to size.
+    """
+    if not path.is_file():
+        raise ValueError("CONTINUITY_SOURCE_TAIL_MISSING")
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_sha256 or not is_tail_latent(path):
+        raise ValueError("CONTINUITY_SOURCE_TAIL_INVALID")
+    return ContinuityMedia(
+        content,
+        LATENT_TAIL_CONTENT_TYPE,
+        source_sha256,
+        None,
+        None,
+        None,
+    )
+
+
 def _source_identity(db, project_id: str, job_id: str) -> dict:
     """Read the complete source identity; a stale or mock render is never eligible."""
     from shine.models import Job, JobAttempt, MediaArtifact, Shot
@@ -766,6 +799,18 @@ def prepare_continuity_artifact(
         if project is None:
             raise ValueError("CONTINUITY_PROJECT_MISSING")
         label = shot_label(db, job) if job is not None else "镜号未登记"
+        tail_relative: str | None = None
+        tail_sha256: str | None = None
+        if mode == LATENT_TAIL_MODE:
+            # The source take's own tail, exactly as the renderer saved it when it rendered.
+            tail_relative = job.tail_latent_path if job is not None else None
+            tail_sha256 = job.tail_latent_sha256 if job is not None else None
+            if not tail_relative or not tail_sha256:
+                # A keyframe-mode take (I2VA / FL2VA) is sampled by another graph and keeps no
+                # tail.  That is a choice about the previous shot, not a stale file: say so.
+                if str(getattr(job, "generation_mode", "") or "") in {"I2VA", "FL2VA"}:
+                    raise ValueError("CONTINUITY_SOURCE_KEYFRAME_MODE")
+                raise ValueError("CONTINUITY_SOURCE_TAIL_MISSING")
         if mode == "same_scene_cut":
             mode_type = "video/mp4" if effective_role_slot == "prev_tail" else "image/png"
         else:
@@ -775,20 +820,26 @@ def prepare_continuity_artifact(
                 "next_first_frame": "image/png",
                 "video_reference": "video/mp4",
                 "audio_reference": "audio/wav",
+                LATENT_TAIL_MODE: LATENT_TAIL_CONTENT_TYPE,
             }.get(mode, "")
         type_label = type_for_artifact("continuity", mode_type)
         directory = project_type_dir(db, project, type_label, subdir="连续性")
         project_label = project_folder_name(db, project)
-    media = derive_continuity_media(
-        safe_asset_path(root, identity["storage_path"]),
-        identity["sha256"],
-        mode,
-        start_s=start_s,
-        end_s=end_s,
-        role_slot=effective_role_slot,
-        ffmpeg_path=settings.ffmpeg_path,
-        ffprobe_path=settings.ffprobe_path,
-    )
+    if mode == LATENT_TAIL_MODE:
+        media = _read_tail_latent(
+            Path(settings.data_dir) / str(tail_relative), str(tail_sha256), identity["sha256"],
+        )
+    else:
+        media = derive_continuity_media(
+            safe_asset_path(root, identity["storage_path"]),
+            identity["sha256"],
+            mode,
+            start_s=start_s,
+            end_s=end_s,
+            role_slot=effective_role_slot,
+            ffmpeg_path=settings.ffmpeg_path,
+            ffprobe_path=settings.ffprobe_path,
+        )
     lineage = {
         "kind": "continuity_derivative_v1",
         "source": identity,
@@ -797,6 +848,11 @@ def prepare_continuity_artifact(
         "end_s": media.end_s,
         "duration_s": media.duration_s,
         **({"role_slot": effective_role_slot} if effective_role_slot else {}),
+        **(
+            {"frames": TAIL_LATENT_FRAMES, "rows": TAIL_LATENT_ROWS}
+            if mode == LATENT_TAIL_MODE
+            else {}
+        ),
     }
     from shine.media.artifacts import artifact_suffix
 

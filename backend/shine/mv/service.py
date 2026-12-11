@@ -50,12 +50,13 @@ from shine.mv.models import (
 from shine.mv.timeline import (
     MV_DEFAULT_CONTINUITY_MODE,
     MV_DEFAULT_MAX_SEGMENT_S,
-    MV_INTERNAL_CUT_PREROLL_S,
     MV_MAX_SEGMENT_S,
     MV_MIN_SEGMENT_S,
     MVTimelineError,
     default_segment_boundaries,
     map_boundaries_to_segments,
+    mv_hold_pre_roll_frames,
+    mv_pre_roll_s,
     plan_mv_render_window,
     probe_music_master,
     slice_driving_audio,
@@ -794,7 +795,7 @@ def _create_timeline_revision(
     # Validate H3 window legality for every segment right at timeline save time
     for span, raw in zip(spans, segments_in, strict=True):
         cm = str(raw.get("continuity_mode") or "independent").strip().lower()
-        pre_s = MV_INTERNAL_CUT_PREROLL_S if (cm == "internal_cut" and span.ordinal > 1) else 0.0
+        pre_s = mv_pre_roll_s(cm, fps_num=mv_proj.fps_num, fps_den=mv_proj.fps_den) if span.ordinal > 1 else 0.0
         plan_mv_render_window(
             span.target_frames,
             fps_num=mv_proj.fps_num,
@@ -1380,6 +1381,30 @@ def apply_mv_arrangement_proposal(
     )
 
 
+def _hold_upstream_pad(
+    db: Session,
+    seg: MVSegment,
+    seg_by_key: dict[str, MVSegment],
+    queued_job_by_key: dict[str, str],
+    planned_pad_by_job: dict[str, int],
+    scope: _CandidateScope,
+) -> int | None:
+    """Grid padding of the take a ``latent_hold`` segment continues from.
+
+    It is the take queued earlier in this run (its plan is known) or the upstream segment's
+    selected candidate (recorded on its row).  ``None`` means there is no such take; the
+    continuity checks below refuse that case by name.
+    """
+    key = seg.continuity_source_segment_key
+    if not key:
+        return None
+    if key in queued_job_by_key:
+        return planned_pad_by_job.get(queued_job_by_key[key])
+    src_seg = seg_by_key.get(key)
+    src_job = scope.job(src_seg.active_candidate_job_id) if src_seg is not None else None
+    return int(src_job.pad_audio_frames) if src_job is not None else None
+
+
 def start_mv_production_run(
     db: Session,
     settings: Settings,
@@ -1470,11 +1495,18 @@ def start_mv_production_run(
     seg_by_key = {s.segment_key: s for s in all_segs}
     scope = _CandidateScope(db, mv_proj, master=master, tl=tl, segs=list(all_segs))
     queued_job_by_key: dict[str, str] = {}
+    planned_pad_by_job: dict[str, int] = {}
     driving_dir = mv_project_root(settings, project_id) / "driving_audio" / run.id
     created_jobs: list[MVRenderJob] = []
 
     for seg in target_segs:
-        pre_roll_s = MV_INTERNAL_CUT_PREROLL_S if seg.continuity_mode == "internal_cut" else 0.0
+        pre_roll_s = mv_pre_roll_s(seg.continuity_mode, fps_num=tl.fps_num, fps_den=tl.fps_den)
+        if seg.continuity_mode == "latent_hold":
+            # The held tail is the upstream's last rendered frames, and the upstream's undelivered
+            # grid padding lies inside this segment's own span (``mv_hold_pre_roll_frames``).
+            upstream_pad = _hold_upstream_pad(db, seg, seg_by_key, queued_job_by_key, planned_pad_by_job, scope)
+            if upstream_pad is not None:
+                pre_roll_s = mv_hold_pre_roll_frames(upstream_pad) * tl.fps_den / float(tl.fps_num)
         try:
             window_plan = plan_mv_render_window(
                 seg.target_frames,
@@ -1507,7 +1539,7 @@ def start_mv_production_run(
         # the delivered cut is held to.
         continuity_source_job_id: str | None = None
         if (
-            seg.continuity_mode in {"internal_cut", "video_context", "tail_context"}
+            seg.continuity_mode != "independent"
             and seg.continuity_source_segment_key
         ):
             source_verdict: dict[str, Any] | None = None
@@ -1657,6 +1689,7 @@ def start_mv_production_run(
         db.add(job)
         db.flush()
         queued_job_by_key[seg.segment_key] = job.id
+        planned_pad_by_job[job.id] = window_plan.pad_audio_frames
         created_jobs.append(job)
 
     add_audit(
@@ -2129,9 +2162,6 @@ def assemble_mv_delivery(
             "timeline_revision_id": tl.id,
             # Advisory only (P1-01): the frozen audio<->frame mapping was kept for every segment.
             "seam_advisories": seam_advisories,
-            # Per-segment exposure alignment keeps a chained continuation from drifting dark;
-            # frames, duration and every audio byte stay untouched.
-            "exposure_alignment": concat_res.get("exposure_alignment") or [],
         },
         created_at=now,
         updated_at=now,
@@ -2525,6 +2555,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
             "audio_lock_modes": list(MV_AUDIO_LOCK_MODES),
             "performance_modes": list(MV_PERFORMANCE_MODES),
             "continuity_modes": list(MV_CONTINUITY_MODES),
+            "default_continuity_mode": MV_DEFAULT_CONTINUITY_MODE,
             "delivery_profiles": list(DELIVERY_PROFILES),
             "variants": list(VARIANT_ACCELERATORS),
         },

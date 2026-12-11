@@ -157,6 +157,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 基础配置与出图准入以唯一绑定态为准：`setup_summary.image_production_verdict` 只认基础配置绑定态（`binding_state == "READY"`），Qwen 全模式、2K 尺寸与 MOSS 全变体不再设分族小样、2K 小样或 Worker 提交前节点二次重审，真缺件或显存不足交由 ComfyUI 原样报错；默认一键整备（`run_samples=False`）完成文件核验、绑定与节点核对即达 `READY`，不再强制生成验证小样；固定盘符后台扫描（`source="drive"`）到达 `DONE` 后，系统盘权限受限目录与深度截断不再阻断缺件判定与下载，缺件失败任务恢复时重开核验与下载（2026-12-04 修订）。
 - 二次精修配方（标准 `h3-tail-refine-v1` / LMS `h3-lms-sharpness-v1`）的唯一模式来源是 `SecondPassConfig` 的 `enabled + recipe_id`，可用性只由 `strategy_options()` / `strategy_blockers()` 裁决；LMS 默认关闭、实验性，未选用时不产生下载、节点探测或生产阻塞；LMS 默认强度只有一处定义（`comfy/graph_compiler.py::LMS_DEFAULT_STRENGTH`），界面只读选项矩阵、不另写默认值；它的固定 caption 取自上游并钉哈希，不经模型改写；LMS 权重的许可已按上游原文核实并登记在 `config/deployment/` 目录清单（研究用途），权重不随安装包分发（2026-12-06 修订）。
 - H3 FL2VA（单首帧 `I2VA` + 首尾帧 `FL2VA`）作为基础配置的可选增强能力包（`CAPABILITY_H3_FL2VA = "h3_fl2va"`），不作为默认 `Ref2VA` 达到 `READY` 的前提，也不得强塞耗时验证小样；本机 ComfyUI 已有 `minimax_h3_fl2va_pruned_int8_convrot.safetensors` 与默认加速 LoRA（`fl2v-turbo-8step`）且原生节点 `MiniMaxH3ImageToVideo` 存在时 0 下载自动识别为 `READY`。第一期 `second_pass`（标准尾段精修 / LMS）仅限 `Ref2VA` 使用，`I2VA`/`FL2VA` 兼容 `RelayVSR` 2X 超分；跨 `Ref2VA ↔ FL2VA` 切换前由共享执行底座 `foundation/h3.py` 主动释放上一个 UNet 显存以防 16GB OOM（2026-12-06 修订）。
+- **接续不得靠「拿上一段的像素当引导再采样一次」**：分开采样时每段从自己的噪声出发，都会向模型理想化的脸再走一步（2026-12-10 实测：同提示词、同种子的三段 8 秒由自然→美颜→蜡像）。MV 跨段默认钉住续写（上镜成片末尾 39 帧的潜变量经噪声蒙版原样保留，只续写其后的画面），超过一次采样上限的段在同一次采样里按上下文窗口逐窗续接后再联合收尾；两者都是同一次 H3 提交里的采样安排，不是新的执行入口，渲染器缺对应节点或输入时具名拒绝 `STRATEGY_BLOCKED`，不退回像素引导。（2026-12-11 修订）
 
 **质量门与校准**
 
@@ -243,7 +244,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | MV 候选可否代表片段（技术无效 / 版本变化 / 可交付） | `mv/service.py::_CandidateScope.verdict`（工作台、候选采纳、接续源、Worker 自动采纳、交付共用同一裁决；持久化的 `stale` 只由 `_refresh_continuity_stale` 按它刷新，裁决本身不读它） |
 | MV 镜内切点与音画映射 / 批次结算（正常收尾、崩溃恢复、暂停取消）/ 等待显卡 | 冻结请求的 `trim_start_frame`（`mv/driver.py::_resolve_internal_cut_trim` 只测量不移动，切点进 `seam_analysis_json` 作审片证据）/ `mv/worker.py::_settle_mv_run`（Worker `finally` 与 `recover_mv_interrupted_runs` 同一入口）/ 认领前经 `_gpu_ledger_busy` 只读查看同一张 `resource_leases`：显卡未空即留在队列，不暂停、不失败、不新增租约行，每次申请用唯一 owner |
 | MV 未知提交的放弃 / 成片母带权威哈希 | `mv/service.py::_abandon_mv_unknown_results`（只经 `control_mv_run(cancel)`，租约须已 `RELEASED`，保留提交身份、永不重投）/ `mv/delivery.py::mux_mv_with_master(expected_master_sha256=…)`（以 `MVMusicMaster.sha256` 为准，封装前后比对；音轨起点以「解码后第 0 个样本落在第 0 帧」为准，不以源容器的 `start_time` 为准）（2026-12-10 登记） |
-| MV 默认接续模式 / 接续参考构造（尾帧首帧引导槽位与上镜上下文片段） | `mv/timeline.py::MV_DEFAULT_CONTINUITY_MODE`（默认 `tail_context`：尾帧钉首帧构图 + 上镜片段给运动；`video_context`（换机位/重新构图）与 `internal_cut`（镜内硬切）保留为备选；只钉静帧的 `last_frame` 已按用户裁定删除，不得再加回）/ `mv/worker.py::_build_job_references`（唯一参考装配点；参考曝光向本条接续链首段归一化）（2026-12-10 登记） |
+| MV 默认接续模式 / 接续参考与钉住承载片段构造 | `mv/timeline.py::MV_DEFAULT_CONTINUITY_MODE`（默认 `latent_hold`：上镜成片末尾 39 帧作噪声蒙版保留区原样带入，只续写其后画面，接缝不增加一代重绘；`tail_context`（尾帧钉首帧构图 + 上镜片段给运动，连续多段会逐代美颜化）、`video_context`（换机位/重新构图）与 `internal_cut`（镜内硬切）保留为显式备选；只钉静帧的 `last_frame` 已按用户裁定删除，不得再加回）/ `mv/worker.py::_build_job_references`（唯一参考装配点；参考素材原样送入）与 `mv/timeline.py::build_latent_hold_carrier`（钉住承载片段的唯一构造）；渲染侧的参考曝光归一化与交付侧的逐段曝光对齐均已退役——接缝的曝光由采样本身决定，下游再按均值平移只会在原本连续的接缝上制造台阶（2026-12-11 修订） |
+| MV 长镜头（超过一次采样上限的段）及其窗口接缝 / 单段上限 | `comfy/graph_compiler.py::ContextWindowSpec`（经 `validate_context_window_spec`；`MiniMaxH3ContextWindows` 一次采样，前 4 步逐窗续接、每窗钉住上一窗的整个重叠区，再联合收尾。每步都联合采样时相邻窗口各自理解同一份噪声，会在窗口边界重新构图）/ `mv/driver.py::_context_window_spec`（MV 的唯一取值处，数值在 `mv/timeline.py`）；上限 `MV_MAX_SEGMENT_S` 只取已实测的 24 秒（2026-12-11 登记） |
 
 ### 3.4 V1.3 与个人桌面补充（原文保留）
 
@@ -661,3 +663,6 @@ scripts\build_test_package.ps1 -OutDir releases -Verify
   一轮复制了 16 GiB）。应在产品层改为就地核验或同卷硬链接；改之前靠 §6.4 的竣工清理兜底。
 - **历史记录里的本机路径**：`docs/AGENTS_HISTORY.md` 与早期验收文档保留着原文里的本机路径，它们只是当时的事实
   记录，不是现行落点；现行落点只看 §2 与本机的 `AGENTS.local.md`。
+- **钉住续写尚未复用到七阶 / 四阶的接续**：MV 侧已真机证实（2026-12-11，见
+  `docs/ACCEPTANCE_20261211_MV_ONE_TAKE_CONTINUITY.md`）；七阶默认的尾帧继承是否也有同样的逐代漂移尚未测量，
+  复用前先单镜测量。它要动 `client_review_identity` 钉住的文件（须重做审片校准），须经用户授权后另开一轮。

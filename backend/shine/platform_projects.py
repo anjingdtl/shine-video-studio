@@ -30,6 +30,7 @@ from shine.llm.base import classify_external_outcome as classify_external_outcom
 from shine.llm.openai_compatible import OpenAICompatibleProvider, chat_completions_url
 from shine.llm.secrets import SecretStore
 from shine.models import Project, ProjectWorkflow, ProviderProfile, utcnow
+from shine.mv.timeline import MV_DEFAULT_MAX_SEGMENT_S, MV_MAX_SEGMENT_S, MV_MIN_SEGMENT_S
 from shine.security import is_loopback_url
 
 logger = logging.getLogger("shine.platform")
@@ -229,7 +230,9 @@ class CreateMVProjectBody(BaseModel):
     height: int = Field(default=768, ge=256, le=2048)
     fps_num: int = Field(default=24, ge=1, le=240000)
     fps_den: int = Field(default=1, ge=1, le=1001)
-    max_segment_s: float = Field(default=8.0, ge=4.0, le=10.0)
+    max_segment_s: float = Field(
+        default=MV_DEFAULT_MAX_SEGMENT_S, ge=MV_MIN_SEGMENT_S, le=MV_MAX_SEGMENT_S
+    )
     audio_lock_mode: Literal["latent_mask", "add_guide", "none"] = "latent_mask"
 
 

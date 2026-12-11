@@ -15,6 +15,14 @@ from shine.comfy.client import (
     ComfyUnavailable,
     ComfyWorkflowVersionMismatch,
 )
+from shine.comfy.graph_compiler import TAIL_LATENT_PREFIX
+from shine.comfy.latent_tail import (
+    fetch_tail_latent,
+    is_tail_latent_bytes,
+    safe_name,
+    tail_latent_upload_name,
+    upload_tail_latent,
+)
 from shine.comfy.media import (
     ComfyPendingWorkflowMapping,
     ComfyReferenceError,
@@ -82,6 +90,10 @@ class ComfyResult:
     subfolder: str = ""
     content: bytes | None = None
     content_type: str | None = None
+    #: The take's own final latent rows as its graph saved them (``SaveLatent``); ``None`` when it
+    #: saved none.  Such a take is still a valid take, it just cannot be continued from.
+    tail_latent_bytes: bytes | None = None
+    tail_latent_sha256: str | None = None
     error: str | None = None
     error_code: str | None = None
     error_details: dict[str, Any] | None = None
@@ -619,6 +631,44 @@ class ComfyUIRenderService:
             )
         return uploaded
 
+    def _upload_held_tail(
+        self, request: RenderRequest, assets: dict[str, Asset], *, project_id: str | None,
+    ) -> dict[str, str]:
+        """Upload the previous take's own final rows a continued shot holds.
+
+        They are checked right before they leave the machine exactly like a reference: the
+        derivative still names its source, and its bytes are the ones the frozen request names.
+        """
+        hold = request.hold_latent or {}
+        held = assets.get(str(hold.get("artifact_id") or ""))
+        if held is None:
+            raise ComfyReferenceError(
+                "The held tail is missing from the local artifact registry",
+                details={"artifact_id": hold.get("artifact_id")},
+            )
+        if project_id and held.project_id != project_id:
+            raise ComfyReferenceError(
+                "The held tail belongs to another project",
+                details={"artifact_id": held.id},
+            )
+        path = safe_asset_path(self.asset_root, held.storage_path)
+        if not path.is_file():
+            raise ComfyReferenceError(
+                "The held tail is missing on disk",
+                details={"artifact_id": held.id},
+            )
+        content = path.read_bytes()
+        digest = sha256_bytes(content)
+        if digest != str(hold.get("sha256") or "") or digest != held.sha256 or not is_tail_latent_bytes(content):
+            raise ComfyReferenceError(
+                "The held tail changed after the request was frozen",
+                details={"artifact_id": held.id, "expected": hold.get("sha256"), "actual": digest},
+            )
+        name = upload_tail_latent(
+            self.client, filename=tail_latent_upload_name(request.idempotency_key), raw=content,
+        )
+        return {"hold_latent": name}
+
     def prepare(
         self,
         request: RenderRequest,
@@ -631,8 +681,15 @@ class ComfyUIRenderService:
     ) -> PreparedSubmission:
         """Upload the references and build the exact prompt graph to submit."""
         graph = self._profile_graph(profile)
-        from shine.comfy.capabilities import continuity_capability, profile_metadata
+        from shine.comfy.capabilities import HARD, continuity_capability, profile_metadata
 
+        if request.hold_latent and "hold_latent" not in (profile.parameter_map or {}):
+            # The request holds the previous take's tail: a graph without the hold cannot run it,
+            # and rendering on without the held rows would silently drop the continuation.
+            raise ComfyPendingWorkflowMapping(
+                "Continuity capability is not verified for this workflow",
+                details={"requested_continuity": HARD},
+            )
         capability = continuity_capability(request.shot_spec.continuity.mode.value)
         capabilities = profile_metadata(
             graph, request.generation_mode.value, profile.parameter_map, self._profile_transfers(profile)
@@ -655,6 +712,11 @@ class ComfyUIRenderService:
             object_info=object_info,
             profile=profile,
         )
+        if request.hold_latent:
+            uploaded.update(self._upload_held_tail(request, assets, project_id=project_id))
+        if "tail_latent_prefix" in (profile.parameter_map or {}):
+            # Where this take writes its own final rows for the shot that continues from it.
+            uploaded["tail_latent_prefix"] = f"{TAIL_LATENT_PREFIX}/{safe_name(request.idempotency_key)}"
         return prepare_workflow_submission(
             profile,
             prompt=request.compiled_prompt or "",
@@ -756,12 +818,17 @@ class ComfyUIRenderService:
                         dialogue=(),
                         ffmpeg_path=self.ffmpeg_path,
                     )
+                # Read in the same history record as the video, so the tail and the take it belongs
+                # to can never come from two different renders.
+                tail = fetch_tail_latent(self.client, record)
                 return ComfyResult(
                     status="completed",
                     output_filename=filename,
                     subfolder=subfolder,
                     content=content,
                     content_type=content_type_for_name(filename),
+                    tail_latent_bytes=tail[0] if tail else None,
+                    tail_latent_sha256=tail[1] if tail else None,
                 )
             return ComfyResult(
                 status="completed_without_output",

@@ -670,9 +670,9 @@ def _binding_rows(db: Session, shot: Shot) -> list[ShotAssetBinding]:
 #: the references arrive in this family order.  The manifest, the slot numbering
 #: and the compiled ``<Picture i>`` indexes all derive from this one constant.
 REFERENCE_FAMILY_ORDER = {"subject": 0, "picture": 1, "video": 2, "audio": 3}
+# A shot that continues the previous one (``last_frame`` / ``hard_frame_anchor``) binds no picture
+# and takes no reference slot: it holds that take's own final latent rows (``RenderRequest.hold_latent``).
 CONTINUITY_REFERENCE_USE = {
-    "last_frame": ReferenceUse.PICTURE,
-    "hard_frame_anchor": ReferenceUse.PICTURE,
     "video_reference": ReferenceUse.VIDEO,
     "audio_reference": ReferenceUse.AUDIO,
 }
@@ -1659,6 +1659,8 @@ def validate_shot_reference_capacity(
     preceding_shot_id: str | None = None,
 ) -> None:
     """Check the real bindings plus the slots for media the Worker will derive."""
+    from shine.h3.mode_policy import HELD_TAIL_MODES
+
     mode = spec.continuity.mode.value
     if mode == "same_scene_cut":
         pending = tuple(SAME_SCENE_REFERENCE_USE[intent.role_slot] for intent in same_scene_cut_source_intents(
@@ -1666,6 +1668,11 @@ def validate_shot_reference_capacity(
         ))
     elif mode in CONTINUITY_REFERENCE_USE:
         pending = (CONTINUITY_REFERENCE_USE[mode],)
+    elif mode in HELD_TAIL_MODES:
+        # A shot that continues the previous one occupies one reference slot for that
+        # continuation, exactly as any other reference does: the take is anchored on the previous
+        # take's own rows, so the shot's own references share the model's input budget with it.
+        pending = (ReferenceUse.PICTURE,)
     else:
         pending = ()
     manifest = manifest_from_shot_bindings(
@@ -1846,13 +1853,16 @@ def extract_shot_mode_inputs(
             else (pictures_in_manifest[0].asset_id if pictures_in_manifest else None)
         )
     )
+    own_pictures = [item for item in pictures_in_manifest if item.role != "continuity_derivative"]
     return {
         "visible_subjects": visible_characters,
         "explicitly_empty": explicitly_empty,
         "has_audio_reference": has_audio_ref,
         "has_video_reference": has_video_ref,
         "subject_count": len(subjects_in_manifest),
-        "picture_count": len(pictures_in_manifest),
+        # The shot's own pictures: a continuity derivative is not a picture this shot binds, so it
+        # must not change what the mode router sees.
+        "picture_count": len(own_pictures),
         "scene_picture_count": len(scene_pics),
         "first_frame_bound": first_pic is not None,
         "last_frame_bound": last_pic is not None,
@@ -1893,7 +1903,23 @@ def project_fl2va_manifest(
     allow_pending_continuity_last_frame: bool = False,
     next_first_frame_job_id: str | None = None,
 ) -> list[ReferenceManifestItem]:
-    """Deterministically project a shot's references onto 1 (I2VA) or 2 (FL2VA) keyframe slots."""
+    """Deterministically project a shot's references onto its keyframe slots.
+
+    I2VA takes a first frame, L2VA a last frame, FL2VA both.  A keyframe mode never takes a
+    reference picture as a keyframe: only an explicitly bound frame role or the continuity
+    derivative counts.
+    """
+    if mode == GenerationMode.L2VA:
+        chosen_last = next_cont_pic if uses_continuity_last_frame else last_pic
+        if chosen_last is None:
+            raise HTTPException(status_code=422, detail={
+                "code": "FL2VA_FRAME_SLOT_MISSING",
+                "message": "尾帧模式需要一张尾帧图片（FrameRole.LAST 或后一镜首帧）。",
+                "shot_id": shot_id,
+            })
+        return [chosen_last.model_copy(
+            update={"label": "<Picture 1>", "use_as": ReferenceUse.PICTURE, "frame_role": FrameRole.LAST}
+        )]
     chosen_first = (
         cont_pic
         if (uses_continuity_first_frame and cont_pic is not None)
@@ -1942,6 +1968,85 @@ def project_fl2va_manifest(
             )
         )
     return projected
+
+
+#: What a person can do when a continued shot cannot take the previous take's tail.
+_TAIL_REFUSALS = {
+    "CONTINUITY_SOURCE_TAIL_MISSING": "上一镜成片没有可接拍的尾段潜变量，无法钉住续写；请重拍上一镜后再接拍。",
+    "CONTINUITY_SOURCE_TAIL_INVALID": "上一镜的尾段潜变量与台账记录不一致，拒绝接拍；请重拍上一镜。",
+    "CONTINUITY_SOURCE_KEYFRAME_MODE": (
+        "上一镜按 I2VA/FL2VA（关键帧模式）拍摄，没有接拍所需的尾段潜变量；"
+        "请把上一镜改为 Ref2VA 重拍，或把本镜改为硬切。"
+    ),
+}
+
+
+def continuity_refusal(
+    code: str, *, shot_id: str | None = None, source_job_id: str | None = None,
+) -> Any:
+    """A refusal about a take's tail in words: the code alone does not say what to do next."""
+    message = _TAIL_REFUSALS.get(code)
+    if message is None:
+        return code
+    return {"code": code, "message": message, "shot_id": shot_id, "source_job_id": source_job_id}
+
+
+def _shot_is_continued_from(db: Session, project_id: str, shot: Shot) -> bool:
+    """Whether a shot of the project continues from this one and will hold this take's tail.
+
+    Read off the other shots' plans, so a take keeps its tail exactly when a later shot needs it.
+    A shot nobody continues from renders the graph it always rendered.
+    """
+    from sqlalchemy import select
+
+    from shine.h3.mode_policy import HELD_TAIL_MODES
+
+    for other in db.scalars(select(Shot).where(Shot.project_id == project_id, Shot.id != shot.id)):
+        try:
+            plan = ShotSpec.model_validate(other.spec) if isinstance(other.spec, dict) else None
+        except ValueError:
+            continue
+        if (
+            plan is not None
+            and plan.continuity.mode.value in HELD_TAIL_MODES
+            and plan.continuity.previous_shot_id == shot.id
+        ):
+            return True
+    return False
+
+
+def _held_tail_reference(
+    db: Session, project: Project, shot: Shot, source_job_id: str, artifact_id: str | None,
+) -> dict[str, Any]:
+    """The previous take's own final latent rows a continued shot holds, as its request names them.
+
+    They are a ``latent_tail`` derivative of the source take and never a picture: the shot binds
+    no label and no reference slot for them.  A repair or a resumed Worker reuses the derivative
+    that already exists for this source and never derives a second copy of the same bytes.
+    """
+    from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+    from shine.media.continuity import LATENT_TAIL_MODE, find_continuity_artifact, load_continuity_reference
+
+    if artifact_id is None:
+        existing = find_continuity_artifact(db, project.id, source_job_id, LATENT_TAIL_MODE)
+        if existing is None:
+            raise HTTPException(409, detail={
+                "code": "CONTINUITY_TAIL_REQUIRED",
+                "message": "上一镜成片还没有可接拍的尾段潜变量；接拍在连续制作里由上一镜通过后自动准备。",
+                "shot_id": shot.id,
+                "source_job_id": source_job_id,
+            })
+        artifact_id = existing.id
+    try:
+        ref = load_continuity_reference(db, project.id, artifact_id, source_job_id, LATENT_TAIL_MODE)
+    except ValueError as exc:
+        raise HTTPException(409, continuity_refusal(
+            str(exc), shot_id=shot.id, source_job_id=source_job_id,
+        )) from exc
+    return {
+        "artifact_id": ref.id, "source_job_id": source_job_id,
+        "sha256": ref.sha256, "frames": TAIL_LATENT_FRAMES,
+    }
 
 
 def make_render_request(
@@ -2035,8 +2140,20 @@ def make_render_request(
     # uses; otherwise <Subject 1> can name a different performer than the first
     # person the prompt describes, and the renderer hands one face to another.
     bindings = order_bindings_for_cast(bindings, list(spec.characters), assets)
+    # A shot that continues the previous one opens on that take's held tail, so its whole timeline
+    # sits behind it on the model's clock (t_model = t_plan + P + H).  One converter: the compiler,
+    # the manual-prompt editor, the seam trim and the subtitles all read the timeline it returns.
+    # An isolated simulation holds nothing and keeps the plan's own timeline.
+    if not offline:
+        from shine.director.contracts import request_shot_spec
+
+        spec = request_shot_spec(spec)
+    hold_latent: dict[str, Any] | None = None
+    real_take = body.provider == RenderProvider.COMFYUI and not offline
+    tail_inputs: dict[str, Any] = {}
     same_scene_intents = same_scene_cut_source_intents(db, project.id, spec)
-    if spec.continuity.mode.value != "cut" and body.provider == RenderProvider.COMFYUI and not offline:
+    if real_take and spec.continuity.mode.value != "cut":
+        from shine.h3.mode_policy import HELD_TAIL_MODES
         from shine.media.continuity import find_continuity_artifact, load_continuity_reference
 
         mode = spec.continuity.mode.value
@@ -2092,37 +2209,44 @@ def make_render_request(
             source_job_id = spec.continuity.previous_job_id
             if not source_job_id:
                 raise HTTPException(409, "CONTINUITY_SOURCE_REQUIRED")
-            artifact_id = continuity_artifact_id
-            if artifact_id is None:
-                # A repair or a resumed Worker reuses the derivative that already
-                # exists for this source; it never derives a second copy of the
-                # same bytes, and it never renders without a real reference.
-                existing = find_continuity_artifact(
-                    db, project.id, source_job_id, mode,
-                    start_s=spec.continuity.reference_start_s,
-                    end_s=spec.continuity.reference_end_s,
+            if mode in HELD_TAIL_MODES:
+                # The shot continues the previous one: it holds that take's own final latent rows.
+                # They are not a picture, so they take no label and no reference slot here.
+                hold_latent = _held_tail_reference(
+                    db, project, shot, source_job_id, continuity_artifact_id,
                 )
-                if existing is None:
-                    raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
-                artifact_id = existing.id
-            try:
-                ref = load_continuity_reference(db, project.id, artifact_id, source_job_id, mode)
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from exc
-            lineage = ref.provenance
-            for field, key in ((spec.continuity.reference_start_s, "start_s"),
-                               (spec.continuity.reference_end_s, "end_s")):
-                if field is not None and field != lineage.get(key):
-                    raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
-            family = CONTINUITY_REFERENCE_USE.get(mode)
-            if not family:
-                raise HTTPException(409, "CONTINUITY_MODE_UNSUPPORTED")
-            assets[ref.id] = ref
-            bindings.append(ShotBindingInput(
-                asset_id=ref.id, use_as=family, role="continuity_derivative",
-                frame_role="first_frame" if mode == "hard_frame_anchor" else None,
-                ordinal=len(bindings),
-            ))
+            else:
+                artifact_id = continuity_artifact_id
+                if artifact_id is None:
+                    # A repair or a resumed Worker reuses the derivative that already
+                    # exists for this source; it never derives a second copy of the
+                    # same bytes, and it never renders without a real reference.
+                    existing = find_continuity_artifact(
+                        db, project.id, source_job_id, mode,
+                        start_s=spec.continuity.reference_start_s,
+                        end_s=spec.continuity.reference_end_s,
+                    )
+                    if existing is None:
+                        raise HTTPException(409, "CONTINUITY_DERIVATIVE_REQUIRED")
+                    artifact_id = existing.id
+                try:
+                    ref = load_continuity_reference(db, project.id, artifact_id, source_job_id, mode)
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                lineage = ref.provenance
+                for field, key in ((spec.continuity.reference_start_s, "start_s"),
+                                   (spec.continuity.reference_end_s, "end_s")):
+                    if field is not None and field != lineage.get(key):
+                        raise HTTPException(409, "CONTINUITY_REFERENCE_WINDOW_CHANGED")
+                family = CONTINUITY_REFERENCE_USE.get(mode)
+                if not family:
+                    raise HTTPException(409, "CONTINUITY_MODE_UNSUPPORTED")
+                assets[ref.id] = ref
+                bindings.append(ShotBindingInput(
+                    asset_id=ref.id, use_as=family, role="continuity_derivative",
+                    frame_role=None,
+                    ordinal=len(bindings),
+                ))
     next_source_job_id = spec.continuity.next_job_id
     next_art_id_hint = (continuity_artifact_ids or {}).get("next_first_frame")
     if (next_source_job_id or next_art_id_hint) and body.provider == RenderProvider.COMFYUI and not offline:
@@ -2238,9 +2362,22 @@ def make_render_request(
             last_frame_asset_id=str(raw_res["last_frame_asset_id"]) if raw_res.get("last_frame_asset_id") else None,
             uses_continuity_first_frame=bool(raw_res.get("uses_continuity_first_frame", False)),
             uses_continuity_last_frame=bool(raw_res.get("uses_continuity_last_frame", False)),
+            holds_tail_latent=bool(raw_res.get("holds_tail_latent", False)),
             blocked_code=str(raw_res["blocked_code"]) if raw_res.get("blocked_code") else None,
             blocked_message=str(raw_res["blocked_message"]) if raw_res.get("blocked_message") else None,
         )
+        from shine.director.contracts import shot_holds_tail
+
+        if shot_holds_tail(spec) and (
+            frozen_mode != GenerationMode.REF2VA or not mode_resolution.holds_tail_latent
+        ):
+            # The package froze the retired route (the previous shot's final frame as a first-frame
+            # picture).  A frozen contract is honoured verbatim or not executed at all.
+            raise HTTPException(409, detail={
+                "code": "CONTINUITY_ROUTE_RETIRED",
+                "message": "导演包冻结的接拍方式（把上一镜末帧当首帧重画）已被钉住续写取代，请重新生成导演包。",
+                "shot_id": shot.id,
+            })
         if mode_resolution.warning:
             mode_warning_lines.append(mode_resolution.warning)
         if mode_resolution.blocked_code and body.provider == RenderProvider.COMFYUI:
@@ -2653,6 +2790,14 @@ def make_render_request(
                         "mapped_parameters": sorted(profile.parameter_map or {}),
                     },
                 })
+        if hold_latent and "hold_latent" not in (profile.parameter_map or {}):
+            # A registered static graph either holds the previous take's tail or cannot continue a
+            # shot at all.  It never renders a continuation without the held rows.
+            raise HTTPException(status_code=422, detail={
+                "code": "PENDING_HARD_CONTINUITY_TEST",
+                "message": "登记的生成方案没有保留上一镜尾段的节点，无法钉住续写；请改用逐镜编译的生产策略。",
+                "requested_continuity": HARD,
+            })
         capability = continuity_capability(spec.continuity.mode.value)
         capabilities = profile_metadata(profile.graph, profile.mode, profile.parameter_map, profile.media_transfers)
         if capability and capability not in capabilities["continuity_modes"]:
@@ -2702,6 +2847,7 @@ def make_render_request(
             decide_low_vram_attention,
             low_vram_threshold_from_env,
             render_reference_counts,
+            request_tail_inputs,
         )
         from shine.strategy import shot_reference_capability_blockers
 
@@ -2740,6 +2886,15 @@ def make_render_request(
             threshold=low_vram_threshold,
             **counts,
         )
+        # A continued shot holds the previous take's own final rows, and a take writes its own
+        # rows only when a later shot continues from it.  The frame count comes from the request's
+        # own length in one place, so this preflight and the Worker compile one graph.
+        tail_inputs = request_tail_inputs(
+            tail_latent=real_take and not is_fl2va_graph
+            and _shot_is_continued_from(db, project.id, shot),
+            hold_latent=hold_latent is not None,
+            duration_s=spec.duration_target_s,
+        )
         try:
             motion_loras = tuple(
                 MotionLoraSpec(**item) for item in motion_resolution["motion_loras"]
@@ -2755,6 +2910,7 @@ def make_render_request(
                 style_loras=resolved_loras,
                 motion_loras=motion_loras,
                 **counts,
+                **tail_inputs,
             )
         except (GraphCompileError, H3ExecutionError) as exc:
             raise HTTPException(422, detail={
@@ -2762,11 +2918,6 @@ def make_render_request(
                 "message": exc.message,
                 "details": exc.details,
             }) from exc
-        if spec.continuity.mode.value == "hard_frame_anchor" and not is_fl2va_graph:
-            raise HTTPException(422, detail={
-                "code": "PENDING_HARD_CONTINUITY_TEST",
-                "requested_continuity": "HARD_FRAME_ANCHOR_CONTINUITY",
-            })
         workflow_hash = compiled_strategy_graph.graph_sha256
 
     render_request = RenderRequest(
@@ -2809,6 +2960,8 @@ def make_render_request(
         output_height=body.output.height if body.output else None,
         self_review_scope=body.self_review_scope,
         basic_review_resolution=body.basic_review_resolution,
+        tail_latent=bool(tail_inputs.get("tail_latent")),
+        hold_latent=hold_latent,
     )
     if not resolution.manual:
         from shine.h3.compiler import COMPILER_VERSION as _ACTIVE_COMPILER_VERSION

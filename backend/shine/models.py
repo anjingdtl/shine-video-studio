@@ -279,6 +279,10 @@ class Job(Base):
     last_repair_plan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     request_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     pending_repair_context: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    #: This take's own final latent rows, exactly as they were sampled: what a shot that
+    #: continues it holds instead of re-drawing its final frame.
+    tail_latent_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    tail_latent_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     quality_verification: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)

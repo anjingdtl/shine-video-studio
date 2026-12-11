@@ -285,7 +285,8 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
     capabilities: {
       audio_lock_modes: ['latent_mask', 'add_guide', 'none'],
       performance_modes: ['singing', 'dance', 'narrative', 'plate'],
-      continuity_modes: ['independent', 'tail_context', 'video_context'],
+      continuity_modes: ['latent_hold', 'tail_context', 'video_context', 'independent'],
+      default_continuity_mode: 'latent_hold',
       delivery_profiles: ['stream_copy', 'lossless_master', 'high_quality_aac'],
       variants: ['h3-ref2va-int8-convrot'],
     },
@@ -352,6 +353,45 @@ describe('MVStudioApp (UI-01)', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /成片与交付/ })[0]);
     fireEvent.click(screen.getByRole('button', { name: /合成并导出高保真 MV 成片/ }));
     await waitFor(() => expect(deliverSpy).toHaveBeenCalledWith('mv-p1', expect.objectContaining({ delivery_profile: 'stream_copy' })));
+  });
+
+  it('splits a segment into a left take and a right take that continues from the left one\'s held tail', async () => {
+    const ov = makeOverview();
+    // seg-02 continues from the whole of seg-01 before the split.
+    if (!ov.timeline) throw new Error('overview fixture has no timeline');
+    ov.timeline.segments[1].continuity_source_segment_key = 'seg-01';
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const saveSpy = vi.spyOn(mvApi, 'saveTimeline').mockResolvedValue({ revision_no: 2, overview: ov });
+
+    render(
+      <MVStudioApp
+        projectId="mv-p1"
+        onBackToProjects={vi.fn()}
+        onGoSetup={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText('霓虹天台 MV')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getAllByRole('button', { name: /音乐导演与排片/ })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /#1 singing/ }));
+    fireEvent.change(screen.getByPlaceholderText('切分秒数（留空中点切分）'), { target: { value: '4' } });
+    fireEvent.click(screen.getByRole('button', { name: /拆分此段/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: '保存时间轴' })[0]);
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+
+    // The halves were one shot, so the right one holds the left one's tail; whatever continued
+    // from the whole segment now continues from the right half.
+    const segments = saveSpy.mock.calls[0][1].segments;
+    expect(segments).toHaveLength(3);
+    expect(segments[0]).toMatchObject({ segment_key: 'seg-01', start_sample: 0, end_sample: 48000 * 4, continuity_mode: 'independent' });
+    expect(segments[1]).toMatchObject({
+      start_sample: 48000 * 4, end_sample: 48000 * 8,
+      continuity_mode: 'latent_hold', continuity_source_segment_key: 'seg-01',
+    });
+    expect(segments[2].continuity_source_segment_key).toBe(segments[1].segment_key);
   });
 });
 

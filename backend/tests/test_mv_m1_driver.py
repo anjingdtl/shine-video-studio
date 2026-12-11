@@ -17,15 +17,21 @@ from pathlib import Path
 import pytest
 
 from shine.comfy.graph_compiler import (
+    H3_CONTEXT_WINDOWS_NODE,
     MV_WORKFLOW_DEFINITION,
+    ContextWindowSpec,
     GraphCompileError,
     compile_mv_ref2va_workflow,
 )
+from shine.comfy.workflow import validate_against_object_info
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
 from shine.mv import MV_COMPILER_VERSION
 from shine.mv.driver import prepare_mv_submission
 from shine.mv.timeline import (
     H3_AUDIO_VAE_SAMPLE_RATE,
+    MV_POLL_TIMEOUT_BASE_S,
+    MV_POLL_TIMEOUT_MIN_S,
+    MV_POLL_TIMEOUT_PER_FRAME_S,
     MVTimelineError,
     default_segment_boundaries,
     map_boundaries_to_segments,
@@ -141,9 +147,20 @@ def test_ut02_h3_grid_alignment_and_short_tail():
     assert exact.render_frames == 175
     assert exact.pad_audio_frames == 0
 
-    # Exceeding 10s max_segment_s cap is rejected cleanly (never stretch single shot to 15s on personal GPUs)
+    # A single pass is bounded by H3_HARD_MAX_FRAMES.  A 24s segment is still legal: it is one
+    # take sampled through context windows, so it keeps the same grid, pad and trim rules.
+    long_plan = plan_mv_render_window(576, fps_num=24, fps_den=1, max_segment_s=24.0)
+    assert long_plan.render_frames == 583  # 17*34 + 5
+    assert long_plan.pad_audio_frames == 7
+    assert long_plan.trim_start_frame == 0
+    assert long_plan.context_window is True
+    assert long_plan.poll_timeout_s > MV_POLL_TIMEOUT_MIN_S
+    assert plan.context_window is False
+
+    # The segment cap itself is refused beyond the policy range: the whole take is decoded
+    # in host RAM, and takes longer than the verified 24s are not offered.
     with pytest.raises(MVTimelineError) as exc_cap:
-        plan_mv_render_window(240, fps_num=24, fps_den=1, max_segment_s=15.0)
+        plan_mv_render_window(240, fps_num=24, fps_den=1, max_segment_s=25.0)
     assert exc_cap.value.code == "MV_MAX_SEGMENT_INVALID"
 
     with pytest.raises(MVTimelineError) as exc_min:
@@ -167,6 +184,10 @@ def test_ut02_h3_grid_alignment_and_short_tail():
     assert ic_max.render_frames == 260
     assert ic_max.trim_start_frame == 12
     assert ic_max.trim_frame_count == 240
+    assert ic_plan.context_window is False and ic_max.context_window is False
+    # The poll budget follows the clip length: never below the floor, never shorter than the take.
+    assert ic_max.poll_timeout_s == MV_POLL_TIMEOUT_BASE_S + MV_POLL_TIMEOUT_PER_FRAME_S * 260
+    assert long_plan.poll_timeout_s > ic_max.poll_timeout_s
 
 
 def test_ut02_probe_and_driving_audio_slice_master_unchanged(tmp_path: Path):
@@ -252,6 +273,7 @@ def test_ut03_mv_graph_latent_mask_audio_lock_and_video_only():
             "reference_image_2": "shine/tail.png",
             "reference_video_1": "shine/ctx.mp4",
             "driving_audio": "shine/seg1.wav",
+            "tail_latent_prefix": "shine/mv-tail/job-1",
         },
     )
     assert prepared.prompt["31"]["inputs"]["length"] == 175
@@ -259,6 +281,8 @@ def test_ut03_mv_graph_latent_mask_audio_lock_and_video_only():
     assert prepared.prompt["40"]["inputs"]["image"] == "shine/singer.png"
     assert prepared.prompt["41"]["inputs"]["image"] == "shine/tail.png"
     assert prepared.prompt["26"]["inputs"]["video"] == "shine/ctx.mp4"
+    # Every take saves its final latent rows under its own folder.
+    assert prepared.prompt["68"]["inputs"]["filename_prefix"] == "shine/mv-tail/job-1"
 
 
 def test_ut03_mv_graph_add_guide_and_none_modes_and_t2va_refusal():
@@ -275,6 +299,82 @@ def test_ut03_mv_graph_add_guide_and_none_modes_and_t2va_refusal():
     with pytest.raises(GraphCompileError) as exc:
         compile_mv_ref2va_workflow(image_count=0, video_count=0, audio_lock_mode="latent_mask")
     assert exc.value.code == "REF2VA_IMAGE_REFERENCE_REQUIRED"
+
+
+def test_ut03_mv_context_window_wraps_the_accelerated_model_and_leaves_plain_passes_untouched():
+    plain = compile_mv_ref2va_workflow(image_count=1)
+    assert H3_CONTEXT_WINDOWS_NODE not in plain.graph
+    assert plain.graph["50"]["inputs"]["model"] == ["19", 0]
+    assert "context_windows" not in plain.model_identity
+
+    windowed = compile_mv_ref2va_workflow(
+        image_count=1, context_window=ContextWindowSpec(context_length=226, context_overlap=39)
+    )
+    node = windowed.graph["58"]
+    assert node["class_type"] == H3_CONTEXT_WINDOWS_NODE
+    # The windows wrap the accelerated model; the guider sees the wrapped one, the sigmas do not change.
+    assert node["inputs"]["model"] == ["19", 0]
+    assert node["inputs"]["context_length"] == 226
+    assert node["inputs"]["context_overlap"] == 39
+    assert node["inputs"]["freenoise"] is True
+    assert node["inputs"]["sequential_steps"] == 0
+    assert node["inputs"]["carry_frames"] == 5
+    assert windowed.graph["50"]["inputs"]["model"] == ["58", 0]
+    assert windowed.graph["53"]["inputs"]["sigmas"] == ["19", 1]
+    assert H3_CONTEXT_WINDOWS_NODE in windowed.required_nodes
+    assert windowed.model_identity["context_windows"] == {
+        "context_length": 226, "context_overlap": 39, "fuse_method": "pyramid", "freenoise": True,
+        "sequential_steps": 0, "carry_frames": 5,
+    }
+    # One recipe per window shape: the same graph with other windows is another recipe.
+    other = compile_mv_ref2va_workflow(
+        image_count=1, context_window=ContextWindowSpec(context_length=175, context_overlap=39)
+    )
+    assert other.recipe_sha256 != windowed.recipe_sha256 != plain.recipe_sha256
+    # Windows that continue each other before the joint finish are part of that same identity.
+    sequential = compile_mv_ref2va_workflow(
+        image_count=1,
+        context_window=ContextWindowSpec(context_length=226, context_overlap=39, sequential_steps=4, carry_frames=39),
+    )
+    assert sequential.graph["58"]["inputs"]["sequential_steps"] == 4
+    assert sequential.graph["58"]["inputs"]["carry_frames"] == 39
+    assert sequential.recipe_sha256 != windowed.recipe_sha256
+
+    # A window the node would silently clamp is refused here instead.
+    def window(**overrides: object) -> ContextWindowSpec:
+        return ContextWindowSpec(context_length=226, context_overlap=39, **overrides)  # type: ignore[arg-type]
+
+    for bad, code in (
+        (ContextWindowSpec(context_length=225, context_overlap=39), "CONTEXT_WINDOW_GRID_INVALID"),
+        (ContextWindowSpec(context_length=226, context_overlap=40), "CONTEXT_WINDOW_GRID_INVALID"),
+        (ContextWindowSpec(context_length=226, context_overlap=226), "CONTEXT_WINDOW_INVALID"),
+        (ContextWindowSpec(context_length=5, context_overlap=5), "CONTEXT_WINDOW_INVALID"),
+        (window(fuse_method="nearest"), "CONTEXT_WINDOW_FUSE_UNKNOWN"),
+        (window(sequential_steps=-1), "CONTEXT_WINDOW_SEQUENTIAL_INVALID"),
+        # Off the 17k+5 grid, and above the overlap it is meant to carry.
+        (window(sequential_steps=4, carry_frames=6), "CONTEXT_WINDOW_CARRY_INVALID"),
+        (window(sequential_steps=4, carry_frames=56), "CONTEXT_WINDOW_CARRY_INVALID"),
+    ):
+        with pytest.raises(GraphCompileError) as exc:
+            compile_mv_ref2va_workflow(image_count=1, context_window=bad)
+        assert exc.value.code == code
+
+    # A renderer without the node (ComfyUI < 0.44.0) reports it missing, so the caller refuses by name.
+    object_info = {kind: {} for kind in windowed.required_nodes if kind != H3_CONTEXT_WINDOWS_NODE}
+    object_info["MiniMaxH3ReferenceToVideo"] = {}
+    checked = validate_against_object_info(windowed.graph, windowed.parameter_map, object_info)
+    assert checked["missing_nodes"] == [H3_CONTEXT_WINDOWS_NODE]
+    # A renderer with the node but without the sequential inputs (ComfyUI 0.44.0 - 0.47.0)
+    # reports exactly those two inputs, which the caller refuses as the same shortfall.
+    older_inputs = {"input": {"required": {name: ["ANY"] for name in (
+        "model", "context_length", "context_overlap", "fuse_method", "freenoise", "split_conds_to_windows",
+    )}}}
+    older = dict(object_info)
+    older[H3_CONTEXT_WINDOWS_NODE] = older_inputs
+    checked = validate_against_object_info(windowed.graph, windowed.parameter_map, older)
+    assert checked["missing_nodes"] == []
+    assert [item["input"] for item in checked["missing_inputs"]] == ["sequential_steps", "carry_frames"]
+    assert {item["class_type"] for item in checked["missing_inputs"]} == {H3_CONTEXT_WINDOWS_NODE}
 
 
 def test_ut03_mv_prompt_compiler_singing_not_silenced():

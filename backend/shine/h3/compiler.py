@@ -4203,6 +4203,15 @@ class H3PromptCompiler:
                 "holding that frame's exact composition, framing, lighting, and color grading at the cut; "
                 f"{motion_ref}no new camera angle, no re-framing, and no pose reset at 00:00.000. "
             )
+        elif continuity_mode == "latent_hold":
+            # The upstream's final moments arrive as kept latents, not as a picture to re-draw, so
+            # no label names them: the clause only asks for the same seamless forward motion.
+            continuity_clause = (
+                "The opening continues directly from the previous MV segment's final moments, carried over "
+                "intact; continue forward smoothly without resetting posture, holding that moment's exact "
+                "composition, framing, lighting, and color grading; "
+                "no new camera angle, no re-framing, and no pose reset at 00:00.000. "
+            )
 
         intent_clause = f"Visual direction: {intent_prose}. " if intent_prose else ""
         if perf == "singing":
