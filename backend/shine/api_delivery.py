@@ -21,7 +21,11 @@ from shine.agents.film_contracts import EditDecisionList
 from shine.api_common import DBSession, app_settings
 from shine.api_operator import Operator
 from shine.config import Settings
-from shine.media.artifacts import safe_asset_path
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    delivery_format_from_path,
+)
+from shine.media.artifacts import artifact_suffix, safe_asset_path
 from shine.media.assembly import DeliveryAssembler, DeliveryClip, DeliveryError
 from shine.models import MediaArtifact, Project, SubtitleTrack
 from shine.services import add_audit, require_project
@@ -37,7 +41,8 @@ class DeliveryRequest(EditDecisionList):
     fps: float = Field(default=24.0, gt=0, le=120, allow_inf_nan=False)
     width: int | None = Field(default=None, ge=2, le=8192, multiple_of=2)
     height: int | None = Field(default=None, ge=2, le=8192, multiple_of=2)
-    crf: int = Field(default=18, ge=0, le=51)
+    crf: int = Field(default=0, ge=0, le=51)
+    delivery_format: Literal["lossless_mkv", "prores_mov"] = DEFAULT_DELIVERY_FORMAT
     subtitle_revision: int | None = Field(default=None, ge=1, le=100000)
     """The approved subtitle revision to composite into the reel.
 
@@ -96,7 +101,7 @@ def create_delivery(
             fps=body.fps,
             width=body.width,
             height=body.height,
-            crf=body.crf,
+            delivery_format=body.delivery_format,
             subtitle_ass=subtitle_ass,
             subtitle_sha256=subtitle_sha256,
         )
@@ -140,6 +145,9 @@ def create_delivery(
         "sha256": result.artifact.sha256,
         "byte_size": result.artifact.byte_size,
         "storage_path": result.artifact.storage_path,
+        "content_type": result.artifact.content_type,
+        "delivery_format": (result.artifact.provenance or {}).get("delivery_format")
+        or delivery_format_from_path(result.artifact.storage_path),
         "duration_s": result.duration_s,
         "width": result.width,
         "height": result.height,
@@ -400,4 +408,5 @@ def _delivery_download_filename(db: DBSession, artifact: MediaArtifact) -> str:
         suffix = "-成片"
     if version > 1:
         suffix += f"-v{version}"
-    return f"{title}{suffix}.mp4"
+    ext = Path(artifact.storage_path or "").suffix.lower() or artifact_suffix(artifact.content_type)
+    return f"{title}{suffix}{ext}"

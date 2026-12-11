@@ -15,13 +15,14 @@ import json
 import subprocess
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from shine.director.contracts import episode_video_seconds
+from shine.foundation.delivery_format import DEFAULT_DELIVERY_FORMAT
 from shine.media.assembly import DeliveryAssembler, DeliveryClip, DeliveryError
 from shine.media.delivery_engine import (
     ASSEMBLY_LEASE_SECONDS,
@@ -62,6 +63,7 @@ class EpisodePostContract(APIModel):
     schema_version: str = Field(default="1.0", pattern="^1\\.0$")
     cuts: list[EpisodeCut] = Field(default_factory=list, max_length=400)
     subtitle_revision: int | None = Field(default=None, ge=1)
+    delivery_format: Literal["lossless_mkv", "prores_mov"] = DEFAULT_DELIVERY_FORMAT
     audio_gain_db: float | None = Field(default=None, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -309,6 +311,7 @@ def build_episode_edl(
         "cut_source": "post_contract" if cuts else "full_take",
         "post_contract_sha256": post_contract_digest(episode),
         "subtitle_revision": (episode.post_contract or {}).get("subtitle_revision"),
+        "delivery_format": (episode.post_contract or {}).get("delivery_format") or DEFAULT_DELIVERY_FORMAT,
         "episode_id": episode.episode_id,
         "planned_seconds": episode_video_seconds(
             [shot for shot in (db.get(Shot, shot_id) for shot_id in episode.shot_ids or [])
@@ -611,6 +614,7 @@ def run_episode_delivery(
             ]
         with session_factory() as work_db, AssemblyHeartbeat(session_factory, order_id, claim):
             progress_state: dict[str, Any] = {}
+            delivery_format = str(rules.get("delivery_format") or DEFAULT_DELIVERY_FORMAT)
             result = assembler.assemble(
                 work_db,
                 project_id,
@@ -618,7 +622,7 @@ def run_episode_delivery(
                 fps=24.0,
                 width=None,
                 height=None,
-                crf=18,
+                delivery_format=delivery_format,
                 subtitle_ass=subtitle_ass,
                 subtitle_sha256=subtitle_sha256,
                 reuse_existing=True,

@@ -46,8 +46,12 @@ const CONT_LABELS: Record<MVContinuityMode, string> = {
   independent: '独立物理切镜（显式断开重置）',
 };
 
+const PRIMARY_MV_PROFILES: MVDeliveryProfile[] = ['lossless_mkv', 'prores_mov'];
+
 const PROFILE_LABELS: Record<MVDeliveryProfile, string> = {
-  stream_copy: '原音轨直封装（默认优先 · 不重编码）',
+  lossless_mkv: '无损母带 .mkv（默认 · 画面无损 + 原音轨直封装）',
+  prores_mov: '影视母带 ProRes .mov（ProRes 422 HQ + 24-bit PCM）',
+  stream_copy: '原音轨直封装（兼容旧档位）',
   lossless_master: '无损母带版（MKV / FLAC 校验 PCM）',
   high_quality_aac: '高品质发布版（MP4 / AAC 320kbps · 有损）',
 };
@@ -124,7 +128,7 @@ export function MVStudioApp({
   const [proposal, setProposal] = useState<MVProposal | null>(null);
 
   // Delivery controls
-  const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('stream_copy');
+  const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('lossless_mkv');
   const [upscaleEnabled, setUpscaleEnabled] = useState(false);
   const [retakeSeed, setRetakeSeed] = useState<string>('');
 
@@ -1418,9 +1422,9 @@ export function MVStudioApp({
         <div className="mv-card">
           <h2>3. 高保真 MV 合成与交付</h2>
           <label className="mv-field">
-            <span>母带音频交付档位</span>
+            <span>成片封装格式</span>
             <select value={deliveryProfile} onChange={(e) => setDeliveryProfile(e.target.value as MVDeliveryProfile)}>
-              {(Object.keys(PROFILE_LABELS) as MVDeliveryProfile[]).map((k) => (
+              {PRIMARY_MV_PROFILES.map((k) => (
                 <option key={k} value={k}>{PROFILE_LABELS[k]}</option>
               ))}
             </select>
@@ -1461,7 +1465,7 @@ export function MVStudioApp({
                   <span className="mv-badge ok">{d.container} / {d.video_codec} + {d.audio_codec}</span>
                 </div>
                 <div style={{ fontSize: '0.78rem', opacity: 0.85 }}>
-                  {d.audio_sample_rate} Hz · {d.audio_channels}ch · {d.audio_stream_copied ? '原音轨直封装' : d.delivery_profile === 'high_quality_aac' ? '有损 AAC 发布版' : '无损 FLAC 封装'}
+                  {d.audio_sample_rate} Hz · {d.audio_channels}ch · {d.audio_stream_copied ? '原音轨直封装' : d.delivery_profile === 'prores_mov' ? '24-bit 无损 PCM' : d.delivery_profile === 'high_quality_aac' ? '有损 AAC 发布版' : '无损 FLAC 封装'}
                   {d.pcm_verified === true ? ' · PCM 逐样本核验一致' : ''}
                 </div>
                 <div style={{ fontSize: '0.76rem', opacity: 0.75 }}>

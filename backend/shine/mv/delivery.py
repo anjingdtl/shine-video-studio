@@ -31,13 +31,26 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    DELIVERY_FORMAT_LOSSLESS_MKV,
+    DELIVERY_FORMAT_PRORES_MOV,
+    get_delivery_format_spec,
+)
 from shine.mv.timeline import (
     MVTimelineError,
     count_decoded_video_frames,
     probe_music_master,
 )
 
-DELIVERY_PROFILES = ("stream_copy", "lossless_master", "high_quality_aac")
+DEFAULT_MV_DELIVERY_PROFILE = DELIVERY_FORMAT_LOSSLESS_MKV
+DELIVERY_PROFILES = (
+    DELIVERY_FORMAT_LOSSLESS_MKV,
+    DELIVERY_FORMAT_PRORES_MOV,
+    "stream_copy",
+    "lossless_master",
+    "high_quality_aac",
+)
 
 # Audio codecs safe to stream-copy into MP4 vs MKV containers
 _MP4_COPY_AUDIO_CODECS = frozenset({"aac", "mp3", "alac", "ac3", "eac3"})
@@ -175,12 +188,17 @@ def concat_mv_video_segments(
     height: int,
     fps_num: int = 24,
     fps_den: int = 1,
+    delivery_format: str = DEFAULT_DELIVERY_FORMAT,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
 ) -> dict[str, Any]:
     """Concatenate ordered MV video-only segments in exact frame order with zero audio."""
     if not segments:
         raise MVTimelineError("MV_ASSEMBLY_NO_SEGMENTS", "没有可供合成的 MV 片段。")
+    try:
+        fmt_spec = get_delivery_format_spec(delivery_format)
+    except ValueError as exc:
+        raise MVTimelineError("MV_DELIVERY_PROFILE_UNKNOWN", f"不支持的视频封装格式：{delivery_format}") from exc
     ffmpeg = shutil.which(ffmpeg_path)
     if not ffmpeg:
         raise MVTimelineError("FFMPEG_UNAVAILABLE", "未检测到 FFmpeg，无法合成 MV 视频。")
@@ -211,7 +229,7 @@ def concat_mv_video_segments(
         expected_total_frames += seg.expected_frames
 
     out_video_only_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_video_only_path.with_suffix(".tmp.mp4")
+    tmp_path = out_video_only_path.with_suffix(f".tmp{fmt_spec.extension}")
     fps_expr = f"{fps_num}/{fps_den}"
 
     cmd: list[str] = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
@@ -227,7 +245,7 @@ def concat_mv_video_segments(
         filter_parts.append(
             f"[{idx}:v:0]trim=start_frame=0:end_frame={seg.expected_frames},"
             f"setpts=PTS-STARTPTS,"
-            f"scale={width}:{height}:flags=lanczos,setsar=1,format=yuv420p[v{idx}]"
+            f"scale={width}:{height}:flags=lanczos,setsar=1[v{idx}]"
         )
         concat_inputs.append(f"[v{idx}]")
     filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ordered)}:v=1:a=0,setpts=N/({fps_expr})/TB[vout]")
@@ -241,16 +259,8 @@ def concat_mv_video_segments(
             "-an",
             "-r",
             fps_expr,
-            "-c:v",
-            "libx264",
-            "-crf",
-            "15",
-            "-preset",
-            "medium",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
+            *fmt_spec.video_codec_args,
+            *fmt_spec.container_flags,
             str(tmp_path),
         ]
     )
@@ -297,7 +307,7 @@ def mux_mv_with_master(
     expected_master_sha256: str,
     output_dir: Path,
     output_stem: str,
-    delivery_profile: str = "stream_copy",
+    delivery_profile: str = DEFAULT_MV_DELIVERY_PROFILE,
     fps_num: int = 24,
     fps_den: int = 1,
     ffmpeg_path: str = "ffmpeg",
@@ -312,7 +322,7 @@ def mux_mv_with_master(
     replaced or rewritten since import would otherwise pass and be delivered against a mapping
     made for different audio.
     """
-    profile = str(delivery_profile or "stream_copy").strip().lower()
+    profile = str(delivery_profile or DEFAULT_MV_DELIVERY_PROFILE).strip().lower()
     if profile not in DELIVERY_PROFILES:
         raise MVTimelineError(
             "MV_DELIVERY_PROFILE_UNKNOWN",
@@ -337,7 +347,27 @@ def mux_mv_with_master(
     audio_stream_copied = False
     is_lossy_delivery = False
 
-    if profile == "stream_copy":
+    if profile == DELIVERY_FORMAT_LOSSLESS_MKV:
+        container = "matroska"
+        ext = ".mkv"
+        extra_flags = []
+        is_lossy_delivery = not _is_lossless_codec(src_codec)
+        if src_codec == "flac" or not _is_lossless_codec(src_codec):
+            # Stream-copy FLAC or original lossy master bitstream verbatim into MKV.
+            audio_args = ["-c:a", "copy"]
+            audio_stream_copied = True
+        else:
+            # Uncompressed WAV/PCM -> lossless FLAC preserving original sr/ch and exact PCM.
+            audio_args = ["-c:a", "flac", "-compression_level", "5"]
+            audio_stream_copied = False
+    elif profile == DELIVERY_FORMAT_PRORES_MOV:
+        container = "mov"
+        ext = ".mov"
+        extra_flags = ["-movflags", "+faststart"]
+        is_lossy_delivery = not _is_lossless_codec(src_codec)
+        audio_args = ["-c:a", "pcm_s24le"]
+        audio_stream_copied = False
+    elif profile == "stream_copy":
         audio_stream_copied = True
         is_lossy_delivery = not _is_lossless_codec(src_codec)
         if src_codec in _MP4_COPY_AUDIO_CODECS:
@@ -462,7 +492,7 @@ def mux_mv_with_master(
 
     pcm_verified: bool | None = None
     pcm_evidence: dict[str, Any] = {}
-    if profile in {"stream_copy", "lossless_master"}:
+    if profile in {DELIVERY_FORMAT_LOSSLESS_MKV, DELIVERY_FORMAT_PRORES_MOV, "stream_copy", "lossless_master"}:
         src_pcm_sha, src_pcm_bytes = _decoded_pcm_digest(master_path, ffmpeg_path=ffmpeg_path)
         out_pcm_sha, out_pcm_bytes = _decoded_pcm_digest(tmp_out, ffmpeg_path=ffmpeg_path)
         # Note: for lossy MP3/AAC stream-copied into MKV/MP4, container priming/padding metadata can

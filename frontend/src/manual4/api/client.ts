@@ -1210,6 +1210,8 @@ export type M4DeliveryAcceptance = {
   created_at: string;
 };
 
+export type M4DeliveryFormat = 'lossless_mkv' | 'prores_mov';
+
 export type M4Delivery = {
   id: string;
   project_id: string;
@@ -1227,6 +1229,9 @@ export type M4Delivery = {
   width: number | null;
   height: number | null;
   fps: number | null;
+  delivery_format?: M4DeliveryFormat | 'legacy_mp4';
+  file_extension?: string;
+  content_type?: string;
   elapsed_seconds?: number | null;
   is_mock: boolean;
   has_subtitles: boolean;
@@ -1291,6 +1296,7 @@ export type M4DeliveryState = {
     include_subtitles: boolean;
     burn_subtitles: boolean;
     subtitle_font_size: number;
+    delivery_format?: M4DeliveryFormat;
   };
   episodes: M4DeliveryEpisode[];
   deliveries: M4Delivery[];
@@ -1310,6 +1316,7 @@ export function assembleM4EpisodeDelivery(
     include_subtitles?: boolean;
     burn_subtitles?: boolean;
     subtitle_font_size?: number;
+    delivery_format?: M4DeliveryFormat;
   },
 ): Promise<{ delivery: M4Delivery; state: M4DeliveryState }> {
   return m4Request(`/manual4/projects/${projectId}/episodes/${episodeId}/deliveries/assemble`, {

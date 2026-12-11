@@ -311,7 +311,11 @@ def test_clip_and_reel_names_come_from_the_shot_order(api):
         project = db.get(Project, project_id)
         assert clip_filename(db, project, job_a) == "雾港夜账_视频_001镜_未分集.mp4"
         assert clip_filename(db, project, job_b) == "雾港夜账_视频_002镜_未分集.mp4"
-        assert delivery_filename(db, project_id, project.title, [job_a, job_b]) == "雾港夜账_视频_001-002镜_未分集.mp4"
+        assert delivery_filename(db, project_id, project.title, [job_a, job_b]) == "雾港夜账_视频_001-002镜_未分集.mkv"
+        assert (
+            delivery_filename(db, project_id, project.title, [job_a, job_b], extension=".mov")
+            == "雾港夜账_视频_001-002镜_未分集.mov"
+        )
 
 
 def test_episode_number_and_range_come_from_the_run_rows(api):

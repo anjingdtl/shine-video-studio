@@ -347,7 +347,7 @@ class MVDelivery(Base):
         String(36), ForeignKey("mv_timeline_revisions.id", ondelete="CASCADE"), nullable=False
     )
     version_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    delivery_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="stream_copy")
+    delivery_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="lossless_mkv")
     upscale_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="COMPLETED")
     selection_snapshot_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)

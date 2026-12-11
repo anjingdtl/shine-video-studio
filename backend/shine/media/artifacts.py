@@ -13,6 +13,8 @@ from shine.security import sha256_bytes
 def artifact_suffix(content_type: str) -> str:
     return {
         "video/mp4": ".mp4",
+        "video/x-matroska": ".mkv",
+        "video/quicktime": ".mov",
         "video/webm": ".webm",
         "audio/wav": ".wav",
         "audio/mpeg": ".mp3",
@@ -106,7 +108,7 @@ def content_type_for_name(filename: str) -> str:
     suffix = Path(filename).suffix.lower()
     return {
         ".mp4": "video/mp4",
-        ".mov": "video/mp4",
+        ".mov": "video/quicktime",
         ".mkv": "video/x-matroska",
         ".webm": "video/webm",
         ".png": "image/png",

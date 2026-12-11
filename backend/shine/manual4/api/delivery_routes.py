@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    delivery_content_type_for_path,
+)
 from shine.manual4.api.deps import (
     M4DB,
     M4Operator,
@@ -37,6 +41,7 @@ class M4AssembleDeliveryBody(BaseModel):
     include_subtitles: bool = INCLUDE_SUBTITLES_DEFAULT
     burn_subtitles: bool = False
     subtitle_font_size: int = Field(default=SUBTITLE_FONT_SIZE_DEFAULT, ge=12, le=96)
+    delivery_format: Literal["lossless_mkv", "prores_mov"] = DEFAULT_DELIVERY_FORMAT
 
 
 class M4AcceptDeliveryBody(BaseModel):
@@ -82,6 +87,7 @@ def m4_assemble_delivery(
         include_subtitles=body.include_subtitles if body else INCLUDE_SUBTITLES_DEFAULT,
         burn_subtitles=body.burn_subtitles if body else False,
         subtitle_font_size=body.subtitle_font_size if body else SUBTITLE_FONT_SIZE_DEFAULT,
+        delivery_format=body.delivery_format if body else DEFAULT_DELIVERY_FORMAT,
         assembler_stub=stub,
     )
     m4_db.commit()
@@ -136,7 +142,7 @@ def m4_delivery_media(
             409,
             {"code": "M4_DELIVERY_SHA_MISMATCH", "message": "成片文件校验和与台账不一致，已拒绝播放。"},
         )
-    return FileResponse(path, media_type="video/mp4")
+    return FileResponse(path, media_type=delivery_content_type_for_path(path), filename=path.name)
 
 
 @delivery_router.get("/projects/{project_id}/deliveries/{delivery_id}/subtitles.srt")

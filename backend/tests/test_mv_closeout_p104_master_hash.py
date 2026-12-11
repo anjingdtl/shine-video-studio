@@ -81,7 +81,7 @@ def _final_files(studio: MVStudio) -> list[str]:
     root = studio.settings.data_dir / "mv" / studio.pid / "deliveries"
     if not root.is_dir():
         return []
-    return sorted(p.name for p in root.rglob("*") if p.is_file() and not p.name.endswith("_video_only.mp4"))
+    return sorted(p.name for p in root.rglob("*") if p.is_file() and "_video_only." not in p.name)
 
 
 def _produced(tmp_path: Path, *, master_format: str = "wav", max_segment_s: float = 5.5) -> MVStudio:

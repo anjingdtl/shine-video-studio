@@ -23,6 +23,7 @@ from typing import Any, NamedTuple
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
+from shine.foundation.delivery_format import DEFAULT_DELIVERY_FORMAT
 from shine.media.assembly import DeliveryAssembler, DeliveryClip, DeliveryError
 from shine.media.delivery_models import DeliveryOrder
 from shine.models import (
@@ -662,6 +663,11 @@ def run_delivery_order(
             ]
         with session_factory() as work_db, AssemblyHeartbeat(session_factory, order_id, claim):
             progress_state: dict[str, Any] = {}
+            delivery_format = (
+                str((edit_rules or {}).get("delivery_format") or DEFAULT_DELIVERY_FORMAT)
+                if isinstance(edit_rules, dict)
+                else DEFAULT_DELIVERY_FORMAT
+            )
             result = assembler.assemble(
                 work_db,
                 project_id,
@@ -669,7 +675,7 @@ def run_delivery_order(
                 fps=24.0,
                 width=None,
                 height=None,
-                crf=18,
+                delivery_format=delivery_format,
                 subtitle_ass=subtitle_ass,
                 subtitle_sha256=subtitle_sha256,
                 reuse_existing=True,
@@ -705,6 +711,8 @@ def run_delivery_order(
                 "artifact_id": result.artifact.id,
                 "sha256": result.artifact.sha256,
                 "byte_size": result.artifact.byte_size,
+                "content_type": result.artifact.content_type,
+                "delivery_format": (result.artifact.provenance or {}).get("delivery_format") or delivery_format,
                 "duration_s": result.duration_s,
                 "width": result.width,
                 "height": result.height,

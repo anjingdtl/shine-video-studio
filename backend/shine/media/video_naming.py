@@ -122,7 +122,15 @@ def delivery_label(db: Session, project_id: str, jobs: list) -> str:
     return f"{shot_part}_{episode}"
 
 
-def delivery_filename(db: Session, project_id: str, project_title: str | None, jobs: list) -> str:
+def delivery_filename(
+    db: Session,
+    project_id: str,
+    project_title: str | None,
+    jobs: list,
+    *,
+    extension: str = ".mkv",
+) -> str:
     """The real file name for a reel assembled over the given source jobs."""
     title = sanitize_component(project_title)
-    return typed_filename(title, TYPE_VIDEO, delivery_label(db, project_id, jobs), ".mp4")
+    ext = extension if extension.startswith(".") else f".{extension}"
+    return typed_filename(title, TYPE_VIDEO, delivery_label(db, project_id, jobs), ext)

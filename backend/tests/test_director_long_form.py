@@ -557,7 +557,7 @@ def test_the_episode_is_assembled_from_two_series_and_the_run_completes(api):
     assert media.status_code == 200
     disposition = media.headers["content-disposition"]
     assert "filename*=utf-8''" in disposition
-    assert unquote(disposition.split("filename*=utf-8''", 1)[1]) == "整部作品-第1集.mp4"
+    assert unquote(disposition.split("filename*=utf-8''", 1)[1]) == "整部作品-第1集.mkv"
     assert len(media.content) == artifact.byte_size
 
 

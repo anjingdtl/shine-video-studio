@@ -16,6 +16,11 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    LOSSLESS_INTERMEDIATE_VIDEO_ARGS,
+    get_delivery_format_spec,
+)
 from shine.manual4.materials.probe import probe_file
 from shine.manual4.storage.files import safe_m4_path, sha256_file, store_m4_bytes
 
@@ -161,6 +166,40 @@ def _probe_video_stream_float(path: Path, entry: str, *, ffprobe_path: str) -> f
     return value if value > 0 else None
 
 
+def _probe_video_frame_count(path: Path, *, ffprobe_path: str) -> int | None:
+    direct = _probe_video_stream_float(path, "nb_frames", ffprobe_path=ffprobe_path)
+    if direct is not None:
+        return int(round(direct))
+    if not shutil.which(ffprobe_path):
+        return None
+    res = subprocess.run(
+        [
+            ffprobe_path,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    raw = res.stdout.decode("utf-8", errors="replace").strip()
+    try:
+        count = int(raw)
+    except ValueError:
+        return None
+    return count if count > 0 else None
+
+
 def _run_ffmpeg(cmd: list[str], *, cwd: Path | None = None) -> None:
     res = subprocess.run(cmd, capture_output=True, timeout=1800, check=False, cwd=cwd)
     if res.returncode != 0:
@@ -178,15 +217,24 @@ def assemble_m4_episode_reel(
     *,
     out_filename: str,
     fps: float = 24.0,
-    crf: int = 18,
+    crf: int | None = None,
+    delivery_format: str = DEFAULT_DELIVERY_FORMAT,
     subtitle_srt: str = "",
     burn_subtitles: bool = False,
     subtitle_font_size: int = SUBTITLE_FONT_SIZE_DEFAULT,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
 ) -> dict[str, Any]:
+    _ = crf  # Kept for signature compatibility; codec is governed by delivery_format.
     if not clips:
         raise HTTPException(400, {"code": "M4_DELIVERY_EMPTY_EDIT", "message": "成片 EDL 不能为空。"})
+    try:
+        spec = get_delivery_format_spec(delivery_format)
+    except ValueError as exc:
+        raise HTTPException(
+            422,
+            {"code": "M4_DELIVERY_FORMAT_INVALID", "message": f"不支持的成片封装格式：{delivery_format}"},
+        ) from exc
     ffmpeg_bin = shutil.which(ffmpeg_path)
     if not ffmpeg_bin:
         raise HTTPException(
@@ -215,12 +263,22 @@ def assemble_m4_episode_reel(
     width = max(16, int(width) // 2 * 2)
     height = max(16, int(height) // 2 * 2)
 
+    effective_burn = bool(burn_subtitles and subtitle_srt.strip())
+    # Burn subtitles in a single target-codec pass over a lossless MKV intermediate
+    # so clips are never lossily encoded twice.
+    stage_ext = ".mkv" if effective_burn else spec.extension
+    stage_vargs = LOSSLESS_INTERMEDIATE_VIDEO_ARGS if effective_burn else spec.video_codec_args
+    stage_aargs = spec.audio_codec_args
+    stage_cflags = () if effective_burn else spec.container_flags
+
+    resolved_out_filename = f"{Path(out_filename).stem}{spec.extension}"
+
     with tempfile.TemporaryDirectory(prefix="shine-m4-delivery-") as tmpdir:
         work = Path(tmpdir)
         segments: list[tuple[Path, int | None]] = []
         for idx, (clip, src) in enumerate(verified_sources):
             info = probe_file(src, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_bin)
-            seg_path = work / f"seg_{idx:03d}.mp4"
+            seg_path = work / f"seg_{idx:03d}{stage_ext}"
             cmd = [ffmpeg_bin, "-nostdin", "-y"]
             if clip.in_s > 0:
                 cmd += ["-ss", f"{clip.in_s:.6f}"]
@@ -247,31 +305,18 @@ def assemble_m4_episode_reel(
                 "-vf",
                 (
                     f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps}"
                 ),
                 "-af",
                 audio_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                str(crf),
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-movflags",
-                "+faststart",
+                *stage_vargs,
+                *stage_aargs,
+                *stage_cflags,
                 str(seg_path),
             ]
             _run_ffmpeg(cmd)
-            frames = _probe_video_stream_float(seg_path, "nb_frames", ffprobe_path=ffprobe_path)
-            segments.append((seg_path, int(round(frames)) if frames is not None else None))
+            frames = _probe_video_frame_count(seg_path, ffprobe_path=ffprobe_path)
+            segments.append((seg_path, frames))
 
         concat_list = work / "concat.txt"
         lines: list[str] = []
@@ -280,7 +325,7 @@ def assemble_m4_episode_reel(
             if seg_frames is not None and seg_frames > 0 and fps > 0:
                 lines.append(f"duration {seg_frames / fps:.6f}")
         concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        raw_concat = work / "concat.mp4"
+        raw_concat = work / f"concat{stage_ext}"
         _run_ffmpeg(
             [
                 ffmpeg_bin,
@@ -294,17 +339,16 @@ def assemble_m4_episode_reel(
                 str(concat_list),
                 "-c",
                 "copy",
-                "-movflags",
-                "+faststart",
+                *stage_cflags,
                 str(raw_concat),
             ]
         )
 
         final_local = raw_concat
-        if burn_subtitles and subtitle_srt.strip():
+        if effective_burn:
             subs_file = work / "subs.ass"
             subs_file.write_text(srt_to_ass(subtitle_srt, font_size=subtitle_font_size), encoding="utf-8")
-            burned = work / "burned.mp4"
+            burned = work / f"burned{spec.extension}"
             _run_ffmpeg(
                 [
                     ffmpeg_bin,
@@ -314,16 +358,10 @@ def assemble_m4_episode_reel(
                     raw_concat.name,
                     "-vf",
                     f"ass={subs_file.name}",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-crf",
-                    str(crf),
+                    *spec.video_codec_args,
                     "-c:a",
                     "copy",
-                    "-movflags",
-                    "+faststart",
+                    *spec.container_flags,
                     burned.name,
                 ],
                 cwd=work,
@@ -331,7 +369,9 @@ def assemble_m4_episode_reel(
             final_local = burned
 
         final_bytes = final_local.read_bytes()
-        rel_path, digest, abs_path = store_m4_bytes(m4_root, project_id, "deliveries", out_filename, final_bytes)
+        rel_path, digest, abs_path = store_m4_bytes(
+            m4_root, project_id, "deliveries", resolved_out_filename, final_bytes
+        )
         out_info = probe_file(abs_path, ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_bin)
 
     return {
@@ -342,4 +382,7 @@ def assemble_m4_episode_reel(
         "width": out_info.width or width,
         "height": out_info.height or height,
         "fps": out_info.fps or fps,
+        "delivery_format": spec.format_id,
+        "container": spec.container,
+        "content_type": spec.content_type,
     }

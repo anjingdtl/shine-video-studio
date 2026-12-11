@@ -4,7 +4,7 @@ export type MVStageKey = 'creative' | 'timeline' | 'produce' | 'deliver';
 export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
 export type MVAudioLockMode = 'latent_mask' | 'add_guide' | 'none';
 export type MVContinuityMode = 'latent_hold' | 'tail_context' | 'video_context' | 'internal_cut' | 'independent';
-export type MVDeliveryProfile = 'stream_copy' | 'lossless_master' | 'high_quality_aac';
+export type MVDeliveryProfile = 'lossless_mkv' | 'prores_mov' | 'stream_copy' | 'lossless_master' | 'high_quality_aac';
 
 export type MVReferenceBinding = {
   source: 'asset' | 'library';

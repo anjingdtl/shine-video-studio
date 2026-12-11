@@ -21,6 +21,11 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    LOSSLESS_INTERMEDIATE_VIDEO_ARGS,
+    get_delivery_format_spec,
+)
 from shine.media.artifacts import safe_asset_path
 from shine.media.probe import probe_file
 from shine.models import Job, JobAttempt, MediaArtifact, QualityGate, Shot
@@ -234,6 +239,39 @@ class DeliveryAssembler:
             return None
         return value if value > 0 else None
 
+    def _probe_video_frame_count(self, path: Path) -> int | None:
+        direct = self._probe_video_stream_float(path, "nb_frames")
+        if direct is not None:
+            return int(round(direct))
+        if not shutil.which(self.ffprobe_path):
+            return None
+        completed = subprocess.run(
+            [
+                self.ffprobe_path,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        if completed.returncode != 0:
+            return None
+        raw = completed.stdout.decode("utf-8", errors="replace").strip()
+        try:
+            count = int(raw)
+        except ValueError:
+            return None
+        return count if count > 0 else None
+
     def _normalise_clip(
         self,
         source: Path,
@@ -243,9 +281,17 @@ class DeliveryAssembler:
         width: int,
         height: int,
         fps: float,
-        crf: int,
         has_audio: bool,
+        crf: int | None = None,
+        video_codec_args: tuple[str, ...] | None = None,
+        audio_codec_args: tuple[str, ...] | None = None,
+        container_flags: tuple[str, ...] | None = None,
     ) -> int | None:
+        _ = crf
+        default_spec = get_delivery_format_spec(DEFAULT_DELIVERY_FORMAT)
+        v_args = video_codec_args if video_codec_args is not None else default_spec.video_codec_args
+        a_args = audio_codec_args if audio_codec_args is not None else default_spec.audio_codec_args
+        c_flags = container_flags if container_flags is not None else default_spec.container_flags
         command = [self.ffmpeg_path, "-nostdin", "-y", "-i", str(source)]
         if not has_audio:
             command += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
@@ -274,30 +320,16 @@ class DeliveryAssembler:
             "0:a:0" if has_audio else "1:a:0",
             "-vf",
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p",
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps}",
             "-af",
             audio_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            str(crf),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-movflags",
-            "+faststart",
+            *v_args,
+            *a_args,
+            *c_flags,
             str(target),
         ]
         self._run(command)
-        frames = self._probe_video_stream_float(target, "nb_frames")
-        return int(round(frames)) if frames is not None else None
+        return self._probe_video_frame_count(target)
 
     def assemble(
         self,
@@ -308,7 +340,8 @@ class DeliveryAssembler:
         fps: float = 24.0,
         width: int | None = None,
         height: int | None = None,
-        crf: int = 18,
+        crf: int | None = None,
+        delivery_format: str = DEFAULT_DELIVERY_FORMAT,
         subtitle_ass: str | None = None,
         subtitle_sha256: str | None = None,
         reuse_existing: bool = False,
@@ -316,16 +349,21 @@ class DeliveryAssembler:
         output_subdir: str = "delivery/history",
         on_progress: Callable[[str, int, str], None] | None = None,
     ) -> AssembledDelivery:
-        """Render one reel from an ordered clip list.
+        """Render one reel from an ordered clip list without double lossy encoding.
 
-        ``page_size`` bounds how many normalised segments one concat pass sees:
-        a long episode is first folded into page reels and the pages are then
-        concatenated.  Every level is a stream copy, so a source clip is still
-        encoded exactly once, and the ordered clip list — not the page layout —
-        remains the authority on the result.
+        Defaults to pure lossless Matroska (``lossless_mkv``) and supports
+        ProRes 422 HQ (``prores_mov``).  When ``subtitle_ass`` is provided,
+        per-clip normalization uses a lossless Matroska intermediate so the
+        target codec runs once at burn-in (zero lossy generations for
+        ``lossless_mkv``, single ProRes pass for ``prores_mov``).
         """
+        _ = crf  # Kept for legacy call-site signature compatibility; codec is governed by delivery_format.
         if not clips:
             raise DeliveryError(400, "DELIVERY_EMPTY_EDIT")
+        try:
+            spec = get_delivery_format_spec(delivery_format)
+        except ValueError as exc:
+            raise DeliveryError(422, str(exc)) from exc
         if not shutil.which(self.ffmpeg_path):
             raise DeliveryError(409, "DELIVERY_FFMPEG_UNAVAILABLE")
 
@@ -345,6 +383,15 @@ class DeliveryAssembler:
         width = max(16, int(width) // 2 * 2)
         height = max(16, int(height) // 2 * 2)
 
+        # When burning subtitles, normalize into lossless MKV intermediates with the
+        # target lossless audio stream so the subtitle burn pass stream-copies audio
+        # and encodes the target video codec at most once.
+        use_intermediate = bool(subtitle_ass)
+        stage_ext = ".mkv" if use_intermediate else spec.extension
+        stage_vargs = LOSSLESS_INTERMEDIATE_VIDEO_ARGS if use_intermediate else spec.video_codec_args
+        stage_aargs = spec.audio_codec_args
+        stage_cflags = () if use_intermediate else spec.container_flags
+
         norm_ceiling = 45 if subtitle_ass else 85
         total_duration_s = sum(max(0.0, clip.out_s - clip.in_s) for clip, *_ in resolved)
         if on_progress is not None:
@@ -359,7 +406,7 @@ class DeliveryAssembler:
                     on_progress("normalizing", pct, f"正在规范化第 {index + 1}/{len(resolved)} 镜")
                 source = safe_asset_path(self.asset_root, artifact.storage_path)
                 info = probe_file(source, ffprobe_path=self.ffprobe_path, ffmpeg_path=self.ffmpeg_path)
-                target = work / f"segment{index:03d}.mp4"
+                target = work / f"segment{index:03d}{stage_ext}"
                 nb_frames = self._normalise_clip(
                     source,
                     target,
@@ -367,15 +414,14 @@ class DeliveryAssembler:
                     width=width,
                     height=height,
                     fps=fps,
-                    crf=crf,
                     has_audio=bool(info.has_audio),
+                    video_codec_args=stage_vargs,
+                    audio_codec_args=stage_aargs,
+                    container_flags=stage_cflags,
                 )
                 segments.append((target, nb_frames))
 
-            # Absolute POSIX paths + exact frame-count duration directives:
-            # MP4 mvhd/elst boxes quantise durations to 1 ms (timescale=1000) and
-            # audio tracks can differ slightly from the video frame grid; giving
-            # concat the exact CFR video duration (nb_frames / fps) keeps seam
+            # Absolute POSIX paths + exact frame-count duration directives keep seam
             # timestamps monotonic and avg_frame_rate exact without re-encoding.
             def concat(
                 items: list[tuple[Path, int | None]], target: Path, name: str
@@ -400,8 +446,7 @@ class DeliveryAssembler:
                         str(page_listing),
                         "-c",
                         "copy",
-                        "-movflags",
-                        "+faststart",
+                        *stage_cflags,
                         str(target),
                     ]
                 )
@@ -419,7 +464,7 @@ class DeliveryAssembler:
                     pages.append(
                         concat(
                             segments[index:index + bound],
-                            work / f"page{index // bound:04d}.mp4",
+                            work / f"page{index // bound:04d}{stage_ext}",
                             f"page{index // bound:04d}",
                         )
                     )
@@ -428,18 +473,12 @@ class DeliveryAssembler:
                 sources = segments
             if on_progress is not None:
                 on_progress("concat", norm_ceiling + 2, "正在拼接分集片段")
-            reel, _ = concat(sources, work / "delivery.mp4", "concat")
+            reel, _ = concat(sources, work / f"delivery{stage_ext}", "concat")
             final = reel
             if subtitle_ass:
-                # The subtitles are composited here, at the very end.  The
-                # picture and the audio are untouched by them, and the reel
-                # without subtitles stays available as its own artifact.
-                # ``subtitle_ass`` is the ASS *text*; the filter needs a real
-                # file.  Write it into the work dir and reference it by a bare
-                # relative name with cwd=work: an absolute Windows path (drive
-                # colon + backslashes) is re-parsed as filtergraph syntax by the
-                # ass filter and breaks the burn-in.
-                final = work / "delivery-subtitled.mp4"
+                # Burn subtitles in a single target-codec pass over the lossless
+                # intermediate reel; audio is stream-copied untouched.
+                final = work / f"delivery-subtitled{spec.extension}"
                 (work / "subtitles.ass").write_text(subtitle_ass, encoding="utf-8")
                 if on_progress is not None:
                     on_progress("burning_subtitles", 50, "正在准备烧录字幕")
@@ -463,18 +502,10 @@ class DeliveryAssembler:
                         str(reel),
                         "-vf",
                         "ass=subtitles.ass",
-                        "-c:v",
-                        "libx264",
-                        "-crf",
-                        str(crf),
-                        "-preset",
-                        "medium",
-                        "-pix_fmt",
-                        "yuv420p",
+                        *spec.video_codec_args,
                         "-c:a",
                         "copy",
-                        "-movflags",
-                        "+faststart",
+                        *spec.container_flags,
                         str(final),
                     ],
                     cwd=work,
@@ -501,10 +532,12 @@ class DeliveryAssembler:
         # The reel's real file name names the project, shot range and episode
         # the ledger says these clips belong to; new colliding versions get a
         # short _vN suffix instead of overwriting an earlier delivery.
-        reel_name = delivery_filename(db, project_id, project.title, source_jobs)
+        reel_name = delivery_filename(
+            db, project_id, project.title, source_jobs, extension=spec.extension
+        )
         directory = project_type_dir(db, project, TYPE_VIDEO, subdir=output_subdir)
         stored_path, digest, byte_size = store_artifact(
-            self.asset_root, project_id, "delivery", content, "video/mp4",
+            self.asset_root, project_id, "delivery", content, spec.content_type,
             filename=reel_name, subdir=output_subdir, directory=directory,
         )
         relative = Path(stored_path)
@@ -557,10 +590,15 @@ class DeliveryAssembler:
             storage_path=relative.as_posix(),
             sha256=digest,
             byte_size=len(content),
-            content_type="video/mp4",
+            content_type=spec.content_type,
             is_mock=False,
             provenance={
                 "kind": "delivery",
+                "delivery_format": spec.format_id,
+                "container": spec.container,
+                "video_codec": probe.video_codec,
+                "audio_codec": probe.audio_codec,
+                "lossless_video": spec.is_lossless_video,
                 "clips": clip_records,
                 "fps": fps,
                 "width": width,

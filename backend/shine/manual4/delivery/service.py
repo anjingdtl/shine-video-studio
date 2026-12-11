@@ -12,6 +12,13 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.delivery_format import (
+    DEFAULT_DELIVERY_FORMAT,
+    delivery_content_type_for_path,
+    delivery_format_from_path,
+    delivery_format_options,
+    get_delivery_format_spec,
+)
 from shine.foundation.h3 import LMS_SECOND_PASS_RECIPE, SecondPassConfig
 from shine.manual4.delivery.assembler import (
     INCLUDE_SUBTITLES_DEFAULT,
@@ -130,6 +137,7 @@ def _serialize_delivery(
         else None
     )
     included_codes, is_partial = _delivery_shot_coverage(row.edl_json, episode_shot_ids)
+    file_ext = Path(row.storage_path).suffix.lower() if row.storage_path else ".mkv"
     return {
         "id": row.id,
         "project_id": row.project_id,
@@ -147,6 +155,9 @@ def _serialize_delivery(
         "width": row.width,
         "height": row.height,
         "fps": row.fps,
+        "delivery_format": delivery_format_from_path(row.storage_path),
+        "file_extension": file_ext,
+        "content_type": delivery_content_type_for_path(row.storage_path) if row.storage_path else "video/x-matroska",
         "elapsed_seconds": elapsed_seconds,
         "is_mock": bool(row.is_mock),
         "has_subtitles": bool((row.subtitle_srt or "").strip()),
@@ -416,6 +427,8 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
             "include_subtitles": INCLUDE_SUBTITLES_DEFAULT,
             "burn_subtitles": False,
             "subtitle_font_size": SUBTITLE_FONT_SIZE_DEFAULT,
+            "delivery_format": DEFAULT_DELIVERY_FORMAT,
+            "delivery_format_options": delivery_format_options(),
         },
         "episodes": episodes_data,
         "deliveries": [
@@ -480,8 +493,16 @@ def assemble_episode_delivery(
     include_subtitles: bool = INCLUDE_SUBTITLES_DEFAULT,
     burn_subtitles: bool = False,
     subtitle_font_size: int = SUBTITLE_FONT_SIZE_DEFAULT,
+    delivery_format: str = DEFAULT_DELIVERY_FORMAT,
     assembler_stub: Any = None,
 ) -> dict[str, Any]:
+    try:
+        fmt_spec = get_delivery_format_spec(delivery_format)
+    except ValueError as exc:
+        raise HTTPException(
+            422,
+            {"code": "M4_DELIVERY_FORMAT_INVALID", "message": f"不支持的成片封装格式：{delivery_format}"},
+        ) from exc
     confirmed = m4_db.scalar(
         select(M4StoryboardRevision)
         .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
@@ -575,6 +596,7 @@ def assemble_episode_delivery(
     shots_digest = _canonical_sha(
         {
             "edl": edl,
+            "delivery_format": fmt_spec.format_id,
             "burn_subtitles": effective_burn,
             "subtitle_font_size": font_size if effective_burn else None,
             "srt": srt_text,
@@ -611,7 +633,7 @@ def assemble_episode_delivery(
         .limit(1)
     )
     next_ver = int(latest_ver or 0) + 1
-    out_filename = f"{ep.episode_code}_v{next_ver}.mp4"
+    out_filename = f"{ep.episode_code}_v{next_ver}{fmt_spec.extension}"
 
     assembly_started_at = m4_utcnow()
     if assembler_stub is not None:
@@ -629,6 +651,10 @@ def assemble_episode_delivery(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
             stub_kwargs["subtitle_font_size"] = font_size
+        if "delivery_format" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            stub_kwargs["delivery_format"] = fmt_spec.format_id
         stub_res = assembler_stub(**stub_kwargs)
         raw_bytes = stub_res["bytes"] if isinstance(stub_res, dict) else bytes(stub_res)
         rel_path, digest, _abs = store_m4_bytes(m4_root, project.id, "deliveries", out_filename, raw_bytes)
@@ -648,6 +674,7 @@ def assemble_episode_delivery(
             project.id,
             [c for c, _d, _j in clips_with_dialogue],
             out_filename=out_filename,
+            delivery_format=fmt_spec.format_id,
             subtitle_srt=srt_text,
             burn_subtitles=effective_burn,
             subtitle_font_size=font_size,
@@ -709,6 +736,7 @@ def assemble_episode_delivery(
                 "episode_code": ep.episode_code,
                 "version": next_ver,
                 "sha256": out_meta["sha256"],
+                "delivery_format": fmt_spec.format_id,
                 "is_mock": is_mock,
                 "include_subtitles": bool(include_subtitles),
                 "has_subtitles": bool(srt_text.strip()),

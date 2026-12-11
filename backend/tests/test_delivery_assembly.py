@@ -576,7 +576,8 @@ def _assert_clean_24fps_reel(reel_path, *, expected_frames: int, ffmpeg: str, ff
     probe = subprocess.run(
         [
             ffprobe, "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=avg_frame_rate,nb_frames",
+            "-count_packets",
+            "-show_entries", "stream=avg_frame_rate,nb_frames,nb_read_packets",
             "-of", "json", str(reel_path),
         ],
         capture_output=True,
@@ -585,7 +586,8 @@ def _assert_clean_24fps_reel(reel_path, *, expected_frames: int, ffmpeg: str, ff
     )
     v_stream = json.loads(probe.stdout)["streams"][0]
     assert v_stream["avg_frame_rate"] == "24/1"
-    assert int(v_stream["nb_frames"]) == expected_frames
+    counted_frames = int(v_stream.get("nb_frames") or v_stream["nb_read_packets"])
+    assert counted_frames == expected_frames
 
     for stream in ("v:0", "a:0"):
         pkts = subprocess.run(
@@ -748,3 +750,128 @@ def test_manual4_assembler_keeps_monotonic_seam_dts_and_exact_24fps(tmp_path):
         m4_root, "p1", clips, out_filename="ep01.mp4", fps=24.0, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe
     )
     _assert_clean_24fps_reel(m4_root / out["storage_path"], expected_frames=321, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def test_delivery_default_lossless_mkv_and_optional_prores_mov_single_pass_subtitles(studio, monkeypatch):
+    """Default delivery is bit-exact lossless MKV; ProRes MOV is optional; subtitle burn never double-encodes."""
+    from shine.media.assembly import DeliveryAssembler
+
+    client, factory, _tmp_path, settings = studio
+    ffmpeg = shutil.which(settings.ffmpeg_path)
+    ffprobe = shutil.which(settings.ffprobe_path)
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg/FFprobe not installed")
+
+    project = create_project(client, "无损交付校验")
+    style = freeze_style(client, project)
+    shot = create_shot(client, project, style["id"])
+    job_id, attempt_id, artifact_id, relative, _digest = _seed_passed_job(
+        factory, settings, project, shot["id"], style["id"], duration_s=1.0
+    )
+
+    # 1. Default format -> lossless MKV (H.264 CRF 0 + FLAC), mathematically lossless video (PSNR = inf)
+    resp_mkv = client.post(
+        f"/api/v1/projects/{project}/deliveries",
+        json={
+            "schema_version": "1.1",
+            "clips": [
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "artifact_id": artifact_id,
+                    "in_s": 0.0,
+                    "out_s": 1.0,
+                    "transition": "CUT",
+                    "reason": "lossless default",
+                }
+            ],
+            "fps": 24.0,
+        },
+    )
+    assert resp_mkv.status_code == 201, resp_mkv.text
+    mkv_body = resp_mkv.json()
+    assert mkv_body["delivery_format"] == "lossless_mkv"
+    assert mkv_body["content_type"] == "video/x-matroska"
+    assert mkv_body["storage_path"].endswith(".mkv")
+    mkv_path = settings.data_dir / mkv_body["storage_path"]
+    mkv_probe = _ffprobe(mkv_path, settings)
+    assert "matroska" in mkv_probe["format"]["format_name"]
+    v_mkv = next(s for s in mkv_probe["streams"] if s["codec_type"] == "video")
+    a_mkv = next(s for s in mkv_probe["streams"] if s["codec_type"] == "audio")
+    assert v_mkv["codec_name"] == "h264"
+    assert a_mkv["codec_name"] == "flac"
+
+    # Measure PSNR frame-by-frame against the source clip -> must be infinite (zero pixel distortion).
+    psnr = subprocess.run(
+        [
+            ffmpeg, "-nostdin", "-i", str(mkv_path), "-i", str(settings.data_dir / relative),
+            "-lavfi", "[0:v]settb=1/24,setpts=N[a];[1:v]settb=1/24,setpts=N[b];[a][b]psnr", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    assert "average:inf" in psnr.stderr, psnr.stderr
+
+    # 2. Optional ProRes 422 HQ MOV with burned subtitles -> ProRes encoder invoked EXACTLY ONCE.
+    saved = client.post(
+        f"/api/v1/projects/{project}/subtitles",
+        headers={"X-Shine-Local-Action": "1"},
+        json={"cues": [{"index": 1, "start_s": 0.1, "end_s": 0.9, "text": "单次压制校验"}]},
+    )
+    assert saved.status_code == 201, saved.text
+    rev = saved.json()["revision"]
+    assert client.post(
+        f"/api/v1/projects/{project}/subtitles/{rev}/approve",
+        headers={"X-Shine-Local-Action": "1"},
+    ).status_code == 200
+
+    recorded_cmds: list[list[str]] = []
+    orig_run = DeliveryAssembler._run
+
+    def spy_run(self, command, cwd=None):
+        recorded_cmds.append(list(command))
+        return orig_run(self, command, cwd=cwd)
+
+    monkeypatch.setattr(DeliveryAssembler, "_run", spy_run)
+
+    resp_mov = client.post(
+        f"/api/v1/projects/{project}/deliveries",
+        json={
+            "schema_version": "1.1",
+            "clips": [
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "artifact_id": artifact_id,
+                    "in_s": 0.0,
+                    "out_s": 1.0,
+                    "transition": "CUT",
+                    "reason": "prores master with subtitles",
+                }
+            ],
+            "fps": 24.0,
+            "delivery_format": "prores_mov",
+            "subtitle_revision": rev,
+        },
+    )
+    assert resp_mov.status_code == 201, resp_mov.text
+    mov_body = resp_mov.json()
+    assert mov_body["delivery_format"] == "prores_mov"
+    assert mov_body["content_type"] == "video/quicktime"
+    assert mov_body["storage_path"].endswith(".mov")
+    mov_path = settings.data_dir / mov_body["storage_path"]
+    mov_probe = _ffprobe(mov_path, settings)
+    v_mov = next(s for s in mov_probe["streams"] if s["codec_type"] == "video")
+    a_mov = next(s for s in mov_probe["streams"] if s["codec_type"] == "audio")
+    assert v_mov["codec_name"] == "prores"
+    assert a_mov["codec_name"] == "pcm_s24le"
+
+    # ProRes encoding must occur exactly once (during final subtitle burn), never twice.
+    prores_runs = [cmd for cmd in recorded_cmds if "prores_ks" in cmd]
+    assert len(prores_runs) == 1, f"expected 1 prores_ks pass, got {len(prores_runs)}: {recorded_cmds}"
+    # Normalization pass must be lossless (-crf 0), never lossy (-crf 18).
+    assert any("-crf" in cmd and "0" in cmd for cmd in recorded_cmds)
+    assert not any("-crf" in cmd and "18" in cmd for cmd in recorded_cmds)

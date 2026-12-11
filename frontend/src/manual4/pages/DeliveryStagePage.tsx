@@ -9,6 +9,7 @@ import {
   openM4JobFolder,
   retakeM4Shot,
   type M4DeliveryEpisode,
+  type M4DeliveryFormat,
   type M4DeliveryPassedJob,
   type M4DeliveryShot,
   type M4DeliveryState,
@@ -99,6 +100,9 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
   const subtitleOptionTouchedRef = useRef(false);
   const [burnSubtitles, setBurnSubtitles] = useState(false);
   const [subtitleFontSize, setSubtitleFontSize] = useState<number>(() => readStoredFontSize(projectId));
+  const [deliveryFormat, setDeliveryFormat] = useState<M4DeliveryFormat>('lossless_mkv');
+  const formatOptionTouchedRef = useRef(false);
+  const [unplayableDelivIds, setUnplayableDelivIds] = useState<Record<string, boolean>>({});
   const [watchedByDeliv, setWatchedByDeliv] = useState<Record<string, boolean>>({});
   const [evidenceByDeliv, setEvidenceByDeliv] = useState<Record<string, string>>({});
 
@@ -127,6 +131,9 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
       if (!subtitleOptionTouchedRef.current && data.assembly_defaults) {
         setIncludeSubtitles(Boolean(data.assembly_defaults.include_subtitles));
         setBurnSubtitles(Boolean(data.assembly_defaults.burn_subtitles));
+      }
+      if (!formatOptionTouchedRef.current && data.assembly_defaults?.delivery_format) {
+        setDeliveryFormat(data.assembly_defaults.delivery_format);
       }
     } catch (err) {
       if (!opts?.silent) {
@@ -218,6 +225,7 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
         include_subtitles: includeSubtitles,
         burn_subtitles: burnSubtitles,
         subtitle_font_size: normalizedFontSize,
+        delivery_format: deliveryFormat,
       });
       await applyState(res.state);
       const scopeHint = res.delivery.is_partial
@@ -242,6 +250,7 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
           include_subtitles: includeSubtitles,
           burn_subtitles: burnSubtitles,
           subtitle_font_size: normalizedFontSize,
+          delivery_format: deliveryFormat,
         });
         setState(res.state);
       }
@@ -372,6 +381,21 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
         <div className="m4-ep-head">
           <strong>成片装配设置</strong>
           <div className="m4-toolbar">
+            <label className="m4-toolbar">
+              封装格式
+              <select
+                className="m4-input"
+                aria-label="成片封装格式"
+                value={deliveryFormat}
+                onChange={(e) => {
+                  formatOptionTouchedRef.current = true;
+                  setDeliveryFormat(e.target.value as M4DeliveryFormat);
+                }}
+              >
+                <option value="lossless_mkv">无损母带 (.mkv · 默认)</option>
+                <option value="prores_mov">影视母带 ProRes (.mov)</option>
+              </select>
+            </label>
             <label className="m4-toolbar">
               <input
                 type="checkbox"
@@ -746,11 +770,18 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
               })}
             </div>
 
-            {ep.deliveries.map((deliv) => (
+            {ep.deliveries.map((deliv) => {
+              const fileExt = deliv.file_extension || (deliv.delivery_format === 'prores_mov' ? '.mov' : deliv.delivery_format === 'legacy_mp4' ? '.mp4' : '.mkv');
+              const formatLabel = deliv.delivery_format === 'prores_mov'
+                ? 'ProRes MOV'
+                : deliv.delivery_format === 'legacy_mp4'
+                  ? 'MP4'
+                  : '无损 MKV';
+              return (
               <div key={deliv.id} className="m4-mat-card">
                 <div className="m4-ep-head">
                   <strong>
-                    成片版本 v{deliv.version} · {deliv.duration_s ?? '?'}s · {deliv.width ?? '?'}×{deliv.height ?? '?'} ·
+                    成片版本 v{deliv.version} · {formatLabel} · {deliv.duration_s ?? '?'}s · {deliv.width ?? '?'}×{deliv.height ?? '?'} ·
                     SHA {deliv.sha256.slice(0, 12)}
                     {typeof deliv.elapsed_seconds === 'number'
                       ? ` · 合成耗时 ${formatElapsedSeconds(deliv.elapsed_seconds)}`
@@ -782,12 +813,25 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
                   </div>
                 )}
 
-                {deliv.media_url && <video src={deliv.media_url} controls width={480} preload="metadata" />}
+                {deliv.media_url && (
+                  <video
+                    src={deliv.media_url}
+                    controls
+                    width={480}
+                    preload="metadata"
+                    onError={() => setUnplayableDelivIds((prev) => ({ ...prev, [deliv.id]: true }))}
+                  />
+                )}
+                {unplayableDelivIds[deliv.id] && (
+                  <div className="m4-footer-note">
+                    当前为无损母带（.mkv）或影视母带（ProRes .mov），浏览器无法直接解码播放；请点击「打开所在文件夹」或「下载成片」使用本机播放器或剪辑软件查看。
+                  </div>
+                )}
 
                 <div className="m4-toolbar">
                   {deliv.media_url && (
-                    <a className="btn-secondary" href={deliv.media_url} download={`${ep.episode_code}_v${deliv.version}.mp4`}>
-                      下载成片 MP4
+                    <a className="btn-secondary" href={deliv.media_url} download={`${ep.episode_code}_v${deliv.version}${fileExt}`}>
+                      下载成片 {fileExt.replace('.', '').toUpperCase()}
                     </a>
                   )}
                   {deliv.media_url && (
@@ -842,7 +886,8 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
           );
         })

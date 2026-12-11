@@ -1049,12 +1049,15 @@ export type DeliveryOrderProgress = {
   updated_at?: string | null;
 };
 
+export type DeliveryFormat = 'lossless_mkv' | 'prores_mov';
+
 export type RunEpisode = {
   id: string; episode_id: string; position: number; title: string; status: string;
   shot_count: number; passed_shot_count: number; planned_seconds: number;
   shot_ids?: string[];
   post_contract?: { cuts?: Array<{ shot_id: string; in_s: number; out_s: number }>;
-    subtitle_revision?: number | null; subtitle_sha256?: string } | null;
+    subtitle_revision?: number | null; subtitle_sha256?: string;
+    delivery_format?: DeliveryFormat } | null;
   actual_seconds: number | null; delivery_order_id: string | null;
   delivered_artifact_id: string | null; delivered_sha256: string | null;
   acceptance?: DeliveryAcceptance | null;
@@ -1173,6 +1176,7 @@ export const controlProductionRun = (runId: string, action: 'pause' | 'resume' |
 export type EpisodePostContract = {
   cuts?: Array<{ shot_id: string; in_s: number; out_s: number }>;
   subtitle_revision?: number | null;
+  delivery_format?: DeliveryFormat;
 };
 
 export const setEpisodePostContract = (runId: string, episodeId: string, body: EpisodePostContract) =>

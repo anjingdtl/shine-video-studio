@@ -272,9 +272,29 @@ def test_p5_real_ffmpeg_assembly_retake_replace_and_sha_bound_acceptance(tmp_pat
         assert acc.status_code == 200
         assert acc.json()["acceptance"]["decision"] == "accepted"
         assert acc.json()["state"]["readiness"]["stages"][3]["done"] is True
-        deliv_path = app.state.m4_root / "projects" / pid / "deliveries" / d1["sha256"][:2] / f"{d1['sha256']}.mp4"
+        assert d1["delivery_format"] == "lossless_mkv"
+        assert d1["file_extension"] == ".mkv"
+        deliv_path = app.state.m4_root / "projects" / pid / "deliveries" / d1["sha256"][:2] / f"{d1['sha256']}.mkv"
         info = probe_file(deliv_path)
         assert info.has_video is True
+        assert info.video_codec == "h264"
+        assert info.audio_codec == "flac"
+
+        # Optional ProRes 422 HQ MOV with burned subtitles -> new version, single ProRes pass
+        res_mov = client.post(
+            f"/api/v1/manual4/projects/{pid}/episodes/{ep_id}/deliveries/assemble",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"include_subtitles": True, "burn_subtitles": True, "delivery_format": "prores_mov"},
+        )
+        assert res_mov.status_code == 201, res_mov.text
+        d_mov = res_mov.json()["delivery"]
+        assert d_mov["version"] == 2
+        assert d_mov["delivery_format"] == "prores_mov"
+        assert d_mov["file_extension"] == ".mov"
+        mov_path = app.state.m4_root / "projects" / pid / "deliveries" / d_mov["sha256"][:2] / f"{d_mov['sha256']}.mov"
+        mov_info = probe_file(mov_path)
+        assert mov_info.video_codec == "prores"
+        assert mov_info.audio_codec == "pcm_s24le"
 
         # Another episode's missing references must not take away this episode's delivery.
         with app.state.m4_session_factory.begin() as mdb:

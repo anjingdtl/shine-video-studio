@@ -24,12 +24,17 @@ from shine.comfy.graph_compiler import (
 )
 from shine.comfyops.models import ResourceLease
 from shine.config import Settings
+from shine.foundation.delivery_format import (
+    DELIVERY_FORMAT_LOSSLESS_MKV,
+    DELIVERY_FORMAT_PRORES_MOV,
+)
 from shine.foundation.materials import resolve_library_version_file
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
 from shine.models import Asset, Project, ProjectWorkflow, utcnow
 from shine.mv import MV_CONTINUITY_MODES, MV_PERFORMANCE_MODES, MV_PIPELINE_KIND
 from shine.mv.analysis import analyze_music_master
 from shine.mv.delivery import (
+    DEFAULT_MV_DELIVERY_PROFILE,
     DELIVERY_PROFILES,
     MVAssemblySegmentInput,
     concat_mv_video_segments,
@@ -1966,7 +1971,7 @@ def assemble_mv_delivery(
     settings: Settings,
     project_id: str,
     *,
-    delivery_profile: str = "stream_copy",
+    delivery_profile: str = DEFAULT_MV_DELIVERY_PROFILE,
     upscale_enabled: bool = False,
 ) -> dict[str, Any]:
     """Assemble full-timeline MV video-only track, optionally upscale, and mux once with original master."""
@@ -2076,7 +2081,13 @@ def assemble_mv_delivery(
         or 0
     ) + 1
     out_dir = mv_project_root(settings, project_id) / "deliveries" / f"v{next_ver:03d}"
-    video_only_path = out_dir / f"mv_v{next_ver:03d}_video_only.mp4"
+    video_format = (
+        DELIVERY_FORMAT_PRORES_MOV
+        if delivery_profile == DELIVERY_FORMAT_PRORES_MOV
+        else DELIVERY_FORMAT_LOSSLESS_MKV
+    )
+    video_ext = ".mov" if video_format == DELIVERY_FORMAT_PRORES_MOV else ".mkv"
+    video_only_path = out_dir / f"mv_v{next_ver:03d}_video_only{video_ext}"
 
     try:
         concat_res = concat_mv_video_segments(
@@ -2086,6 +2097,7 @@ def assemble_mv_delivery(
             height=mv_proj.height,
             fps_num=tl.fps_num,
             fps_den=tl.fps_den,
+            delivery_format=video_format,
             ffmpeg_path=settings.ffmpeg_path,
             ffprobe_path=settings.ffprobe_path,
         )

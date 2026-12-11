@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Scissors } from 'lucide-react';
 import {
   ApiError, approveSubtitleRevision, listSubtitleTracks, setEpisodePostContract,
-  type DeliveryOrderProgress, type RunEpisode, type SubtitleTrack,
+  type DeliveryFormat, type DeliveryOrderProgress, type RunEpisode, type SubtitleTrack,
 } from '../api';
 import { label, subtitleStatusLabels } from '../constants';
 
@@ -35,6 +35,9 @@ export function EpisodePostEditor({
     }]),
   ));
   const [subtitle, setSubtitle] = useState(current?.subtitle_revision ? String(current.subtitle_revision) : '');
+  const [deliveryFormat, setDeliveryFormat] = useState<DeliveryFormat>(
+    current?.delivery_format === 'prores_mov' ? 'prores_mov' : 'lossless_mkv',
+  );
   const [localTracks, setLocalTracks] = useState<SubtitleTrack[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
@@ -76,6 +79,7 @@ export function EpisodePostEditor({
       const result = await setEpisodePostContract(runId, episode.episode_id, {
         cuts: chosen,
         subtitle_revision: subtitle.trim() ? Number(subtitle) : null,
+        delivery_format: deliveryFormat,
       });
       loadTracks();
       onDone(result.delivery_order_id
@@ -119,6 +123,16 @@ export function EpisodePostEditor({
           {tracks.map((row) => <option key={row.id} value={String(row.revision)}>
             第 {row.revision} 版 · {label(subtitleStatusLabels, row.status)} · {row.cues.length} 行
           </option>)}
+        </select>
+      </label>
+      <label className="run-inline-field">成片封装格式
+        <select
+          aria-label="成片封装格式"
+          value={deliveryFormat}
+          onChange={(event) => setDeliveryFormat(event.target.value as DeliveryFormat)}
+        >
+          <option value="lossless_mkv">无损母带 (.mkv · 默认 · 零画质压缩)</option>
+          <option value="prores_mov">影视母带 ProRes (.mov · 10-bit 4:2:2 + 24-bit PCM)</option>
         </select>
       </label>
       <p className="run-hint">

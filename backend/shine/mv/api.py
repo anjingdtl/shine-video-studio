@@ -13,7 +13,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from shine.foundation.delivery_format import delivery_content_type_for_path
 from shine.models import Asset
+from shine.mv.delivery import DEFAULT_MV_DELIVERY_PROFILE
 from shine.mv.models import MVDelivery, MVMusicMaster, MVRenderJob
 from shine.mv.service import (
     apply_mv_arrangement_proposal,
@@ -119,7 +121,7 @@ class MVSelectCandidateBody(BaseModel):
 class MVAssembleDeliveryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    delivery_profile: str = "stream_copy"
+    delivery_profile: str = DEFAULT_MV_DELIVERY_PROFILE
     upscale_enabled: bool = False
 
 
@@ -350,5 +352,5 @@ def stream_mv_delivery_media(project_id: str, delivery_id: str, request: Request
     path = (request.app.state.settings.data_dir / delivery.output_path).resolve()
     if not path.is_file():
         raise HTTPException(404, "MV_DELIVERY_FILE_MISSING")
-    media_type = "video/x-matroska" if path.suffix.lower() == ".mkv" else "video/mp4"
+    media_type = delivery_content_type_for_path(path)
     return FileResponse(path, media_type=media_type, filename=path.name)

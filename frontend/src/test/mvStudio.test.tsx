@@ -349,10 +349,10 @@ describe('MVStudioApp (UI-01)', () => {
     fireEvent.click(screen.getByRole('button', { name: /全曲一键开拍/ }));
     await waitFor(() => expect(runSpy).toHaveBeenCalledWith('mv-p1', expect.objectContaining({ scope_kind: 'all' })));
 
-    // Switch to ④ deliver and assemble high-fidelity stream_copy master
+    // Switch to ④ deliver and assemble default lossless_mkv master
     fireEvent.click(screen.getAllByRole('button', { name: /成片与交付/ })[0]);
     fireEvent.click(screen.getByRole('button', { name: /合成并导出高保真 MV 成片/ }));
-    await waitFor(() => expect(deliverSpy).toHaveBeenCalledWith('mv-p1', expect.objectContaining({ delivery_profile: 'stream_copy' })));
+    await waitFor(() => expect(deliverSpy).toHaveBeenCalledWith('mv-p1', expect.objectContaining({ delivery_profile: 'lossless_mkv' })));
   });
 
   it('splits a segment into a left take and a right take that continues from the left one\'s held tail', async () => {
