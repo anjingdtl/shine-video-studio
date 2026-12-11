@@ -112,3 +112,5 @@ Desktop.ini
 # Rust build outputs for the native launcher
 /launcher/target/
 /work/
+# One-off API/ledger snapshots captured while debugging (openapi.json, routes_now.json ...)
+/.tmp-facts/
