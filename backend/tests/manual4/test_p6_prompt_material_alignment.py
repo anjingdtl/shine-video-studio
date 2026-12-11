@@ -377,10 +377,11 @@ def test_stage3_live_alignment_refresh_unused_bindings_continuity_and_readiness(
         assert s1_state3["prompt_reference_alignment"]["status"] == "aligned"
         assert not any(w["code"] in {"H3_LABELS", "H3_UNUSED_BINDING"} for w in s1_state3["active_prompt"]["warnings"])
 
-        # Shot 2 has continuity_mode=last_frame + 1 bound char (<Subject 1>) -> <Picture 2> is continuity guide
+        # Shot 2 has continuity_mode=last_frame + 1 bound char (<Subject 1>):
+        # latent-hold keeps shot 1's tail rows without binding a <Picture 2> pixel guide.
         p2 = (
             "subject_definitions:\n<Subject 1> is the young woman.\n\n"
-            "detailed_description:\nStart from <Picture 2> as <Subject 1> steps onto the bridge.\n\n"
+            "detailed_description:\nContinuing smoothly, <Subject 1> steps onto the bridge.\n\n"
             "overall_soundscape:\nRain on canal.\n\nnon_diegetic_music:\nNone."
         )
         fr2 = client.post(

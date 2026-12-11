@@ -78,7 +78,7 @@ Before editing code, read in order:
 
 #### Product invariants
 - Local MiniMax-H3 through ComfyUI is the only official video-generation execution path. Mock adapters are for development/testing, never presented as real video.
-- **No text-only T2VA; Ref2VA primary + controlled I2VA/FL2VA (2026-12-06 user-authorized revision).** Every real render must be anchored by real reference media; pure text-only `T2VA` and unintegrated `L2VA` remain forbidden. `Ref2VA` is the primary production path, while controlled `I2VA` (single first frame) and `FL2VA` (first + last frame) are permitted for pure empty-environment plates, safe tail-frame continuations (no `<Audio>` voice reference and no new entering cast beyond the first frame), and explicit user `FrameRole.FIRST`/`LAST` overrides. `shine/h3/mode_policy.py` is the single decision point (`resolve_shot_generation_mode` / `require_project_mode`), enforced by `make_render_request` (7-stage) and `manual4/production/service.py` (4-stage), and package readiness asks the same question. A shot without any usable reference is refused by name (`PROJECT_REQUIRES_REF2VA`), and a selected FL2VA/I2VA shot on a machine missing FL2VA weights/nodes is refused by name (`STRATEGY_BLOCKED`), never silently downgraded.
+- **No text-only T2VA; Ref2VA primary + controlled I2VA/L2VA/FL2VA (2026-12-11 user-authorized revision).** Every real render must be anchored by real reference media; pure text-only `T2VA` remains forbidden. `Ref2VA` is the primary production path, while controlled `I2VA` (single first frame), `L2VA` (single last frame, native to the FL2VA family), and `FL2VA` (first + last frame) are permitted for pure empty-environment plates, cut-shot next-first-frame anchoring (`L2VA` / `FL2VA`), and explicit user `FrameRole.FIRST`/`LAST` overrides; keyframe modes are never mixed with `Ref2VA` reference images. `shine/h3/mode_policy.py` is the single decision point (`resolve_shot_generation_mode` / `require_project_mode` / `is_keyframe_mode`), enforced by `make_render_request` (7-stage) and `manual4/production/service.py` (4-stage), and package readiness asks the same question. A shot without any usable reference is refused by name (`PROJECT_REQUIRES_REF2VA`), and a selected keyframe-mode shot on a machine missing FL2VA weights/nodes is refused by name (`STRATEGY_BLOCKED`), never silently downgraded.
 - Windows local-first Web UI: FastAPI + React/TypeScript + SQLite, with a separately restartable worker.
 - Independent Agent Runtime; configurable LLM/VLM API providers and capability detection.
 - User-uploaded and user-approved character, location, prop and voice assets only. Agents must not silently create, replace, approve or mutate master assets. Technical derivatives are permitted with provenance, but cannot be promoted automatically.
@@ -127,7 +127,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 **产品与证据**
 
 - 真实视频只走本地 MiniMax-H3 / ComfyUI；mock 只用于开发测试，永不冒充真实视频。
-- **禁用无参考 `T2VA`，主链 `Ref2VA` + 受控 `I2VA/FL2VA`**（2026-12-06 用户授权修订）：`shine/h3/mode_policy.py` 是唯一裁决口（`resolve_shot_generation_mode` / `require_project_mode`），七阶 `make_render_request` 与四阶 `manual4/production/service.py` 共用同一套裁决与策略门禁；没有可用参考的镜头具名拒绝（`PROJECT_REQUIRES_REF2VA`），绝不文字直出；用户显式选定 `I2VA`/`FL2VA` 但本机缺件时报 `STRATEGY_BLOCKED`，绝不静默降级或替换方案。历史小节里「无参考时按 T2VA 编译」或「仅允许 Ref2VA」的说法均以本条为准。
+- **禁用无参考 `T2VA`，主链 `Ref2VA` + 受控 `I2VA/L2VA/FL2VA`**（2026-12-11 用户授权修订）：`shine/h3/mode_policy.py` 是唯一裁决口（`resolve_shot_generation_mode` / `require_project_mode` / `is_keyframe_mode`），七阶 `make_render_request` 与四阶 `manual4/production/service.py` 共用同一套裁决与策略门禁；原生尾帧模式 `L2VA` 与 `I2VA`/`FL2VA` 共用同一套 FL2VA 权重与 `MiniMaxH3ImageToVideo` 节点，硬规则是首/尾帧模式绝不与全参考 `Ref2VA` 混用（不得拿参考图兜底当首帧）；没有可用参考的镜头具名拒绝（`PROJECT_REQUIRES_REF2VA`），用户显式选定 `I2VA`/`L2VA`/`FL2VA` 但本机缺件时报 `STRATEGY_BLOCKED`，绝不静默降级或替换方案。历史小节里「无参考时按 T2VA 编译」「仅允许 Ref2VA」或「L2VA 未接入所以禁止」的说法均以本条为准。
 - 只有用户动作能晋升主素材、冻结音色、应用风格或镜头建议、冻结 Style Bible、放弃未知结果。AI 可以生成 `CandidateAsset`，不得静默创建、替换、批准或改写主素材；候选的接受只能由用户评审。
 - 证据如实：技术交付不等于艺术验收，`pending_review` 不得改成 `accepted`；离线或替身渲染器的产物一律 `offline_only`，永不写成真机验证；用户反馈只能记 `reported_by_users`；拿不准就写「未验证」「未校准」「未运行」。
 - 已产出的成片、历史版本、已落库请求的 provenance 永不重写；修订等于产生新版本，旧版保留。
@@ -156,8 +156,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 - 一次授权只买一次新尝试（`start_pipeline_new_attempt` 在同一事务里消费授权）；429 按 `Retry-After` / 指数退避重试，它是「拒绝且没有答案」，5xx 与超时仍是未知结论、不重放。「这一镜归谁」只由 `comfyops/ownership.py` 回答。
 - 基础配置与出图准入以唯一绑定态为准：`setup_summary.image_production_verdict` 只认基础配置绑定态（`binding_state == "READY"`），Qwen 全模式、2K 尺寸与 MOSS 全变体不再设分族小样、2K 小样或 Worker 提交前节点二次重审，真缺件或显存不足交由 ComfyUI 原样报错；默认一键整备（`run_samples=False`）完成文件核验、绑定与节点核对即达 `READY`，不再强制生成验证小样；固定盘符后台扫描（`source="drive"`）到达 `DONE` 后，系统盘权限受限目录与深度截断不再阻断缺件判定与下载，缺件失败任务恢复时重开核验与下载（2026-12-04 修订）。
 - 二次精修配方（标准 `h3-tail-refine-v1` / LMS `h3-lms-sharpness-v1`）的唯一模式来源是 `SecondPassConfig` 的 `enabled + recipe_id`，可用性只由 `strategy_options()` / `strategy_blockers()` 裁决；LMS 默认关闭、实验性，未选用时不产生下载、节点探测或生产阻塞；LMS 默认强度只有一处定义（`comfy/graph_compiler.py::LMS_DEFAULT_STRENGTH`），界面只读选项矩阵、不另写默认值；它的固定 caption 取自上游并钉哈希，不经模型改写；LMS 权重的许可已按上游原文核实并登记在 `config/deployment/` 目录清单（研究用途），权重不随安装包分发（2026-12-06 修订）。
-- H3 FL2VA（单首帧 `I2VA` + 首尾帧 `FL2VA`）作为基础配置的可选增强能力包（`CAPABILITY_H3_FL2VA = "h3_fl2va"`），不作为默认 `Ref2VA` 达到 `READY` 的前提，也不得强塞耗时验证小样；本机 ComfyUI 已有 `minimax_h3_fl2va_pruned_int8_convrot.safetensors` 与默认加速 LoRA（`fl2v-turbo-8step`）且原生节点 `MiniMaxH3ImageToVideo` 存在时 0 下载自动识别为 `READY`。第一期 `second_pass`（标准尾段精修 / LMS）仅限 `Ref2VA` 使用，`I2VA`/`FL2VA` 兼容 `RelayVSR` 2X 超分；跨 `Ref2VA ↔ FL2VA` 切换前由共享执行底座 `foundation/h3.py` 主动释放上一个 UNet 显存以防 16GB OOM（2026-12-06 修订）。
-- **接续不得靠「拿上一段的像素当引导再采样一次」**：分开采样时每段从自己的噪声出发，都会向模型理想化的脸再走一步（2026-12-10 实测：同提示词、同种子的三段 8 秒由自然→美颜→蜡像）。MV 跨段默认钉住续写（上镜成片末尾 39 帧的潜变量经噪声蒙版原样保留，只续写其后的画面），超过一次采样上限的段在同一次采样里按上下文窗口逐窗续接后再联合收尾；两者都是同一次 H3 提交里的采样安排，不是新的执行入口，渲染器缺对应节点或输入时具名拒绝 `STRATEGY_BLOCKED`，不退回像素引导。（2026-12-11 修订）
+- H3 FL2VA（单首帧 `I2VA` + 单尾帧 `L2VA` + 首尾帧 `FL2VA`）作为基础配置的可选增强能力包（`CAPABILITY_H3_FL2VA = "h3_fl2va"`），不作为默认 `Ref2VA` 达到 `READY` 的前提，也不得强塞耗时验证小样；本机 ComfyUI 已有 `minimax_h3_fl2va_pruned_int8_convrot.safetensors` 与默认加速 LoRA（`fl2v-turbo-8step`）且原生节点 `MiniMaxH3ImageToVideo` 存在时 0 下载自动识别为 `READY`。第一期 `second_pass`（标准尾段精修 / LMS）仅限 `Ref2VA` 使用，`I2VA`/`L2VA`/`FL2VA` 兼容 `RelayVSR` 2X 超分；跨 `Ref2VA ↔ FL2VA` 切换前由共享执行底座 `foundation/h3.py`（`unet_family_for_mode`）主动释放上一个 UNet 显存以防 16GB OOM（2026-12-11 修订）。
+- **接续不得靠「拿上一段的像素当引导再采样一次」**：分开采样时每段从自己的噪声出发，都会向模型理想化的脸再走一步（2026-12-10 实测：同提示词、同种子的三段 8 秒由自然→美颜→蜡像）。**MV、七阶、四阶统一走钉住续写**（保留上一镜采样得到的末尾 39 帧潜变量经噪声蒙版原样保留，只续写其后画面，接拍占 1 个参考槽且「保存尾段」与「钉住尾段」解耦——只有后面有镜续写才落盘 `tail.latent`）；超过一次采样上限的长镜头在同一次采样里按上下文窗口逐窗续接后再联合收尾；两者都是同一次 H3 提交里的采样安排，不是新的执行入口，渲染器缺对应节点或输入时具名拒绝 `STRATEGY_BLOCKED`，不退回像素引导。（2026-12-11 修订）
 
 **质量门与校准**
 
@@ -663,6 +663,5 @@ scripts\build_test_package.ps1 -OutDir releases -Verify
   一轮复制了 16 GiB）。应在产品层改为就地核验或同卷硬链接；改之前靠 §6.4 的竣工清理兜底。
 - **历史记录里的本机路径**：`docs/AGENTS_HISTORY.md` 与早期验收文档保留着原文里的本机路径，它们只是当时的事实
   记录，不是现行落点；现行落点只看 §2 与本机的 `AGENTS.local.md`。
-- **钉住续写尚未复用到七阶 / 四阶的接续**：MV 侧已真机证实（2026-12-11，见
-  `docs/ACCEPTANCE_20261211_MV_ONE_TAKE_CONTINUITY.md`）；七阶默认的尾帧继承是否也有同样的逐代漂移尚未测量，
-  复用前先单镜测量。它要动 `client_review_identity` 钉住的文件（须重做审片校准），须经用户授权后另开一轮。
+- **审片（VLM）校准待重做**：2026-12-11 钉住续写复用到七阶 / 四阶并接入 L2VA 时改动了 `client_review_identity`
+  钉住的 `worker.py`，本轮未重做真实 VLM 正负校准，按 §3.2 如实记为「未校准」，旧校准证据不得复用。

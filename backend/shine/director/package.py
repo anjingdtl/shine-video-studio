@@ -277,7 +277,7 @@ def _build_shot_generation_snapshot(
         )
 
     projection = None
-    if base_strategy is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "FL2VA"}:
+    if base_strategy is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "L2VA", "FL2VA"}:
         projection = project_strategy_for_shot_mode(
             base_strategy,
             mode_resolution.mode.value,  # type: ignore[arg-type]
@@ -1031,7 +1031,7 @@ def _compiled_shot_blockers(
                         # keyframe mode keeps none, so these two frozen contracts cannot both run.
                         source_shot_id = spec.continuity.previous_shot_id or (dep_ids[-1] if dep_ids else None)
                         source_mode = str((generations_by_shot.get(source_shot_id) or {}).get("mode") or "")
-                        if source_mode in {"I2VA", "FL2VA"}:
+                        if source_mode in {"I2VA", "L2VA", "FL2VA"}:
                             source_shot = db.get(Shot, source_shot_id)
                             source_name = getattr(source_shot, "name", None) or source_shot_id
                             problems.append(_blocker(
@@ -1044,7 +1044,7 @@ def _compiled_shot_blockers(
                             ))
                             continue
                     is_fl2va_continuity = (
-                        shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
+                        shot_mode_hint in {GenerationMode.I2VA, GenerationMode.L2VA, GenerationMode.FL2VA}
                     )
                     if not is_fl2va_continuity:
                         try:
@@ -1118,7 +1118,7 @@ def _compiled_shot_blockers(
                     ))
                     continue
 
-            is_fl2va_shot = shot_mode_hint in {GenerationMode.I2VA, GenerationMode.FL2VA}
+            is_fl2va_shot = shot_mode_hint in {GenerationMode.I2VA, GenerationMode.L2VA, GenerationMode.FL2VA}
             compile_manifest = reference_manifest
             if is_fl2va_shot and reference_manifest:
                 mode_inputs = extract_shot_mode_inputs(
@@ -1208,7 +1208,7 @@ def _compiled_shot_blockers(
                 from shine.strategy import shot_reference_capability_blockers
 
                 shot_mode_str = compiled_mode.value
-                shot_is_fl2va = shot_mode_str in {"I2VA", "FL2VA"}
+                shot_is_fl2va = shot_mode_str in {"I2VA", "L2VA", "FL2VA"}
                 counts = render_reference_counts(compile_manifest)
                 ref_blockers = (
                     []

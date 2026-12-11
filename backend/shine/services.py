@@ -1910,7 +1910,21 @@ def project_fl2va_manifest(
     derivative counts.
     """
     if mode == GenerationMode.L2VA:
-        chosen_last = next_cont_pic if uses_continuity_last_frame else last_pic
+        if uses_continuity_last_frame:
+            chosen_last = next_cont_pic
+            if chosen_last is None and allow_pending_continuity_last_frame:
+                chosen_last = ReferenceManifestItem(
+                    label="<Picture 1>",
+                    asset_id=f"pending_next_first_frame:{next_first_frame_job_id or shot_id}",
+                    use_as=ReferenceUse.PICTURE,
+                    role="continuity_derivative",
+                    frame_role=FrameRole.LAST,
+                    sha256="0" * 64,
+                    storage_key="",
+                    content_type="image/png",
+                )
+        else:
+            chosen_last = last_pic
         if chosen_last is None:
             raise HTTPException(status_code=422, detail={
                 "code": "FL2VA_FRAME_SLOT_MISSING",
@@ -1975,7 +1989,7 @@ _TAIL_REFUSALS = {
     "CONTINUITY_SOURCE_TAIL_MISSING": "上一镜成片没有可接拍的尾段潜变量，无法钉住续写；请重拍上一镜后再接拍。",
     "CONTINUITY_SOURCE_TAIL_INVALID": "上一镜的尾段潜变量与台账记录不一致，拒绝接拍；请重拍上一镜。",
     "CONTINUITY_SOURCE_KEYFRAME_MODE": (
-        "上一镜按 I2VA/FL2VA（关键帧模式）拍摄，没有接拍所需的尾段潜变量；"
+        "上一镜按 I2VA/L2VA/FL2VA（关键帧模式）拍摄，没有接拍所需的尾段潜变量；"
         "请把上一镜改为 Ref2VA 重拍，或把本镜改为硬切。"
     ),
 }
@@ -2293,7 +2307,7 @@ def make_render_request(
         if not profile or (profile.project_id and profile.project_id != project.id):
             raise HTTPException(status_code=404, detail="Workflow profile not found for this project")
     from shine.comfyops.setup_summary import fl2va_machine_readiness
-    from shine.h3.mode_policy import ModePolicyError, ModeResolution, resolve_shot_generation_mode
+    from shine.h3.mode_policy import ModePolicyError, ModeResolution, is_keyframe_mode, resolve_shot_generation_mode
 
     mode_inputs = extract_shot_mode_inputs(db, shot, spec, manifest)
     visible_characters: list[str] = mode_inputs["visible_subjects"]
@@ -2327,7 +2341,7 @@ def make_render_request(
         frozen_mode_raw = str(frozen_generation.get("mode") or "")
         if (
             frozen_ref_sha
-            and frozen_mode_raw in {"I2VA", "FL2VA"}
+            and is_keyframe_mode(frozen_mode_raw)
             and reference_manifest_identity_sha256(manifest) != frozen_ref_sha
         ):
             raise HTTPException(409, detail={
@@ -2553,7 +2567,7 @@ def make_render_request(
 
             target_mode = (
                 mode_resolution.mode.value
-                if mode_resolution is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "FL2VA"}
+                if mode_resolution is not None and mode_resolution.mode.value in {"Ref2VA", "I2VA", "L2VA", "FL2VA"}
                 else base_strategy.generation_mode
             )
             strategy_projection = project_strategy_for_shot_mode(
@@ -2604,7 +2618,7 @@ def make_render_request(
 
     resolved_is_fl2va = (
         mode_resolution is not None
-        and mode_resolution.mode in {GenerationMode.I2VA, GenerationMode.FL2VA}
+        and is_keyframe_mode(mode_resolution.mode)
         and bool(manifest)
     )
     if resolved_is_fl2va:
@@ -2674,6 +2688,8 @@ def make_render_request(
     spec = scope_spec_characters_for_manifest(spec, manifest)
     compiler = H3PromptCompiler()
     try:
+        if hold_latent is not None:
+            validate_reference_capacity(manifest, (ReferenceUse.PICTURE,))
         compiled: CompiledPrompt = compiler.compile(
             spec=spec,
             style=style_model,
@@ -2852,7 +2868,7 @@ def make_render_request(
         from shine.strategy import shot_reference_capability_blockers
 
         shot_mode = compiled.mode.value
-        is_fl2va_graph = shot_mode in {"I2VA", "FL2VA"}
+        is_fl2va_graph = is_keyframe_mode(shot_mode)
         counts = render_reference_counts(manifest)
         guide_slot = None if is_fl2va_graph else continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)
         ref_blockers = (

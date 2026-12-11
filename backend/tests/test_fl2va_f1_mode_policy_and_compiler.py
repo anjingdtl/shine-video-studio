@@ -142,7 +142,11 @@ def test_f1_auto_routing_continuity_safety_guards():
     assert bound_last.warning and "参考图" in bound_last.warning
 
     # Audio reference, video reference and a newly entering performer change nothing.
-    for extra in ({"has_audio_reference": True}, {"has_video_reference": True}, {"visible_subjects": ["Lin", "Stranger"]}):
+    for extra in (
+        {"has_audio_reference": True},
+        {"has_video_reference": True},
+        {"visible_subjects": ["Lin", "Stranger"]},
+    ):
         guarded = continued(**extra)
         assert guarded.mode == GenerationMode.REF2VA
         assert guarded.reason_code == "AUTO_CONTINUITY_LATENT_HOLD"

@@ -2853,7 +2853,7 @@ def _run_comfy_job(
                     if motion_loras:
                         verify_frozen_motion_loras(ro_db, settings, motion_loras, object_info=live_object_info)
             shot_mode = request.generation_mode.value
-            is_fl2va_job = shot_mode in {"I2VA", "FL2VA"}
+            is_fl2va_job = shot_mode in {"I2VA", "L2VA", "FL2VA"}
             # Worker only executes the frozen per-shot request; it never re-routes
             # modes or substitutes another weight family.
             if strategy.generation_mode != shot_mode:

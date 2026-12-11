@@ -178,11 +178,11 @@ class GenerationStrategy(BaseModel):
         return self
 
     def effective_fl2va_accelerator_id(self) -> str:
-        if self.generation_mode in {"I2VA", "FL2VA"} and self.accelerator_id in FL2VA_ACCELERATORS:
+        if self.generation_mode in {"I2VA", "L2VA", "FL2VA"} and self.accelerator_id in FL2VA_ACCELERATORS:
             return self.accelerator_id
         return self.fl2va_accelerator_id or FL2VA_DEFAULT_ACCELERATOR_ID
 
-    def for_shot_mode(self, mode: Literal["Ref2VA", "I2VA", "FL2VA"]) -> GenerationStrategy:
+    def for_shot_mode(self, mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"]) -> GenerationStrategy:
         """Project a project/series-level strategy onto one concrete shot mode."""
         if mode not in {"Ref2VA", "I2VA", "L2VA", "FL2VA"}:
             raise ValueError(f"STRATEGY_MODE_UNSUPPORTED: unsupported shot mode {mode}")
@@ -203,7 +203,7 @@ class GenerationStrategy(BaseModel):
 
     def project_for_mode(
         self,
-        mode: Literal["Ref2VA", "I2VA", "FL2VA"],
+        mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"],
         *,
         has_motion_lora_intent: bool = False,
     ) -> ShotStrategyProjection:
@@ -243,7 +243,7 @@ class ShotStrategyProjection:
     belongs exclusively to ``shine.h3.mode_policy.resolve_shot_generation_mode``.
     """
 
-    mode: Literal["Ref2VA", "I2VA", "FL2VA"]
+    mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"]
     effective_strategy: GenerationStrategy
     effective_strategy_sha256: str
     variant_id: str
@@ -265,7 +265,7 @@ class ShotStrategyProjection:
 
 def project_strategy_for_shot_mode(
     strategy: GenerationStrategy,
-    mode: Literal["Ref2VA", "I2VA", "FL2VA"],
+    mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"],
     *,
     has_motion_lora_intent: bool = False,
 ) -> ShotStrategyProjection:
@@ -680,11 +680,11 @@ def fl2va_options(db=None, settings=None) -> dict:
         "status": (readiness.get("status") if readiness is not None else "UNVERIFIED"),
         "variant_id": FL2VA_VARIANT_ID,
         "default_accelerator_id": FL2VA_DEFAULT_ACCELERATOR_ID,
-        "generation_modes": ["I2VA", "FL2VA"],
+        "generation_modes": ["I2VA", "L2VA", "FL2VA"],
         "model_variants": [{
             "variant_id": FL2VA_VARIANT_ID,
-            "label": "FL2VA INT8 ConvRot（单首帧 / 首尾帧）",
-            "generation_modes": ["I2VA", "FL2VA"],
+            "label": "FL2VA INT8 ConvRot（单首帧 / 尾帧 / 首尾帧）",
+            "generation_modes": ["I2VA", "L2VA", "FL2VA"],
             "verified": True,
             "available": fl2va_ready,
             "default_recommended": True,

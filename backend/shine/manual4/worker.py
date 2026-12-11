@@ -27,11 +27,11 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from shine.comfy.latent_tail import TAIL_LATENT_CONTENT_TYPE, tail_latent_upload_name
 from shine.config import Settings
 from shine.foundation.h3 import (
     FL2VA_DEFAULT_ACCELERATOR_ID,
     FL2VA_VARIANT_ID,
+    TAIL_LATENT_CONTENT_TYPE,
     ComfyH3Executor,
     ComfySubmissionUncertain,
     GraphCompileError,
@@ -61,6 +61,7 @@ from shine.foundation.h3 import (
     reconcile_submission,
     recover_relayvsr_x2_output,
     run_relayvsr_x2_upscale,
+    tail_latent_upload_name,
     verify_frozen_motion_loras,
 )
 from shine.foundation.materials import resolve_library_version_file
@@ -587,7 +588,7 @@ def _shift_dialogue(dialogue: Any, seconds: float) -> list[dict[str, Any]]:
         if not isinstance(line, dict):
             continue
         start, end = line.get("start_s"), line.get("end_s")
-        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+        if isinstance(start, int | float) and isinstance(end, int | float):
             line = {**line, "start_s": float(start) + seconds, "end_s": float(end) + seconds}
         shifted.append(line)
     return shifted

@@ -962,7 +962,7 @@ export function updateM4ShotOptions(
     aspect_ratio?: string;
     continuity_mode?: string;
     tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
-    generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+    generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA';
     motion_lora_preset?: string;
     frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
   },

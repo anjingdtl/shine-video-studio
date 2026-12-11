@@ -2057,6 +2057,14 @@ def run_blockers(db: Session, run: ProductionRun, *, episodes=None, batches=None
             package_blocker = (event.payload or {}).get("blocker", {}) if event is not None else {}
             if package_blocker.get("code") == reason["code"] and package_blocker.get("message"):
                 reason.update(message=package_blocker["message"], next_step="处理该原因后，重新确认拍摄方案。")
+                if isinstance(package_blocker.get("details"), dict):
+                    reason["details"] = package_blocker["details"]
+                pkg_shot_id = package_blocker.get("shot_id")
+                if isinstance(pkg_shot_id, str) and pkg_shot_id:
+                    pkg_shot = db.get(Shot, pkg_shot_id)
+                    if pkg_shot is not None:
+                        reason["shot_id"] = pkg_shot.id
+                        reason["shot_name"] = pkg_shot.name
             elif batch is not None:
                 blocked_events = db.scalars(select(ProductionRunEvent).where(
                     ProductionRunEvent.run_id == run.id, ProductionRunEvent.kind == "BATCH_BLOCKED",

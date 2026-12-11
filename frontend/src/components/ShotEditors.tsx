@@ -147,7 +147,7 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
     }
   }
 
-  async function changeGenerationMode(nextMode: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA') {
+  async function changeGenerationMode(nextMode: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA') {
     setBusy('mode');
     setProblem('');
     setResult('');
@@ -207,6 +207,7 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
   const effectiveMode = modeResolution?.mode ?? view?.mode ?? null;
   const modeBadgeLabel =
     effectiveMode === 'I2VA' ? 'I2VA 首帧'
+    : effectiveMode === 'L2VA' ? 'L2VA 尾帧'
     : effectiveMode === 'FL2VA' ? 'FL2VA 首尾帧'
     : effectiveMode ? `${effectiveMode}` : null;
 
@@ -252,12 +253,13 @@ export function ShotPromptModal({ projectId, shot, onClose, onChanged }: {
         <select
           aria-label="镜头生成模式覆盖"
           disabled={busy !== ''}
-          value={(view?.generation_mode_override as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA') || 'auto'}
-          onChange={(event) => void changeGenerationMode(event.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA')}
+          value={(view?.generation_mode_override as 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA') || 'auto'}
+          onChange={(event) => void changeGenerationMode(event.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA')}
         >
           <option value="auto">自动推荐（默认）</option>
           <option value="Ref2VA">Ref2VA 多参考</option>
           <option value="I2VA">I2VA 单首帧</option>
+          <option value="L2VA">L2VA 尾帧</option>
           <option value="FL2VA">FL2VA 首尾帧</option>
         </select>
       </label>

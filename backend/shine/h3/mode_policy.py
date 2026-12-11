@@ -29,12 +29,23 @@ from typing import Literal
 from shine.schemas import GenerationMode
 
 REQUIRED_GENERATION_MODE = GenerationMode.REF2VA
+KEYFRAME_GENERATION_MODES: frozenset[GenerationMode] = frozenset({
+    GenerationMode.I2VA,
+    GenerationMode.L2VA,
+    GenerationMode.FL2VA,
+})
 ALLOWED_GENERATION_MODES: frozenset[GenerationMode] = frozenset({
     GenerationMode.REF2VA,
-    GenerationMode.I2VA,
-    GenerationMode.FL2VA,
-    GenerationMode.L2VA,
+    *KEYFRAME_GENERATION_MODES,
 })
+
+
+def is_keyframe_mode(mode: GenerationMode | str | None) -> bool:
+    """True when ``mode`` belongs to the single-UNet FL2VA keyframe family (I2VA / L2VA / FL2VA)."""
+    if mode is None:
+        return False
+    raw = mode.value if isinstance(mode, GenerationMode) else str(mode).strip()
+    return raw in {"I2VA", "L2VA", "FL2VA"}
 MODE_POLICY_ID = "shine-ref2va-fl2va/3.1"
 #: Continuity modes whose shot continues the previous one and opens on that take's held tail.
 HELD_TAIL_MODES = frozenset({"last_frame", "hard_frame_anchor"})
@@ -262,10 +273,10 @@ def resolve_shot_generation_mode(
                 )
                 blocked_message = f"已手动指定 FL2VA 首尾帧模式，但该镜缺少尾帧（FrameRole.LAST）绑定{hint}。"
         reason = f"用户手动指定 {actual.value} 模式。"
-        if actual == GenerationMode.FL2VA and uses_continuity_last:
+        if actual in {GenerationMode.FL2VA, GenerationMode.L2VA} and uses_continuity_last:
             target_desc = f"后一镜 {next_shot_code} 首帧" if next_shot_code else "后一镜首帧"
             source_desc = "手动指定接续" if norm_tail_continuity == "next_first_frame" else "自动接续"
-            reason = f"用户手动指定 FL2VA 模式（尾帧{source_desc}{target_desc}）。"
+            reason = f"用户手动指定 {actual.value} 模式（尾帧{source_desc}{target_desc}）。"
         return ModeResolution(
             mode=actual,
             source="explicit",
@@ -274,11 +285,13 @@ def resolve_shot_generation_mode(
             ignores_audio_references=ignores_audio,
             ignores_subject_references=ignores_subjects,
             warning=warning,
-            first_frame_asset_id=None if uses_continuity_first else first_frame_asset_id,
+            first_frame_asset_id=(
+                None if (uses_continuity_first or actual == GenerationMode.L2VA) else first_frame_asset_id
+            ),
             last_frame_asset_id=(
                 None
                 if uses_continuity_last
-                else (last_frame_asset_id if actual == GenerationMode.FL2VA else None)
+                else (last_frame_asset_id if actual in {GenerationMode.FL2VA, GenerationMode.L2VA} else None)
             ),
             uses_continuity_last_frame=uses_continuity_last,
             blocked_code=blocked_code,
@@ -404,12 +417,14 @@ def resolve_shot_generation_mode(
 __all__ = [
     "ALLOWED_GENERATION_MODES",
     "HELD_TAIL_MODES",
+    "KEYFRAME_GENERATION_MODES",
     "MODE_POLICY_ID",
     "MODE_POLICY_MESSAGE",
     "ModePolicyError",
     "ModeResolution",
     "REQUIRED_GENERATION_MODE",
     "allows",
+    "is_keyframe_mode",
     "require_project_mode",
     "resolve_shot_generation_mode",
 ]

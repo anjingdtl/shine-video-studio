@@ -11,14 +11,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shine.comfy.latent_tail import TAIL_LATENT_FRAMES, hold_render_frames
 from shine.foundation.h3 import (
     LMS_SECOND_PASS_RECIPE,
     MAX_AUDIO_SLOTS,
     MAX_IMAGE_SLOTS,
     MAX_TOTAL_SLOTS,
     MAX_VIDEO_SLOTS,
+    TAIL_LATENT_FRAMES,
     SecondPassConfig,
+    hold_render_frames,
 )
 from shine.manual4.comfy.h3_adapter import (
     ACCELERATORS,
@@ -432,7 +433,7 @@ def get_production_state(
             valid_frozen, invalid_reason = validate_frozen_prompt_for_shot(m4_db, sh, frozen or invalidated)
             lj = latest_job_by_shot.get(sh.id)
             seed_text, seed_origin = resolve_stage1_seed_prompt(stage1_payload_map.get(sh.shot_code), sh)
-            is_fl2va_preview = mode_res.mode.value in {"I2VA", "FL2VA"}
+            is_fl2va_preview = mode_res.mode.value in {"I2VA", "L2VA", "FL2VA"}
             projection = project_strategy_for_shot_mode(GenerationStrategy(), mode_res.mode.value)
             motion_intent, motion_preset = _m4_motion_settings(sh, stage1_payload_map.get(sh.shot_code))
             shots_by_ep.setdefault(sh.episode_id, []).append(
@@ -1181,7 +1182,7 @@ def _build_snapshot_payload(
                 },
             )
         shot_mode = mode_res.mode.value
-        is_fl2va_shot = shot_mode in {"I2VA", "FL2VA"}
+        is_fl2va_shot = shot_mode in {"I2VA", "L2VA", "FL2VA"}
         # Shared projection semantics with 7-stage: second_pass / LMS is Ref2VA-only
         # and is excluded per-shot on I2VA/FL2VA with explicit reasons rather than
         # blocking the whole batch.

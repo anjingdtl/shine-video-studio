@@ -58,8 +58,10 @@ from shine.comfy.graph_compiler import (
     validate_style_lora_trigger_word,
 )
 from shine.comfy.latent_tail import (
+    TAIL_LATENT_CONTENT_TYPE,
     TAIL_LATENT_FRAMES,
     fetch_tail_latent,
+    hold_render_frames,
     safe_name,
     tail_latent_upload_name,
     upload_reference,
@@ -116,6 +118,7 @@ from shine.h3.mode_policy import (
     ALLOWED_GENERATION_MODES,
     ModePolicyError,
     ModeResolution,
+    is_keyframe_mode,
     require_project_mode,
     resolve_shot_generation_mode,
 )
@@ -146,7 +149,7 @@ _ACTIVE_UNET_FAMILY_BY_ENDPOINT: dict[str, str] = {}
 
 def unet_family_for_mode(generation_mode: str | None) -> Literal["ref2va", "fl2va"]:
     """Map an H3 generation mode to its resident UNet family (~19.5 GB each)."""
-    return "fl2va" if str(generation_mode or "Ref2VA").strip() in {"I2VA", "FL2VA"} else "ref2va"
+    return "fl2va" if is_keyframe_mode(generation_mode) else "ref2va"
 
 
 def _client_endpoint_key(client: Any) -> str:
@@ -265,7 +268,7 @@ class H3ExecutionRequest:
     first_frame_guide_slot: int | None = None
     style_loras: tuple[StyleLoraSpec, ...] = ()
     motion_loras: tuple[MotionLoraSpec, ...] = ()
-    generation_mode: Literal["Ref2VA", "I2VA", "FL2VA"] = "Ref2VA"
+    generation_mode: Literal["Ref2VA", "I2VA", "L2VA", "FL2VA"] = "Ref2VA"
     last_frame_reference: H3ReferenceInput | None = None
     #: The previous shot's own final latent rows, kept as they were sampled.  The take puts them
     #: at the head of its timeline and samples only what follows them, so the join adds no
@@ -1428,6 +1431,8 @@ __all__ = [
     "StyleLoraError",
     "StyleLoraSpec",
     "STANDARD_SECOND_PASS_RECIPE",
+    "TAIL_LATENT_CONTENT_TYPE",
+    "TAIL_LATENT_FRAMES",
     "align_h3_frame_count",
     "allows_generation_mode",
     "apply_parameters",
@@ -1455,6 +1460,7 @@ __all__ = [
     "format_comfy_history_error",
     "graph_hash",
     "has_authorized_h3_speech",
+    "hold_render_frames",
     "is_cuda_oom_error",
     "is_low_vram_guard_variant",
     "low_vram_attention_form_of_graph",
@@ -1472,6 +1478,7 @@ __all__ = [
     "run_relayvsr_x2_upscale",
     "same_scene_cut_window",
     "sanitize_h3_dialogue_text",
+    "tail_latent_upload_name",
     "unet_family_for_mode",
     "validate_style_lora_trigger_word",
     "verified_variants_catalog",

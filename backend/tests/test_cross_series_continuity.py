@@ -187,7 +187,7 @@ def _renderer_that_keeps_tails(monkeypatch, fake_comfy) -> bytes:
                 inputs = node.get("inputs") or {}
                 if node.get("class_type") == "ComfyMathExpression" and "values.a" in inputs:
                     return float(inputs["values.a"])
-                if isinstance(inputs.get("duration"), (int, float)):
+                if isinstance(inputs.get("duration"), int | float):
                     return float(inputs["duration"])
         return None
 
@@ -300,7 +300,7 @@ def test_a_continued_shot_takes_one_reference_slot_for_the_shot_it_continues(api
 
 @pytest.mark.parametrize("batch_limit", [1, 2])
 def test_reference_limit_is_visible_and_the_original_run_can_resume(api, monkeypatch, fake_comfy, batch_limit):
-    """Ten references of its own are over the limit by themselves, and the run resumes once one goes."""
+    """Nine own references plus the held continuation exceed the limit, and the run resumes once one goes."""
     from shine import worker
     from shine.comfyops.production_series import mark_series_released
 
@@ -341,8 +341,8 @@ def test_reference_limit_is_visible_and_the_original_run_can_resume(api, monkeyp
     with monkeypatch.context() as legacy:
         legacy.setattr(services, "validate_shot_reference_capacity", lambda *args, **kwargs: None)
         run = _strategy_run(factory, studio, real, batch_limit=batch_limit)
-    url = f"/api/v1/production-runs/{run['id']}"
-    _drive(factory, worker, run, real=real, ticks=100, until="NEEDS_REVIEW")
+        url = f"/api/v1/production-runs/{run['id']}"
+        _drive(factory, worker, run, real=real, ticks=100, until="NEEDS_REVIEW")
     assert len(renders) == 1
     readiness = client.get(f"/api/v1/director-packages/{run['package_id']}/readiness").json()
     assert not readiness["startable"]

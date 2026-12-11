@@ -96,7 +96,7 @@ class _FakeComfyClient:
         self.outputs_bytes: dict[str, bytes] = {"out_0001.mp4": b"\x00\x00\x00\x18ftypmp42fake-h3-bytes"}
 
     def object_info(self) -> dict[str, Any]:
-        cw = compile_h3_ref2va_graph(image_count=4, audio_count=2)
+        cw = compile_h3_ref2va_graph(image_count=4, audio_count=2, tail_latent=True)
         info: dict[str, Any] = {}
         for node in cw.graph.values():
             ct = str(node["class_type"])

@@ -546,7 +546,8 @@ def _setup_mock_comfy_with_loras(server: FakeComfyServer, lora_names: list[str])
     ]
     for acc in ("pdd8", "native20"):
         sample_graph = compile_h3_ref2va_graph(
-            image_count=1, accelerator_id=acc, low_vram_attention=True, style_loras=specs
+            image_count=1, accelerator_id=acc, low_vram_attention=True, style_loras=specs,
+            tail_latent=True, hold_latent_frames=39, render_frames=175,
         ).graph
         server.extra_object_info.update(_object_info_from_graph(sample_graph, lora_names))
         guided_graph = compile_h3_ref2va_graph(
@@ -817,6 +818,37 @@ def test_four_stage_e2e_dual_lora_lowvram_trigger_and_continuity(tmp_path, monke
             run_info, items_by_shot, _ = _load_run_context(m4_factory, run_id)
             comfy_cli = ComfyUIClient(server.base_url)
 
+            from tests.mv_closeout_support import latent_tail_bytes
+
+            tail = latent_tail_bytes()
+            orig_history = server._history_record
+
+            def _history_with_tail(prompt_id):
+                rec = orig_history(prompt_id)
+                if rec is None or not rec.get("outputs"):
+                    return rec
+                g = rec.get("prompt") or {}
+                if any(str(n.get("class_type")) == "SaveLatent" for n in g.values()):
+                    rec["outputs"]["92"] = {"latents": [{
+                        "filename": "take_00001_.latent", "subfolder": "shine/h3-tail/take", "type": "output",
+                    }]}
+                return rec
+
+            monkeypatch.setattr(server, "_history_record", _history_with_tail)
+            orig_view, orig_upload = ComfyUIClient.view, ComfyUIClient.upload_file
+
+            def _view_or_tail(self, filename, **kwargs):
+                if filename.endswith(".latent"):
+                    return tail
+                return orig_view(self, filename, **kwargs)
+
+            def _upload_ref(self, filename, content, **kwargs):
+                resp = orig_upload(self, filename, content, **kwargs)
+                return {**resp, "subfolder": ""} if filename.endswith(".latent") else resp
+
+            monkeypatch.setattr(ComfyUIClient, "view", _view_or_tail)
+            monkeypatch.setattr(ComfyUIClient, "upload_file", _upload_ref)
+
             out1 = _execute_single_job(
                 m4_factory,
                 app.state.m4_root,
@@ -852,7 +884,8 @@ def test_four_stage_e2e_dual_lora_lowvram_trigger_and_continuity(tmp_path, monke
             )
             assert out2 in {"PASSED", "FAILED"}
             assert len(server.submitted_prompts) == 2
-            assert server.submitted_prompts[1]["prompt"]["32"]["class_type"] == "MiniMaxH3AddGuide"
+            shot2_classes = {node["class_type"] for node in server.submitted_prompts[1]["prompt"].values()}
+            assert {"LoadLatent", "SetLatentNoiseMask"}.issubset(shot2_classes)
 
             with m4_factory.begin() as m4_db:
                 j1 = m4_db.get(M4Job, created.json()["run"]["jobs"][0]["id"])

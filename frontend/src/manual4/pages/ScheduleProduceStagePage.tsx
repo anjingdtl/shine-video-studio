@@ -730,7 +730,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       aspect_ratio?: string;
       continuity_mode?: string;
       tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off';
-      generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA';
+      generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA';
       motion_lora_preset?: string;
       frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
     },
@@ -2191,15 +2191,16 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                         value={hasActiveRun ? displayedMode ?? 'auto' : sh.generation_mode_override || 'auto'}
                         onChange={(e) =>
                           void handleOptionChange(sh.id, {
-                            generation_mode_override: e.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
+                            generation_mode_override: e.target.value as 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA',
                           })
                         }
                       >
                         <option value="auto">
-                          自动（{sh.resolved_generation_mode === 'I2VA' ? 'I2VA 首帧' : sh.resolved_generation_mode === 'FL2VA' ? 'FL2VA 首尾帧' : 'Ref2VA'}）
+                          自动（{sh.resolved_generation_mode === 'I2VA' ? 'I2VA 首帧' : sh.resolved_generation_mode === 'L2VA' ? 'L2VA 尾帧' : sh.resolved_generation_mode === 'FL2VA' ? 'FL2VA 首尾帧' : 'Ref2VA'}）
                         </option>
                         <option value="Ref2VA">Ref2VA 多参考</option>
                         <option value="I2VA">I2VA 单首帧</option>
+                        <option value="L2VA">L2VA 尾帧</option>
                         <option value="FL2VA">FL2VA 首尾帧</option>
                       </select>
                     </label>
@@ -2214,9 +2215,11 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                     >
                       {displayedMode === 'I2VA'
                         ? 'I2VA 首帧'
-                        : displayedMode === 'FL2VA'
-                          ? 'FL2VA 首尾帧'
-                          : 'Ref2VA'}
+                        : displayedMode === 'L2VA'
+                          ? 'L2VA 尾帧'
+                          : displayedMode === 'FL2VA'
+                            ? 'FL2VA 首尾帧'
+                            : 'Ref2VA'}
                     </span>
                     {hasActiveRun ? (
                       <span className="m4-badge" title="读取本批次不可变执行快照">

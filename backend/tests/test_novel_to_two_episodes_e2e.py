@@ -24,7 +24,7 @@ from shine.llm.secrets import SecretStore
 from shine.media.delivery_models import DeliveryOrder
 from shine.models import Job, MediaArtifact
 from shine.production.models import ProductionRun, ProductionRunEpisode
-from tests.conftest import PNG, approve_lock, make_test_video_bytes, register_workflow_profile, upload_asset
+from tests.conftest import PNG, approve_lock, make_test_video_bytes, upload_asset
 from tests.test_director_streamline import (
     LOCAL,
     _chain_responder,
@@ -33,8 +33,6 @@ from tests.test_director_streamline import (
     _storyboard_book,
 )
 from tests.test_director_worker_integration import (
-    REF2VA_GRAPH,
-    REF2VA_PARAM_MAP,
     _has_ffmpeg,
     _install_render_boundary,
 )
@@ -103,24 +101,6 @@ def test_a_novel_becomes_two_delivered_episodes_without_hand_holding(api, monkey
     book = _storyboard_book(client, project, episode_count=2,
                             target_seconds=20, tolerance_seconds=10)
     _confirm_book(client, project, book["plan_version"], book["plan_sha256"])
-    graph = {
-        **REF2VA_GRAPH,
-        "1": {
-            **REF2VA_GRAPH["1"],
-            "inputs": {
-                **REF2VA_GRAPH["1"]["inputs"],
-                "reference_picture_1": "",
-                "reference_picture_2": "",
-            },
-        },
-    }
-    param_map = {
-        **REF2VA_PARAM_MAP,
-        "reference_picture_1": "1.inputs.reference_picture_1",
-        "reference_picture_2": "1.inputs.reference_picture_2",
-    }
-    profile = register_workflow_profile(
-        client, mode="Ref2VA", graph=graph, parameter_map=param_map)
 
     # ③ The five-role chain storyboards both episodes; each episode self-confirms.
     assets = client.get(f"/api/v1/projects/{project}/assets").json()
@@ -167,9 +147,14 @@ def test_a_novel_becomes_two_delivered_episodes_without_hand_holding(api, monkey
     assert committed.status_code == 201, committed.text
 
     # ⑤⑥ One shoot action freezes the package and starts the real run.
+    from shine.strategy import DEFAULT_STRATEGY
+    from tests.test_cross_series_continuity import _renderer_that_keeps_tails, _stub_strategy_blockers
+
+    _stub_strategy_blockers(monkeypatch)
+    _renderer_that_keeps_tails(monkeypatch, fake_comfy)
     started = client.post(f"/api/v1/projects/{project}/director/production/start",
                           json={"episode_ids": ["ep-01", "ep-02"],
-                                "workflow_profile_id": profile["id"]},
+                                "strategy": DEFAULT_STRATEGY.model_dump(mode="json")},
                           headers=LOCAL)
     assert started.status_code == 201, started.text
     run_id = started.json()["run_id"]

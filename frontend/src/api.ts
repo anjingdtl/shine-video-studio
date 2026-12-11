@@ -2071,7 +2071,7 @@ export type ShotPromptView = {
   dialogue: Array<{ speaker_id: string; text: string; start_s: number; end_s: number }>;
   has_bindings: boolean;
   mode: string | null;
-  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA' | string;
+  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA' | string;
   tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off' | string;
   next_first_frame_source?: ShotNextFirstFrameSource | null;
   mode_resolution?: ShotModeResolution | null;
@@ -2096,7 +2096,7 @@ export const fetchShotPrompt = (projectId: string, shotId: string, compiler = fa
 export const updateShotGenerationMode = (
   projectId: string,
   shotId: string,
-  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'FL2VA',
+  generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA',
   tail_continuity_mode?: 'auto' | 'next_first_frame' | 'off',
   motion_lora_preset?: string,
 ) => {

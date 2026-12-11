@@ -1047,7 +1047,7 @@ def test_manual4_same_scene_cut_end_to_end(tmp_path: Path):
     m4_db_path = tmp_path / "m4_upgrade.sqlite"
     m4_eng = make_engine(f"sqlite:///{m4_db_path.as_posix()}")
     meta = ensure_m4_schema(m4_eng)
-    assert meta["manual4_schema_version"] == "5"
+    assert int(meta["manual4_schema_version"]) >= 5
     with sqlite3.connect(m4_db_path) as conn:
         shot_cols = {row[1] for row in conn.execute('PRAGMA table_info("m4_shots")').fetchall()}
         job_cols = {row[1] for row in conn.execute('PRAGMA table_info("m4_jobs")').fetchall()}
