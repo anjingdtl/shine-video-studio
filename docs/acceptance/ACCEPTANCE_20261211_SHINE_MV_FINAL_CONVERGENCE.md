@@ -259,7 +259,7 @@
 
 ## 9. 真机穿测（RTX 5080，隔离栈）
 
-**范围**：新建 MV 项目 → 导入母带 → 确认时间轴（`independent` + 2×`latent_hold`）→ Audio Lock `latent_mask` → 连续生产 → 单段重拍 → 采纳候选 → 无损交付 → 租约释放。证据 `work/real-mv-20261211/evidence/real_mv_summary.json`（已移出仓库，见 §11）。
+**范围**：新建 MV 项目 → 导入母带 → 确认时间轴（`independent` + 2×`latent_hold`）→ Audio Lock `latent_mask` → 连续生产 → 单段重拍 → 采纳候选 → 无损交付 → 租约释放。证据：`F:\ShineTest\acceptance\20261211-mv-final\real-mv-20261211\evidence\real_mv_summary.json`（测试结束后已整体移出仓库，见 §11）。
 
 | 项 | 实测 |
 | --- | --- |
