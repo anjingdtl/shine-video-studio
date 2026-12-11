@@ -63,8 +63,8 @@ MV_POLL_TIMEOUT_MIN_S = 1200.0
 # generation to the chain.  Guiding a new pass with the previous take's pixels instead makes
 # every segment one step towards the model's idealised face: three same-prompt, same-seed
 # 8s takes went natural -> retouched -> waxy (2026-12-10), while two held joins kept the
-# skin texture of the first take and their seams were continuous.  The still-pinned
-# (``tail_context``), context-only, in-shot-cut and still-less modes remain explicit choices.
+# skin texture of the first take and their seams were continuous.  The context-only,
+# in-shot-cut and still-less modes remain explicit choices.
 MV_DEFAULT_CONTINUITY_MODE = "latent_hold"
 # The count is the overlap the official context windows use, and a whole number of latent chunks.
 # What is held is the upstream take's own final latents (the last ``MV_LATENT_HOLD_FRAMES``
@@ -230,6 +230,92 @@ class DrivingAudioSlice:
     pad_audio_frames: int
     output_samples: int
     duration_s: float
+
+
+class VerifiedMasterSource:
+    """One verified read of a music master, shared by every slice of one production batch.
+
+    ``MVMusicMaster.sha256`` is the master's only authoritative identity, so the bytes every
+    driving slice is cut from must be exactly the bytes that hash to it.  The batch opens the
+    record's file once, hashes it while copying it to a private staging file, and cuts every
+    segment's slice from that private copy: the master is therefore read once per batch
+    instead of once per segment, and a file replaced, rewritten or deleted after the check
+    cannot change what the rest of the batch will submit to H3.
+    """
+
+    def __init__(self, *, path: Path, sha256: str, byte_size: int, source_path: Path) -> None:
+        self.path = path
+        self.sha256 = sha256
+        self.byte_size = byte_size
+        self.source_path = source_path
+
+    def close(self) -> None:
+        """Drop the private copy; the slices are the batch's derived artifacts."""
+        self.path.unlink(missing_ok=True)
+
+
+def open_verified_master(
+    master_path: Path,
+    *,
+    expected_sha256: str,
+    expected_byte_size: int | None,
+    staging_path: Path,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> VerifiedMasterSource:
+    """Verify ``master_path`` against its ledger identity and stage the verified bytes.
+
+    Hashing and copying happen in the same pass, so the master is read once.  A file that is
+    missing, truncated, rewritten or replaced under its own name is refused by name here -
+    before any GPU time is spent on a batch whose audio would not be the imported master's.
+    """
+    path = Path(master_path)
+    if not path.is_file():
+        raise MVTimelineError(
+            "MV_MASTER_FILE_MISSING",
+            f"音乐母带文件缺失：{path.name}；该作品的母带无法再核验，请重新导入母带。",
+            {"expected_master_sha256": expected_sha256},
+        )
+    staging_path = Path(staging_path)
+    staging_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = staging_path.with_suffix(staging_path.suffix + ".tmp")
+    digest = hashlib.sha256()
+    copied = 0
+    try:
+        with path.open("rb") as src, tmp_path.open("wb") as dst:
+            for chunk in iter(lambda: src.read(chunk_size), b""):
+                digest.update(chunk)
+                dst.write(chunk)
+                copied += len(chunk)
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise MVTimelineError(
+            "MV_MASTER_READ_FAILED",
+            f"音乐母带读取失败：{path.name}（{exc}）。",
+            {"expected_master_sha256": expected_sha256},
+        ) from exc
+    actual_sha = digest.hexdigest()
+    if actual_sha != expected_sha256 or (expected_byte_size is not None and copied != int(expected_byte_size)):
+        tmp_path.unlink(missing_ok=True)
+        raise MVTimelineError(
+            "MV_MASTER_HASH_MISMATCH",
+            (
+                "音乐母带文件与导入时记录的权威哈希不一致，已在出片前停止：文件可能已被替换、改写或损坏，"
+                "请重新导入母带后再生产。"
+            ),
+            {
+                "expected_master_sha256": expected_sha256,
+                "actual_master_sha256": actual_sha,
+                "expected_byte_size": expected_byte_size,
+                "actual_byte_size": copied,
+            },
+        )
+    tmp_path.replace(staging_path)
+    return VerifiedMasterSource(
+        path=staging_path,
+        sha256=actual_sha,
+        byte_size=copied,
+        source_path=path,
+    )
 
 
 def validate_rational_fps(fps_num: int, fps_den: int) -> Fraction:
@@ -635,10 +721,9 @@ def probe_music_master(
 
 
 def slice_driving_audio(
-    master_path: Path,
+    master: VerifiedMasterSource,
     out_wav_path: Path,
     *,
-    source_master_sha256: str,
     start_sample: int,
     end_sample: int,
     source_sample_rate: int,
@@ -649,7 +734,10 @@ def slice_driving_audio(
 ) -> DrivingAudioSlice:
     """Extract an exact sample-bounded driving WAV copy for H3 Audio Lock.
 
-    - Reads ``master_path`` read-only; never modifies or normalizes the master.
+    - Cuts from ``master.path``, the batch's verified copy of the imported master, and records
+      the ledger's authoritative hash on every slice, so what H3 receives is the audio the
+      request was frozen on - never a file that changed under its own name mid-batch.
+    - Reads that copy read-only; never modifies or normalizes the original master.
     - Uses ``atrim=start_sample=S:end_sample=E,asetpts=PTS-STARTPTS`` on the
       decoded master before resampling to H3 Audio VAE's native 32 kHz stereo.
     - Covers the full ``render_frames`` H3 grid exactly.  The grid padding past the segment's
@@ -657,8 +745,11 @@ def slice_driving_audio(
       continuation keeps and delivers those very frames; only where the master itself ends is
       what is left silent.
     """
+    master_path = master.path
     if not master_path.is_file():
-        raise MVTimelineError("MV_MASTER_FILE_MISSING", f"音乐母带文件缺失：{master_path.name}")
+        raise MVTimelineError(
+            "MV_MASTER_FILE_MISSING", f"本次生产已核验的音乐母带副本缺失：{master_path.name}"
+        )
     if start_sample < 0 or end_sample <= start_sample:
         raise MVTimelineError(
             "MV_SLICE_RANGE_INVALID",
@@ -754,7 +845,7 @@ def slice_driving_audio(
         path=out_wav_path,
         sha256=_sha256_file(out_wav_path),
         byte_size=out_wav_path.stat().st_size,
-        source_master_sha256=source_master_sha256,
+        source_master_sha256=master.sha256,
         start_sample=start_sample,
         end_sample=end_sample,
         source_sample_rate=source_sample_rate,

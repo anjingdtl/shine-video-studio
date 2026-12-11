@@ -35,6 +35,7 @@ from shine.mv.timeline import (
     MVTimelineError,
     default_segment_boundaries,
     map_boundaries_to_segments,
+    open_verified_master,
     plan_mv_render_window,
     probe_music_master,
     slice_driving_audio,
@@ -205,9 +206,13 @@ def test_ut02_probe_and_driving_audio_slice_master_unchanged(tmp_path: Path):
     assert plan.render_frames == 107  # 17*6 + 5
     out_wav = tmp_path / "drive.wav"
     sliced = slice_driving_audio(
-        master,
+        open_verified_master(
+            master,
+            expected_sha256=probed.sha256,
+            expected_byte_size=probed.byte_size,
+            staging_path=tmp_path / "staged" / master.name,
+        ),
         out_wav,
-        source_master_sha256=probed.sha256,
         start_sample=0,
         end_sample=int(round(100 / 24 * 44100)),
         source_sample_rate=44100,
@@ -436,9 +441,13 @@ def test_ut03_mv_internal_cut_prompt_and_preroll_audio_slice(tmp_path: Path):
     assert ic_plan.trim_start_frame == 12
     assert ic_plan.render_frames == 141  # 120 + 12 = 132 -> 17*8+5 = 141
     sliced = slice_driving_audio(
-        master,
+        open_verified_master(
+            master,
+            expected_sha256=probed.sha256,
+            expected_byte_size=probed.byte_size,
+            staging_path=tmp_path / "staged-ic" / master.name,
+        ),
         tmp_path / "drive_ic.wav",
-        source_master_sha256=probed.sha256,
         start_sample=48000 * 5,
         end_sample=48000 * 10,
         source_sample_rate=48000,

@@ -21,6 +21,7 @@ import pytest
 from shine.foundation.h3 import H3ReferenceInput
 from shine.mv.driver import MVNativeDriver, MVSegmentRenderSpec, _resolve_internal_cut_trim
 from shine.mv.timeline import plan_mv_render_window, slice_driving_audio
+from tests.mv_closeout_support import open_test_master
 
 pytestmark = pytest.mark.unit
 
@@ -278,9 +279,8 @@ def test_p101_driving_audio_puts_the_first_master_sample_on_the_frozen_frame(tmp
 
     plan = plan_mv_render_window(TARGET_FRAMES, fps_num=FPS, fps_den=1, max_segment_s=10.0, pre_roll_s=0.5)
     sliced = slice_driving_audio(
-        master,
+        open_test_master(tmp_path, master),
         tmp_path / "driving.wav",
-        source_master_sha256=hashlib.sha256(master.read_bytes()).hexdigest(),
         start_sample=start_sample,
         end_sample=start_sample + 6 * sample_rate,
         source_sample_rate=sample_rate,

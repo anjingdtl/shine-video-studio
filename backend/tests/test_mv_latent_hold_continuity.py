@@ -46,6 +46,7 @@ from tests.mv_closeout_support import (
     MVStudio,
     install_fake_renderer,
     latent_tail_bytes,
+    open_test_master,
 )
 
 pytestmark = pytest.mark.integration
@@ -59,7 +60,7 @@ def test_pre_roll_is_the_held_tail() -> None:
     assert MV_LATENT_HOLD_FRAMES == 39 and align_h3_frames(MV_LATENT_HOLD_FRAMES) == MV_LATENT_HOLD_FRAMES
     assert mv_pre_roll_s("latent_hold") == 1.625
     assert mv_pre_roll_s("internal_cut") == 0.5
-    assert mv_pre_roll_s("tail_context") == 0.0 and mv_pre_roll_s("independent") == 0.0
+    assert mv_pre_roll_s("independent") == 0.0
     # The bound is in frames, so the same held tail is a legal pre-roll at a lower frame rate.
     slow = mv_pre_roll_s("latent_hold", fps_num=12)
     assert slow == 3.25
@@ -128,9 +129,8 @@ def test_grid_padding_hears_the_music_that_follows_the_segment(tmp_path: Path) -
     plan = plan_mv_render_window(132, fps_num=24, fps_den=1, max_segment_s=8.0)
     assert (plan.render_frames, plan.pad_audio_frames) == (141, 9)
     sliced = slice_driving_audio(
-        song,
+        open_test_master(tmp_path, song),
         tmp_path / "driving-song.wav",
-        source_master_sha256=hashlib.sha256(song.read_bytes()).hexdigest(),
         start_sample=start_sample,
         end_sample=start_sample + 132 * sample_rate // 24,
         source_sample_rate=sample_rate,
@@ -146,9 +146,8 @@ def test_grid_padding_hears_the_music_that_follows_the_segment(tmp_path: Path) -
     plan = plan_mv_render_window(190, fps_num=24, fps_den=1, max_segment_s=8.0)
     assert plan.pad_audio_frames == 2
     sliced = slice_driving_audio(
-        last,
+        open_test_master(tmp_path, last),
         tmp_path / "driving-last.wav",
-        source_master_sha256=hashlib.sha256(last.read_bytes()).hexdigest(),
         start_sample=start_sample,
         end_sample=start_sample + round(190 * sample_rate / 24),
         source_sample_rate=sample_rate,

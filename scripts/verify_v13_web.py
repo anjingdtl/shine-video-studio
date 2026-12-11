@@ -841,7 +841,9 @@ def exercise(api_base, ui_base, screenshot, temporary, browser_path=None):
         # The text-provider settings live on #d/setup (#director-setup) under tab ② 文本模型.
         page.goto(f"{ui_base}#d/setup", wait_until="networkidle")
         settings = page.locator("#director-setup")
-        settings.get_by_role("button", name="② 文本模型", exact=True).click()
+        # The section switcher is a real tablist; its accessible name also carries the status
+        # pill, so it is matched by role + prefix rather than an exact button label.
+        settings.get_by_role("tab", name="② 文本模型").click()
         add_model = settings.locator(".llm-add-model")
         add_model.get_by_label("模型配置名称", exact=True).fill("UI bounded text fixture")
         add_model.get_by_label("服务平台", exact=True).select_option("openai_compatible")

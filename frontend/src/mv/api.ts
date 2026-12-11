@@ -3,7 +3,7 @@ import { api, json } from '../api';
 export type MVStageKey = 'creative' | 'timeline' | 'produce' | 'deliver';
 export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
 export type MVAudioLockMode = 'latent_mask' | 'add_guide' | 'none';
-export type MVContinuityMode = 'latent_hold' | 'tail_context' | 'video_context' | 'internal_cut' | 'independent';
+export type MVContinuityMode = 'latent_hold' | 'video_context' | 'internal_cut' | 'independent';
 export type MVDeliveryProfile = 'lossless_mkv' | 'prores_mov' | 'stream_copy' | 'lossless_master' | 'high_quality_aac';
 
 export type MVReferenceBinding = {
@@ -283,6 +283,16 @@ export type MVOverview = {
   } | null;
   runs: MVProductionRun[];
   deliveries: MVDelivery[];
+  /**
+   * Present only while the work still carries a continuation strategy that has been retired.
+   * The server reads it off the work's own frozen rows; the workbench shows it and tells the
+   * user to restart on the current engine. Nothing historical is rewritten.
+   */
+  legacy_continuity: {
+    retired_modes: string[];
+    segment_keys: string[];
+    message: string;
+  } | null;
   summary: {
     has_master: boolean;
     references_count: number;
@@ -291,6 +301,7 @@ export type MVOverview = {
     completed_segments: number;
     superseded_segments?: number;
     invalid_segments?: number;
+    legacy_continuity_segments?: number;
     deliveries_count: number;
     active_run_status: string | null;
     next_stage: MVStageKey | null;

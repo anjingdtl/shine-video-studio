@@ -194,6 +194,8 @@ def _resolve_internal_cut_trim(
     seam = analyze_continuity_seam(
         prev_video_path,
         raw_video_path,
+        # The shared seam analyzer's own selector for "there is a hard cut to look for"
+        # (``shine/media/seam.py``, used by every line); it is not an MV continuation mode.
         continuity_mode="last_frame",
         boundary_kind="internal_cut",
         planned_pre_roll_s=planned_pre_roll_s,

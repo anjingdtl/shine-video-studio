@@ -22,6 +22,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -205,6 +206,10 @@ class MVProductionRun(Base):
         String(36), ForeignKey("mv_timeline_revisions.id", ondelete="CASCADE"), nullable=False
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    #: Canonical identity of the request this batch was frozen from (timeline, master, scope,
+    #: segment list and seed).  A retry that names the same key but describes another request
+    #: is refused instead of being answered with this batch's result.
+    request_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scope_kind: Mapped[str] = mapped_column(String(24), nullable=False, default="all")
     scope_segment_keys_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED", index=True)
@@ -215,6 +220,20 @@ class MVProductionRun(Base):
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        # The business invariant itself: one project never runs two batches at once.  The
+        # service decides under the database write lock; this index makes a second active row
+        # impossible even for a writer that skipped that decision.
+        Index(
+            "uq_mv_run_active_project",
+            "project_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('QUEUED', 'PENDING', 'RUNNING', 'PAUSE_REQUESTED', 'CANCEL_REQUESTED')"
+            ),
+        ),
+    )
 
 
 class MVRenderJob(Base):

@@ -341,7 +341,7 @@ def test_it02_and_it03_crash_recovery_and_selective_invalidation(tmp_path: Path)
     for s in segs:
         s["reference_bindings"] = [{"source": "asset", "asset_id": ref["id"], "role": "subject", "name": "Singer"}]
         s["prompt_text"] = "<Picture 1> sings on stage"
-    segs[1]["continuity_mode"] = "tail_context"
+    segs[1]["continuity_mode"] = "internal_cut"
     segs[1]["continuity_source_segment_key"] = segs[0]["segment_key"]
     segs[2]["continuity_mode"] = "independent"
 

@@ -4098,7 +4098,6 @@ class H3PromptCompiler:
         label_map: dict[str, str] = {}
         singer_label: str | None = None
         continuity_label: str | None = None
-        continuity_video_label: str | None = None
 
         for item in references:
             family = str(item.get("family") or "image").strip().lower()
@@ -4110,7 +4109,7 @@ class H3PromptCompiler:
                 label = f"<Picture {img_idx}>"
                 defined_labels.add(label)
                 label_map[label] = asset_id or label
-                if role in {"continuity", "last_frame", "continuity_derivative"}:
+                if role in {"continuity", "continuity_derivative"}:
                     continuity_label = label
                     subject_lines.append(
                         f"{label} is the exact opening frame inherited from the previous MV segment; "
@@ -4137,8 +4136,6 @@ class H3PromptCompiler:
                 defined_labels.add(label)
                 label_map[label] = asset_id or label
                 desc = name or "motion and staging reference"
-                if role in {"continuity", "prev_tail", "continuity_derivative"}:
-                    continuity_video_label = label
                 subject_lines.append(
                     f"{label} provides visual continuity and rhythm/motion reference ({desc})."
                 )
@@ -4194,16 +4191,7 @@ class H3PromptCompiler:
         use_internal_cut = continuity_mode == "internal_cut" and pre_s > 0.0
 
         continuity_clause = ""
-        if continuity_mode == "tail_context" and continuity_label:
-            motion_ref = ""
-            if continuity_video_label:
-                motion_ref = f"{continuity_video_label} supplies motion and rhythm continuity only; "
-            continuity_clause = (
-                f"Opening from {continuity_label} at 00:00.000, continue forward smoothly without resetting posture, "
-                "holding that frame's exact composition, framing, lighting, and color grading at the cut; "
-                f"{motion_ref}no new camera angle, no re-framing, and no pose reset at 00:00.000. "
-            )
-        elif continuity_mode == "latent_hold":
+        if continuity_mode == "latent_hold":
             # The upstream's final moments arrive as kept latents, not as a picture to re-draw, so
             # no label names them: the clause only asks for the same seamless forward motion.
             continuity_clause = (

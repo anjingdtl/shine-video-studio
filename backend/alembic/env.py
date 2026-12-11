@@ -6,9 +6,9 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 from shine import models  # noqa: F401  Register model metadata.
-from shine.mv import models as _mv_models  # noqa: F401  Register MV model metadata.
 from shine.config import Settings
 from shine.db import Base
+from shine.mv import models as _mv_models  # noqa: F401  Register MV model metadata.
 
 config = context.config
 if config.config_file_name:

@@ -110,7 +110,7 @@ def _finish_with(studio: MVStudio, job, color: str) -> Path:
 
 
 def test_guided_continuity_references_keep_the_upstream_exposure(tmp_path: Path) -> None:
-    """A still-guided continuation hands H3 the upstream's real final frame, never a shifted one."""
+    """A guided continuation hands H3 the upstream's real pixels, never a shifted copy."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("FFmpeg is unavailable")
@@ -121,7 +121,7 @@ def test_guided_continuity_references_keep_the_upstream_exposure(tmp_path: Path)
 
     studio = MVStudio(tmp_path)
     keys = [seg["segment_key"] for seg in studio.overview()["timeline"]["segments"]]
-    studio.arrange(**{keys[1]: {"continuity_mode": "tail_context"}, keys[2]: {"continuity_mode": "tail_context"}})
+    studio.arrange(**{keys[1]: {"continuity_mode": "internal_cut"}, keys[2]: {"continuity_mode": "video_context"}})
     res = studio.start()
     with studio.factory() as db:
         jobs = list(
@@ -129,21 +129,25 @@ def test_guided_continuity_references_keep_the_upstream_exposure(tmp_path: Path)
                 select(MVRenderJob).where(MVRenderJob.run_id == res["run_id"]).order_by(MVRenderJob.ordinal)
             ).all()
         )
-        root, dark, job = jobs[0], jobs[1], jobs[2]
-        _finish_with(studio, root, "white")
+        root, dark, context_job = jobs[0], jobs[1], jobs[2]
+        root_clip = _finish_with(studio, root, "white")
         dark_clip = _finish_with(studio, dark, "0x202020")
         db.flush()
 
-        refs, guide_slot, _prev, hold = _build_job_references(db, studio.settings, job)
+        cut_refs, cut_guide_slot, _prev, cut_hold = _build_job_references(db, studio.settings, jobs[1])
+        context_refs, _slot, _prev2, context_hold = _build_job_references(db, studio.settings, context_job)
 
-        tail = next(ref for ref in refs if ref.role_label == "Previous Segment Final Frame")
-        context = next(ref for ref in refs if ref.role_label == "Previous Segment Context Clip")
-        assert guide_slot == sum(1 for ref in refs if ref.family == "image")
-        assert hold is None  # a guided continuation re-renders its opening; it has nothing to keep
+        tail = next(ref for ref in cut_refs if ref.role_label == "Previous Segment Final Frame")
+        # The in-shot cut's guide frame is the upstream's real last frame, not a re-grade.
+        assert abs(_mean_luma(ffmpeg, tail.path) - _mean_luma(ffmpeg, root_clip)) <= 1.5
+        assert cut_guide_slot == sum(1 for ref in cut_refs if ref.family == "image")
+        assert cut_hold is None  # a guided continuation re-renders its opening; it has nothing to keep
+
         upstream_luma = _mean_luma(ffmpeg, dark_clip)
         assert upstream_luma < 50
-        # Neither derivative is lifted toward the bright chain root.
-        assert abs(_mean_luma(ffmpeg, tail.path) - upstream_luma) <= 1.5
+        context = next(ref for ref in context_refs if ref.role_label == "Previous Segment Context Clip")
+        # The dark upstream is neither lifted toward the bright chain root nor re-graded.
         assert abs(_mean_luma(ffmpeg, context.path) - upstream_luma) <= 2.5
-        assert tail.path.name == f"tail_from_{dark.id[:8]}.png"
+        assert context_hold is None
+        assert tail.path.name == f"tail_from_{root.id[:8]}.png"
         assert context.path.name == f"ctx_from_{dark.id[:8]}.mp4"

@@ -36,7 +36,6 @@ def _seed(data_dir: Path) -> dict:
     from shine.main import create_app
     from shine.models import AgentArtifact, AgentTaskRecord
 
-    from tests.conftest import create_project
     from tests.test_film_crew import prepare as crew_prepare
     from tests.test_pipeline import _make_doc, _outline_artifact, _sections_for
 
@@ -108,7 +107,6 @@ def _seed(data_dir: Path) -> dict:
             for volume in volumes:
                 volume_doc = pipeline._volume_document(db, project_id, volume["volume_id"])
                 _outline_artifact(db, project_id, volume_doc, _sections_for(volume_doc.text))
-            bible = None
         gateway = LLMGateway(SecretStore(settings.secret_store_dir),
                              mock_responder=responder)
         with app.state.session_factory.begin() as db:
@@ -125,7 +123,7 @@ def _seed(data_dir: Path) -> dict:
             pipeline.confirm_bible(db, project_id, artifact.id, artifact.sha256)
         for volume in volumes:
             with app.state.session_factory.begin() as db:
-                tasks = pipeline.queue_scene_scripts(db, project_id, volume["volume_id"], gateway)
+                pipeline.queue_scene_scripts(db, project_id, volume["volume_id"], gateway)
             for _ in range(8):
                 if not pipeline.run_pending_pipeline_task(app.state.session_factory, settings,
                                                           "w-browser", gateway):

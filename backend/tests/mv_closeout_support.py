@@ -34,9 +34,20 @@ from shine.mv.service import (
     start_mv_production_run,
     upload_mv_reference_asset,
 )
+from shine.mv.timeline import VerifiedMasterSource, open_verified_master
 from shine.platform_gpu import acquire_mv_gpu_lease, release_mv_gpu_lease
 
 CLIP_COLORS = ["navy", "crimson", "teal", "orange", "purple", "maroon"]
+
+
+def open_test_master(work_dir: Path, master: Path) -> VerifiedMasterSource:
+    """Verify a test master through the production path, then stage it for slicing."""
+    return open_verified_master(
+        master,
+        expected_sha256=hashlib.sha256(master.read_bytes()).hexdigest(),
+        expected_byte_size=master.stat().st_size,
+        staging_path=work_dir / "staged" / master.name,
+    )
 
 
 def make_wav(path: Path, *, freq: float, duration_s: float = 12.0, sample_rate: int = 48000) -> Path:

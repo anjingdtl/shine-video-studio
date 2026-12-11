@@ -40,7 +40,6 @@ const LOCK_LABELS: Record<MVAudioLockMode, string> = {
 
 const CONT_LABELS: Record<MVContinuityMode, string> = {
   latent_hold: '钉住续写（默认 · 上镜尾段原样保留，只续写后面的画面 · 连拍多段人物不变形）',
-  tail_context: '尾帧 + 视频上下文组合接续（上镜尾帧钉构图 + 上下文给运动 · 连续多段会逐代美颜化）',
   video_context: '视频上下文接续（备选 · 换机位/重新构图，保持人物与场景连续）',
   internal_cut: '镜内切接续（备选 · 承接上镜尾帧 + 0.5s 镜内硬切）',
   independent: '独立物理切镜（显式断开重置）',
@@ -598,6 +597,22 @@ export function MVStudioApp({
         </div>
       </header>
 
+      {overview.legacy_continuity && (
+        <div className="mv-card" role="alert" data-testid="mv-legacy-continuity" style={{ borderColor: '#f59e0b' }}>
+          <strong>旧版接续策略已停止支持</strong>
+          <span>{overview.legacy_continuity.message}</span>
+          <span>
+            仍在使用旧策略的片段：{overview.legacy_continuity.segment_keys.join('、')}
+            （{overview.legacy_continuity.retired_modes.join(' / ')}）
+          </span>
+          <div className="mv-row">
+            <button type="button" className="btn-primary" onClick={onBackToProjects}>
+              新建 MV 项目
+            </button>
+          </div>
+        </div>
+      )}
+
       <nav className="mv-stage-rail" aria-label="MV 制作四阶段">
         {MV_STAGES.map((item) => (
           <button
@@ -992,9 +1007,9 @@ export function MVStudioApp({
                           });
                         }}
                       >
-                        {(Object.keys(CONT_LABELS) as MVContinuityMode[]).map((k) => (
+                        {overview.capabilities.continuity_modes.map((k) => (
                           <option key={k} value={k} disabled={k !== 'independent' && selectedDraftIndex === 0}>
-                            {CONT_LABELS[k]}
+                            {CONT_LABELS[k] ?? k}
                           </option>
                         ))}
                       </select>

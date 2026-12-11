@@ -270,6 +270,7 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
     },
     runs: [],
     deliveries: [],
+    legacy_continuity: null,
     summary: {
       has_master: true,
       references_count: 1,
@@ -285,7 +286,7 @@ function makeOverview(overrides?: Partial<MVOverview>): MVOverview {
     capabilities: {
       audio_lock_modes: ['latent_mask', 'add_guide', 'none'],
       performance_modes: ['singing', 'dance', 'narrative', 'plate'],
-      continuity_modes: ['latent_hold', 'tail_context', 'video_context', 'independent'],
+      continuity_modes: ['latent_hold', 'video_context', 'internal_cut', 'independent'],
       default_continuity_mode: 'latent_hold',
       delivery_profiles: ['stream_copy', 'lossless_master', 'high_quality_aac'],
       variants: ['h3-ref2va-int8-convrot'],
@@ -580,5 +581,35 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     expect((screen.getByRole('button', { name: /恢复生产/ }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByTestId('mv-run-pause')).toBeNull();
     expect(screen.queryByTestId('mv-run-abandon')).toBeNull();
+  });
+
+  it('tells a work frozen on a retired continuation strategy to start a new MV project', async () => {
+    const onBackToProjects = vi.fn();
+    const message = '该MV作品使用的旧版接续策略已停止支持。请新建MV项目，使用新版钉住续写能力重新开始制作。';
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(makeOverview({
+      legacy_continuity: {
+        retired_modes: ['tail_context'],
+        segment_keys: ['seg-02'],
+        message,
+      },
+    }));
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+
+    render(<MVStudioApp projectId="mv-p1" onBackToProjects={onBackToProjects} onGoSetup={vi.fn()} />);
+
+    const banner = await screen.findByTestId('mv-legacy-continuity');
+    expect(banner.textContent).toContain(message);
+    expect(banner.textContent).toContain('seg-02');
+    expect(banner.textContent).toContain('tail_context');
+    fireEvent.click(screen.getByRole('button', { name: '新建 MV 项目' }));
+    expect(onBackToProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows no legacy notice for a work on the current strategies', async () => {
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(makeOverview());
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    render(<MVStudioApp projectId="mv-p1" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    await screen.findByText('霓虹天台 MV');
+    expect(screen.queryByTestId('mv-legacy-continuity')).toBeNull();
   });
 });

@@ -8,12 +8,14 @@ import hashlib
 import json
 import random
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from shine.asset_center.models import LibraryAsset, LibraryVersion
@@ -31,7 +33,13 @@ from shine.foundation.delivery_format import (
 from shine.foundation.materials import resolve_library_version_file
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
 from shine.models import Asset, Project, ProjectWorkflow, utcnow
-from shine.mv import MV_CONTINUITY_MODES, MV_PERFORMANCE_MODES, MV_PIPELINE_KIND
+from shine.mv import (
+    MV_CONTINUITY_MODES,
+    MV_PERFORMANCE_MODES,
+    MV_PIPELINE_KIND,
+    MV_RETIRED_CONTINUITY_MESSAGE,
+    MV_RETIRED_CONTINUITY_MODES,
+)
 from shine.mv.analysis import analyze_music_master
 from shine.mv.delivery import (
     DEFAULT_MV_DELIVERY_PROFILE,
@@ -58,10 +66,12 @@ from shine.mv.timeline import (
     MV_MAX_SEGMENT_S,
     MV_MIN_SEGMENT_S,
     MVTimelineError,
+    VerifiedMasterSource,
     default_segment_boundaries,
     map_boundaries_to_segments,
     mv_hold_pre_roll_frames,
     mv_pre_roll_s,
+    open_verified_master,
     plan_mv_render_window,
     probe_music_master,
     slice_driving_audio,
@@ -88,6 +98,86 @@ def _canonical_sha(payload: Any) -> str:
 _MV_MASTER_INTEGRITY_CODES = frozenset(
     {"MV_MASTER_FILE_MISSING", "MV_MASTER_HASH_MISMATCH", "MV_MASTER_MUTATED"}
 )
+
+#: The longest idempotency key a client may send.  The batch ledger stores the key together
+#: with the project that owns it, which is what keeps two projects' identical keys apart.
+_MV_IDEMPOTENCY_KEY_MAX = 64
+
+
+def _begin_mv_write(db: Session) -> None:
+    """Take the database's single write lock before adjudicating an MV production decision.
+
+    Two HTTP requests are two connections, so only the ledger can serialize "is there an
+    active batch?", "has this key already produced one?" and "create it now".  ``BEGIN
+    IMMEDIATE`` takes that lock up front: the second request waits, then reads the committed
+    answer instead of racing the first one.  Nothing here is a process-local lock.
+    """
+    if db.bind is None or db.bind.dialect.name != "sqlite":
+        return
+    raw = getattr(db.connection(), "driver_connection", None)
+    if raw is not None and getattr(raw, "in_transaction", False):
+        return
+    # A freeze keeps the write lock while it verifies the master and slices its driving audio,
+    # so a concurrent caller waits for the decision instead of failing with "database is locked".
+    db.execute(text("PRAGMA busy_timeout=30000"))
+    db.execute(text("BEGIN IMMEDIATE"))
+
+
+def _mv_run_key(project_id: str, client_key: str) -> str:
+    """The ledger's stored idempotency key, scoped to the project that owns the batch.
+
+    The key column is unique across the whole ledger, so the project id has to be part of the
+    stored value: two projects may legitimately use the same client key, and neither may ever
+    see or reuse the other's batch.
+    """
+    return f"{project_id}:{client_key}"
+
+
+def _mv_run_request_sha(
+    *,
+    project_id: str,
+    timeline_revision_id: str,
+    master_sha256: str,
+    scope_kind: str,
+    segment_keys: list[str],
+    seed_override: int | None,
+) -> str:
+    """Canonical identity of one production request (never its random batch id)."""
+    return _canonical_sha(
+        {
+            "project_id": project_id,
+            "timeline_revision_id": timeline_revision_id,
+            "master_sha256": master_sha256,
+            "scope_kind": scope_kind,
+            "segment_keys": sorted(segment_keys),
+            "seed_override": seed_override,
+        }
+    )
+
+
+def retired_continuity_segments(segs: list[MVSegment]) -> list[MVSegment]:
+    """Segments of one timeline still carrying a retired MV continuation strategy.
+
+    This is a projection over the existing ledger, not a stored state: a historical work keeps
+    the mode it was frozen with, and the workbench plus the production entrance read the same
+    facts to tell the user to restart it on the current engine.
+    """
+    return [seg for seg in segs if str(seg.continuity_mode or "") in MV_RETIRED_CONTINUITY_MODES]
+
+
+def _refuse_retired_continuity(segs: list[MVSegment]) -> None:
+    legacy = retired_continuity_segments(segs)
+    if not legacy:
+        return
+    raise HTTPException(
+        409,
+        {
+            "code": "MV_LEGACY_CONTINUITY_RETIRED",
+            "message": MV_RETIRED_CONTINUITY_MESSAGE,
+            "retired_modes": sorted({str(seg.continuity_mode) for seg in legacy}),
+            "segment_keys": [seg.segment_key for seg in legacy],
+        },
+    )
 
 
 #: Production facts a request is frozen from.  A change to any of them is a *version change*:
@@ -861,6 +951,10 @@ def _create_timeline_revision(
         if lock_mode not in MV_AUDIO_LOCK_MODES:
             raise MVTimelineError("MV_AUDIO_LOCK_MODE_UNKNOWN", f"不支持的音频锁模式：{lock_mode}")
         cont_mode = str(raw.get("continuity_mode") or "independent").strip().lower()
+        if cont_mode in MV_RETIRED_CONTINUITY_MODES:
+            # Never accepted into a new production request; a historical work keeps its frozen
+            # rows untouched and is told to restart on the current engine.
+            raise MVTimelineError("MV_CONTINUITY_RETIRED", MV_RETIRED_CONTINUITY_MESSAGE)
         if cont_mode not in MV_CONTINUITY_MODES:
             raise MVTimelineError("MV_CONTINUITY_MODE_INVALID", f"不支持的接续模式：{cont_mode}")
         if span.ordinal == 1 and cont_mode != "independent":
@@ -1420,15 +1514,96 @@ def start_mv_production_run(
     seed_override: int | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """Freeze timeline & per-segment render requests, slice driving audio, and queue one MVProductionRun."""
+    """Freeze timeline & per-segment render requests, slice driving audio, and queue one MVProductionRun.
+
+    This is the only business entrance that creates an MV batch, and it decides everything a
+    batch needs under one database write transaction: whether the key already produced a batch,
+    whether this project already has an active one, that the timeline is what the request says,
+    and that the master on disk is still the imported master.  Two concurrent callers therefore
+    cannot both pass the check - the second one reads the first one's committed result.
+    """
+    _begin_mv_write(db)
     _, mv_proj = require_mv_project(db, project_id)
     if not mv_proj.current_master_id or not mv_proj.current_timeline_revision_id:
         raise HTTPException(409, {"code": "MV_TIMELINE_REQUIRED", "message": "请先导入歌曲并确认时间轴排片。"})
 
-    if idempotency_key:
-        existing_run = db.scalar(select(MVProductionRun).where(MVProductionRun.idempotency_key == idempotency_key))
+    client_key = str(idempotency_key).strip() if idempotency_key else ""
+    if len(client_key) > _MV_IDEMPOTENCY_KEY_MAX:
+        raise HTTPException(
+            400,
+            {
+                "code": "MV_IDEMPOTENCY_KEY_INVALID",
+                "message": f"幂等键最长 {_MV_IDEMPOTENCY_KEY_MAX} 个字符，当前 {len(client_key)} 个。",
+            },
+        )
+
+    master = db.get(MVMusicMaster, mv_proj.current_master_id)
+    tl = db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
+    assert master is not None and tl is not None
+    master_abs = (settings.data_dir / master.storage_path).resolve()
+
+    all_segs = list(
+        db.scalars(
+            select(MVSegment).where(MVSegment.timeline_revision_id == tl.id).order_by(MVSegment.ordinal)
+        ).all()
+    )
+    if not all_segs:
+        raise HTTPException(409, {"code": "MV_SEGMENTS_EMPTY", "message": "时间轴没有任何片段。"})
+
+    if scope_kind == "segments" and segment_keys:
+        wanted = set(segment_keys)
+        target_segs = [s for s in all_segs if s.segment_key in wanted]
+        if not target_segs:
+            raise HTTPException(400, {"code": "MV_SEGMENTS_NOT_FOUND", "message": "未匹配到指定的重拍片段。"})
+    else:
+        target_segs = list(all_segs)
+        scope_kind = "all"
+
+    # A work still carrying a retired continuation strategy is never produced again; the same
+    # message the workbench shows is the refusal here.
+    _refuse_retired_continuity(all_segs)
+
+    request_sha = _mv_run_request_sha(
+        project_id=project_id,
+        timeline_revision_id=tl.id,
+        master_sha256=master.sha256,
+        scope_kind=scope_kind,
+        segment_keys=[s.segment_key for s in target_segs],
+        seed_override=seed_override,
+    )
+    if client_key:
+        existing_run = db.scalar(
+            select(MVProductionRun).where(
+                MVProductionRun.project_id == project_id,
+                MVProductionRun.idempotency_key == _mv_run_key(project_id, client_key),
+            )
+        )
         if existing_run is not None:
-            return {"run_id": existing_run.id, "status": existing_run.status, "reused": True}
+            if existing_run.request_sha256 != request_sha:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "MV_IDEMPOTENCY_KEY_REUSED",
+                        "message": (
+                            "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段或种子不同），"
+                            "不会复用旧批次；请换一个幂等键后重新发起。"
+                        ),
+                        "run_id": existing_run.id,
+                    },
+                )
+            return {
+                "run_id": existing_run.id,
+                "status": existing_run.status,
+                "job_ids": [
+                    job.id
+                    for job in db.scalars(
+                        select(MVRenderJob)
+                        .where(MVRenderJob.run_id == existing_run.id)
+                        .order_by(MVRenderJob.ordinal)
+                    ).all()
+                ],
+                "reused": True,
+            }
 
     active_run = db.scalar(
         select(MVProductionRun)
@@ -1445,27 +1620,23 @@ def start_mv_production_run(
             },
         )
 
-    master = db.get(MVMusicMaster, mv_proj.current_master_id)
-    tl = db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
-    assert master is not None and tl is not None
-    master_abs = (settings.data_dir / master.storage_path).resolve()
-    if not master_abs.is_file():
-        raise HTTPException(404, {"code": "MV_MASTER_FILE_MISSING", "message": "音乐母带文件缺失。"})
-
-    all_segs = db.scalars(
-        select(MVSegment).where(MVSegment.timeline_revision_id == tl.id).order_by(MVSegment.ordinal)
-    ).all()
-    if not all_segs:
-        raise HTTPException(409, {"code": "MV_SEGMENTS_EMPTY", "message": "时间轴没有任何片段。"})
-
-    if scope_kind == "segments" and segment_keys:
-        wanted = set(segment_keys)
-        target_segs = [s for s in all_segs if s.segment_key in wanted]
-        if not target_segs:
-            raise HTTPException(400, {"code": "MV_SEGMENTS_NOT_FOUND", "message": "未匹配到指定的重拍片段。"})
-    else:
-        target_segs = list(all_segs)
-        scope_kind = "all"
+    # The master is verified once for the whole batch, before any GPU time is spent: every
+    # slice below is cut from these very bytes, so a file replaced, rewritten or deleted after
+    # this point cannot change what the batch submits to H3.
+    run_idem = _mv_run_key(project_id, client_key) if client_key else f"mv-run:{project_id}:{uuid4().hex[:10]}"
+    now = utcnow()
+    staging_dir = mv_project_root(settings, project_id) / "driving_audio" / f"stage-{uuid4().hex[:12]}"
+    master_source: VerifiedMasterSource | None = None
+    try:
+        master_source = open_verified_master(
+            master_abs,
+            expected_sha256=master.sha256,
+            expected_byte_size=master.byte_size,
+            staging_path=staging_dir / f"master{Path(master.storage_path).suffix or '.bin'}",
+        )
+    except MVTimelineError as exc:
+        _discard_tree(staging_dir)
+        raise HTTPException(409, {"code": exc.code, "message": exc.message, "details": exc.details}) from exc
 
     # Freeze lightweight immutable style snapshot on explicit shoot start (does not overwrite historical jobs)
     style_snap = {
@@ -1481,12 +1652,11 @@ def start_mv_production_run(
     mv_proj.style_snapshot_sha256 = _canonical_sha(style_snap)
     tl.frozen = True
 
-    run_idem = idempotency_key or f"mv-run:{project_id}:{tl.id}:{uuid4().hex[:10]}"
-    now = utcnow()
     run = MVProductionRun(
         project_id=project_id,
         timeline_revision_id=tl.id,
         idempotency_key=run_idem,
+        request_sha256=request_sha,
         scope_kind=scope_kind,
         scope_segment_keys_json=[s.segment_key for s in target_segs],
         status="QUEUED",
@@ -1494,7 +1664,19 @@ def start_mv_production_run(
         updated_at=now,
     )
     db.add(run)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        # The database's own rule answered a race the checks above could not have seen.
+        db.rollback()
+        master_source.close()
+        raise HTTPException(
+            409,
+            {
+                "code": "MV_RUN_ALREADY_ACTIVE",
+                "message": "当前 MV 已有正在执行或排队的生产批次，请先等待完成或暂停/取消。",
+            },
+        ) from exc
 
     compiler = H3PromptCompiler()
     seg_by_key = {s.segment_key: s for s in all_segs}
@@ -1502,6 +1684,84 @@ def start_mv_production_run(
     queued_job_by_key: dict[str, str] = {}
     planned_pad_by_job: dict[str, int] = {}
     driving_dir = mv_project_root(settings, project_id) / "driving_audio" / run.id
+    created_jobs: list[MVRenderJob] = []
+
+    try:
+        created_jobs = _freeze_run_jobs(
+            db,
+            settings,
+            mv_proj=mv_proj,
+            master=master,
+            master_source=master_source,
+            tl=tl,
+            target_segs=target_segs,
+            all_segs=all_segs,
+            scope=scope,
+            compiler=compiler,
+            seg_by_key=seg_by_key,
+            queued_job_by_key=queued_job_by_key,
+            planned_pad_by_job=planned_pad_by_job,
+            driving_dir=driving_dir,
+            run=run,
+            seed_override=seed_override,
+            now=now,
+        )
+    except Exception:
+        # Nothing half-frozen survives a refusal: the batch row rolls back with the caller's
+        # transaction and the driving slices this call wrote belong to no run any more.
+        _discard_tree(driving_dir)
+        raise
+    finally:
+        if master_source is not None:
+            master_source.close()
+        _discard_tree(staging_dir)
+
+    add_audit(
+        db,
+        "local-user",
+        "MV_PRODUCTION_RUN_CREATED",
+        "mv_production_run",
+        run.id,
+        {"scope_kind": scope_kind, "job_count": len(created_jobs), "timeline_revision_no": tl.revision_no},
+        project_id=project_id,
+    )
+    db.flush()
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "job_ids": [j.id for j in created_jobs],
+        "job_count": len(created_jobs),
+    }
+
+
+def _discard_tree(path: Path) -> None:
+    """Remove a directory this call created entirely; never touches anything else."""
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _freeze_run_jobs(
+    db: Session,
+    settings: Settings,
+    *,
+    mv_proj: MVProject,
+    master: MVMusicMaster,
+    master_source: VerifiedMasterSource,
+    tl: MVTimelineRevision,
+    target_segs: list[MVSegment],
+    all_segs: list[MVSegment],
+    scope: _CandidateScope,
+    compiler: H3PromptCompiler,
+    seg_by_key: dict[str, MVSegment],
+    queued_job_by_key: dict[str, str],
+    planned_pad_by_job: dict[str, int],
+    driving_dir: Path,
+    run: MVProductionRun,
+    seed_override: int | None,
+    now,
+) -> list[MVRenderJob]:
+    """Freeze one queued job per target segment, slicing each driving WAV from the verified master."""
+    project_id = mv_proj.project_id
     created_jobs: list[MVRenderJob] = []
 
     for seg in target_segs:
@@ -1584,9 +1844,9 @@ def start_mv_production_run(
                     },
                 )
 
-        # Include placeholder continuity slot in prompt compile when continuity is active
+        # Include the continuity reference slots in prompt compile when continuity is active
         compile_refs = list(resolved_refs)
-        if seg.continuity_mode in {"internal_cut", "tail_context"} and continuity_source_job_id:
+        if seg.continuity_mode == "internal_cut" and continuity_source_job_id:
             compile_refs.append(
                 {
                     "family": "image",
@@ -1595,7 +1855,7 @@ def start_mv_production_run(
                     "asset_id": f"continuity:{continuity_source_job_id}",
                 }
             )
-        if seg.continuity_mode in {"video_context", "tail_context"} and continuity_source_job_id:
+        if seg.continuity_mode == "video_context" and continuity_source_job_id:
             compile_refs.append(
                 {
                     "family": "video",
@@ -1626,14 +1886,14 @@ def start_mv_production_run(
 
         driving_rel: str | None = None
         driving_sha: str | None = None
+        sliced = None
         if seg.audio_lock_mode in {"latent_mask", "add_guide"}:
             wav_name = f"{seg.ordinal:03d}_{seg.segment_key}_r{seg.revision}.wav"
             wav_abs = driving_dir / wav_name
             try:
                 sliced = slice_driving_audio(
-                    master_abs,
+                    master_source,
                     wav_abs,
-                    source_master_sha256=master.sha256,
                     start_sample=seg.start_sample,
                     end_sample=seg.end_sample,
                     source_sample_rate=master.sample_rate,
@@ -1641,7 +1901,8 @@ def start_mv_production_run(
                     ffmpeg_path=settings.ffmpeg_path,
                 )
             except MVTimelineError as exc:
-                raise HTTPException(500, {"code": exc.code, "message": exc.message}) from exc
+                status = 409 if exc.code in _MV_MASTER_INTEGRITY_CODES else 500
+                raise HTTPException(status, {"code": exc.code, "message": exc.message}) from exc
             driving_rel = sliced.path.relative_to(settings.data_dir).as_posix()
             driving_sha = sliced.sha256
 
@@ -1651,6 +1912,11 @@ def start_mv_production_run(
             else (int(seg.seed) if seg.seed is not None else random.SystemRandom().randint(1, 2**31 - 1))
         )
         job_idem = f"mv-job:{run.id}:{seg.segment_key}:{uuid4().hex[:8]}"
+        job_facts = _segment_production_facts(mv_proj, seg)
+        if sliced is not None:
+            # The driving WAV's provenance, frozen with the request: which master bytes H3 is
+            # being asked to sing against.
+            job_facts["source_master_sha256"] = sliced.source_master_sha256
         job = MVRenderJob(
             run_id=run.id,
             project_id=project_id,
@@ -1686,7 +1952,7 @@ def start_mv_production_run(
             reference_manifest_json=resolved_refs,
             driving_audio_path=driving_rel,
             driving_audio_sha256=driving_sha,
-            production_facts_json=_segment_production_facts(mv_proj, seg),
+            production_facts_json=job_facts,
             status="QUEUED",
             created_at=now,
             updated_at=now,
@@ -1697,22 +1963,7 @@ def start_mv_production_run(
         planned_pad_by_job[job.id] = window_plan.pad_audio_frames
         created_jobs.append(job)
 
-    add_audit(
-        db,
-        "local-user",
-        "MV_PRODUCTION_RUN_CREATED",
-        "mv_production_run",
-        run.id,
-        {"scope_kind": scope_kind, "job_count": len(created_jobs), "timeline_revision_no": tl.revision_no},
-        project_id=project_id,
-    )
-    db.flush()
-    return {
-        "run_id": run.id,
-        "status": run.status,
-        "job_ids": [j.id for j in created_jobs],
-        "job_count": len(created_jobs),
-    }
+    return created_jobs
 
 
 def _abandon_mv_unknown_results(db: Session, run: MVProductionRun, jobs: list[MVRenderJob], now) -> int:
@@ -1769,6 +2020,7 @@ def control_mv_run(db: Session, project_id: str, run_id: str, action: str) -> di
     next job boundary; the job already rendering is allowed to finish and is recorded as
     whatever it really became.
     """
+    _begin_mv_write(db)
     require_mv_project(db, project_id)
     run = db.get(MVProductionRun, run_id)
     if run is None or run.project_id != project_id:
@@ -1789,6 +2041,32 @@ def control_mv_run(db: Session, project_id: str, run_id: str, action: str) -> di
             raise HTTPException(409, {"code": "MV_RUN_CANNOT_PAUSE", "message": f"当前状态 {run.status} 不可暂停。"})
     elif action == "resume":
         if run.status in {"PAUSED", "PAUSE_REQUESTED"}:
+            # A paused batch only continues while it would be the project's one active batch,
+            # on the current continuation policy: the same rules a new batch is admitted under.
+            other = db.scalar(
+                select(MVProductionRun)
+                .where(
+                    MVProductionRun.project_id == project_id,
+                    MVProductionRun.id != run.id,
+                    MVProductionRun.status.in_(MV_ACTIVE_RUN_STATUSES),
+                )
+                .limit(1)
+            )
+            if other is not None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "MV_RUN_ALREADY_ACTIVE",
+                        "message": "当前 MV 已有另一个正在执行或排队的生产批次，不能同时恢复该批次。",
+                        "run_id": other.id,
+                    },
+                )
+            run_segs = list(
+                db.scalars(
+                    select(MVSegment).where(MVSegment.timeline_revision_id == run.timeline_revision_id)
+                ).all()
+            )
+            _refuse_retired_continuity(run_segs)
             run.status = "QUEUED"
         elif run.status in {"QUEUED", "PENDING", "RUNNING"}:
             return unchanged
@@ -1836,7 +2114,17 @@ def control_mv_run(db: Session, project_id: str, run_id: str, action: str) -> di
         {"action": action, "status": run.status, "abandoned_unknown_jobs": abandoned},
         project_id=project_id,
     )
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            409,
+            {
+                "code": "MV_RUN_ALREADY_ACTIVE",
+                "message": "该作品已有另一个活动生产批次，本次控制请求与并发的批次变更冲突，请刷新后重试。",
+            },
+        ) from exc
     return {"run_id": run.id, "status": run.status, "abandoned_unknown_jobs": abandoned}
 
 
@@ -2332,6 +2620,19 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
         if tl is not None
         else []
     )
+    # A historical work that still carries a retired continuation strategy.  Read off the rows
+    # it already has - no extra state, no extra check service - and shown by the same
+    # projection the production entrance refuses with.
+    legacy_segs = retired_continuity_segments(list(segs))
+    legacy_continuity = (
+        {
+            "retired_modes": sorted({str(seg.continuity_mode) for seg in legacy_segs}),
+            "segment_keys": [seg.segment_key for seg in legacy_segs],
+            "message": MV_RETIRED_CONTINUITY_MESSAGE,
+        }
+        if legacy_segs
+        else None
+    )
 
     jobs = db.scalars(
         select(MVRenderJob).where(MVRenderJob.project_id == project_id).order_by(MVRenderJob.created_at.desc())
@@ -2550,6 +2851,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
             for r in runs
         ],
         "deliveries": [_serialize_delivery(d) for d in deliveries],
+        "legacy_continuity": legacy_continuity,
         "summary": {
             "has_master": current_master is not None,
             "references_count": len(refs),
@@ -2558,6 +2860,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
             "completed_segments": completed_seg_count,
             "superseded_segments": superseded_seg_count,
             "invalid_segments": invalid_seg_count,
+            "legacy_continuity_segments": len(legacy_segs),
             "deliveries_count": len(deliveries),
             "active_run_status": next((r.status for r in runs if r.status in MV_ACTIVE_RUN_STATUSES), None),
             "next_stage": next_stage,

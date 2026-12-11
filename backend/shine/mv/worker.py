@@ -37,6 +37,7 @@ from shine.foundation.h3 import (
     extract_last_frame_png,
 )
 from shine.models import utcnow
+from shine.mv import MV_RETIRED_CONTINUITY_MESSAGE, MV_RETIRED_CONTINUITY_MODES
 from shine.mv.driver import MVNativeDriver, MVSegmentRenderSpec
 from shine.mv.managed_renderer import managed_mv_comfyui
 from shine.mv.models import (
@@ -264,6 +265,11 @@ def _build_job_references(
     as they were sampled, so the take continues after them instead of drawing them again.
     """
     refs: list[H3ReferenceInput] = []
+    if str(job.continuity_mode or "") in MV_RETIRED_CONTINUITY_MODES:
+        # A job frozen under a retired strategy is never re-interpreted as "independent":
+        # silently rendering it as a plain cut would be exactly the downgrade the retirement
+        # forbids.  It stops here by name and has to be re-shot on the current engine.
+        raise H3ExecutionError("MV_CONTINUITY_RETIRED", MV_RETIRED_CONTINUITY_MESSAGE)
     for item in job.reference_manifest_json or []:
         path = Path(str(item["path"]))
         refs.append(
@@ -300,7 +306,7 @@ def _build_job_references(
         # exposure turns the cut it is meant to hide into a visible brightness step (measured
         # 2026-12-10: pulling an 80-luma final frame to the chain root's 59-luma mean put a
         # -24 luma step on the cut).
-        if job.continuity_mode in {"internal_cut", "tail_context"}:
+        if job.continuity_mode == "internal_cut":
             tail_png = cont_dir / f"tail_from_{src_job.id[:8]}.png"
             extract_last_frame_png(src_video, tail_png, ffmpeg_path=settings.ffmpeg_path)
             tail_sha = hashlib.sha256(tail_png.read_bytes()).hexdigest()
@@ -315,7 +321,7 @@ def _build_job_references(
                 )
             )
             first_frame_guide_slot = sum(1 for r in refs if r.family == "image")
-        if job.continuity_mode in {"video_context", "tail_context"}:
+        if job.continuity_mode == "video_context":
             ctx_mp4 = cont_dir / f"ctx_from_{src_job.id[:8]}.mp4"
             extract_continuity_video_segment(
                 src_video,

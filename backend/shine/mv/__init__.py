@@ -16,7 +16,19 @@ MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
 
 MV_PERFORMANCE_MODES = ("singing", "dance", "narrative", "plate")
 MV_AUDIO_LOCK_MODES = ("latent_mask", "add_guide", "none")
-MV_CONTINUITY_MODES = ("latent_hold", "tail_context", "video_context", "internal_cut", "independent")
+#: The four MV continuation strategies.  ``latent_hold`` is the default (server-decided),
+#: ``internal_cut`` is an in-shot hard cut, ``video_context`` allows a new framing and
+#: ``independent`` is a plain cut.  ``tail_context`` and ``last_frame`` are retired: they
+#: re-rendered the previous take's pixels from fresh noise and every generation drifted
+#: towards the model's idealised face (2026-12-10 measurement), so no MV production path
+#: consumes them any more.
+MV_CONTINUITY_MODES = ("latent_hold", "video_context", "internal_cut", "independent")
+#: Names a historical work may still carry in its ledger.  They are never executable again;
+#: they only identify a work that has to be restarted on the current engine.
+MV_RETIRED_CONTINUITY_MODES = ("tail_context", "last_frame")
+MV_RETIRED_CONTINUITY_MESSAGE = (
+    "该MV作品使用的旧版接续策略已停止支持。请新建MV项目，使用新版钉住续写能力重新开始制作。"
+)
 
 __all__ = [
     "MV_AUDIO_LOCK_MODES",
@@ -24,5 +36,7 @@ __all__ = [
     "MV_CONTINUITY_MODES",
     "MV_PERFORMANCE_MODES",
     "MV_PIPELINE_KIND",
+    "MV_RETIRED_CONTINUITY_MESSAGE",
+    "MV_RETIRED_CONTINUITY_MODES",
     "MV_WORKFLOW_DEFINITION",
 ]
