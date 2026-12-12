@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MVStudioApp } from '../mv/MVStudioApp';
 import { mvApi, type MVCandidateValidity, type MVOverview, type MVProductionRun } from '../mv/api';
@@ -300,6 +300,169 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function importedSong() {
+  const ov = makeOverview();
+  ov.runs = [];
+  ov.timeline!.segments = ov.timeline!.segments.map((s) => ({
+    ...s, prompt_text: '', reference_bindings: [], active_candidate_job_id: null,
+    selection: null, candidates: [], locked_by_user: false, seed: null,
+  }));
+  return ov;
+}
+
+describe('MV master-clock preview', () => {
+  it('preloads the next muted take, cuts on output frames, and never restarts audio across rapid seeks', async () => {
+    const ov = makeOverview();
+    // The sample boundary precedes frame 192; frame 191 still belongs to the first take.
+    ov.timeline!.segments[0].end_s = ov.timeline!.segments[1].start_s = 7.99;
+    ov.timeline!.segments[0].end_sample = ov.timeline!.segments[1].start_sample = 7.99 * ov.master!.sample_rate;
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const starts: HTMLMediaElement[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+      starts.push(this);
+      Object.defineProperty(this, 'paused', { configurable: true, value: false });
+      return Promise.resolve();
+    });
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (this: HTMLMediaElement) {
+      Object.defineProperty(this, 'paused', { configurable: true, value: true });
+    });
+    let frame: FrameRequestCallback = () => { throw new Error('preview not ticking'); };
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => { frame = callback; return 1; });
+    const { container } = render(
+      <MVStudioApp projectId="mv-p1" initialStage="deliver" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />,
+    );
+    const play = await screen.findByRole('button', { name: /同步播放母带/ });
+    const master = container.querySelector('audio')!;
+    const current = () => container.querySelector<HTMLVideoElement>('.mv-sync-viewport video:not([hidden])')!;
+    const next = container.querySelector<HTMLVideoElement>('.mv-sync-viewport video[hidden]')!;
+    expect(current().src).toContain('job-1');
+    expect(next.src).toContain('job-2');
+    expect(next.muted && current().muted).toBe(true);
+    await act(async () => { fireEvent.click(play); });
+    // No timeupdate event around the cut. The audio clock alone advances.
+    master.currentTime = 7.995;
+    act(() => frame(1));
+    expect(current().src).toContain('job-1');
+    master.currentTime = 8.01;
+    act(() => frame(2));
+    expect(current()).toBe(next);
+    expect(master.currentTime).toBe(8.01);
+    const seek = screen.getByRole('slider', { name: 'MV 同步播放进度' });
+    for (const t of [2, 11, 4, 14]) {
+      fireEvent.change(seek, { target: { value: String(t) } });
+      expect(current().src).toContain(t < 8 ? 'job-1' : 'job-2');
+      expect(current().currentTime).toBe(t % 8);
+      expect(current().muted).toBe(true);
+      expect(master.currentTime).toBe(t);
+    }
+    expect(starts.filter((el) => el === master)).toHaveLength(1);
+    expect(master.paused).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /暂停同步预览/ }));
+    expect(current().paused).toBe(true);
+    fireEvent.change(seek, { target: { value: '7' } });
+    expect(current().currentTime).toBe(7);
+    expect(current().paused).toBe(true);
+    // A second paused drag can land while the previous seek is still being decoded.
+    Object.defineProperty(current(), 'seeking', { configurable: true, value: true });
+    fireEvent.change(seek, { target: { value: '3' } });
+    Object.defineProperty(current(), 'seeking', { configurable: true, value: false });
+    fireEvent.seeked(current());
+    expect(current().currentTime).toBe(3);
+    expect(master.currentTime).toBe(3);
+  });
+});
+
+describe('MV preparation', () => {
+  it('keeps creative input across import and saves the local first arrangement without starting a shoot', async () => {
+    const ov = importedSong();
+    const draft = makeOverview();
+    draft.timeline!.source_kind = 'ai_proposal_applied';
+    draft.timeline!.revision_no = 2;
+    vi.spyOn(mvApi, 'overview').mockResolvedValue({ ...ov, master: null, timeline: null });
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    vi.spyOn(mvApi, 'uploadMaster').mockResolvedValue({ overview: ov });
+    const save = vi.spyOn(mvApi, 'updateSettings').mockImplementation(async (_, settings) =>
+      ({ ...ov, settings: { ...ov.settings, ...settings } }));
+    const suggestion = {
+      master_id: ov.master!.id, total_frames: 384, llm_used: false, source: 'local_fallback',
+      segments: draft.timeline!.segments,
+    };
+    const propose = vi.spyOn(mvApi, 'proposeTimeline').mockResolvedValue(suggestion);
+    const apply = vi.spyOn(mvApi, 'applyProposal').mockResolvedValue({ revision_no: 2, overview: draft });
+    const shoot = vi.spyOn(mvApi, 'startRun');
+    render(<MVStudioApp projectId="mv-p1" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    fireEvent.change(await screen.findByLabelText(/一句话描述/), { target: { value: '雪夜剧场' } });
+    fireEvent.change(screen.getByLabelText('画面方向'), { target: { value: '768x1344' } });
+    fireEvent.change(screen.getByLabelText('导入歌曲'), {
+      target: { files: [new File(['song'], 'test_song.flac')] },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /保存并自动排片/ }));
+    expect(await screen.findByText(/已排好 2 个镜头/)).toBeTruthy();
+    expect(save).toHaveBeenCalledWith('mv-p1', expect.objectContaining({
+      director_intent: '雪夜剧场', width: 768, height: 1344, fps_num: 24,
+      audio_lock_mode: 'latent_mask', max_segment_s: 10, accelerator_id: 'pdd8',
+    }));
+    expect(propose).toHaveBeenCalledWith('mv-p1', { director_intent: '雪夜剧场', use_llm: false });
+    expect(apply).toHaveBeenCalledWith('mv-p1', { expected_revision_no: 1, segments: suggestion.segments });
+    expect(shoot).not.toHaveBeenCalled();
+  });
+
+  it('names the binding returned by the arrangement, not the first card in a reversed gallery', async () => {
+    const ov = importedSong();
+    ov.references.unshift({ ...ov.references[0], id: 'ref-2', asset_id: 'ref-2', name: 'Other Singer' });
+    const draft = makeOverview();
+    draft.references = ov.references;
+    draft.timeline!.revision_no = 2;
+    draft.timeline!.source_kind = 'ai_proposal_applied';
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    vi.spyOn(mvApi, 'updateSettings').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'proposeTimeline').mockResolvedValue({
+      master_id: ov.master!.id, total_frames: 384, llm_used: false, source: 'local_fallback',
+      segments: draft.timeline!.segments,
+    });
+    vi.spyOn(mvApi, 'applyProposal').mockResolvedValue({ revision_no: 2, overview: draft });
+    render(<MVStudioApp projectId="mv-p1" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    const action = await screen.findByRole('button', { name: /保存并自动排片/ });
+    expect(screen.queryByText(/预填「Other Singer」/)).toBeNull();
+    fireEvent.click(action);
+    expect(await screen.findByText(/已排好 2 个镜头.*预填「Lead Singer」/)).toBeVisible();
+  });
+
+  it('preserves an unsaved shot when returning through preparation', async () => {
+    const ov = importedSong();
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    vi.spyOn(mvApi, 'updateSettings').mockResolvedValue(ov);
+    const propose = vi.spyOn(mvApi, 'proposeTimeline');
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    fireEvent.change(await screen.findByPlaceholderText(/中近景镜头/), { target: { value: '雪落在剧场门外' } });
+    fireEvent.click(screen.getByRole('button', { name: /① 音乐与创意/ }));
+    fireEvent.click(screen.getByRole('button', { name: /保存并继续排片/ }));
+    await waitFor(() => expect(screen.getByDisplayValue('雪落在剧场门外')).toBeVisible());
+    expect(propose).not.toHaveBeenCalled();
+  });
+
+  it('does not replace a newer revision that arrives while saving', async () => {
+    const ov = importedSong();
+    const changed = makeOverview();
+    changed.timeline!.id = 'another-timeline';
+    changed.timeline!.revision_no = 2;
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    vi.spyOn(mvApi, 'updateSettings').mockResolvedValue(changed);
+    const propose = vi.spyOn(mvApi, 'proposeTimeline');
+    const apply = vi.spyOn(mvApi, 'applyProposal');
+    render(<MVStudioApp projectId="mv-p1" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /保存并自动排片/ }));
+    fireEvent.click(await screen.findByText('时间轴信息'));
+    await waitFor(() => expect(screen.getByText(/v2 · 共 384 帧/)).toBeVisible());
+    expect(propose).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+});
+
 describe('MVStudioApp (UI-01)', () => {
   it('renders all 4 stages, allows manual timeline save even when analysis failed, and triggers run + delivery directly', async () => {
     const ov = makeOverview();
@@ -377,7 +540,7 @@ describe('MVStudioApp (UI-01)', () => {
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /音乐导演与排片/ })[0]);
-    fireEvent.click(screen.getByRole('button', { name: /#1 singing/ }));
+    fireEvent.click(screen.getByRole('button', { name: /#1 演唱表演/ }));
     fireEvent.change(screen.getByPlaceholderText('切分秒数（留空中点切分）'), { target: { value: '4' } });
     fireEvent.click(screen.getByRole('button', { name: /拆分此段/ }));
     fireEvent.click(screen.getAllByRole('button', { name: '保存时间轴' })[0]);
@@ -576,11 +739,18 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     expect(screen.queryByRole('button', { name: /恢复生产/ })).toBeNull();
   });
 
-  it('offers only resume for a batch the user paused', async () => {
-    await renderProducing(withRun('PAUSED', ['PASSED', 'QUEUED']));
+  it('can cancel the remainder of a paused run without resuming or resubmitting it', async () => {
+    const ov = withRun('PAUSED', ['PASSED', 'QUEUED']);
+    const control = vi.spyOn(mvApi, 'controlRun').mockResolvedValue({
+      run_id: ov.runs[0].id, status: 'CANCELLED', overview: makeOverview(),
+    });
+    await renderProducing(ov);
     expect((screen.getByRole('button', { name: /恢复生产/ }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByTestId('mv-run-pause')).toBeNull();
     expect(screen.queryByTestId('mv-run-abandon')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /取消剩余任务/ }));
+    await waitFor(() => expect(control).toHaveBeenCalledWith('mv-p1', ov.runs[0].id, 'cancel'));
+    expect(control).toHaveBeenCalledTimes(1);
   });
 
   it('tells a work frozen on a retired continuation strategy to start a new MV project', async () => {
@@ -686,15 +856,27 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
     await screen.findByTestId('mv-lyrics-performance-panel');
 
-    // Load suggestions explicitly into draft
-    fireEvent.click(screen.getByTestId('mv-load-analysis-suggestions'));
+    // New suggestions are already available: no extra load or manual lyric timing.
+    expect(screen.queryByTestId('mv-load-analysis-suggestions')).toBeNull();
+    expect(screen.getByText(/1\/1 句有时间建议/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '试听歌词第1句' })).toBeVisible();
+    expect(screen.queryByLabelText(/第1句(起唱秒|结束秒)/)).toBeNull();
+    expect(screen.queryByText(/延长拖音/)).toBeNull();
+    expect(screen.getByTestId('mv-cluster-card-singer-b')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '给第1句配人物' }));
+    expect(screen.queryByTestId('mv-cluster-card-singer-b')).toBeNull();
+    expect(screen.getByText('第 1 句的人声')).toBeVisible();
 
     // Map cluster A -> Lead Singer (ref-1)
     const selectA = screen.getByLabelText('歌手 A对应画面角色') as HTMLSelectElement;
     fireEvent.change(selectA, { target: { value: 'asset:ref-1' } });
+    // Reloading an existing draft preserves the cast for the same source.
+    fireEvent.click(screen.getByTestId('mv-load-analysis-suggestions'));
+    expect(selectA.value).toBe('asset:ref-1');
 
     // Split vocal span inside line (intra-line switch)
-    fireEvent.click(screen.getByRole('button', { name: '拆分声部区间1' }));
+    fireEvent.click(screen.getByText(/调整谁在唱/));
+    fireEvent.click(await screen.findByRole('button', { name: '拆分声部区间1' }));
     const splitButtons = screen.getAllByRole('button', { name: /拆分声部区间/ });
     expect(splitButtons.length).toBe(2);
 
@@ -705,6 +887,9 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     expect(pid).toBe('mv-p1');
     expect(payload.expected_master_sha256).toBe('a'.repeat(64));
     expect(payload.music_performance?.singer_cast_map['singer-a'].target?.asset_id).toBe('ref-1');
+    expect(payload.music_performance?.lyric_lines[0]).toMatchObject({
+      start_sample: 48000, end_sample: 192000, origin: 'forced_alignment',
+    });
     expect(payload.music_performance?.vocal_spans.length).toBe(2);
     expect(payload.segments[0].locked_by_user).toBe(true);
     expect(payload.segments[0].reference_bindings).toEqual([]);

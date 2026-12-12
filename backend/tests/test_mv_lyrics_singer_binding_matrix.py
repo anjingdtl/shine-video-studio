@@ -27,6 +27,7 @@ from shine.mv.models import MVMusicMaster, MVProject, MVRenderJob, MVSegment, MV
 from shine.mv.service import (
     create_mv_project,
     import_music_master,
+    mv_performance_advice,
     resolve_mv_performance,
     save_timeline_segments,
     select_segment_candidate,
@@ -185,6 +186,30 @@ def test_two_singers_on_one_interval_are_a_harmony_not_two_leads():
 
     compiled = _compile("singing", projection)
     assert "<Picture 1> and <Picture 2> sing together in unison/harmony" in compiled.prompt
+
+
+@pytest.mark.parametrize("second", ["singer-a", "singer-b"])
+def test_a_pause_does_not_recast_the_lead_or_request_a_reset(second):
+    projection = _projection(
+        "singing",
+        spans=[
+            _span(0, 2, ["singer-a"]),
+            _span(2, 3, [], role="instrumental"),
+            _span(3, 6, [second]),
+        ],
+        cast=_cast(),
+    )
+    advice = mv_performance_advice(MVProject(), None, MVSegment(performance_mode="singing"), projection)
+    switches = [item for item in advice if item["code"] == "INTRA_SEGMENT_SINGER_SWITCH"]
+    assert projection["phrases"][1]["listeners"] == [ALICE, BOB]
+    assert "keep lips closed" in _compile("singing", projection).prompt
+    if second == "singer-a":
+        assert projection["summary_text"] == "Alice唱；Bob听"
+        assert not switches
+    else:
+        assert projection["summary_text"] == "Alice、Bob唱"
+        assert len(switches) == 1 and "3.0 秒" in switches[0]["message"]
+        assert "建议在换人处切成独立镜头" not in switches[0]["message"]
 
 
 def test_a_singer_change_inside_one_shot_switches_only_inside_its_interval():

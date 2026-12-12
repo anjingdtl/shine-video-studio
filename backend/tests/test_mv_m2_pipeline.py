@@ -237,6 +237,12 @@ def test_it01_master_import_versions_optimistic_lock_and_locked_segments(tmp_pat
         json={"director_intent": "Neon rooftop", "use_llm": False},
         headers=_LOCAL_HEADERS,
     ).json()
+    # A physical continuation is not a camera reset. A future casting can make
+    # Picture 1 the listener, so only the compiler should assign the vocal role.
+    continuation = prop["segments"][1]
+    assert continuation["continuity_mode"] == "latent_hold"
+    assert "continue the preceding framing" in continuation["prompt_text"]
+    assert "<Picture 1> sings" not in continuation["prompt_text"]
     # Keep exact boundaries of seg 1 so lock match applies
     prop["segments"][0]["segment_key"] = segs[0]["segment_key"]
     prop["segments"][0]["start_sample"] = segs[0]["start_sample"]

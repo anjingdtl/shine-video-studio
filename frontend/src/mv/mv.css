@@ -118,6 +118,25 @@
   font-size: 1rem;
 }
 
+.mv-prep-options {
+  border-top: 1px solid var(--border, #2e3340);
+  padding-top: 10px;
+}
+
+.mv-prep-options summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.mv-prep-options > :not(summary) {
+  margin-top: 10px;
+}
+
+.mv-prep-next {
+  line-height: 1.6;
+  color: inherit;
+}
+
 .mv-meta-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
@@ -359,6 +378,28 @@
   gap: 12px;
 }
 
+.mv-lyrics-guide {
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: .86rem;
+  line-height: 1.8;
+}
+
+.mv-timing-detail {
+  font-size: .82rem;
+  margin-top: 5px;
+}
+
+.mv-lyrics-panel summary,
+.mv-timing-detail summary {
+  cursor: pointer;
+}
+
+.mv-lyrics-panel details[open] > summary {
+  margin-bottom: 10px;
+}
+
 .mv-audition-toggle {
   display: inline-flex;
   gap: 4px;
@@ -370,6 +411,8 @@
 .mv-cluster-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  max-height: 320px;
+  overflow-y: auto;
   gap: 10px;
 }
 

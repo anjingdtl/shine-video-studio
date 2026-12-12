@@ -259,6 +259,25 @@ def test_p102_voiding_an_upstream_interval_invalidates_the_take_that_continued_f
     assert refusal.error.detail["missing_segment_keys"] == ["seg-01", "seg-02"]  # type: ignore[union-attr]
 
 
+def test_p102_retake_does_not_mark_pending_or_cancelled_jobs_as_broken_takes(mv: _MV):
+    old = mv.shoot()
+    discarded = mv.start()
+    mv.control("cancel", discarded["run_id"])
+    current = mv.start()["job_ids"]
+    with mv.factory.begin() as db:
+        mv.finish_job(db.get(MVRenderJob, current[0]))
+        db.get(MVRenderJob, current[1]).status = "RUNNING"
+        db.flush()
+        result = select_segment_candidate(db, mv.pid, segment_key="seg-01", job_id=current[0])
+    assert set(result["invalidated_dependant_job_ids"]) == set(old[1:])
+    incomplete = {*current[1:], *discarded["job_ids"][1:]}
+    candidates = [c for seg in _segments(mv.overview()).values() for c in seg["candidates"] if c["id"] in incomplete]
+    assert {c["id"] for c in candidates} == incomplete
+    assert all(c["validity"]["status"] == "incomplete" and not c["stale"] for c in candidates)
+    with mv.factory() as db:
+        assert all(not db.get(MVRenderJob, key).stale for key in incomplete)
+
+
 def test_p102_replacing_an_upstream_take_invalidates_only_real_dependants_and_is_reversible(mv: _MV):
     mv.arrange(**{"seg-03": {"continuity_mode": "independent", "continuity_source_segment_key": None}})
     (seg1_job, seg2_job, seg3_job) = mv.shoot()

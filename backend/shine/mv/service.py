@@ -14,9 +14,9 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from shine.asset_center.models import LibraryAsset, LibraryVersion
 from shine.asset_identity import resolve_character_asset
@@ -94,6 +94,7 @@ from shine.services import add_audit
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _UNSET: Any = object()
+_LOCKED_MUSIC_REVISION = "_locked_music_revision_id"
 
 
 def _safe_filename(name: str, fallback: str = "master.wav") -> str:
@@ -310,6 +311,11 @@ def _segment_performance_facts(
     return {"phrases": phrases}
 
 
+def _director_plan(seg: MVSegment) -> dict[str, Any] | None:
+    """Only the editable plan goes over the wire; provenance belongs to the ledger."""
+    return {k: v for k, v in (seg.performance_plan_json or {}).items() if k != _LOCKED_MUSIC_REVISION} or None
+
+
 def resolve_mv_performance(
     mv_proj: MVProject,
     tl: MVTimelineRevision | None,
@@ -336,6 +342,20 @@ def resolve_mv_performance(
     fps_den = tl.fps_den if tl is not None else mv_proj.fps_den
     perf = tl.music_performance_json if (tl is not None and isinstance(tl.music_performance_json, dict)) else None
     plan = seg.performance_plan_json if isinstance(seg.performance_plan_json, dict) else None
+    # A locked shot keeps the vocal clock and cast it was staged against, including
+    # the absence of a contract. Use the original immutable revision, not a second
+    # set of spans or a special candidate verdict. FPS and render placement stay live.
+    source_id = (plan or {}).get(_LOCKED_MUSIC_REVISION)
+    if seg.locked_by_user and source_id and tl is not None:
+        db = object_session(seg)
+        assert db is not None
+        perf = db.execute(
+            select(MVTimelineRevision.music_performance_json).where(
+                MVTimelineRevision.id == source_id,
+                MVTimelineRevision.project_id == tl.project_id,
+                MVTimelineRevision.master_id == tl.master_id,
+            )
+        ).scalar_one()
     mode = str(seg.performance_mode or "singing").strip().lower()
 
     refs = resolved_refs if resolved_refs is not None else list(seg.reference_bindings_json or [])
@@ -447,7 +467,7 @@ def resolve_mv_performance(
 
     phrases: list[dict[str, Any]] = []
     on_screen_singer_names: list[str] = []
-    listener_names: list[str] = []
+    segment_singing_keys: set[str] = set()
     off_screen_labels: list[str] = []
     unconfirmed_spans = 0
     mismatched_singers: list[dict[str, Any]] = []
@@ -554,10 +574,7 @@ def resolve_mv_performance(
             keys = _ref_keys(lr)
             if keys & in_frame_keys and not (keys & singing_keys):
                 listeners.append(lr)
-        for lr in listeners:
-            nm = str(lr.get("name") or _ref_identity_key(lr) or "")
-            if nm and nm not in listener_names:
-                listener_names.append(nm)
+        segment_singing_keys |= singing_keys
 
         phrases.append(
             {
@@ -587,6 +604,13 @@ def resolve_mv_performance(
         phrases and (shown_in_singing_mode if mode == "singing" else any(p["on_screen_singers"] for p in phrases))
     )
 
+    # A rest does not make the lead a second, simultaneous listener in the shot summary.
+    # Keep the full per-phrase listeners for the compiler, including silent intervals.
+    listener_names = list(dict.fromkeys(
+        str(ref.get("name") or _ref_identity_key(ref))
+        for phrase in phrases for ref in phrase["listeners"]
+        if not (_ref_keys(ref) & segment_singing_keys) and (ref.get("name") or _ref_identity_key(ref))
+    ))
     mode_label = {"dance": "舞蹈", "narrative": "叙事", "plate": "空镜"}.get(mode, "")
     summary_parts: list[str] = []
     if has_instrumental_only:
@@ -684,31 +708,28 @@ def mv_performance_advice(
             )
             break
 
-    phrase_sets = [
-        frozenset(_ref_identity_key(t) for t in (ph.get("on_screen_singers") or []) if _ref_identity_key(t))
-        for ph in phrases
-    ]
-    on_screen_sets = [s for i, s in enumerate(phrase_sets) if s and (i == 0 or phrase_sets[i - 1] != s)]
-    if len(on_screen_sets) >= 2:
-        handover = next(
-            (
-                phrases[i]["start_s"]
-                for i in range(1, len(phrases))
-                if phrase_sets[i] and phrase_sets[i - 1] and phrase_sets[i] != phrase_sets[i - 1]
-            ),
-            None,
-        )
-        where = f"（约 {handover:.1f} 秒处交接）" if handover is not None else ""
+    # Compare actual performers across breaths; an empty interval is not a change of cast.
+    previous: set[str] = set()
+    for ph in phrases:
+        current = {key for ref in ph.get("on_screen_singers") or [] if (key := _ref_identity_key(ref))}
+        if not current:
+            continue
+        if not previous or current == previous:
+            previous = current
+            continue
+        where = f"（约 {ph['start_s']:.1f} 秒处交接）"
         advice.append(
             {
                 "code": "INTRA_SEGMENT_SINGER_SWITCH",
                 "severity": "warn",
                 "message": (
                     f"本镜内发生演唱者切换{where}。音频驱动模型在长镜头内交接时容易让不唱的人跟着动嘴，"
-                    "建议在换人处切成独立镜头；保留长镜头时，模型是否照做不保证。"
+                    "同台接唱可保持人物站位和镜头接续；只有需要换场时再独立切镜。"
                 ),
             }
         )
+
+        break
 
     if projection.get("unconfirmed_span_count", 0) > 0:
         advice.append(
@@ -882,6 +903,10 @@ class _CandidateScope:
         was rendered from, and which candidate the upstream segment has selected now - so it
         also follows a timeline edit or a restored upstream selection, not only a replacement.
         """
+        # Only a finished take can lose its footing in the cut. A queued continuation
+        # already names its new upstream job before that job has a selected picture.
+        if _stack is None and (job.status != "PASSED" or not job.trimmed_video_path):
+            return False
         if job.continuity_mode == "independent" or not job.continuity_source_job_id:
             return False
         if job.id in self._broken:
@@ -1233,7 +1258,7 @@ def update_mv_settings(
                     "continuity_source_segment_key": seg.continuity_source_segment_key,
                     "prompt_text": seg.prompt_text,
                     "reference_bindings": list(seg.reference_bindings_json or []),
-                    "performance_plan": seg.performance_plan_json,
+                    "performance_plan": _director_plan(seg),
                     "seed": seg.seed,
                     "locked_by_user": seg.locked_by_user,
                 }
@@ -1462,7 +1487,7 @@ def _create_timeline_revision(
         if mv_proj.current_timeline_revision_id
         else None
     )
-    if preserve_candidates and mv_proj.current_timeline_revision_id:
+    if prev_tl is not None and prev_tl.master_id == master.id:
         for old in db.scalars(
             select(MVSegment).where(MVSegment.timeline_revision_id == mv_proj.current_timeline_revision_id)
         ).all():
@@ -1550,7 +1575,7 @@ def _create_timeline_revision(
 
         old_seg = old_by_key.get(seg_key)
         raw_plan = raw.get("performance_plan") if "performance_plan" in raw else (
-            old_seg.performance_plan_json
+            _director_plan(old_seg)
             if (
                 old_seg is not None
                 and old_seg.start_sample == span.start_sample
@@ -1566,6 +1591,16 @@ def _create_timeline_revision(
             )
         except ValueError as exc:
             raise MVTimelineError("MV_PERFORMANCE_PLAN_INVALID", f"第 {span.ordinal} 段表演计划无效：{exc}") from exc
+
+        if (
+            old_seg is not None and old_seg.locked_by_user and raw.get("locked_by_user")
+            and (old_seg.start_sample, old_seg.end_sample) == (span.start_sample, span.end_sample)
+        ):
+            # Never accept a revision pointer from a client. Carry the ORIGINAL source
+            # through later saves (including FPS reprojection) until the shot is unlocked.
+            source_id = (old_seg.performance_plan_json or {}).get(_LOCKED_MUSIC_REVISION)
+            if source_id or music_performance is not _UNSET:
+                clean_plan = {**(clean_plan or {}), _LOCKED_MUSIC_REVISION: source_id or old_seg.timeline_revision_id}
 
         bindings = list(raw.get("reference_bindings") or [])
         if (
@@ -1900,12 +1935,19 @@ def save_timeline_segments(
     master = db.get(MVMusicMaster, mv_proj.current_master_id)
     if master is None:
         raise HTTPException(404, {"code": "MV_MASTER_NOT_FOUND", "message": "当前音乐母带记录缺失。"})
-    if expected_master_sha256 and master.sha256 != expected_master_sha256:
+    supplied = music_performance if isinstance(music_performance, dict) else {}
+    master_fields = {
+        "master_id": master.id, "master_sha256": master.sha256,
+        "sample_rate": master.sample_rate, "decoded_samples": master.decoded_samples,
+    }
+    mismatched = [key for key, value in master_fields.items() if key in supplied and supplied[key] != value]
+    if (expected_master_sha256 and master.sha256 != expected_master_sha256) or mismatched:
         raise HTTPException(
             409,
             {
                 "code": "MV_MASTER_SHA_MISMATCH",
-                "message": "当前音乐母带已切换，请刷新页面后再保存时间轴与声部方案。",
+                "message": "声部方案与当前母带或采样时钟不一致，请刷新页面后再保存时间轴与声部方案。",
+                "fields": mismatched or ["expected_master_sha256"],
             },
         )
     cur_tl = (
@@ -2056,7 +2098,7 @@ def _preserve_locked_segments(
             "continuity_source_segment_key": locked.continuity_source_segment_key,
             "prompt_text": locked.prompt_text,
             "reference_bindings": list(locked.reference_bindings_json or []),
-            "performance_plan": locked.performance_plan_json,
+            "performance_plan": _director_plan(locked),
             "seed": locked.seed,
             "locked_by_user": True,
         })
@@ -2207,12 +2249,6 @@ def propose_mv_arrangement(
         except Exception as exc:  # noqa: BLE001 - never block arrangement on LLM failure
             llm_note = f"llm_fallback:{type(exc).__name__}"
 
-    camera_cycle = [
-        "medium close-up, slow cinematic dolly-in with warm backlight and natural emotional phrasing",
-        "waist-up medium shot, gentle arc tracking camera with expressive hand gesture and rhythmic sway",
-        "cinematic three-quarter framing, smooth slow pull-back revealing atmospheric stage light",
-        "intimate close-up, subtle handheld film breathing with dramatic rim light",
-    ]
     proposal_segments: list[dict[str, Any]] = []
     for idx, sp in enumerate(spans):
         llm_item = llm_prompts[idx] if idx < len(llm_prompts) else {}
@@ -2235,12 +2271,18 @@ def propose_mv_arrangement(
                 perf = "narrative"
             if perf == "singing":
                 seg_bindings = _cast_reference_bindings(adopted_perf, sp.start_sample, sp.end_sample) or seg_bindings
+        continuity = "independent" if idx == 0 else MV_DEFAULT_CONTINUITY_MODE
         prompt_text = str(llm_item.get("prompt_text") or "").strip()
         if not prompt_text:
-            base_cam = camera_cycle[idx % len(camera_cycle)]
+            # The first image can become a listener after casting. Assign singing only
+            # in the compiler and avoid resetting the camera at physical render splits.
+            base_cam = (
+                "continue the preceding framing, screen positions, light and movement smoothly"
+                if continuity == "latent_hold" else "establish the performers in a balanced frame"
+            )
             mood = f" Mood: {intent}." if intent else ""
             if perf == "singing":
-                prompt_text = f"<Picture 1> sings expressively in sync with the music, {base_cam}.{mood}"
+                prompt_text = f"Natural, expressive musical performance; {base_cam}.{mood}"
             elif perf == "dance":
                 prompt_text = f"<Picture 1> dances naturally to the beat, {base_cam}.{mood}"
             elif perf == "plate":
@@ -2258,7 +2300,7 @@ def propose_mv_arrangement(
                 "target_frames": sp.target_frames,
                 "performance_mode": perf,
                 "audio_lock_mode": "none" if perf == "plate" else mv_proj.audio_lock_mode,
-                "continuity_mode": "independent" if idx == 0 else MV_DEFAULT_CONTINUITY_MODE,
+                "continuity_mode": continuity,
                 "continuity_source_segment_key": None if idx == 0 else f"seg-{sp.ordinal - 1:02d}",
                 "prompt_text": prompt_text,
                 "reference_bindings": seg_bindings,
@@ -2376,14 +2418,21 @@ def start_mv_production_run(
     if not all_segs:
         raise HTTPException(409, {"code": "MV_SEGMENTS_EMPTY", "message": "时间轴没有任何片段。"})
 
-    if scope_kind == "segments" and segment_keys:
-        wanted = set(segment_keys)
+    if scope_kind == "segments":
+        wanted = set(segment_keys or [])
         target_segs = [s for s in all_segs if s.segment_key in wanted]
-        if not target_segs:
-            raise HTTPException(400, {"code": "MV_SEGMENTS_NOT_FOUND", "message": "未匹配到指定的重拍片段。"})
-    else:
+        missing = wanted.difference(s.segment_key for s in target_segs)
+        if not wanted or missing:
+            raise HTTPException(400, {
+                "code": "MV_SEGMENTS_NOT_FOUND", "message": "请指定当前时间轴上有效的重拍片段，本次未排队。",
+                "missing_segment_keys": sorted(missing),
+            })
+    elif scope_kind == "all" and not segment_keys:
         target_segs = list(all_segs)
-        scope_kind = "all"
+    else:
+        raise HTTPException(400, {
+            "code": "MV_RUN_SCOPE_INVALID", "message": "全片生产不指定片段；局部重拍请使用 segments 并指定片段。",
+        })
 
     # A work still carrying a retired continuation strategy is never produced again; the same
     # message the workbench shows is the refusal here.
@@ -2398,11 +2447,16 @@ def start_mv_production_run(
         seed_override=seed_override,
     )
     if client_key:
+        scoped_key = _mv_run_key(project_id, client_key)
         existing_run = db.scalar(
             select(MVProductionRun).where(
                 MVProductionRun.project_id == project_id,
-                MVProductionRun.idempotency_key == _mv_run_key(project_id, client_key),
-            )
+                or_(
+                    MVProductionRun.idempotency_key == scoped_key,
+                    # Before 0015 the client key was stored verbatim without a request hash.
+                    and_(MVProductionRun.idempotency_key == client_key, MVProductionRun.request_sha256.is_(None)),
+                ),
+            ).order_by((MVProductionRun.idempotency_key == scoped_key).desc()).limit(1)
         )
         if existing_run is not None:
             if existing_run.request_sha256 != request_sha:
@@ -2411,7 +2465,9 @@ def start_mv_production_run(
                     {
                         "code": "MV_IDEMPOTENCY_KEY_REUSED",
                         "message": (
-                            "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段或种子不同），"
+                            "历史请求缺少身份摘要，请先核对原批次，不要重复发起。"
+                            if not existing_run.request_sha256
+                            else "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段或种子不同），"
                             "不会复用旧批次；请换一个幂等键后重新发起。"
                         ),
                         "run_id": existing_run.id,
@@ -3691,7 +3747,7 @@ def get_mv_workspace_overview(
                         "compiled_prompt_sha256": s.compiled_prompt_sha256,
                         "compiler_version": s.compiler_version,
                         "reference_bindings": s.reference_bindings_json,
-                        "performance_plan": s.performance_plan_json,
+                        "performance_plan": _director_plan(s),
                         "performance_projection": perf_projections_by_key.get(s.segment_key),
                         "performance_advice": perf_advice_by_key.get(s.segment_key, []),
                         "seed": s.seed,

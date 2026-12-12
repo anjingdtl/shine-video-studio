@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Check, Film, Lock, Music, Pause, Play, RefreshCw, Scissors,
   Settings2, Sparkles, Upload, Video,
@@ -22,8 +22,8 @@ import { SegmentPerformanceEditor } from './SegmentPerformanceEditor';
 import './mv.css';
 
 const MV_STAGES: Array<{ key: MVStageKey; num: string; label: string; hint: string }> = [
-  { key: 'creative', num: '①', label: '音乐与创意', hint: '导入原始母带、素材与导演意图' },
-  { key: 'timeline', num: '②', label: '音乐导演与排片', hint: '唯一音乐时间轴 · AI初排与手工编辑' },
+  { key: 'creative', num: '①', label: '音乐与创意', hint: '选歌曲、加人物、定风格' },
+  { key: 'timeline', num: '②', label: '音乐导演与排片', hint: '试听、调整镜头和演唱分工' },
   { key: 'produce', num: '③', label: 'MV 独立制片', hint: 'Audio Lock 逐段出片与局部重拍' },
   { key: 'deliver', num: '④', label: '成片与交付', hint: '母带主时钟同步预览与高保真封装' },
 ];
@@ -95,6 +95,78 @@ type Props = {
   onMessage?: (text: string) => void;
 };
 
+// Native timeupdate is intentionally coarse. It updates the scrubber, not the cut:
+// read the same master on animation frames and keep the next muted take decoded.
+function MVSyncPreview({ timeline, audioRef, playing, playheadS }: {
+  timeline: NonNullable<MVOverview['timeline']>;
+  audioRef: { current: HTMLAudioElement | null };
+  playing: boolean;
+  playheadS: number;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [index, setIndex] = useState(0);
+  const segment = timeline.segments[index];
+  const fps = timeline.fps_num / timeline.fps_den;
+  const takes = timeline.segments.slice(index, index + 2).map((seg) =>
+    seg.candidates.find((c) => c.id === seg.active_candidate_job_id && c.status === 'PASSED'));
+  const activeId = takes[0]?.id;
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    return () => { if (video && !video.paused) video.pause(); };
+  }, [activeId]);
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    const master = audioRef.current;
+    let frame = 0;
+    const sync = () => {
+      const running = playing && master && !master.paused;
+      const time = running ? master.currentTime : playheadS;
+      const position = Math.min(Math.floor(time * fps), timeline.total_frames - 1);
+      if (!segment || position < segment.start_frame || position >= segment.end_frame) {
+        const next = timeline.segments.findIndex((s) => s.start_frame <= position && position < s.end_frame);
+        if (next >= 0) setIndex(next);
+        return;
+      }
+      if (!video) return;
+      const offset = Math.max(0, Math.min(time - segment.start_frame / fps, (segment.target_frames - 1) / fps));
+      if (!video.seeking && Math.abs(video.currentTime - offset) > (running ? 1.5 / fps : 0.001)) {
+        video.currentTime = offset;
+      }
+      if (running && video.paused && !video.ended) void video.play().catch(() => undefined);
+      if (!running && !video.paused) video.pause();
+    };
+    const tick = () => {
+      sync();
+      if (playing) frame = window.requestAnimationFrame(tick);
+    };
+    tick();
+    video?.addEventListener('loadedmetadata', sync);
+    video?.addEventListener('seeked', sync);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      video?.removeEventListener('loadedmetadata', sync);
+      video?.removeEventListener('seeked', sync);
+    };
+  }, [activeId, audioRef, fps, playing, playheadS, segment, timeline]);
+
+  return (
+    <>
+      {takes.map((take, i) => take?.media_url && (
+        <video key={take.id} ref={i === 0 ? videoRef : undefined} hidden={i !== 0}
+          src={take.media_url} muted playsInline preload="auto" />
+      ))}
+      {!takes[0]?.media_url && (
+        <div className="mv-sync-placeholder">
+          <Film size={32} style={{ opacity: 0.5 }} />
+          <p>当前片段（{segment ? `#${segment.ordinal} ${segment.segment_key}` : '—'}）尚未生产完成</p>
+        </div>
+      )}
+    </>
+  );
+}
+
 export function MVStudioApp({
   projectId,
   initialStage,
@@ -126,7 +198,7 @@ export function MVStudioApp({
   // Timeline editing state
   const [draftSegments, setDraftSegments] = useState<MVSegmentPayload[]>([]);
   const [draftPerformance, setDraftPerformance] = useState<MVMusicPerformance | null>(null);
-  const draftBase = useRef<{ revision: number; masterSha: string } | null>(null);
+  const draftBase = useRef<{ revision: number; masterSha: string; segments: MVSegmentPayload[] } | null>(null);
   const [selectedSegKey, setSelectedSegKey] = useState<string>('');
   const [splitAtSeconds, setSplitAtSeconds] = useState<string>('');
   const [proposal, setProposal] = useState<MVProposal | null>(null);
@@ -138,7 +210,6 @@ export function MVStudioApp({
 
   // Master-clock synced preview (shared with lyrics/cluster audition)
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const playRangeEndRef = useRef<number | null>(null);
   const pendingAudioSeek = useRef<{ masterTime: number; resume: boolean } | null>(null);
   const [auditionSource, setAuditionSource] = useState<'master' | 'vocals'>('master');
@@ -154,19 +225,21 @@ export function MVStudioApp({
     onMessage?.(msg);
   }, [onMessage]);
 
-  const syncLocalFromOverview = useCallback((ov: MVOverview, resetDrafts: boolean) => {
+  const syncLocalFromOverview = useCallback((ov: MVOverview, resetDrafts: boolean, keepSettings = false) => {
     setOverview(ov);
     if (!resetDrafts) return;
-    setDirectorIntent(ov.settings.director_intent);
-    setLyricsText(ov.settings.lyrics_text);
-    setSongLanguage(ov.settings.song_language);
-    setResolutionKey(`${ov.settings.width}x${ov.settings.height}`);
-    setFpsKey(`${ov.settings.fps_num}/${ov.settings.fps_den}`);
-    setMaxSegmentS(ov.settings.max_segment_s);
-    setAudioLockMode(ov.settings.audio_lock_mode);
-    setAcceleratorId(ov.settings.accelerator_id);
+    if (!keepSettings) {
+      setDirectorIntent(ov.settings.director_intent);
+      setLyricsText(ov.settings.lyrics_text);
+      setSongLanguage(ov.settings.song_language);
+      setResolutionKey(`${ov.settings.width}x${ov.settings.height}`);
+      setFpsKey(`${ov.settings.fps_num}/${ov.settings.fps_den}`);
+      setMaxSegmentS(ov.settings.max_segment_s);
+      setAudioLockMode(ov.settings.audio_lock_mode);
+      setAcceleratorId(ov.settings.accelerator_id);
+    }
+    setProposal(null);
     if (ov.timeline && ov.master) {
-      draftBase.current = { revision: ov.timeline.revision_no, masterSha: ov.master.sha256 };
       const nextDraft: MVSegmentPayload[] = ov.timeline.segments.map((s) => ({
         segment_key: s.segment_key,
         start_sample: s.start_sample,
@@ -181,6 +254,7 @@ export function MVStudioApp({
         seed: s.seed,
         locked_by_user: s.locked_by_user,
       }));
+      draftBase.current = { revision: ov.timeline.revision_no, masterSha: ov.master.sha256, segments: nextDraft };
       setDraftSegments(nextDraft);
       setDraftPerformance(ov.timeline.music_performance ?? null);
       setSelectedSegKey((prev) =>
@@ -217,6 +291,7 @@ export function MVStudioApp({
   }, [initialStage]);
 
   const switchStage = (next: MVStageKey) => {
+    if (next === 'deliver') playRangeEndRef.current = null;
     if (stage === 'timeline' && next !== 'timeline' && auditionSource === 'vocals') handleChangeAuditionSource('master');
     setStage(next);
     window.history.replaceState(null, '', `#mv/${next}`);
@@ -257,45 +332,6 @@ export function MVStudioApp({
     [draftSegments, selectedSegKey],
   );
   const selectedDraft = selectedDraftIndex >= 0 ? draftSegments[selectedDraftIndex] : null;
-
-  // Master-clock segment lookup for synchronized preview
-  const previewSeg = useMemo(() => {
-    if (!overview?.timeline || !overview.master) return null;
-    const sample = Math.min(
-      Math.max(0, Math.floor(playheadS * overview.master.sample_rate)),
-      Math.max(0, overview.master.decoded_samples - 1),
-    );
-    return (
-      overview.timeline.segments.find((s) => sample >= s.start_sample && sample < s.end_sample)
-      ?? overview.timeline.segments[overview.timeline.segments.length - 1]
-      ?? null
-    );
-  }, [overview, playheadS]);
-
-  const previewCandidate = useMemo(() => {
-    if (!previewSeg) return null;
-    return previewSeg.candidates.find((c) => c.id === previewSeg.active_candidate_job_id && c.status === 'PASSED') ?? null;
-  }, [previewSeg]);
-
-  // Synchronize muted video element strictly to master audio clock
-  useEffect(() => {
-    const vid = videoRef.current;
-    const aud = audioRef.current;
-    if (!vid || !previewSeg || !previewCandidate?.media_url) return;
-    const localOffset = Math.max(0, playheadS - previewSeg.start_s);
-    if (Math.abs((vid.currentTime || 0) - localOffset) > 0.18) {
-      try {
-        vid.currentTime = localOffset;
-      } catch {
-        // Ignore seek before metadata loaded
-      }
-    }
-    if (aud && !aud.paused && vid.paused) {
-      void vid.play().catch(() => undefined);
-    } else if ((!aud || aud.paused) && !vid.paused) {
-      vid.pause();
-    }
-  }, [playheadS, previewSeg, previewCandidate]);
 
   const toggleMasterPlayback = () => {
     const aud = audioRef.current;
@@ -395,8 +431,8 @@ export function MVStudioApp({
     setError('');
     try {
       const res = await mvApi.uploadMaster(projectId, file);
-      syncLocalFromOverview(res.overview, true);
-      reportInfo(`原始歌曲母带「${file.name}」已导入并生成初始时间轴（源字节保持不变）。`);
+      syncLocalFromOverview(res.overview, true, true);
+      reportInfo(`已导入「${file.name}」，原曲保留。可先试听，再为歌曲配上画面。`);
     } catch (err) {
       setError(errMsg(err));
     } finally {
@@ -419,7 +455,27 @@ export function MVStudioApp({
     }
   };
 
-  const handleSaveSettings = async () => {
+  // All draft edits replace the array. Never auto-arrange over a local edit, an
+  // existing arrangement or another tab's newer revision.
+  const hasDraftEdits = draftBase.current?.segments !== draftSegments
+    || draftPerformance !== (overview?.timeline?.music_performance ?? null);
+  const freshImport = overview?.timeline?.source_kind === 'initial_import'
+    && !overview.timeline.music_performance && !proposal && !hasDraftEdits
+    && overview.timeline.revision_no === draftBase.current?.revision
+    && overview.timeline.segments.every((s) => !s.locked_by_user && !s.prompt_text
+      && !s.reference_bindings.length && !s.performance_plan && !s.candidates.length);
+  const autoArrange = freshImport && overview.references.some((r) => r.role === 'subject' && r.family === 'image');
+
+  const applyArrangement = async (suggestion: MVProposal, revision: number) => {
+    const res = await mvApi.applyProposal(projectId, {
+      expected_revision_no: revision,
+      segments: suggestion.segments,
+    });
+    syncLocalFromOverview(res.overview, true);
+    return res;
+  };
+
+  const handleSaveSettings = async (continueToTimeline = false) => {
     setBusy(true);
     setError('');
     try {
@@ -437,8 +493,25 @@ export function MVStudioApp({
         director_intent: directorIntent,
         lyrics_text: lyricsText,
       });
-      syncLocalFromOverview(ov, true);
-      reportInfo('MV 创意与制作参数已保存。');
+      const sameTimeline = ov.timeline?.id === overview?.timeline?.id;
+      syncLocalFromOverview(ov, !sameTimeline && !hasDraftEdits);
+      reportInfo('设置已保存。');
+      if (!continueToTimeline || !ov.timeline) return;
+      if (autoArrange && sameTimeline) {
+        const suggestion = await mvApi.proposeTimeline(projectId, {
+          director_intent: ov.settings.director_intent, use_llm: false,
+        });
+        if (suggestion.master_id === ov.timeline.master_id) {
+          const res = await applyArrangement(suggestion, ov.timeline.revision_no);
+          const { timeline, references } = res.overview;
+          const binding = timeline?.segments[0]?.reference_bindings[0];
+          reportInfo(`已排好 ${timeline?.segments.length} 个镜头，可试听、调整。`
+            + (binding?.name ? `首镜已预填「${binding.name}」。` : '')
+            + (binding?.role !== 'subject' || references.filter((r) => r.role === 'subject').length > 1
+              ? '请在下方核对谁唱哪一段。' : '满意后再去「③ MV 独立制片」开拍。'));
+        }
+      }
+      switchStage('timeline');
     } catch (err) {
       setError(errMsg(err));
     } finally {
@@ -575,12 +648,7 @@ export function MVStudioApp({
     setBusy(true);
     setError('');
     try {
-      const res = await mvApi.applyProposal(projectId, {
-        expected_revision_no: overview.timeline.revision_no,
-        segments: proposal.segments,
-      });
-      syncLocalFromOverview(res.overview, true);
-      setProposal(null);
+      const res = await applyArrangement(proposal, overview.timeline.revision_no);
       reportInfo(`已应用排片建议至时间轴 v${res.revision_no}（手工锁定段保持不变）。`);
     } catch (err) {
       setError(errMsg(err));
@@ -630,7 +698,7 @@ export function MVStudioApp({
       const res = await mvApi.selectCandidate(projectId, segmentKey, jobId);
       syncLocalFromOverview(res.overview, false);
       const staleNote = res.invalidated_dependant_job_ids.length
-        ? `（已标记 ${res.invalidated_dependant_job_ids.length} 个直接依赖下游候选待重拍）`
+        ? `（${res.invalidated_dependant_job_ids.length} 个旧候选不再匹配新的上游画面）`
         : '';
       reportInfo(`已切换片段 ${segmentKey} 的成片采用版本${staleNote}。`);
     } catch (err) {
@@ -780,14 +848,15 @@ export function MVStudioApp({
       {/* ==================== STAGE 1: 音乐与创意 ==================== */}
       <section hidden={stage !== 'creative'} className="mv-grid-2" aria-label="音乐与创意">
         <div className="mv-card">
-          <h2>1. 原始歌曲母带（源字节永久受保护）</h2>
+          <h2>1. 选一首歌</h2>
           <p style={{ margin: 0, opacity: 0.8, fontSize: '0.84rem' }}>
-            支持 WAV / FLAC / MP3 等 FFmpeg 可解码格式。母带文件永不转码覆盖，H3 生成音轨永不进入成片。
+            支持 WAV、FLAC、MP3 等格式。成片使用你的原曲，不会改写原文件。
           </p>
           <label className="btn-primary" style={{ width: 'fit-content', cursor: 'pointer' }}>
-            <Upload size={14} /> {master ? '导入新版本母带' : '上传原始歌曲母带'}
+            <Upload size={14} /> {master ? '更换歌曲版本' : '导入歌曲'}
             <input
               type="file"
+              aria-label="导入歌曲"
               accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg"
               style={{ display: 'none' }}
               disabled={busy}
@@ -800,14 +869,7 @@ export function MVStudioApp({
 
           {master ? (
             <>
-              <div className="mv-meta-grid">
-                <div className="mv-meta-item"><small>当前版本</small><b>v{master.version_no} · {master.filename}</b></div>
-                <div className="mv-meta-item"><small>精确时长</small><b>{fmtTime(master.duration_s)} ({master.duration_s.toFixed(3)}s)</b></div>
-                <div className="mv-meta-item"><small>采样率 / 声道</small><b>{master.sample_rate} Hz / {master.channels}ch</b></div>
-                <div className="mv-meta-item"><small>编码 / 位深</small><b>{master.codec} / {master.bit_depth ? `${master.bit_depth}-bit` : '未提供'}</b></div>
-                <div className="mv-meta-item"><small>解码样本数</small><b>{master.decoded_samples.toLocaleString()}</b></div>
-                <div className="mv-meta-item"><small>母带 SHA-256</small><b>{master.sha256.slice(0, 12)}…</b></div>
-              </div>
+              <strong>v{master.version_no} · {master.filename}</strong>
               <div className="mv-row">
                 <button type="button" className="btn-secondary" onClick={toggleMasterPlayback}>
                   {isPlaying ? <><Pause size={14} /> 暂停试听</> : <><Play size={14} /> 试听原母带</>}
@@ -817,12 +879,21 @@ export function MVStudioApp({
                   {overview.analysis?.estimated_bpm ? ` · 参考 BPM ≈ ${overview.analysis.estimated_bpm}` : ''}
                 </span>
               </div>
+              <details className="mv-prep-options">
+                <summary>原曲信息</summary>
+                <div className="mv-meta-grid">
+                  <div className="mv-meta-item"><small>精确时长</small><b>{master.duration_s.toFixed(3)}s</b></div>
+                  <div className="mv-meta-item"><small>采样率 / 声道</small><b>{master.sample_rate} Hz / {master.channels}ch</b></div>
+                  <div className="mv-meta-item"><small>编码 / 位深</small><b>{master.codec} / {master.bit_depth ? `${master.bit_depth}-bit` : '未提供'}</b></div>
+                  <div className="mv-meta-item"><small>解码样本数</small><b>{master.decoded_samples.toLocaleString()}</b></div>
+                  <div className="mv-meta-item"><small>母带 SHA-256</small><b>{master.sha256.slice(0, 12)}…</b></div>
+                </div>
+              </details>
             </>
-          ) : (
-            <p style={{ opacity: 0.7 }}>尚未导入歌曲。导入后即可直接进入人工或 AI 排片。</p>
-          )}
+          ) : null}
 
-          <h3>2. 人物、场景与参考素材</h3>
+          <h3>2. 谁来演？</h3>
+          <small>先上传主唱照片，就能按音乐自动安排镜头。场景、服装和其他人物可以稍后再加。</small>
           <div className="mv-row">
             <label className="btn-secondary" style={{ cursor: 'pointer' }}>
               <Upload size={14} /> 上传人物参考图
@@ -855,7 +926,7 @@ export function MVStudioApp({
                     <video className="mv-ref-thumb" src={r.media_url} muted />
                   )}
                   <b style={{ fontSize: '0.8rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.name}</b>
-                  <small style={{ opacity: 0.7 }}>{r.role} · {r.family}</small>
+                  <small style={{ opacity: 0.7 }}>{r.role === 'subject' ? '人物' : '参考素材'} · {r.family === 'image' ? '图片' : '视频'}</small>
                 </div>
               ))}
             </div>
@@ -863,36 +934,46 @@ export function MVStudioApp({
         </div>
 
         <div className="mv-card">
-          <h2>3. 导演意图与 MV 制片规格</h2>
+          <h2>3. 想拍成什么样？</h2>
           <label className="mv-field">
-            <span>导演整体意图（自然语言描述风格、场景、情绪与镜头氛围）</span>
+            <span>用一句话描述画面和氛围（可选）</span>
             <textarea
-              rows={4}
+              rows={3}
               value={directorIntent}
               onChange={(e) => setDirectorIntent(e.target.value)}
               placeholder="例如：霓虹雨夜天台与废弃剧院交替，暖金逆光，镜头随副歌渐进推近，人物自然抒情演唱…"
             />
           </label>
           <label className="mv-field">
-            <span>可选歌词 / LRC 时间戳（仅辅助排片，不强转短剧对白）</span>
+            <span>画面方向</span>
+            <select value={resolutionKey} onChange={(e) => setResolutionKey(e.target.value)}>
+              <option value="1344x768">横屏 · 适合电脑和电视</option>
+              <option value="768x1344">竖屏 · 适合手机</option>
+              <option value="960x960">方形</option>
+            </select>
+          </label>
+          <details className="mv-prep-options" open={!!activeAnalysisTask}>
+            <summary>歌词与演唱语言（可选）{lyricsText.trim() ? ' · 已填写歌词' : ''}</summary>
+          <label className="mv-field">
+            <span>歌词（每行一句，副歌重复也要贴全）</span>
             <textarea
               rows={4}
               value={lyricsText}
               onChange={(e) => setLyricsText(e.target.value)}
-              placeholder="[00:00.00] 粘贴 LRC 或纯文本歌词（可留空）"
+              placeholder="直接粘贴歌词，不用写时间。留空时由本机尝试听写。"
             />
           </label>
           {master && overview.audio_analysis && (
-            <div className="mv-advisory info" data-testid="mv-stage1-audio-analysis-status">
+            <div className="mv-prep-next" data-testid="mv-stage1-audio-analysis-status">
               <div className="mv-row" style={{ justifyContent: 'space-between' }}>
                 <span>
                   {activeAnalysisTask
-                    ? (activeAnalysisTask.progress_message || '正在后台执行本机歌词对时与演唱者簇分析…')
+                    ? (activeAnalysisTask.status === 'QUEUED' ? '歌词匹配已排队，你可以先排片。' : '本机正在自动匹配歌词与人声。')
                     : overview.audio_analysis.current_analysis?.report
-                      ? '本机歌词对时与歌手簇建议已就绪，可在「② 音乐导演与排片」试听并采用。'
+                      ? '匹配结果已就绪，到「② 音乐导演与排片」逐句试听。'
                       : overview.audio_analysis.capability_ready
-                        ? '本机歌词对时模型已就绪；保存歌词或在「② 排片」可启动分析。'
-                        : '可选「歌词对时与演唱者建议」增强模型尚未安装（不影响手动 MV 排片与生产）。'}
+                        ? '保存歌词后自动匹配。没写歌词时，本机会尝试听写。'
+                        : '尚未安装歌词匹配工具。可以去基础配置安装，不影响先排片。'}
                 </span>
                 <div className="mv-row">
                   {overview.audio_analysis.current_analysis?.report?.asr_draft_text && (
@@ -904,11 +985,11 @@ export function MVStudioApp({
                         const draft = overview.audio_analysis?.current_analysis?.report?.asr_draft_text || '';
                         if (draft) {
                           setLyricsText(draft);
-                          reportInfo('已填入本机 ASR 识别草稿（识别建议），请核对并点击「保存设置」。');
+                          reportInfo('已填入本机听写草稿，请核对歌词后保存。');
                         }
                       }}
                     >
-                      填入 ASR 识别草稿（识别建议）
+                      填入听写草稿
                     </button>
                   )}
                   {!overview.audio_analysis.capability_ready && (
@@ -920,21 +1001,16 @@ export function MVStudioApp({
               </div>
             </div>
           )}
-          <div className="mv-form-grid">
             <label className="mv-field">
               <span>演唱语言</span>
               <input value={songLanguage} onChange={(e) => setSongLanguage(e.target.value)} />
             </label>
+          </details>
+          <details className="mv-prep-options">
+            <summary>高级设置 · {resolutionKey.replace('x', '×')} · 每镜最长 {maxSegmentS} 秒</summary>
+          <div className="mv-form-grid">
             <label className="mv-field">
-              <span>输出画幅</span>
-              <select value={resolutionKey} onChange={(e) => setResolutionKey(e.target.value)}>
-                <option value="1344x768">16:9 横屏 (1344×768)</option>
-                <option value="768x1344">9:16 竖屏 (768×1344)</option>
-                <option value="960x960">1:1 方形 (960×960)</option>
-              </select>
-            </label>
-            <label className="mv-field">
-              <span>目标帧率（有理数）</span>
+              <span>帧率</span>
               <select value={fpsKey} onChange={(e) => setFpsKey(e.target.value)}>
                 <option value="24/1">24 fps (H3 原生推荐)</option>
                 <option value="25/1">25 fps (PAL)</option>
@@ -968,15 +1044,23 @@ export function MVStudioApp({
               </select>
             </label>
           </div>
+          </details>
+          <small className="mv-prep-next">
+            {!master ? '导入歌曲后就能排片。也可以先保存想法。'
+              : autoArrange
+                ? `按音乐节奏分镜，自动填写参考图和镜头描述。${overview.references.filter((r) => r.role === 'subject').length > 1 ? '多人演唱请在下一步安排分工。' : ''}可再修改，不会自动开拍。`
+                : freshImport ? '可在下一步手动分镜、选择人物，或从素材库选图。'
+                  : '保留当前分镜与演唱分工，不会重新排片。'}
+          </small>
           <div className="mv-row">
-            <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleSaveSettings()}>
-              保存设置
-            </button>
             {master && (
-              <button type="button" className="btn-secondary" onClick={() => switchStage('timeline')}>
-                前往 ② 音乐导演与排片 →
+              <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleSaveSettings(true)}>
+                {autoArrange ? '保存并自动排片 →' : '保存并继续排片 →'}
               </button>
             )}
+            <button type="button" className={master ? 'btn-secondary' : 'btn-primary'} disabled={busy} onClick={() => void handleSaveSettings()}>
+              保存设置
+            </button>
           </div>
         </div>
       </section>
@@ -995,10 +1079,14 @@ export function MVStudioApp({
             <div className="mv-card">
               <div className="mv-row" style={{ justifyContent: 'space-between' }}>
                 <div>
-                  <h2>唯一音乐时间轴（v{timeline.revision_no} · 共 {timeline.total_frames} 帧 · 尾差 {(timeline.tail_residual_s * 1000).toFixed(1)} ms）</h2>
+                  <h2>试听与分镜 · {draftSegments.length} 个镜头</h2>
                   <small style={{ opacity: 0.75 }}>
-                    所有区间以母带采样坐标为唯一事实，总帧数覆盖母带末尾，无累积漂移。
+                    点波形试听，点镜头调整画面。只需改你不满意的部分。
                   </small>
+                  <details className="mv-timing-detail">
+                    <summary>时间轴信息</summary>
+                    <small>v{timeline.revision_no} · 共 {timeline.total_frames} 帧 · 尾差 {(timeline.tail_residual_s * 1000).toFixed(1)} ms</small>
+                  </details>
                 </div>
                 <div className="mv-row">
                   <button type="button" className="btn-secondary" onClick={toggleMasterPlayback}>
@@ -1008,7 +1096,7 @@ export function MVStudioApp({
                     <Sparkles size={14} /> AI 导演初排
                   </button>
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handlePropose(false)}>
-                    按能量低谷自动分段
+                    按音乐节奏分镜
                   </button>
                   <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleSaveTimeline()}>
                     保存时间轴
@@ -1082,7 +1170,7 @@ export function MVStudioApp({
                         }}
                       >
                         <strong style={{ fontSize: '0.8rem' }}>
-                          #{idx + 1} {seg.locked_by_user ? '🔒' : ''} {seg.performance_mode}
+                          #{idx + 1} {seg.locked_by_user ? '🔒' : ''} {PERF_LABELS[seg.performance_mode].split(' ')[0]}
                         </strong>
                         <small>
                           {(seg.start_sample / master.sample_rate).toFixed(1)}s–{(seg.end_sample / master.sample_rate).toFixed(1)}s
@@ -1115,6 +1203,7 @@ export function MVStudioApp({
               onGoSetup={onGoSetup}
               busy={busy}
               lockedCount={draftSegments.filter((s) => s.locked_by_user).length}
+              samplesPerFrame={master.sample_rate * timeline.fps_den / timeline.fps_num}
             />
 
             {selectedDraft && (
@@ -1425,9 +1514,14 @@ export function MVStudioApp({
                 </>
               )}
               {!activeRun && overview.runs[0]?.status === 'PAUSED' && (
-                <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleControlRun(overview.runs[0].id, 'resume')}>
-                  恢复生产
-                </button>
+                <>
+                  <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleControlRun(overview.runs[0].id, 'resume')}>
+                    恢复生产
+                  </button>
+                  <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleControlRun(overview.runs[0].id, 'cancel')}>
+                    取消剩余任务（保留已完成镜头）
+                  </button>
+                </>
               )}
               <button type="button" className="btn-secondary" onClick={() => switchStage('deliver')}>
                 前往 ④ 成片与交付 →
@@ -1550,19 +1644,8 @@ export function MVStudioApp({
           </small>
           <div className="mv-sync-stage">
             <div className="mv-sync-viewport">
-              {previewCandidate?.media_url ? (
-                <video
-                  ref={videoRef}
-                  key={previewCandidate.id}
-                  src={previewCandidate.media_url}
-                  muted
-                  playsInline
-                />
-              ) : (
-                <div className="mv-sync-placeholder">
-                  <Film size={32} style={{ opacity: 0.5 }} />
-                  <p>当前片段（{previewSeg ? `#${previewSeg.ordinal} ${previewSeg.segment_key}` : '—'}）尚未生产完成</p>
-                </div>
+              {stage === 'deliver' && timeline && (
+                <MVSyncPreview timeline={timeline} audioRef={audioRef} playing={isPlaying} playheadS={playheadS} />
               )}
             </div>
 
