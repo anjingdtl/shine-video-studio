@@ -4071,6 +4071,7 @@ class H3PromptCompiler:
         continuity_mode: str = "independent",
         pre_roll_s: float = 0.0,
         song_language: str = "Chinese",
+        performance_projection: dict[str, Any] | None = None,
     ) -> CompiledPrompt:
         """Compile an MV Ref2VA prompt under the single H3PromptCompiler authority.
 
@@ -4082,8 +4083,12 @@ class H3PromptCompiler:
           dramatic performance, or pure environment visuals without forcing singing.
         - Preserves the user's natural director prompt verbatim while binding
           official ``<Picture i>`` / ``<Video k>`` reference slots deterministically.
+        - When ``performance_projection`` supplies explicit adopted role staging,
+          compiles under ``MV_COMPILER_VERSION_PERFORMANCE`` (1.4.0) with explicit
+          per-character singing/listening/off-screen clauses mapped to request-local
+          ``<Picture N>`` labels and physical render-window coordinates.
         """
-        from shine.mv import MV_COMPILER_VERSION, MV_PERFORMANCE_MODES
+        from shine.mv import MV_COMPILER_VERSION, MV_COMPILER_VERSION_PERFORMANCE, MV_PERFORMANCE_MODES
 
         perf = str(performance_mode or "singing").strip().lower()
         if perf not in MV_PERFORMANCE_MODES:
@@ -4096,6 +4101,7 @@ class H3PromptCompiler:
         subject_lines: list[str] = []
         defined_labels: set[str] = set()
         label_map: dict[str, str] = {}
+        ref_identity_to_label: dict[str, str] = {}
         singer_label: str | None = None
         continuity_label: str | None = None
 
@@ -4104,11 +4110,21 @@ class H3PromptCompiler:
             role = str(item.get("role") or "subject").strip().lower()
             name = str(item.get("name") or item.get("role_label") or "").strip()
             asset_id = str(item.get("asset_id") or item.get("id") or "")
+            lib_ver_id = str(item.get("library_version_id") or "")
+            entity_id = str(item.get("entity_id") or "")
             if family == "image":
                 img_idx += 1
                 label = f"<Picture {img_idx}>"
                 defined_labels.add(label)
                 label_map[label] = asset_id or label
+                if asset_id:
+                    ref_identity_to_label[f"asset:{asset_id}"] = label
+                    ref_identity_to_label[asset_id] = label
+                if lib_ver_id:
+                    ref_identity_to_label[f"library:{lib_ver_id}"] = label
+                    ref_identity_to_label[lib_ver_id] = label
+                if entity_id:
+                    ref_identity_to_label[f"entity:{entity_id}"] = label
                 if role in {"continuity", "continuity_derivative"}:
                     continuity_label = label
                     subject_lines.append(
@@ -4118,7 +4134,8 @@ class H3PromptCompiler:
                 elif role in {"scene", "location", "environment", "plate"}:
                     desc = name or "the music video setting"
                     subject_lines.append(
-                        f"{label} defines the environment, architecture, and lighting mood for {desc}."
+                        f"{label} defines the environment, architecture, and lighting mood for {desc}; it is an "
+                        "environment reference only and is never shown as a frame of this segment."
                     )
                 elif role in {"outfit", "prop", "costume"}:
                     desc = name or "the featured outfit/prop"
@@ -4137,7 +4154,9 @@ class H3PromptCompiler:
                 label_map[label] = asset_id or label
                 desc = name or "motion and staging reference"
                 subject_lines.append(
-                    f"{label} provides visual continuity and rhythm/motion reference ({desc})."
+                    f"{label} is the previous segment's clip, used only as a continuity reference for lighting, "
+                    f"staging, and motion rhythm ({desc}); its frames are never reproduced and this segment "
+                    "opens on its own described framing."
                 )
 
         if img_idx == 0 and vid_idx == 0:
@@ -4201,48 +4220,199 @@ class H3PromptCompiler:
                 "no new camera angle, no re-framing, and no pose reset at 00:00.000. "
             )
 
-        intent_clause = f"Visual direction: {intent_prose}. " if intent_prose else ""
-        if perf == "singing":
-            perf_clause = (
-                f"The performer sings naturally in {canonical_spoken_language(song_language)} "
-                "with mouth movement, phrasing, breath, and emotional cadence synchronized to the locked input audio."
-            )
-            soundscape = (
-                "Synchronized vocal singing performance locked directly to the input music track; "
-                "natural lip movement matching the singing phrases and closed or relaxed lips "
-                "during instrumental pauses."
-            )
-            music_section = (
-                "Locked input song soundtrack governs rhythm, phrasing, and vocal timing throughout the clip."
-                if audio_lock_mode in {"latent_mask", "add_guide"}
-                else "Music-driven performance rhythm matching the segment mood."
-            )
-        elif perf == "dance":
-            perf_clause = (
-                "Natural rhythmic dance movement aligned to the musical beat; "
-                "natural closed or relaxed expression without scripted dialogue."
-            )
-            soundscape = "Locked music rhythm driving natural choreography and body motion."
-            music_section = (
-                "Locked input song soundtrack governs dance tempo and transitions."
-                if audio_lock_mode in {"latent_mask", "add_guide"}
-                else "Upbeat rhythmic music video performance."
-            )
-        elif perf == "plate":
-            perf_clause = "Pure atmospheric environment and lighting motion; no singing or dialogue."
-            soundscape = "Quiet atmospheric environment matching the musical mood."
-            music_section = "N/A"
-        else:
-            perf_clause = (
+        # The segment's own shot description leads; the project-wide direction follows it, so the
+        # model reads the first frame it has to produce before any global stage description.
+        intent_clause = (
+            f" Overall visual direction for the whole music video: {intent_prose}." if intent_prose else ""
+        )
+        # Deterministic first frame.  Without it the model sometimes opens on one of the bound
+        # reference pictures (measured: a near-copy of the scene plate) and only then cuts to the
+        # framing the segment actually describes.
+        first_frame_clause = ""
+        if perf != "plate":
+            if continuity_mode == "latent_hold":
+                # The opening is the previous segment's final moment carried over as kept latents,
+                # so it is already pinned; only the reference-sheet look has to be ruled out.
+                first_frame_clause = (
+                    "The first frame at 00:00.000 is the previous segment's final moment carried over intact "
+                    "and the shot continues forward from it; never show a reference picture, a character "
+                    "sheet, its panels, a split screen, or a collage in any frame, and keep this segment one "
+                    "continuous take with no cut inside it. "
+                )
+            else:
+                first_frame_clause = (
+                    "The first frame at 00:00.000 is already the framing described below with the performers in "
+                    "frame; never open on a reference picture, an empty stage plate, an establishing wide shot, "
+                    "a title, a split screen, or a collage, and keep this segment one continuous take with no cut "
+                    "inside it. "
+                )
+        def _resolve_target_label(target: dict[str, Any] | None) -> str | None:
+            if not isinstance(target, dict):
+                return None
+            for candidate_key in (
+                f"library:{target.get('library_version_id')}" if target.get("library_version_id") else "",
+                f"asset:{target.get('asset_id')}" if target.get("asset_id") else "",
+                f"entity:{target.get('entity_id')}" if target.get("entity_id") else "",
+                str(target.get("library_version_id") or ""),
+                str(target.get("asset_id") or ""),
+            ):
+                if candidate_key and candidate_key in ref_identity_to_label:
+                    return ref_identity_to_label[candidate_key]
+            return None
+
+        active_perf_contract = bool(
+            isinstance(performance_projection, dict)
+            and performance_projection.get("has_adopted_contract")
+        )
+        effective_compiler_version = (
+            MV_COMPILER_VERSION_PERFORMANCE if active_perf_contract else MV_COMPILER_VERSION
+        )
+
+        def _mode_texts() -> tuple[str, str, str]:
+            """The shot's own performance clause, soundscape and music line (the published 1.3.0 wording)."""
+            if perf == "singing":
+                return (
+                    f"The performer sings naturally in {canonical_spoken_language(song_language)} "
+                    "with mouth movement, phrasing, breath, and emotional cadence synchronized to the locked "
+                    "input audio.",
+                    "Synchronized vocal singing performance locked directly to the input music track; "
+                    "natural lip movement matching the singing phrases and closed or relaxed lips "
+                    "during instrumental pauses.",
+                    (
+                        "Locked input song soundtrack governs rhythm, phrasing, and vocal timing throughout the clip."
+                        if audio_lock_mode in {"latent_mask", "add_guide"}
+                        else "Music-driven performance rhythm matching the segment mood."
+                    ),
+                )
+            if perf == "dance":
+                return (
+                    "Natural rhythmic dance movement aligned to the musical beat; "
+                    "natural closed or relaxed expression without scripted dialogue.",
+                    "Locked music rhythm driving natural choreography and body motion.",
+                    (
+                        "Locked input song soundtrack governs dance tempo and transitions."
+                        if audio_lock_mode in {"latent_mask", "add_guide"}
+                        else "Upbeat rhythmic music video performance."
+                    ),
+                )
+            if perf == "plate":
+                return (
+                    "Pure atmospheric environment and lighting motion; no singing or dialogue.",
+                    "Quiet atmospheric environment matching the musical mood.",
+                    "N/A",
+                )
+            return (
                 "Natural cinematic acting and expression aligned with the song emotion, "
-                "without singing unless directed."
+                "without singing unless directed.",
+                "Natural cinematic narrative performance aligned with the music atmosphere.",
+                (
+                    "Locked input song soundtrack guides emotional pacing."
+                    if audio_lock_mode in {"latent_mask", "add_guide"}
+                    else "N/A"
+                ),
             )
-            soundscape = "Natural cinematic narrative performance aligned with the music atmosphere."
-            music_section = (
-                "Locked input song soundtrack guides emotional pacing."
-                if audio_lock_mode in {"latent_mask", "add_guide"}
-                else "N/A"
-            )
+
+        base_clause, base_soundscape, base_music_section = _mode_texts()
+        perf_clause, soundscape, music_section = base_clause, base_soundscape, base_music_section
+
+        if active_perf_contract and isinstance(performance_projection, dict):
+            phrase_clauses: list[str] = []
+            assigned_clauses: list[str] = []
+            held_guard_s = float(performance_projection.get("held_preroll_end_s") or 0.0)
+            if continuity_mode == "latent_hold" and held_guard_s > 0.0:
+                phrase_clauses.append(
+                    f"The held latent opening from 0.00s to {held_guard_s:.2f}s keeps the upstream performer "
+                    "state intact with no singer switch inside the held region."
+                )
+            for phrase in performance_projection.get("phrases") or []:
+                l_start = float(phrase.get("local_start_s", 0.0))
+                l_end = float(phrase.get("local_end_s", duration_s))
+                v_role = str(phrase.get("vocal_role") or "lead").strip().lower()
+                on_screen_labels = [
+                    lbl
+                    for lbl in (_resolve_target_label(t) for t in (phrase.get("on_screen_singers") or []))
+                    if lbl
+                ]
+                listener_labels = [
+                    lbl
+                    for lbl in (_resolve_target_label(t) for t in (phrase.get("listeners") or []))
+                    if lbl and lbl not in on_screen_labels
+                ]
+                off_screen_count = int(phrase.get("off_screen_singer_count") or 0)
+                time_tag = f"From {l_start:.2f}s to {l_end:.2f}s"
+                if v_role == "instrumental":
+                    pic_lbls = [lbl for lbl in defined_labels if lbl.startswith("<Picture")]
+                    all_lbls = sorted(set(listener_labels or pic_lbls))
+                    if all_lbls and perf != "plate":
+                        phrase_clauses.append(
+                            f"{time_tag}, instrumental passage with no vocals; "
+                            f"{', '.join(all_lbls)} keep lips closed and do not sing."
+                        )
+                    else:
+                        phrase_clauses.append(f"{time_tag}, instrumental passage with no singing.")
+                elif on_screen_labels:
+                    singers_str = " and ".join(on_screen_labels)
+                    role_desc = (
+                        "sing together in unison/harmony"
+                        if (len(on_screen_labels) > 1 or v_role in {"harmony", "unison", "overlap"})
+                        else ("deliver a brief vocal ad-lib" if v_role == "adlib" else "sings naturally")
+                    )
+                    part = (
+                        f"{time_tag}, {singers_str} {role_desc} in {canonical_spoken_language(song_language)} "
+                        "synchronized to the locked input audio"
+                    )
+                    if listener_labels:
+                        part += (
+                            f", while {', '.join(listener_labels)} listen silently "
+                            "with closed lips and do not lip-sync"
+                        )
+                    if off_screen_count > 0:
+                        part += " (an additional off-screen voice is present in the soundtrack)"
+                    phrase_clauses.append(part + ".")
+                    assigned_clauses.append(part + ".")
+                elif off_screen_count > 0:
+                    if listener_labels:
+                        phrase_clauses.append(
+                            f"{time_tag}, an off-screen vocalist sings on the soundtrack; "
+                            f"{', '.join(listener_labels)} remain non-singing with closed lips."
+                        )
+                    else:
+                        phrase_clauses.append(
+                            f"{time_tag}, an off-screen vocalist sings on the soundtrack; "
+                            "no on-screen performer lip-syncs."
+                        )
+            if perf == "singing":
+                # The adopted roles are the whole performance of a singing shot, in time order.
+                if phrase_clauses:
+                    perf_clause = " ".join(phrase_clauses)
+                    soundscape = (
+                        "Synchronized vocal performance locked directly to the input music track with explicit "
+                        "per-performer vocal roles; non-singing performers keep closed lips."
+                    )
+                    music_section = (
+                        "Locked input song soundtrack governs rhythm, phrasing, and assigned vocal timing "
+                        "throughout the clip."
+                        if audio_lock_mode in {"latent_mask", "add_guide"}
+                        else "Music-driven performance rhythm matching the segment mood."
+                    )
+                else:
+                    active_perf_contract = False
+                    effective_compiler_version = MV_COMPILER_VERSION
+            elif assigned_clauses:
+                # A narrative or dance shot keeps its own wording: only the intervals the plan
+                # casts explicitly are lip-synced, and nothing turns the shot into a singing one.
+                perf_clause = (
+                    f"{base_clause} Inside this shot, {' '.join(assigned_clauses)} "
+                    "Outside those intervals no on-screen performer lip-syncs, and every voice on the "
+                    "soundtrack is off-screen."
+                )
+                soundscape = (
+                    f"{base_soundscape} Only the explicitly cast performer lip-syncs, and only inside the "
+                    "cast intervals."
+                )
+            else:
+                active_perf_contract = False
+                effective_compiler_version = MV_COMPILER_VERSION
 
         if use_internal_cut:
             hold_ref = (
@@ -4270,14 +4440,14 @@ class H3PromptCompiler:
             )
             detailed = (
                 f"{shot1_block}\n"
-                f"{cut_intro} {intent_clause}{anchor_prefix}{cleaned_prose} {perf_clause}"
+                f"{cut_intro} {first_frame_clause}{anchor_prefix}{cleaned_prose} {perf_clause}{intent_clause}"
             ).strip()
         elif re.search(r"\[Shot\s+1\]", user_prose, flags=re.IGNORECASE):
-            detailed = f"{continuity_clause}{intent_clause}{user_prose}\n{perf_clause}".strip()
+            detailed = f"{continuity_clause}{first_frame_clause}{user_prose}\n{perf_clause}{intent_clause}".strip()
         else:
             detailed = (
-                f"[Shot 1] At 00:00.000: {continuity_clause}{intent_clause}"
-                f"{anchor_prefix}{user_prose} {perf_clause}"
+                f"[Shot 1] At 00:00.000: {continuity_clause}{first_frame_clause}"
+                f"{anchor_prefix}{user_prose} {perf_clause}{intent_clause}"
             ).strip()
 
         summary_text = (
@@ -4301,7 +4471,7 @@ class H3PromptCompiler:
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         return CompiledPrompt(
             mode=GenerationMode.REF2VA,
-            compiler_version=MV_COMPILER_VERSION,
+            compiler_version=effective_compiler_version,
             rule_version=RULE_VERSION,
             skill_sha256=SKILL_SHA256,
             base_rule_sha256=BASE_RULE_SHA256,

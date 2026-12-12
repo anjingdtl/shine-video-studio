@@ -772,11 +772,18 @@ MOSS_KREA2_COMPONENTS = (
 MOSS_FAST_LORA_COMPONENTS = ("moss-fast-lora",)
 MOSS_BASE_COMPONENTS = ("moss-base",)
 MOSS_OPTIONAL_COMPONENTS = (*MOSS_FAST_LORA_COMPONENTS, *MOSS_BASE_COMPONENTS)
+MV_AUDIO_CATALOG = "mv-audio-analysis-windows-x64"
+MV_AUDIO_COMPONENTS = (
+    "melband-roformer-vocals",
+    "qwen3-forced-aligner-0.6b",
+    "campplus-cn-common",
+    "mv-audio-wheels",
+)
 ALL_IMAGE_LORA_COMPONENTS = (*IMAGE_LORA_COMPONENTS, *CHARACTER_SHEET_COMPONENTS)
 OPTIONAL_INSTALL_COMPONENTS = frozenset({
     *REVIEW_COMPONENTS.values(), *RELAYVSR_COMPONENTS, RELAYVSR_CORE, *ALL_IMAGE_LORA_COMPONENTS,
     *MOSS_KREA2_COMPONENTS,
-    *MOSS_OPTIONAL_COMPONENTS, *H3_MOTION_LORA_COMPONENTS,
+    *MOSS_OPTIONAL_COMPONENTS, *H3_MOTION_LORA_COMPONENTS, *MV_AUDIO_COMPONENTS,
     "relayvsr-comfy-kitchen", "relayvsr-comfy-aimdo",
 })
 
@@ -864,6 +871,90 @@ def advisory_review_readiness(settings: Settings) -> dict:
             "code": None if model_ready and runtime_ready else "ADVISORY_REVIEW_RESOURCES_NOT_READY",
         }
     return result
+
+
+def mv_audio_analysis_readiness(settings: Settings) -> dict:
+    """Read-only inventory for the optional MV lyrics alignment & singer-cluster capability.
+
+    Optional enhancement only: missing files never block H3 or manual MV editing/production.
+    Reuses existing ``qwen3-asr-0.6b`` and ``setup/review-runtime`` in place.
+    """
+    try:
+        catalog = load_deployment_catalog(MV_AUDIO_CATALOG)
+        components = _component_map(catalog)
+    except (OSError, ValueError, KeyError, TypeError, HTTPException):
+        return {
+            "status": "UNKNOWN",
+            "optional": True,
+            "code": "MV_AUDIO_CATALOG_UNAVAILABLE",
+            "components": {},
+        }
+
+    review_root = settings.comfyops_dir / "setup" / "review-runtime"
+    mv_overlay_root = settings.comfyops_dir / "setup" / "mv-audio-runtime"
+    comp_status: dict[str, dict] = {}
+    all_present = True
+    total_present = 0
+    total_expected = 0
+    for cid in MV_AUDIO_COMPONENTS:
+        comp = components.get(cid)
+        files = comp.get("files", []) if comp else []
+        model_root = (settings.comfyops_dir / "isolated-packages" / cid).resolve()
+        present = 0
+        for item in files:
+            relative = Path(item.get("relative_path", ""))
+            try:
+                target = (model_root / relative).resolve(strict=True)
+                valid = (
+                    not relative.is_absolute()
+                    and ".." not in relative.parts
+                    and target.is_relative_to(model_root)
+                    and target.is_file()
+                    and target.stat().st_size == item.get("size")
+                )
+            except (OSError, ValueError, TypeError):
+                valid = False
+            present += int(valid)
+        expected = len(files)
+        total_present += present
+        total_expected += expected
+        ready = bool(expected) and present == expected
+        all_present = all_present and ready
+        comp_status[cid] = {
+            "ready": ready,
+            "files_present": present,
+            "files_expected": expected,
+            "revision": comp.get("revision") if comp else None,
+            "root": str(model_root),
+        }
+
+    asr_info = advisory_review_readiness(settings).get("ASR") or {}
+    asr_ready = asr_info.get("status") == "READY"
+    review_overlay_ready = (review_root / "qwen_asr").is_dir()
+    mv_overlay_ready = (mv_overlay_root / "audio_separator").is_dir() and (mv_overlay_root / "beartype").is_dir()
+    ready_all = all_present and review_overlay_ready and mv_overlay_ready
+    missing_parts: list[str] = []
+    for cid, info in comp_status.items():
+        if not info["ready"]:
+            missing_parts.append(cid)
+    if not review_overlay_ready:
+        missing_parts.append("review-runtime")
+    if not mv_overlay_ready:
+        missing_parts.append("mv-audio-runtime")
+    return {
+        "status": "READY" if ready_all else "NOT_READY",
+        "optional": True,
+        "code": None if ready_all else "MV_AUDIO_ANALYSIS_NOT_READY",
+        "model_files_present": total_present,
+        "model_files_expected": total_expected,
+        "asr_reused_ready": asr_ready,
+        "review_overlay_ready": review_overlay_ready,
+        "mv_overlay_ready": mv_overlay_ready,
+        "review_runtime_dir": str(review_root),
+        "mv_audio_runtime_dir": str(mv_overlay_root),
+        "components": comp_status,
+        "missing": missing_parts,
+    }
 
 
 def generate_configuration(db, settings: Settings, project_id: str | None, *,

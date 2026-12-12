@@ -612,4 +612,129 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     await screen.findByText('霓虹天台 MV');
     expect(screen.queryByTestId('mv-legacy-continuity')).toBeNull();
   });
+
+  it('loads lyrics/singer suggestions, supports intra-line split & overlap, and adopts atomically while protecting locked segments', async () => {
+    const base = makeOverview({
+      audio_analysis: {
+        capability_ready: true,
+        current_input_sha256: 'e'.repeat(64),
+        task: null,
+        current_analysis: {
+          id: 'an-enh-1',
+          source_task_id: 'task-1',
+          input_sha256: 'e'.repeat(64),
+          schema_version: 'mv.music-analysis/1',
+          status: 'READY',
+          vocals_media_url: '/api/v1/mv/projects/mv-p1/analyses/an-enh-1/vocals',
+          created_at: '2026-12-12T10:00:00Z',
+          report: {
+            audio_source: 'separated_vocals',
+            lyrics_source_text: '夜风轻轻吹过\n星光落在肩头',
+            lyrics_origin: 'forced_alignment',
+            asr_draft_text: '夜风轻轻吹过 星光落在肩头',
+            clusters: [
+              {
+                cluster_id: 'cluster-a',
+                singer_id: 'singer-a',
+                label: '歌手 A',
+                window_count: 3,
+                total_duration_s: 6.0,
+                representative_clips: [
+                  { window_id: 'w1', start_sample: 48000, end_sample: 144000, start_s: 1.0, end_s: 3.0 },
+                ],
+              },
+              {
+                cluster_id: 'cluster-b',
+                singer_id: 'singer-b',
+                label: '歌手 B',
+                window_count: 2,
+                total_duration_s: 4.0,
+                representative_clips: [],
+              },
+            ],
+            lyric_lines: [
+              {
+                line_id: 'line-1',
+                text: '夜风轻轻吹过',
+                start_sample: 48000,
+                end_sample: 192000,
+                origin: 'forced_alignment',
+              },
+            ],
+            vocal_spans: [
+              {
+                span_id: 'vs-1',
+                start_sample: 48000,
+                end_sample: 192000,
+                singer_ids: ['singer-a'],
+                vocal_role: 'lead',
+                origin: 'campplus_cluster',
+              },
+            ],
+          },
+        },
+      },
+    });
+    // Lock seg-01 so adoption MUST protect its reference_bindings
+    base.timeline!.segments[0].locked_by_user = true;
+    base.timeline!.segments[0].reference_bindings = [];
+
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(base);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const saveSpy = vi.spyOn(mvApi, 'saveTimeline').mockResolvedValue({ revision_no: 2, overview: base });
+
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    await screen.findByTestId('mv-lyrics-performance-panel');
+
+    // Load suggestions explicitly into draft
+    fireEvent.click(screen.getByTestId('mv-load-analysis-suggestions'));
+
+    // Map cluster A -> Lead Singer (ref-1)
+    const selectA = screen.getByLabelText('歌手 A对应画面角色') as HTMLSelectElement;
+    fireEvent.change(selectA, { target: { value: 'asset:ref-1' } });
+
+    // Split vocal span inside line (intra-line switch)
+    fireEvent.click(screen.getByRole('button', { name: '拆分声部区间1' }));
+    const splitButtons = screen.getAllByRole('button', { name: /拆分声部区间/ });
+    expect(splitButtons.length).toBe(2);
+
+    // Adopt once -> single atomic saveTimeline with music_performance & master sha, locked seg-01 untouched
+    fireEvent.click(screen.getByTestId('mv-adopt-performance-btn'));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+    const [pid, payload] = saveSpy.mock.calls[0];
+    expect(pid).toBe('mv-p1');
+    expect(payload.expected_master_sha256).toBe('a'.repeat(64));
+    expect(payload.music_performance?.singer_cast_map['singer-a'].target?.asset_id).toBe('ref-1');
+    expect(payload.music_performance?.vocal_spans.length).toBe(2);
+    expect(payload.segments[0].locked_by_user).toBe(true);
+    expect(payload.segments[0].reference_bindings).toEqual([]);
+  });
+
+  it('keeps manual editing and production available when optional audio analysis fails or is uninstalled', async () => {
+    const failed = makeOverview({
+      audio_analysis: {
+        capability_ready: false,
+        current_input_sha256: 'f'.repeat(64),
+        task: {
+          id: 'task-fail',
+          status: 'FAILED',
+          input_sha256: 'f'.repeat(64),
+          stage: 'SEPARATE',
+          progress_message: '模型尚未安装',
+          step_results: {},
+          error_code: 'MV_AUDIO_CAPABILITY_MISSING',
+          error_detail: 'models missing',
+          analysis_id: null,
+          created_at: '2026-12-12T10:00:00Z',
+        },
+        current_analysis: null,
+      },
+    });
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(failed);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+
+    render(<MVStudioApp projectId="mv-p1" initialStage="produce" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    const shootBtn = (await screen.findByRole('button', { name: /全曲一键开拍/ })) as HTMLButtonElement;
+    expect(shootBtn.disabled).toBe(false);
+  });
 });

@@ -96,6 +96,7 @@ const CAP_LABELS: Record<CapabilityKey, string> = {
   relayvsr: 'RelayVSR 2X 超分',
   vlm: '画面审片',
   asr: '语音核对',
+  mv_audio_analysis: '歌词对时与演唱者建议',
 };
 
 function gib(bytes?: number | null): string {
@@ -121,7 +122,7 @@ type DetectionSnapshot = {
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
   h3: false, h3_fl2va: false, h3_motion_loras: false, h3_lms: false,
   image: false, moss_krea2: false, moss_fast_lora: false, moss_base: false,
-  image_loras: false, character_sheet: false, relayvsr: false, vlm: false, asr: false,
+  image_loras: false, character_sheet: false, relayvsr: false, vlm: false, asr: false, mv_audio_analysis: false,
 };
 
 function readSnapshot(): DetectionSnapshot | null {
@@ -265,6 +266,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const mossBaseWant = caps.moss_base && !mossBasePresent;
   const vlmWant = caps.vlm && !vlmReady;
   const asrWant = caps.asr && !asrReady;
+  const mvAudio = summary?.capabilities?.mv_audio_analysis;
+  const mvAudioWant = caps.mv_audio_analysis && mvAudio?.state !== 'READY';
+  const mvAudioBytes = mvAudio?.missing_bytes ?? null;
   const relayvsrWant = caps.relayvsr && !relayvsrPresent;
   const lms = summary?.capabilities?.h3_lms;
   const lmsWant = caps.h3_lms && lms?.state !== 'READY';
@@ -288,6 +292,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     + (mossBaseWant ? capDownloadBytes('moss_base', MOSS_BASE_BYTES) ?? 0 : 0)
     + (vlmWant ? capDownloadBytes('vlm', REVIEW_BYTES.vlm) ?? 0 : 0)
     + (asrWant ? capDownloadBytes('asr', REVIEW_BYTES.asr) ?? 0 : 0)
+    + (mvAudioWant ? mvAudioBytes ?? 0 : 0)
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
     + (lmsWant ? lmsBytes ?? 0 : 0)
     + (imageLorasWant ? imageLoraBytes ?? 0 : 0)
@@ -302,12 +307,13 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (mossBaseWant) rows.push({ key: 'moss_base', label: CAP_LABELS.moss_base, bytes: capDownloadBytes('moss_base', MOSS_BASE_BYTES) });
     if (vlmWant) rows.push({ key: 'vlm', label: '画面审片权重', bytes: capDownloadBytes('vlm', REVIEW_BYTES.vlm) });
     if (asrWant) rows.push({ key: 'asr', label: '语音核对权重', bytes: capDownloadBytes('asr', REVIEW_BYTES.asr) });
+    if (mvAudioWant) rows.push({ key: 'mv_audio_analysis', label: CAP_LABELS.mv_audio_analysis, bytes: mvAudioBytes });
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 超分权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
     if (lmsWant) rows.push({ key: 'h3_lms', label: CAP_LABELS.h3_lms, bytes: lmsBytes });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (motionWant) rows.push({ key: 'h3_motion_loras', label: CAP_LABELS.h3_motion_loras, bytes: motionBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, motionWant, motionBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, motionWant, motionBytes, mvAudioWant, mvAudioBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   const selectedCaps = CAPABILITY_ORDER.filter((key) => caps[key]);
   const anyCapSelected = selectedCaps.length > 0;
@@ -332,6 +338,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (row.key === 'moss_base') return `确认准备 MOSS Base 底座（约 ${gib(row.bytes)}）`;
     if (row.key === 'vlm') return `确认下载画面审片（约 ${gib(row.bytes)}）`;
     if (row.key === 'asr') return `确认下载语音核对（约 ${gib(row.bytes)}）`;
+    if (row.key === 'mv_audio_analysis') return '确认整备 MV 歌词对时';
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 超分（约 ${gib(row.bytes)}）`;
     if (row.key === 'image_loras' || row.key === 'h3_motion_loras' || row.key === 'h3_lms') return '确认整备所选能力';
     if (selectedVariant && !selectedVariant.auto_download_allowed) return '确认准备 H3 候选模型';

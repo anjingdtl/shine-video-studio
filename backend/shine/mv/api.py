@@ -15,8 +15,9 @@ from sqlalchemy.orm import Session
 
 from shine.foundation.delivery_format import delivery_content_type_for_path
 from shine.models import Asset
+from shine.mv.audio_analysis import cancel_mv_audio_analysis, queue_mv_audio_analysis, suggest_singer_anchor
 from shine.mv.delivery import DEFAULT_MV_DELIVERY_PROFILE
-from shine.mv.models import MVDelivery, MVMusicMaster, MVRenderJob
+from shine.mv.models import MVDelivery, MVMusicAnalysis, MVMusicMaster, MVRenderJob
 from shine.mv.service import (
     apply_mv_arrangement_proposal,
     assemble_mv_delivery,
@@ -76,6 +77,7 @@ class MVSegmentInputBody(BaseModel):
     continuity_source_segment_key: str | None = None
     prompt_text: str = ""
     reference_bindings: list[dict[str, Any]] = Field(default_factory=list)
+    performance_plan: dict[str, Any] | None = None
     seed: int | None = None
     locked_by_user: bool = False
 
@@ -84,8 +86,34 @@ class MVTimelineSaveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision_no: int | None = None
+    expected_master_sha256: str | None = None
     segments: list[MVSegmentInputBody] = Field(min_length=1)
     source_kind: str = "manual_edit"
+    music_performance: dict[str, Any] | None = None
+    clear_music_performance: bool = False
+
+
+class MVAnchorBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    analysis_id: str
+    start_sample: int = Field(ge=0)
+    end_sample: int = Field(ge=1)
+
+
+class MVAnalysisActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = "start"
+    master_id: str | None = None
+    expected_master_sha256: str | None = None
+    lyrics_sha256: str | None = None
+    idempotency_key: str | None = None
+    force_retry: bool = False
+    task_id: str | None = None
+    enabled_steps: list[str] | None = None
+    #: ``action="anchor"``: compare one chosen stretch of this song with the singer clusters.
+    anchor: MVAnchorBody | None = None
 
 
 class MVProposeBody(BaseModel):
@@ -126,20 +154,79 @@ class MVAssembleDeliveryBody(BaseModel):
 
 
 @router.get("/projects/{project_id}/overview")
-def read_mv_overview(project_id: str, db: MVDB) -> dict[str, Any]:
-    return get_mv_workspace_overview(db, project_id)
+def read_mv_overview(project_id: str, request: Request, db: MVDB) -> dict[str, Any]:
+    return get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)
 
 
 @router.patch("/projects/{project_id}/settings")
 def patch_mv_settings(
     project_id: str,
     body: MVSettingsPatchBody,
+    request: Request,
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
-    update_mv_settings(db, project_id, **body.model_dump(exclude_unset=True))
+    update_mv_settings(db, project_id, settings=request.app.state.settings, **body.model_dump(exclude_unset=True))
     db.commit()
-    return get_mv_workspace_overview(db, project_id)
+    return get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)
+
+
+@router.post("/projects/{project_id}/analysis", status_code=202)
+def post_mv_analysis(
+    project_id: str,
+    body: MVAnalysisActionBody,
+    request: Request,
+    db: MVDB,
+    _actor: MVActor,
+) -> dict[str, Any]:
+    require_mv_project(db, project_id)
+    if body.action == "cancel":
+        res = cancel_mv_audio_analysis(db, request.app.state.settings, project_id, task_id=body.task_id)
+    elif body.action == "start":
+        res = queue_mv_audio_analysis(
+            db,
+            request.app.state.settings,
+            project_id,
+            master_id=body.master_id,
+            expected_master_sha256=body.expected_master_sha256,
+            client_lyrics_sha256=body.lyrics_sha256,
+            idempotency_key=body.idempotency_key,
+            force_retry=body.force_retry,
+            enabled_steps=body.enabled_steps,
+        )
+    elif body.action == "anchor":
+        if body.anchor is None:
+            raise HTTPException(400, {"code": "MV_ANCHOR_REQUIRED", "message": "缺少参考片段的起止范围。"})
+        res = suggest_singer_anchor(
+            db,
+            project_id=project_id,
+            analysis_id=body.anchor.analysis_id,
+            start_sample=body.anchor.start_sample,
+            end_sample=body.anchor.end_sample,
+        )
+        return {**res, "action": "anchor"}
+    else:
+        raise HTTPException(400, {"code": "MV_ANALYSIS_ACTION_UNKNOWN", "message": f"不支持的分析动作：{body.action}"})
+    db.commit()
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
+
+
+@router.get("/projects/{project_id}/analyses/{analysis_id}/vocals")
+def stream_mv_analysis_vocals(project_id: str, analysis_id: str, request: Request, db: MVDB):
+    """Stream analysis-only separated vocals for audition (NEVER replaces driving or delivery audio)."""
+    require_mv_project(db, project_id)
+    row = db.get(MVMusicAnalysis, analysis_id)
+    if row is None or row.project_id != project_id:
+        raise HTTPException(404, "MV_ANALYSIS_NOT_FOUND")
+    derived = row.derived_artifacts_json if isinstance(row.derived_artifacts_json, dict) else {}
+    rel = derived.get("vocals_path")
+    if not rel:
+        raise HTTPException(404, "MV_ANALYSIS_VOCALS_NOT_FOUND")
+    data_root = request.app.state.settings.data_dir.resolve()
+    path = (data_root / str(rel)).resolve()
+    if not path.is_relative_to(data_root) or not path.is_file():
+        raise HTTPException(404, "MV_ANALYSIS_VOCALS_FILE_MISSING")
+    return FileResponse(path, media_type="audio/wav", filename=path.name)
 
 
 @router.post("/projects/{project_id}/master", status_code=201)
@@ -160,7 +247,7 @@ async def upload_mv_master(
         content_type=file.content_type or "audio/wav",
     )
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.get("/projects/{project_id}/masters/{master_id}/media")
@@ -216,18 +303,23 @@ def stream_mv_reference_media(project_id: str, asset_id: str, request: Request, 
 def put_mv_timeline(
     project_id: str,
     body: MVTimelineSaveBody,
+    request: Request,
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
-    res = save_timeline_segments(
-        db,
-        project_id,
-        expected_revision_no=body.expected_revision_no,
-        segments_in=[s.model_dump() for s in body.segments],
-        source_kind=body.source_kind,
-    )
+    fields_set = body.model_fields_set
+    save_kwargs: dict[str, Any] = {
+        "expected_revision_no": body.expected_revision_no,
+        "expected_master_sha256": body.expected_master_sha256,
+        "segments_in": [s.model_dump(exclude_unset=True) for s in body.segments],
+        "source_kind": body.source_kind,
+        "clear_music_performance": body.clear_music_performance,
+    }
+    if "music_performance" in fields_set:
+        save_kwargs["music_performance"] = body.music_performance
+    res = save_timeline_segments(db, project_id, **save_kwargs)
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.post("/projects/{project_id}/timeline/propose")
@@ -252,6 +344,7 @@ def post_mv_timeline_proposal(
 def post_mv_apply_proposal(
     project_id: str,
     body: MVApplyProposalBody,
+    request: Request,
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
@@ -262,7 +355,7 @@ def post_mv_apply_proposal(
         expected_revision_no=body.expected_revision_no,
     )
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.post("/projects/{project_id}/runs", status_code=201)
@@ -283,7 +376,7 @@ def post_mv_start_run(
         idempotency_key=body.idempotency_key,
     )
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.post("/projects/{project_id}/runs/{run_id}/{action}")
@@ -291,12 +384,13 @@ def post_mv_control_run(
     project_id: str,
     run_id: str,
     action: str,
+    request: Request,
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
     res = control_mv_run(db, project_id, run_id, action)
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.post("/projects/{project_id}/segments/{segment_key}/select-candidate")
@@ -304,12 +398,13 @@ def post_mv_select_candidate(
     project_id: str,
     segment_key: str,
     body: MVSelectCandidateBody,
+    request: Request,
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
     res = select_segment_candidate(db, project_id, segment_key=segment_key, job_id=body.job_id)
     db.commit()
-    return {**res, "overview": get_mv_workspace_overview(db, project_id)}
+    return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
 
 
 @router.get("/projects/{project_id}/jobs/{job_id}/media")
@@ -340,7 +435,10 @@ def post_mv_delivery(
         upscale_enabled=body.upscale_enabled,
     )
     db.commit()
-    return {"delivery": delivery, "overview": get_mv_workspace_overview(db, project_id)}
+    return {
+        "delivery": delivery,
+        "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings),
+    }
 
 
 @router.get("/projects/{project_id}/deliveries/{delivery_id}/media")

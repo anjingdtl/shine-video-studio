@@ -26,7 +26,8 @@ export type CapabilityKey =
   | 'character_sheet'
   | 'relayvsr'
   | 'vlm'
-  | 'asr';
+  | 'asr'
+  | 'mv_audio_analysis';
 
 export type CapabilityFacts = {
   FILES_FOUND?: boolean;
@@ -155,8 +156,8 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
   {
     id: 'optional',
     title: '可选增强',
-    subtitle: '画质超分与智能质检辅助，不安装也不影响正常出片',
-    keys: ['relayvsr', 'vlm', 'asr'],
+    subtitle: '画质超分、智能质检与 MV 歌词对时，按需整备',
+    keys: ['relayvsr', 'vlm', 'asr', 'mv_audio_analysis'],
   },
 ];
 

@@ -11,7 +11,10 @@ Single-source-of-truth invariants:
 from __future__ import annotations
 
 MV_PIPELINE_KIND = "mv"
-MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.2.0"
+MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.3.0"
+#: Next unused MV compiler revision used when a segment carries explicit adopted
+#: vocal/role performance staging (leaving historical 1.3.0 behavior byte-identical).
+MV_COMPILER_VERSION_PERFORMANCE = "shine-h3-mv-compiler/1.4.0"
 MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
 
 MV_PERFORMANCE_MODES = ("singing", "dance", "narrative", "plate")
@@ -33,6 +36,7 @@ MV_RETIRED_CONTINUITY_MESSAGE = (
 __all__ = [
     "MV_AUDIO_LOCK_MODES",
     "MV_COMPILER_VERSION",
+    "MV_COMPILER_VERSION_PERFORMANCE",
     "MV_CONTINUITY_MODES",
     "MV_PERFORMANCE_MODES",
     "MV_PIPELINE_KIND",

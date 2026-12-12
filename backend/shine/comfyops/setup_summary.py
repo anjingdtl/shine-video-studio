@@ -44,6 +44,8 @@ RELAYVSR_CATALOG = deployment.RELAYVSR_CATALOG
 RELAYVSR_COMPONENTS = deployment.RELAYVSR_COMPONENTS
 #: capability -> catalog file stem (the name load_deployment_catalog accepts).
 #: The catalog's own ``catalog_id`` (shine-…) is an identity, not a file name.
+CAPABILITY_MV_AUDIO = "mv_audio_analysis"
+
 CATALOG_FILE_BY_CAPABILITY = {
     "image": IMAGE_CATALOG,
     "moss_krea2": deployment.MOSS_KREA2_CATALOG,
@@ -54,6 +56,7 @@ CATALOG_FILE_BY_CAPABILITY = {
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
     "h3_motion_loras": deployment.H3_MOTION_LORA_CATALOG,
+    CAPABILITY_MV_AUDIO: deployment.MV_AUDIO_CATALOG,
 }
 H3_CATALOG = "h3-ref2va-windows-x64"
 
@@ -71,19 +74,23 @@ CAPABILITY_LABELS = {
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色二视图定妆照",
     "h3_motion_loras": "H3 专用 Motion LoRA（5 组预设 / 6 个权重）",
+    CAPABILITY_MV_AUDIO: "歌词对时与演唱者建议",
 }
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
     *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
-    "image_loras", "character_sheet", "h3_motion_loras",
+    "image_loras", "character_sheet", "h3_motion_loras", CAPABILITY_MV_AUDIO,
 })
 IMAGE_LORA_PACK_CAPABILITIES = deployment.FILES_ONLY_CAPABILITIES
 
 
 def preparation_capabilities(capabilities: list[str]) -> list[str]:
-    """Two-view sheets use the image executor and have no separate LoRA install."""
-    return sorted({"image" if key == "character_sheet" else key for key in capabilities})
+    """Share the image and ASR components with the capabilities that already own them."""
+    result = {"image" if key == "character_sheet" else key for key in capabilities}
+    if CAPABILITY_MV_AUDIO in result:
+        result.add("asr")
+    return sorted(result)
 
 
 # --- installation selection -------------------------------------------------
@@ -519,6 +526,8 @@ def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, 
         return set(_catalog_components(catalog))
     if capability == "h3_motion_loras":
         return set(_catalog_components(catalog))
+    if capability == CAPABILITY_MV_AUDIO:
+        return set(deployment.MV_AUDIO_COMPONENTS)
     if capability == "image_loras":
         return set(_catalog_components(catalog)).intersection(deployment.IMAGE_LORA_COMPONENTS)
     if capability == "character_sheet":
@@ -938,7 +947,8 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     package_root = (
         Path(settings.comfyops_dir) / "isolated-packages"
         if settings is not None
-        and (capability in REVIEW_COMPONENTS or capability in IMAGE_LORA_PACK_CAPABILITIES)
+        and (capability in REVIEW_COMPONENTS or capability in IMAGE_LORA_PACK_CAPABILITIES
+             or capability == CAPABILITY_MV_AUDIO)
         else None
     )
     from shine.comfyops.adoption import runtime_root
@@ -1198,6 +1208,22 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                     "message": "当前 ComfyUI 缺少 LMS 节点或有效输入，请在基础配置中核对。",
                     "missing_nodes": sealed.get("missing_nodes") or [],
                 })
+        elif capability == CAPABILITY_MV_AUDIO:
+            mv_audio = deployment.mv_audio_analysis_readiness(settings)
+            mv_ready = mv_audio.get("status") == "READY"
+            facts["INSTANCE_BOUND"] = mv_ready
+            facts["WORKFLOW_VALIDATED"] = mv_ready
+            facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and mv_ready)
+            if not mv_ready and mv_audio.get("code"):
+                missing_parts = mv_audio.get("missing") or []
+                advisories.append({
+                    "code": mv_audio["code"],
+                    "message": (
+                        f"{CAPABILITY_LABELS[CAPABILITY_MV_AUDIO]}未就绪：模型文件 "
+                        f"{mv_audio.get('model_files_present', 0)}/{mv_audio.get('model_files_expected', 0)}"
+                        + (f"，缺 {'、'.join(missing_parts)}" if missing_parts else "")
+                    ),
+                })
         elif capability in REVIEW_COMPONENTS:
             from shine.comfyops.deployment import advisory_review_readiness
 
@@ -1446,6 +1472,8 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "READY", "LMS 文件与节点已核验，可选作同分辨率实验性精修。", None
         if capability in {"vlm", "asr"}:
             return "READY", "审片资源已就绪，将在出片质检时自动提供建议。", None
+        if capability == CAPABILITY_MV_AUDIO:
+            return "READY", "MV 歌词对时与演唱者建议已就绪，导入歌曲母带后可后台分析。", None
         if capability in {"image", *moss_krea2.SETUP_CAPABILITIES}:
             return "READY", "权重与本机 ComfyUI 节点已就绪，可直接在素材中心与作品中使用。", None
         return "READY", "视频制作环境已就绪，可在作品「⑥ 视频生产」正式出片。", {

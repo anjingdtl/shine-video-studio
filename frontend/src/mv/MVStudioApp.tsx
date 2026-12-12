@@ -8,6 +8,7 @@ import {
   type MVAudioLockMode,
   type MVContinuityMode,
   type MVDeliveryProfile,
+  type MVMusicPerformance,
   type MVOverview,
   type MVPerformanceMode,
   type MVProposal,
@@ -16,6 +17,8 @@ import {
   type MVStageKey,
   type SharedLibraryAssetSummary,
 } from './api';
+import { LyricsPerformancePanel } from './LyricsPerformancePanel';
+import { SegmentPerformanceEditor } from './SegmentPerformanceEditor';
 import './mv.css';
 
 const MV_STAGES: Array<{ key: MVStageKey; num: string; label: string; hint: string }> = [
@@ -122,6 +125,8 @@ export function MVStudioApp({
 
   // Timeline editing state
   const [draftSegments, setDraftSegments] = useState<MVSegmentPayload[]>([]);
+  const [draftPerformance, setDraftPerformance] = useState<MVMusicPerformance | null>(null);
+  const draftBase = useRef<{ revision: number; masterSha: string } | null>(null);
   const [selectedSegKey, setSelectedSegKey] = useState<string>('');
   const [splitAtSeconds, setSplitAtSeconds] = useState<string>('');
   const [proposal, setProposal] = useState<MVProposal | null>(null);
@@ -131,11 +136,18 @@ export function MVStudioApp({
   const [upscaleEnabled, setUpscaleEnabled] = useState(false);
   const [retakeSeed, setRetakeSeed] = useState<string>('');
 
-  // Master-clock synced preview
+  // Master-clock synced preview (shared with lyrics/cluster audition)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playRangeEndRef = useRef<number | null>(null);
+  const pendingAudioSeek = useRef<{ masterTime: number; resume: boolean } | null>(null);
+  const [auditionSource, setAuditionSource] = useState<'master' | 'vocals'>('master');
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadS, setPlayheadS] = useState(0);
+  const vocalPreview = stage === 'timeline' && auditionSource === 'vocals'
+    && overview?.audio_analysis?.current_analysis?.vocals_media_url
+    ? overview.audio_analysis.current_analysis : null;
+  const playbackOffsetS = vocalPreview?.vocals_offset_s ?? 0;
 
   const reportInfo = useCallback((msg: string) => {
     setNotice(msg);
@@ -144,6 +156,7 @@ export function MVStudioApp({
 
   const syncLocalFromOverview = useCallback((ov: MVOverview, resetDrafts: boolean) => {
     setOverview(ov);
+    if (!resetDrafts) return;
     setDirectorIntent(ov.settings.director_intent);
     setLyricsText(ov.settings.lyrics_text);
     setSongLanguage(ov.settings.song_language);
@@ -152,7 +165,8 @@ export function MVStudioApp({
     setMaxSegmentS(ov.settings.max_segment_s);
     setAudioLockMode(ov.settings.audio_lock_mode);
     setAcceleratorId(ov.settings.accelerator_id);
-    if (resetDrafts && ov.timeline) {
+    if (ov.timeline && ov.master) {
+      draftBase.current = { revision: ov.timeline.revision_no, masterSha: ov.master.sha256 };
       const nextDraft: MVSegmentPayload[] = ov.timeline.segments.map((s) => ({
         segment_key: s.segment_key,
         start_sample: s.start_sample,
@@ -163,13 +177,20 @@ export function MVStudioApp({
         continuity_source_segment_key: s.continuity_source_segment_key,
         prompt_text: s.prompt_text,
         reference_bindings: s.reference_bindings,
+        performance_plan: s.performance_plan ?? null,
         seed: s.seed,
         locked_by_user: s.locked_by_user,
       }));
       setDraftSegments(nextDraft);
+      setDraftPerformance(ov.timeline.music_performance ?? null);
       setSelectedSegKey((prev) =>
         nextDraft.some((d) => d.segment_key === prev) ? prev : (nextDraft[0]?.segment_key ?? ''),
       );
+    } else {
+      draftBase.current = null;
+      setDraftSegments([]);
+      setDraftPerformance(null);
+      setSelectedSegKey('');
     }
   }, []);
 
@@ -196,6 +217,7 @@ export function MVStudioApp({
   }, [initialStage]);
 
   const switchStage = (next: MVStageKey) => {
+    if (stage === 'timeline' && next !== 'timeline' && auditionSource === 'vocals') handleChangeAuditionSource('master');
     setStage(next);
     window.history.replaceState(null, '', `#mv/${next}`);
   };
@@ -211,16 +233,20 @@ export function MVStudioApp({
     () => (!activeRun && overview?.runs[0]?.status === 'NEEDS_REVIEW' ? overview.runs[0] : null),
     [overview, activeRun],
   );
+  const activeAnalysisTask = useMemo(() => {
+    const t = overview?.audio_analysis?.task;
+    return t && (t.status === 'QUEUED' || t.status === 'RUNNING') ? t : null;
+  }, [overview]);
   useEffect(() => {
     setAbandonArmed(false);
   }, [reviewRun?.id]);
   useEffect(() => {
-    if (!activeRun) return;
+    if (!activeRun && !activeAnalysisTask) return;
     const timer = window.setInterval(() => {
       void loadOverview(false);
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [activeRun, loadOverview]);
+  }, [activeRun, activeAnalysisTask, loadOverview]);
 
   const selectedServerSeg = useMemo(
     () => overview?.timeline?.segments.find((s) => s.segment_key === selectedSegKey) ?? null,
@@ -274,6 +300,7 @@ export function MVStudioApp({
   const toggleMasterPlayback = () => {
     const aud = audioRef.current;
     if (!aud) return;
+    playRangeEndRef.current = null;
     if (aud.paused) {
       void aud.play().then(() => setIsPlaying(true)).catch(() => undefined);
     } else {
@@ -286,8 +313,79 @@ export function MVStudioApp({
     const aud = audioRef.current;
     const dur = overview?.master?.duration_s ?? 0;
     const clamped = Math.max(0, Math.min(dur, sec));
+    playRangeEndRef.current = null;
     setPlayheadS(clamped);
-    if (aud) aud.currentTime = clamped;
+    if (aud) aud.currentTime = Math.max(0, clamped + playbackOffsetS);
+  };
+
+  const handleAuditionRange = (startS: number, endS?: number) => {
+    const aud = audioRef.current;
+    const dur = overview?.master?.duration_s ?? 0;
+    const clampedStart = Math.max(0, Math.min(dur, startS));
+    playRangeEndRef.current = endS != null && endS > clampedStart ? Math.min(dur, endS) : null;
+    setPlayheadS(clampedStart);
+    if (aud) {
+      aud.currentTime = Math.max(0, clampedStart + playbackOffsetS);
+      void aud.play().then(() => setIsPlaying(true)).catch(() => undefined);
+    }
+  };
+
+  const handleChangeAuditionSource = (nextSrc: 'master' | 'vocals') => {
+    if (auditionSource === nextSrc) return;
+    const aud = audioRef.current;
+    if (aud) {
+      pendingAudioSeek.current ??= {
+        masterTime: aud.readyState > 0 ? Math.max(0, aud.currentTime - playbackOffsetS) : playheadS,
+        resume: !aud.paused,
+      };
+    }
+    setAuditionSource(nextSrc);
+  };
+
+  const handleTriggerAnalysis = async (action: 'start' | 'cancel', forceRetry = false) => {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await mvApi.triggerAnalysis(projectId, action === 'start' ? {
+        action,
+        force_retry: forceRetry,
+        master_id: overview?.master?.id,
+        expected_master_sha256: overview?.master?.sha256,
+        lyrics_sha256: overview?.audio_analysis?.lyrics_sha256,
+        idempotency_key: crypto.randomUUID(),
+      } : { action, task_id: overview?.audio_analysis?.task?.id });
+      syncLocalFromOverview(res.overview, false);
+      reportInfo(action === 'cancel' ? '已请求取消后台歌词与声部分析。' : '已提交本机后台歌词与声部分析，完成后可试听并按需采用。');
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdoptPerformanceAndSave = async (draft: MVMusicPerformance) => {
+    const base = draftBase.current;
+    if (!base) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await mvApi.saveTimeline(projectId, {
+        expected_revision_no: base.revision,
+        expected_master_sha256: base.masterSha,
+        segments: draftSegments,
+        music_performance: draft,
+        source_kind: 'lyrics_performance_adoption',
+      });
+      syncLocalFromOverview(res.overview, true);
+      const affected = res.adoption_impact?.affected_segments.map((seg) => `第 ${seg.ordinal} 段`) ?? [];
+      const impact = !res.adoption_impact ? '' : affected.length > 0
+        ? `本次涉及 ${affected.join('、')}，可在制片页查看候选变化。` : '本次保留了各段的制片安排。';
+      reportInfo(`已采用歌词和演唱分工，保存为时间轴 v${res.revision_no}。${impact}`);
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   // Actions
@@ -376,7 +474,7 @@ export function MVStudioApp({
   const handleSplitSelected = () => {
     if (!selectedDraft || !overview?.master) return;
     const sr = overview.master.sample_rate;
-    const t = Number(splitAtSeconds);
+    const t = splitAtSeconds.trim() ? Number(splitAtSeconds) : NaN;
     const splitSample = Number.isFinite(t)
       ? Math.round(t * sr)
       : Math.floor((selectedDraft.start_sample + selectedDraft.end_sample) / 2);
@@ -437,16 +535,19 @@ export function MVStudioApp({
   };
 
   const handleSaveTimeline = async () => {
-    if (!overview?.timeline) return;
+    const base = draftBase.current;
+    if (!base) return;
     setBusy(true);
     setError('');
     try {
       const res = await mvApi.saveTimeline(projectId, {
-        expected_revision_no: overview.timeline.revision_no,
+        expected_revision_no: base.revision,
+        expected_master_sha256: base.masterSha,
         segments: draftSegments,
         source_kind: 'manual_edit',
       });
       syncLocalFromOverview(res.overview, true);
+      setDraftPerformance(draftPerformance);
       reportInfo(`时间轴 v${res.revision_no} 已保存并完成全局帧映射校验。`);
     } catch (err) {
       setError(errMsg(err));
@@ -647,10 +748,30 @@ export function MVStudioApp({
       {master && (
         <audio
           ref={audioRef}
-          src={master.media_url}
+          src={vocalPreview?.vocals_media_url ?? master.media_url}
           preload="metadata"
-          onTimeUpdate={(e) => setPlayheadS(e.currentTarget.currentTime)}
-          onEnded={() => setIsPlaying(false)}
+          onLoadedMetadata={(event) => {
+            const pending = pendingAudioSeek.current;
+            if (!pending) return;
+            pendingAudioSeek.current = null;
+            const audio = event.currentTarget;
+            audio.currentTime = Math.max(0, Math.min(audio.duration, pending.masterTime + playbackOffsetS));
+            if (pending.resume) void audio.play().catch(() => undefined);
+          }}
+          onTimeUpdate={(e) => {
+            if (pendingAudioSeek.current) return;
+            const cur = Math.max(0, Math.min(master.duration_s, e.currentTarget.currentTime - playbackOffsetS));
+            setPlayheadS(cur);
+            if (playRangeEndRef.current != null && cur >= playRangeEndRef.current) {
+              e.currentTarget.pause();
+              playRangeEndRef.current = null;
+              setIsPlaying(false);
+            }
+          }}
+          onEnded={() => {
+            playRangeEndRef.current = null;
+            setIsPlaying(false);
+          }}
           onPause={() => setIsPlaying(false)}
           onPlay={() => setIsPlaying(true)}
         />
@@ -761,6 +882,44 @@ export function MVStudioApp({
               placeholder="[00:00.00] 粘贴 LRC 或纯文本歌词（可留空）"
             />
           </label>
+          {master && overview.audio_analysis && (
+            <div className="mv-advisory info" data-testid="mv-stage1-audio-analysis-status">
+              <div className="mv-row" style={{ justifyContent: 'space-between' }}>
+                <span>
+                  {activeAnalysisTask
+                    ? (activeAnalysisTask.progress_message || '正在后台执行本机歌词对时与演唱者簇分析…')
+                    : overview.audio_analysis.current_analysis?.report
+                      ? '本机歌词对时与歌手簇建议已就绪，可在「② 音乐导演与排片」试听并采用。'
+                      : overview.audio_analysis.capability_ready
+                        ? '本机歌词对时模型已就绪；保存歌词或在「② 排片」可启动分析。'
+                        : '可选「歌词对时与演唱者建议」增强模型尚未安装（不影响手动 MV 排片与生产）。'}
+                </span>
+                <div className="mv-row">
+                  {overview.audio_analysis.current_analysis?.report?.asr_draft_text && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      data-testid="mv-fill-asr-draft"
+                      onClick={() => {
+                        const draft = overview.audio_analysis?.current_analysis?.report?.asr_draft_text || '';
+                        if (draft) {
+                          setLyricsText(draft);
+                          reportInfo('已填入本机 ASR 识别草稿（识别建议），请核对并点击「保存设置」。');
+                        }
+                      }}
+                    >
+                      填入 ASR 识别草稿（识别建议）
+                    </button>
+                  )}
+                  {!overview.audio_analysis.capability_ready && (
+                    <button type="button" className="btn-text" onClick={onGoSetup}>
+                      基础配置安装
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
           <div className="mv-form-grid">
             <label className="mv-field">
               <span>演唱语言</span>
@@ -936,6 +1095,28 @@ export function MVStudioApp({
               </div>
             </div>
 
+            <LyricsPerformancePanel
+              master={master}
+              audioAnalysis={overview.audio_analysis}
+              draftPerformance={draftPerformance}
+              onChangeDraft={setDraftPerformance}
+              references={overview.references}
+              libraryAssets={libraryAssets}
+              playheadS={playheadS}
+              isPlaying={isPlaying}
+              auditionSource={vocalPreview ? 'vocals' : 'master'}
+              onChangeAuditionSource={handleChangeAuditionSource}
+              onAuditionRange={handleAuditionRange}
+              onAdoptAndSave={(draft) => void handleAdoptPerformanceAndSave(draft)}
+              onCompareAnchor={(analysis_id, span) => mvApi.compareSingerAnchor(projectId, {
+                analysis_id, start_sample: span.start_sample, end_sample: span.end_sample,
+              })}
+              onTriggerAnalysis={(action, forceRetry) => void handleTriggerAnalysis(action, forceRetry)}
+              onGoSetup={onGoSetup}
+              busy={busy}
+              lockedCount={draftSegments.filter((s) => s.locked_by_user).length}
+            />
+
             {selectedDraft && (
               <div className="mv-grid-2">
                 <div className="mv-card">
@@ -1055,6 +1236,27 @@ export function MVStudioApp({
                       placeholder="例如：中近景镜头，<Picture 1> 在霓虹夜色天台深情演唱，随节奏轻微摆动身体并抬手，镜头缓慢推近…"
                     />
                   </label>
+
+                  {selectedServerSeg?.performance_projection && (
+                    <div className="mv-advisory info" data-testid="mv-seg-performance-projection">
+                      <strong>本段演唱分工投影：</strong>
+                      {selectedServerSeg.performance_projection.summary_text}
+                      {selectedServerSeg.performance_advice?.map((adv, idx) => (
+                        <div key={idx} className={`mv-advisory ${adv.severity === 'err' ? 'err' : adv.severity === 'warn' ? 'warn' : 'info'}`}>
+                          建议：{adv.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedDraft.performance_mode !== 'plate' && (
+                    <SegmentPerformanceEditor
+                      segment={selectedDraft}
+                      sampleRate={master.sample_rate}
+                      cast={draftPerformance?.singer_cast_map ?? {}}
+                      update={(performance_plan) => updateSelectedDraft({ performance_plan })}
+                    />
+                  )}
 
                   {selectedServerSeg?.compiled_prompt_text && (
                     <details>
@@ -1266,6 +1468,16 @@ export function MVStudioApp({
                       <td>
                         <div>{seg.performance_mode}</div>
                         <small style={{ opacity: 0.75 }}>{seg.audio_lock_mode} · {seg.continuity_mode}</small>
+                        {seg.performance_projection?.has_adopted_contract && (
+                          <div className="mv-advisory info" style={{ marginTop: 4 }}>
+                            {seg.performance_projection.summary_text}
+                          </div>
+                        )}
+                        {seg.performance_advice?.map((adv, idx) => (
+                          <div key={idx} className={`mv-advisory ${adv.severity === 'warn' ? 'warn' : 'info'}`}>
+                            {adv.message}
+                          </div>
+                        ))}
                       </td>
                       <td>
                         {latest ? (
@@ -1385,6 +1597,11 @@ export function MVStudioApp({
                       <b>#{seg.ordinal} {seg.segment_key} ({fmtTime(seg.start_s)}–{fmtTime(seg.end_s)} · {seg.target_frames}f)</b>
                       <small>{passed.length} 个已完成候选</small>
                     </div>
+                    {seg.performance_projection?.has_adopted_contract && (
+                      <div className="mv-advisory info" style={{ marginTop: 2 }}>
+                        演唱分工：{seg.performance_projection.summary_text}
+                      </div>
+                    )}
                     {seg.selection && !isCurrent(seg.selection) && seg.selection.status !== 'missing' && (
                       <div className={`mv-advisory ${seg.selection.status === 'invalid' ? 'err' : 'warn'}`}>
                         {SELECTION_LABELS[seg.selection.status]}：{seg.selection.reasons.join(' ')}

@@ -18,6 +18,9 @@ from uuid import uuid4
 from shine.comfyops.isolated_stage import WindowsJob
 
 _NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV)?Handoff-[a-f0-9]{32}")
+# Win32 CREATE_SUSPENDED, which ``subprocess`` does not export: the process is created with
+# its main thread suspended and runs only after ``resume_process_threads``.
+CREATE_SUSPENDED = 0x00000004
 
 
 def inspect_named_group(name, pid, birth):
@@ -162,6 +165,61 @@ def terminate_named_group(name, *, timeout=10):
             time.sleep(0.05)
     finally:
         kernel.CloseHandle(job)
+
+
+def resume_process_threads(pid):
+    """Resume a process that was created suspended, so it runs only from inside its Job Object.
+
+    ``subprocess.Popen(creationflags=CREATE_SUSPENDED)`` closes the main thread handle
+    before returning, so the threads of ``pid`` are resumed through a toolhelp snapshot
+    instead.  A child that first runs when it is already a job member can never leave a
+    grandchild outside the group that stands as the proof of its exit.
+    """
+    if os.name != "nt" or type(pid) is not int or pid <= 0:
+        raise ValueError("NAMED_JOB_ID_INVALID")
+    import ctypes
+    from ctypes import wintypes
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ThreadID", wintypes.DWORD),
+                    ("th32OwnerProcessID", wintypes.DWORD), ("tpBasePri", ctypes.c_long),
+                    ("tpDeltaPri", ctypes.c_long), ("dwFlags", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel.ResumeThread.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), "THREAD_SNAPSHOT_UNAVAILABLE")
+    resumed = 0
+    try:
+        entry = ThreadEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        more = kernel.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread = kernel.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if not thread:
+                    raise OSError(ctypes.get_last_error(), "SUSPENDED_THREAD_UNAVAILABLE")
+                try:
+                    if kernel.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise OSError(ctypes.get_last_error(), "ResumeThread")
+                    resumed += 1
+                finally:
+                    kernel.CloseHandle(thread)
+            more = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    if resumed == 0:
+        raise RuntimeError("SUSPENDED_PROCESS_THREAD_MISSING")
+    return resumed
 
 
 class OwnedProcessGroup:

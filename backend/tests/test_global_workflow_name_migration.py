@@ -7,7 +7,7 @@ import pytest
 from alembic import command
 from tests.test_alembic import alembic_config
 
-HEAD_REVISION = "f180f0010015"
+HEAD_REVISION = "f180f0010016"
 
 
 def previous_database(tmp_path, monkeypatch):

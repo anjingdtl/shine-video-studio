@@ -9429,7 +9429,7 @@
   ],
   "digests": {
     "api_contract": "fdffcbba50ba9a268a6d0ae8d1e4bb1f3ac71604d5ddff2399aac296ddb317b1",
-    "api_schema": "7331c92e9a604907d28146361df2856881deb04053c9a0febc03ec4d7627908b",
+    "api_schema": "2d341d481f3ef4cb248876d9e521dcc05dd35393edbf6f084ef0c4ee6b3e5b53",
     "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [
@@ -9917,6 +9917,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "GET /api/v1/manual4/system/status",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/mv/projects/{}/analyses/{}/vocals",
       "status": "DISCOVERED"
     },
     {
@@ -11135,6 +11141,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/storyboard/import",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/analysis",
       "status": "DISCOVERED"
     },
     {

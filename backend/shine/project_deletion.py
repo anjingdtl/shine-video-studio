@@ -234,6 +234,13 @@ def _project_leases(db: Session, project_id: str, m4: Session | None) -> list[Re
         select(MVProductionRun.id).where(MVProductionRun.project_id == project_id)
     ).all():
         owners.extend((f"mv:{mv_run_id}", f"mv:{mv_run_id}:%"))
+    for mv_task_id in db.scalars(
+        select(AgentTaskRecord.id).where(
+            AgentTaskRecord.project_id == project_id,
+            AgentTaskRecord.role_id == "mv_audio_analysis",
+        )
+    ).all():
+        owners.append(f"mv-audio:{mv_task_id}:%")
     owners.extend(f"image:{item_id}:%" for item_id in
                   db.scalars(select(MaterialItem.id).where(MaterialItem.project_id == project_id)).all())
     owners.extend(f"relayvsr:{item_id}" for item_id in
@@ -702,6 +709,11 @@ def _release_project_locks_in_session(
             continue
         prior = task.status
         trace = dict(task.trace or {})
+        if task.role_id == "mv_audio_analysis":
+            from shine.mv.audio_analysis import stop_mv_audio_child_for_task
+
+            trace["stop_evidence"] = stop_mv_audio_child_for_task(trace)
+            trace["cancel_requested"] = True
         trace["reconciliation"] = {
             "outcome": "UNKNOWN_REQUIRES_NEW_ATTEMPT",
             "reason": reason,

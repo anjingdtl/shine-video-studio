@@ -430,6 +430,13 @@ def _run_local_attempt(factory, worker_id: str, attempt_id: str, plan: Installat
             ensure_review_runtime_wheels(settings, catalog, python_executable=python,
                                          downloader=installer.downloader)
             prepare_review_runtime(settings, catalog, python_executable=python)
+        installed_ids = {str(row.get("id") or "") for row in (plan.payload.get("packages") or [])}
+        if "mv-audio-wheels" in installed_ids:
+            from shine.comfyops.deployment import MV_AUDIO_CATALOG, load_deployment_catalog
+            from shine.comfyops.review_runtime import prepare_mv_audio_runtime
+
+            mv_catalog = load_deployment_catalog(MV_AUDIO_CATALOG)
+            prepare_mv_audio_runtime(settings, mv_catalog)
     except InstallationInterrupted as exc:
         reason = str(exc)
         if reason == "INSTALL_LEASE_LOST":

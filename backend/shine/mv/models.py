@@ -120,8 +120,22 @@ class MVMusicAnalysis(Base):
     candidate_sections_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     lyrics_cues_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     estimated_bpm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    input_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    schema_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    report_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    derived_artifacts_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index(
+            "uq_mv_analysis_source_task",
+            "source_task_id",
+            unique=True,
+            sqlite_where=text("source_task_id IS NOT NULL"),
+        ),
+    )
 
 
 class MVTimelineRevision(Base):
@@ -143,6 +157,9 @@ class MVTimelineRevision(Base):
     tail_residual_s: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     source_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
     frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: User-adopted lyrics timing, vocal spans, and singer-to-character cast map for this revision.
+    #: Null on historical revisions; machine suggestions live in ``MVMusicAnalysis.report_json``.
+    music_performance_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
     __table_args__ = (UniqueConstraint("project_id", "revision_no", name="uq_mv_timeline_revision_no"),)
@@ -176,6 +193,9 @@ class MVSegment(Base):
     compiled_prompt_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     compiler_version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     reference_bindings_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    #: User's visual staging plan for this segment (who is on screen, who lip-syncs, who listens,
+    #: and which vocalists stay off-screen). Distinct from objective audio vocal truth.
+    performance_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     locked_by_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     active_candidate_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

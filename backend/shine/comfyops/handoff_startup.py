@@ -479,6 +479,19 @@ def release_dead_renderer_lease(db, lease, *, text_unloaded: bool = False) -> bo
         ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
         return True
 
+    if str(lease.owner or "").startswith("mv-audio:"):
+        # The same proof for an MV lyrics/singer analysis stage whose Worker died: the lease is a
+        # claim on one owned child tree, named after the task and this very lease, so it is
+        # released once that tree is provably gone and the lease has stopped being renewed.
+        from shine.mv.audio_analysis import is_mv_audio_stage_gone_for_lease
+
+        if lease.expires_at is None or lease.expires_at > utcnow():
+            return False
+        if not is_mv_audio_stage_gone_for_lease(db, lease):
+            return False
+        ResourceScheduler().release(db, lease.id, lease.owner, reconciled=True)
+        return True
+
     handoffs = db.scalars(select(AppSetting).where(AppSetting.key.like(HANDOFF_PREFIX + "%"))).all()
     for row in handoffs:
         value = row.value

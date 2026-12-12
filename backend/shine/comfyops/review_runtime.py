@@ -234,3 +234,79 @@ def prepare_review_runtime(
         except OSError as exc:
             raise HTTPException(409, "REVIEW_RUNTIME_CHANGED_DURING_PREPARATION") from exc
     return "PREPARED_FROM_VERIFIED_WHEELS"
+
+
+def mv_audio_wheel_specs(catalog: dict) -> list[dict] | None:
+    """Resolve the pinned pure-Python wheels for the optional MV audio analysis overlay."""
+    component = next(
+        (c for c in catalog.get("components", []) if c.get("component_id") == "mv-audio-wheels"), None
+    )
+    if not component:
+        return None
+    files = component.get("files") or []
+    return [dict(entry) for entry in files] if files else None
+
+
+def prepare_mv_audio_runtime(settings, catalog: dict) -> str:
+    """Extract verified pure-Python MV audio wheels into a dedicated overlay directory."""
+    root = settings.comfyops_dir
+    target = root / "setup" / "mv-audio-runtime"
+    if target.exists() and any(target.iterdir()):
+        return "EXISTING_UNCHANGED"
+    specs = mv_audio_wheel_specs(catalog)
+    if not specs:
+        return "WHEELS_MISSING"
+    wheel_paths = []
+    for entry in specs:
+        relative = PurePosixPath(entry["relative_path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise HTTPException(409, "MV_AUDIO_WHEEL_PATH_INVALID")
+        path = root / "isolated-packages" / "mv-audio-wheels" / Path(*relative.parts)
+        if not path.is_file() or path.stat().st_size != entry.get("size"):
+            return "WHEELS_MISSING"
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != entry.get("sha256"):
+                raise HTTPException(409, "MV_AUDIO_WHEEL_HASH_MISMATCH")
+        wheel_paths.append(path)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="mv-audio-runtime-", dir=target.parent) as temporary:
+        stage = Path(temporary) / "overlay"
+        stage.mkdir()
+        total = 0
+        seen: set[str] = set()
+        for wheel in wheel_paths:
+            with zipfile.ZipFile(wheel) as archive:
+                for member in archive.infolist():
+                    path = PurePosixPath(member.filename)
+                    if (
+                        path.is_absolute()
+                        or not path.parts
+                        or ".." in path.parts
+                        or "\\" in member.filename
+                        or ":" in member.filename
+                        or stat.S_ISLNK(member.external_attr >> 16)
+                        or any(part.endswith(".data") for part in path.parts)
+                    ):
+                        raise HTTPException(409, "MV_AUDIO_WHEEL_CONTENT_INVALID")
+                    if member.is_dir():
+                        continue
+                    key = member.filename.casefold()
+                    total += member.file_size
+                    if key in seen or total > 512 * 1024**2:
+                        raise HTTPException(409, "MV_AUDIO_WHEEL_CONTENT_INVALID")
+                    seen.add(key)
+                    destination = stage.joinpath(*path.parts)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as source, destination.open("xb") as output:
+                        shutil.copyfileobj(source, output, length=1024 * 1024)
+        if target.exists():
+            try:
+                target.rmdir()
+            except OSError as exc:
+                raise HTTPException(409, "MV_AUDIO_RUNTIME_CHANGED_DURING_PREPARATION") from exc
+        try:
+            stage.rename(target)
+        except OSError as exc:
+            raise HTTPException(409, "MV_AUDIO_RUNTIME_CHANGED_DURING_PREPARATION") from exc
+    return "PREPARED_FROM_VERIFIED_WHEELS"

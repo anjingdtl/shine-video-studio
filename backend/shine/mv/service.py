@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from shine.asset_center.models import LibraryAsset, LibraryVersion
+from shine.asset_identity import resolve_character_asset
 from shine.comfy.graph_compiler import (
     INT8_VARIANT_ID,
     MV_AUDIO_LOCK_MODES,
@@ -41,12 +42,22 @@ from shine.mv import (
     MV_RETIRED_CONTINUITY_MODES,
 )
 from shine.mv.analysis import analyze_music_master
+from shine.mv.audio_analysis import (
+    audio_analysis_overview,
+    queue_mv_audio_analysis_if_ready,
+)
 from shine.mv.delivery import (
     DEFAULT_MV_DELIVERY_PROFILE,
     DELIVERY_PROFILES,
     MVAssemblySegmentInput,
     concat_mv_video_segments,
     mux_mv_with_master,
+)
+from shine.mv.lyrics_alignment import (
+    canonicalize_music_performance,
+    canonicalize_segment_performance_plan,
+    master_sample_to_seconds,
+    project_master_span_to_render_window,
 )
 from shine.mv.models import (
     MV_ACTIVE_RUN_STATUSES,
@@ -63,6 +74,7 @@ from shine.mv.models import (
 from shine.mv.timeline import (
     MV_DEFAULT_CONTINUITY_MODE,
     MV_DEFAULT_MAX_SEGMENT_S,
+    MV_LATENT_HOLD_FRAMES,
     MV_MAX_SEGMENT_S,
     MV_MIN_SEGMENT_S,
     MVTimelineError,
@@ -81,6 +93,7 @@ from shine.platform_projects import WORKFLOW_DIRECTOR7
 from shine.services import add_audit
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNSET: Any = object()
 
 
 def _safe_filename(name: str, fallback: str = "master.wav") -> str:
@@ -105,7 +118,7 @@ _MV_IDEMPOTENCY_KEY_MAX = 64
 
 
 def _begin_mv_write(db: Session) -> None:
-    """Take the database's single write lock before adjudicating an MV production decision.
+    """Take the database's single write lock before adjudicating an MV write.
 
     Two HTTP requests are two connections, so only the ledger can serialize "is there an
     active batch?", "has this key already produced one?" and "create it now".  ``BEGIN
@@ -114,7 +127,7 @@ def _begin_mv_write(db: Session) -> None:
     """
     if db.bind is None or db.bind.dialect.name != "sqlite":
         return
-    raw = getattr(db.connection(), "driver_connection", None)
+    raw = db.connection().connection.driver_connection
     if raw is not None and getattr(raw, "in_transaction", False):
         return
     # A freeze keeps the write lock while it verifies the master and slices its driving audio,
@@ -198,7 +211,529 @@ _PRODUCTION_FACT_LABELS: dict[str, str] = {
     "accelerator_id": "采样预设",
     "song_language": "演唱语言",
     "director_intent": "导演意图",
+    "performance_facts": "演唱与声部分工",
 }
+
+
+def _ref_identity_key(ref: dict[str, Any] | None) -> str | None:
+    if not isinstance(ref, dict):
+        return None
+    src = str(ref.get("source") or "asset").strip().lower()
+    if src == "library" and ref.get("library_version_id"):
+        return f"library:{ref['library_version_id']}"
+    if ref.get("asset_id"):
+        return f"asset:{ref['asset_id']}"
+    if ref.get("id"):
+        return f"{src}:{ref['id']}"
+    if ref.get("entity_id"):
+        return f"entity:{ref['entity_id']}"
+    return None
+
+
+def _ref_keys(ref: dict[str, Any] | None) -> set[str]:
+    """Every identity one reference may be matched by: its library version, its asset, its entity.
+
+    A library binding resolves to both a version id and the library asset id, and a cast entry
+    may name either.  Matching on any of them keeps one character from being read as two.
+    """
+    if not isinstance(ref, dict):
+        return set()
+    keys = set()
+    if ref.get("library_version_id"):
+        keys.add(f"library:{ref['library_version_id']}")
+    if ref.get("asset_id"):
+        keys.add(f"asset:{ref['asset_id']}")
+    if ref.get("id"):
+        keys.add(f"asset:{ref['id']}")
+    if ref.get("entity_id"):
+        keys.add(f"entity:{ref['entity_id']}")
+    return keys
+
+
+def _cast_reference_bindings(
+    performance: dict[str, Any], start_sample: int, end_sample: int, plan: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve the explicit global cast applicable to this singing interval."""
+    plan = plan or {}
+    off_screen = set(plan.get("off_screen_singer_ids") or [])
+    declared = set().union(*(_ref_keys(ref) for ref in plan.get("on_screen_refs") or []))
+    singer_ids = dict.fromkeys(
+        sid
+        for span in performance.get("vocal_spans") or []
+        if span.get("vocal_role") not in {"unknown", "instrumental"}
+        and int(span["start_sample"]) < end_sample and int(span["end_sample"]) > start_sample
+        for sid in span.get("singer_ids") or []
+        if sid not in off_screen
+    )
+    cast = performance.get("singer_cast_map") or {}
+    bindings: dict[str, dict[str, Any]] = {}
+    for sid in singer_ids:
+        entry = cast.get(sid) or {}
+        target = entry.get("target")
+        if entry.get("role_mode") != "on_screen" or not isinstance(target, dict):
+            continue
+        if declared and not (declared & _ref_keys(target)):
+            continue
+        identity = _ref_identity_key(target)
+        if identity and (target.get("asset_id") or target.get("library_version_id")):
+            bindings.setdefault(identity, {**target, "role": "subject", "name": target.get("name") or entry["label"]})
+    return list(bindings.values())
+
+
+def _segment_performance_facts(
+    mv_proj: MVProject, tl: MVTimelineRevision | None, seg: MVSegment,
+) -> dict[str, Any] | None:
+    """Only the adopted vocal/staging facts that shape THIS segment's prompt (never a full-song hash).
+
+    Who sings reaches a shot differently by mode: a singing shot is driven by the spans inside
+    it and the cast of their singers; a narrative or dance shot only by the stretches where the
+    plan explicitly casts a lip-sync; an empty plate by nothing at all.  A correction elsewhere
+    therefore leaves the takes of the shots it does not reach current.
+    """
+    projected = resolve_mv_performance(mv_proj, tl, seg)
+    if not projected["has_adopted_contract"]:
+        return None
+    phrases: list[dict[str, Any]] = []
+    for phrase in projected["phrases"]:
+        singers = phrase["on_screen_singers"]
+        has_off_screen = bool(phrase["off_screen_singer_count"])
+        instrumental = phrase["vocal_role"] == "instrumental"
+        if not (singers or (projected["mode"] == "singing" and (has_off_screen or instrumental))):
+            continue
+        phrases.append({
+            "start_sample": phrase["start_sample"], "end_sample": phrase["end_sample"],
+            "vocal_role": phrase["vocal_role"],
+            "singers": [_ref_identity_key(ref) for ref in singers],
+            "listeners": [_ref_identity_key(ref) for ref in phrase["listeners"]],
+            "off_screen": has_off_screen,
+        })
+    return {"phrases": phrases}
+
+
+def resolve_mv_performance(
+    mv_proj: MVProject,
+    tl: MVTimelineRevision | None,
+    seg: MVSegment,
+    resolved_refs: list[dict[str, Any]] | None = None,
+    *,
+    sample_rate: int = 44100,
+    trim_start_frame: int = 0,
+    render_frames: int | None = None,
+    pad_audio_frames: int = 0,
+) -> dict[str, Any]:
+    """Single authoritative performance projection for one MV segment.
+
+    Two different facts meet here and stay apart: who objectively sings (the adopted
+    ``music_performance`` vocal spans) and who the director shows lip-syncing in *this* shot
+    (the segment's performance mode plus its optional ``performance_plan``).
+
+    - ``singing``: an on-screen cast entry whose character is bound in this shot sings here.
+    - ``narrative`` / ``dance``: adopted voices stay off screen; a character lip-syncs only
+      where the plan says so explicitly for an interval.
+    - ``plate``: nobody on screen sings, whatever the soundtrack does.
+    """
+    fps_num = tl.fps_num if tl is not None else mv_proj.fps_num
+    fps_den = tl.fps_den if tl is not None else mv_proj.fps_den
+    perf = tl.music_performance_json if (tl is not None and isinstance(tl.music_performance_json, dict)) else None
+    plan = seg.performance_plan_json if isinstance(seg.performance_plan_json, dict) else None
+    mode = str(seg.performance_mode or "singing").strip().lower()
+
+    refs = resolved_refs if resolved_refs is not None else list(seg.reference_bindings_json or [])
+    subject_refs = [
+        r
+        for r in refs
+        if str(r.get("role") or "subject").strip().lower() not in {
+            "scene",
+            "location",
+            "environment",
+            "plate",
+            "outfit",
+            "prop",
+            "costume",
+            "continuity",
+            "continuity_derivative",
+        }
+    ]
+    bound_keys: set[str] = set()
+    ref_by_key: dict[str, dict[str, Any]] = {}
+    for r in subject_refs:
+        keys = _ref_keys(r)
+        bound_keys |= keys
+        for key in keys:
+            ref_by_key.setdefault(key, r)
+    # "哪些已绑定视觉角色在画面中": a plan may narrow the bound references to who is in frame.
+    declared_frame: set[str] = set()
+    for r in (plan.get("on_screen_refs") or []) if plan else []:
+        declared_frame |= _ref_keys(r)
+    in_frame_keys = (bound_keys & declared_frame) if declared_frame else set(bound_keys)
+
+    cast_map = (perf.get("singer_cast_map") or {}) if perf else {}
+    off_screen_override = set(str(s) for s in (plan.get("off_screen_singer_ids") or [])) if plan else set()
+    explicit_listeners = [r for r in (plan.get("listener_refs") or []) if isinstance(r, dict)] if plan else []
+    seg_s, seg_e = int(seg.start_sample), int(seg.end_sample)
+
+    # The adopted vocal spans are the clock: every stretch of this shot in which a voice exists.
+    # A plan's explicit assignment does not erase them.  It replaces who is shown lip-syncing
+    # inside its own interval and leaves the rest of the shot to the rules of the mode.
+    base: list[dict[str, Any]] = []
+    for sp in (perf.get("vocal_spans") or []) if perf else []:
+        s, e = max(seg_s, int(sp.get("start_sample", 0))), min(seg_e, int(sp.get("end_sample", 0)))
+        if e > s:
+            base.append(
+                {
+                    "start": s,
+                    "end": e,
+                    "singer_ids": [str(x) for x in (sp.get("singer_ids") or []) if str(x)],
+                    "vocal_role": str(sp.get("vocal_role") or "lead"),
+                    "uncertainty_reason": sp.get("uncertainty_reason"),
+                    "user_overridden": bool(sp.get("user_overridden")),
+                }
+            )
+    assigns: list[dict[str, Any]] = []
+    for item in (plan.get("singing_assignments") or []) if plan else []:
+        if not isinstance(item, dict):
+            continue
+        s, e = max(seg_s, int(item.get("start_sample", seg_s))), min(seg_e, int(item.get("end_sample", seg_e)))
+        if e > s:
+            assigns.append(
+                {
+                    "start": s,
+                    "end": e,
+                    "singer_id": str(item.get("singer_id") or "") or None,
+                    "target": item.get("target") if isinstance(item.get("target"), dict) else None,
+                    "vocal_role": str(item.get("vocal_role") or "lead"),
+                }
+            )
+    bounds = sorted(
+        {
+            seg_s,
+            seg_e,
+            *[b["start"] for b in base],
+            *[b["end"] for b in base],
+            *[a["start"] for a in assigns],
+            *[a["end"] for a in assigns],
+        }
+    )
+    role_rank = ("lead", "adlib", "overlap", "harmony", "unison")
+    raw_spans: list[dict[str, Any]] = []
+    for s, e in zip(bounds, bounds[1:], strict=False):
+        covering = [b for b in base if b["start"] <= s and b["end"] >= e]
+        covering = [b for b in covering if b["user_overridden"]] or covering
+        explicit = [a for a in assigns if a["start"] <= s and a["end"] >= e]
+        if not covering and not explicit:
+            continue
+        roles = {b["vocal_role"] for b in covering}
+        known = [b for b in covering if b["vocal_role"] not in {"unknown", "instrumental"} and b["singer_ids"]]
+        singer_ids = sorted({sid for b in known for sid in b["singer_ids"]})
+        if len(singer_ids) > 1:
+            v_role = "overlap"
+        elif known:
+            v_role = next((r for r in role_rank if any(b["vocal_role"] == r for b in known)), "lead")
+        elif roles == {"instrumental"}:
+            v_role = "instrumental"
+        else:
+            v_role = "unknown"
+        reasons = [b["uncertainty_reason"] for b in covering if b["uncertainty_reason"]]
+        raw_spans.append(
+            {
+                "start_sample": s,
+                "end_sample": e,
+                "singer_ids": singer_ids,
+                "vocal_role": v_role,
+                "explicit": explicit,
+                "uncertainty_reason": reasons[0] if reasons else None,
+            }
+        )
+
+    phrases: list[dict[str, Any]] = []
+    on_screen_singer_names: list[str] = []
+    listener_names: list[str] = []
+    off_screen_labels: list[str] = []
+    unconfirmed_spans = 0
+    mismatched_singers: list[dict[str, Any]] = []
+    voices_in_non_singing_mode = False
+    has_instrumental_only = bool(raw_spans) and all(sp["vocal_role"] == "instrumental" for sp in raw_spans)
+
+    def _in_frame_name(target: dict[str, Any]) -> str:
+        matched = next(iter(sorted(_ref_keys(target) & in_frame_keys)), None)
+        return str(target.get("name") or (ref_by_key.get(matched) or {}).get("name") or matched or "")
+
+    for sp in raw_spans:
+        proj = project_master_span_to_render_window(
+            sp["start_sample"],
+            sp["end_sample"],
+            segment_start_sample=seg.start_sample,
+            segment_end_sample=seg.end_sample,
+            sample_rate=sample_rate,
+            fps_num=fps_num,
+            fps_den=fps_den,
+            trim_start_frame=trim_start_frame,
+            render_frames=render_frames,
+            pad_audio_frames=pad_audio_frames,
+            continuity_mode=seg.continuity_mode,
+        )
+        if proj is None or proj["zone"] != "active_segment":
+            continue  # lies inside the held opening: its picture is already pinned
+
+        on_screen_singers: list[dict[str, Any]] = []
+        off_screen_singers: list[str] = []
+        unassigned_singers: list[str] = []
+        v_role = sp["vocal_role"]
+        span_times = {
+            "start_s": master_sample_to_seconds(proj["master_start_sample"], sample_rate),
+            "end_s": master_sample_to_seconds(proj["master_end_sample"], sample_rate),
+        }
+
+        represented: set[str] = set()
+        if sp["explicit"]:
+            # Explicit interval casting is complete for its interval: the named performers
+            # lip-sync, and every voice none of them represents is a voice on the soundtrack.
+            explicit_roles: list[str] = []
+            planned_off_screen: set[str] = set()
+            for a in sp["explicit"]:
+                if a["target"] is None or mode == "plate":
+                    if a["singer_id"]:
+                        planned_off_screen.add(a["singer_id"])
+                    continue  # "nobody on screen sings here", or an empty plate: nothing to cast
+                if _ref_keys(a["target"]) & in_frame_keys:
+                    on_screen_singers.append(a["target"])
+                    explicit_roles.append(a["vocal_role"])
+                    if a["singer_id"]:
+                        represented.add(a["singer_id"])
+                    nm = _in_frame_name(a["target"])
+                    if nm and nm not in on_screen_singer_names:
+                        on_screen_singer_names.append(nm)
+                else:
+                    mismatched_singers.append(
+                        {"singer_id": a["singer_id"] or "explicit", "target": a["target"], **span_times}
+                    )
+            if explicit_roles:
+                v_role = "overlap" if len(set(explicit_roles)) > 1 else explicit_roles[0]
+            for sid in sorted((set(sp["singer_ids"]) | planned_off_screen) - represented):
+                off_screen_singers.append(sid)
+                label = str(((cast_map.get(sid) or {}) if isinstance(cast_map, dict) else {}).get("label") or sid)
+                if label not in off_screen_labels:
+                    off_screen_labels.append(label)
+        elif v_role == "unknown" or (not sp["singer_ids"] and v_role != "instrumental"):
+            unconfirmed_spans += 1
+        else:
+            for sid in sp["singer_ids"]:
+                cast_entry = cast_map.get(sid) if isinstance(cast_map, dict) else None
+                label = str((cast_entry or {}).get("label") or sid)
+                role_mode = str((cast_entry or {}).get("role_mode") or "unassigned")
+                target = (cast_entry or {}).get("target")
+                target = target if isinstance(target, dict) else None
+                if sid in off_screen_override or role_mode == "off_screen" or mode != "singing":
+                    # Who sings and who is shown singing are different decisions: outside singing
+                    # mode an adopted voice is a voice on the soundtrack, never a lip-sync order.
+                    off_screen_singers.append(sid)
+                    if label not in off_screen_labels:
+                        off_screen_labels.append(label)
+                elif target and (_ref_keys(target) & in_frame_keys):
+                    on_screen_singers.append(target)
+                    nm = _in_frame_name(target) or label
+                    if nm not in on_screen_singer_names:
+                        on_screen_singer_names.append(nm)
+                elif target:
+                    mismatched_singers.append({"singer_id": sid, "label": label, "target": target, **span_times})
+                else:
+                    unassigned_singers.append(sid)
+                    unconfirmed_spans += 1
+        if mode != "singing" and (sp["singer_ids"] or sp["explicit"]):
+            voices_in_non_singing_mode = True
+
+        singing_keys: set[str] = set()
+        distinct_singers: list[dict[str, Any]] = []
+        for target in on_screen_singers:
+            keys = _ref_keys(target)
+            if not (keys & singing_keys):
+                distinct_singers.append(target)
+            singing_keys |= keys
+        listeners: list[dict[str, Any]] = []
+        for lr in explicit_listeners or subject_refs:
+            keys = _ref_keys(lr)
+            if keys & in_frame_keys and not (keys & singing_keys):
+                listeners.append(lr)
+        for lr in listeners:
+            nm = str(lr.get("name") or _ref_identity_key(lr) or "")
+            if nm and nm not in listener_names:
+                listener_names.append(nm)
+
+        phrases.append(
+            {
+                "start_sample": proj["master_start_sample"],
+                "end_sample": proj["master_end_sample"],
+                **span_times,
+                "local_start_s": proj["local_start_s"],
+                "local_end_s": proj["local_end_s"],
+                "vocal_role": v_role,
+                "singer_ids": list(sp["singer_ids"]),
+                "on_screen_singers": distinct_singers,
+                "listeners": listeners,
+                "off_screen_singers": off_screen_singers,
+                "off_screen_singer_count": len(off_screen_singers),
+                "unassigned_singers": unassigned_singers,
+                "uncertainty_reason": sp.get("uncertainty_reason"),
+            }
+        )
+
+    held_frames = MV_LATENT_HOLD_FRAMES if seg.continuity_mode == "latent_hold" and trim_start_frame > 0 else 0
+    held_preroll_end_s = round(held_frames * fps_den / float(fps_num), 3)
+    shown_in_singing_mode = any(
+        p["on_screen_singers"] or p["off_screen_singer_count"] > 0 or p["vocal_role"] == "instrumental"
+        for p in phrases
+    )
+    has_adopted_contract = bool(
+        phrases and (shown_in_singing_mode if mode == "singing" else any(p["on_screen_singers"] for p in phrases))
+    )
+
+    mode_label = {"dance": "舞蹈", "narrative": "叙事", "plate": "空镜"}.get(mode, "")
+    summary_parts: list[str] = []
+    if has_instrumental_only:
+        summary_parts.append("确认器乐间奏（无人演唱）")
+    elif on_screen_singer_names:
+        summary_parts.append(f"{'、'.join(on_screen_singer_names)}唱")
+        if listener_names:
+            summary_parts.append(f"{'、'.join(listener_names)}听")
+        if off_screen_labels:
+            summary_parts.append(f"另有画外演唱（{'、'.join(off_screen_labels)}）")
+    elif off_screen_labels:
+        summary_parts.append(
+            f"{'、'.join(off_screen_labels)}的歌声按画外处理" + (f"（本段为{mode_label}镜头）" if mode_label else "")
+        )
+    elif unconfirmed_spans > 0:
+        summary_parts.append("声部归属未确认（沿用导演提示词）")
+    else:
+        summary_parts.append("未采用精确声部方案（沿用原表演模式）")
+
+    return {
+        "segment_key": seg.segment_key,
+        "mode": mode,
+        "has_adopted_contract": has_adopted_contract,
+        "held_preroll_end_s": held_preroll_end_s,
+        "phrases": phrases,
+        "on_screen_singers": on_screen_singer_names,
+        "listeners": listener_names,
+        "off_screen_singers": off_screen_labels,
+        "mismatched_singers": mismatched_singers,
+        "unassigned_singers": sorted({s for p in phrases for s in p["unassigned_singers"]}),
+        "unconfirmed_span_count": unconfirmed_spans,
+        "has_instrumental_only": has_instrumental_only,
+        "voices_in_non_singing_mode": voices_in_non_singing_mode,
+        "summary_text": "；".join(summary_parts),
+    }
+
+
+def mv_performance_advice(
+    mv_proj: MVProject,
+    tl: MVTimelineRevision | None,
+    seg: MVSegment,
+    projection: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Single pure advisory projection for vocal/visual mismatches (NEVER a production gate)."""
+    _ = mv_proj, tl
+    advice: list[dict[str, Any]] = []
+    phrases = projection.get("phrases") or []
+    mode = str(projection.get("mode") or seg.performance_mode or "singing")
+    mode_label = {"dance": "舞蹈", "narrative": "叙事", "plate": "空镜"}.get(mode, "")
+
+    for mis in projection.get("mismatched_singers") or []:
+        advice.append(
+            {
+                "code": "SINGER_NOT_BOUND_IN_SEGMENT",
+                "severity": "warn",
+                "message": (
+                    f"{mis['start_s']:.1f}–{mis['end_s']:.1f} 秒已确认 {mis.get('label') or mis['singer_id']} 演唱，"
+                    "但该角色不在本段画面参考里；可补上参考、在换人处切镜，或把这位歌手设为画外演唱。"
+                ),
+            }
+        )
+
+    if projection.get("has_instrumental_only") and seg.performance_mode == "singing":
+        advice.append(
+            {
+                "code": "INSTRUMENTAL_WITH_SINGING_MODE",
+                "severity": "info",
+                "message": "本段已确认为器乐间奏，建议改为叙事 / 舞蹈 / 空镜（保留你的选择）。",
+            }
+        )
+
+    if projection.get("voices_in_non_singing_mode") and mode_label:
+        advice.append(
+            {
+                "code": "NON_SINGING_MODE_KEEPS_VOICES_OFF_SCREEN",
+                "severity": "info",
+                "message": (
+                    f"本段是{mode_label}镜头，画面不安排对口型，已采用的歌声按画外处理。"
+                    "如需某位角色对口型，请改为演唱模式，或在本段表演计划里按区间明确指派。"
+                ),
+            }
+        )
+
+    for ph in phrases:
+        if len(ph.get("singer_ids") or []) >= 2 and (ph.get("off_screen_singers") or ph.get("unassigned_singers")):
+            advice.append(
+                {
+                    "code": "OVERLAP_PARTIALLY_OFF_SCREEN",
+                    "severity": "info",
+                    "message": (
+                        f"{ph['start_s']:.1f}–{ph['end_s']:.1f} 秒有多人同唱或和声，"
+                        "当前画面只展示其中一部分角色，其余声部按画外或未分配处理。"
+                    ),
+                }
+            )
+            break
+
+    phrase_sets = [
+        frozenset(_ref_identity_key(t) for t in (ph.get("on_screen_singers") or []) if _ref_identity_key(t))
+        for ph in phrases
+    ]
+    on_screen_sets = [s for i, s in enumerate(phrase_sets) if s and (i == 0 or phrase_sets[i - 1] != s)]
+    if len(on_screen_sets) >= 2:
+        handover = next(
+            (
+                phrases[i]["start_s"]
+                for i in range(1, len(phrases))
+                if phrase_sets[i] and phrase_sets[i - 1] and phrase_sets[i] != phrase_sets[i - 1]
+            ),
+            None,
+        )
+        where = f"（约 {handover:.1f} 秒处交接）" if handover is not None else ""
+        advice.append(
+            {
+                "code": "INTRA_SEGMENT_SINGER_SWITCH",
+                "severity": "warn",
+                "message": (
+                    f"本镜内发生演唱者切换{where}。音频驱动模型在长镜头内交接时容易让不唱的人跟着动嘴，"
+                    "建议在换人处切成独立镜头；保留长镜头时，模型是否照做不保证。"
+                ),
+            }
+        )
+
+    if projection.get("unconfirmed_span_count", 0) > 0:
+        advice.append(
+            {
+                "code": "VOCAL_ATTRIBUTION_UNCONFIRMED",
+                "severity": "info",
+                "message": "本段包含未确认或不确定的声部区间，可在排片页试听确认；不阻止保存或开拍。",
+            }
+        )
+
+    prose_lower = (seg.prompt_text or "").lower()
+    if projection.get("on_screen_singers") and any(
+        kw in prose_lower for kw in ("无人开口", "均不开口", "不唱", "no one sings", "nobody sings")
+    ):
+        advice.append(
+            {
+                "code": "PROMPT_CONFLICTS_WITH_PERFORMANCE_PLAN",
+                "severity": "warn",
+                "message": (
+                    "本段导演正文写了无人开口，但已采用的声部方案在这段安排了画面演唱；"
+                    "系统不会改写你的正文，请自行核对。"
+                ),
+            }
+        )
+    return advice
 
 
 def _canonical_bindings(bindings: Any) -> list[dict[str, str]]:
@@ -226,9 +761,11 @@ def _canonical_bindings(bindings: Any) -> list[dict[str, str]]:
     return sorted(items, key=lambda item: (item["source"], item["id"], item["role"], item["name"]))
 
 
-def _segment_production_facts(mv_proj: MVProject, seg: MVSegment) -> dict[str, Any]:
+def _segment_production_facts(
+    mv_proj: MVProject, seg: MVSegment, *, tl: MVTimelineRevision | None = None
+) -> dict[str, Any]:
     """The production facts of one segment row plus the project settings its render used."""
-    return {
+    facts: dict[str, Any] = {
         "prompt_text": str(seg.prompt_text or "").strip(),
         "reference_bindings": _canonical_bindings(seg.reference_bindings_json),
         "performance_mode": seg.performance_mode,
@@ -245,6 +782,10 @@ def _segment_production_facts(mv_proj: MVProject, seg: MVSegment) -> dict[str, A
         "song_language": mv_proj.song_language,
         "director_intent": str(mv_proj.director_intent or "").strip(),
     }
+    perf_facts = _segment_performance_facts(mv_proj, tl, seg)
+    if perf_facts is not None:
+        facts["performance_facts"] = perf_facts
+    return facts
 
 
 class _CandidateScope:
@@ -305,7 +846,7 @@ class _CandidateScope:
 
     def facts_sha(self, seg: MVSegment) -> str:
         if seg.id not in self._facts_sha:
-            self._facts_sha[seg.id] = _canonical_sha(_segment_production_facts(self.mv_proj, seg))
+            self._facts_sha[seg.id] = _canonical_sha(_segment_production_facts(self.mv_proj, seg, tl=self.tl))
         return self._facts_sha[seg.id]
 
     def _timeline_master_sha(self, timeline_revision_id: str | None) -> str | None:
@@ -364,12 +905,19 @@ class _CandidateScope:
         frozen = job.production_facts_json
         if not isinstance(frozen, dict):
             return None
-        current = _segment_production_facts(self.mv_proj, seg)
-        return [
-            label
-            for key, label in _PRODUCTION_FACT_LABELS.items()
-            if key in frozen and frozen.get(key) != current[key]
-        ]
+        current = _segment_production_facts(self.mv_proj, seg, tl=self.tl)
+        changed: list[str] = []
+        for key, label in _PRODUCTION_FACT_LABELS.items():
+            if key == "performance_facts":
+                cur_val = current.get(key)
+                frz_val = frozen.get(key)
+                if cur_val is None and frz_val is None:
+                    continue
+                if frz_val != cur_val:
+                    changed.append(label)
+            elif key in frozen and frozen.get(key) != current.get(key):
+                changed.append(label)
+        return changed
 
     def verdict(self, seg: MVSegment, job: MVRenderJob | None) -> dict[str, Any]:
         """The single adjudication of one render job standing for one segment.
@@ -602,6 +1150,7 @@ def update_mv_settings(
     song_language: str | None = None,
     director_intent: str | None = None,
     lyrics_text: str | None = None,
+    settings: Settings | None = None,
 ) -> MVProject:
     project, mv_proj = require_mv_project(db, project_id)
     fps_changed = False
@@ -655,7 +1204,10 @@ def update_mv_settings(
         project.language = mv_proj.song_language
     if director_intent is not None:
         mv_proj.director_intent = director_intent.strip()
+    lyrics_changed = False
     if lyrics_text is not None:
+        if lyrics_text != mv_proj.lyrics_text:
+            lyrics_changed = True
         mv_proj.lyrics_text = lyrics_text
 
     mv_proj.revision += 1
@@ -681,6 +1233,7 @@ def update_mv_settings(
                     "continuity_source_segment_key": seg.continuity_source_segment_key,
                     "prompt_text": seg.prompt_text,
                     "reference_bindings": list(seg.reference_bindings_json or []),
+                    "performance_plan": seg.performance_plan_json,
                     "seed": seg.seed,
                     "locked_by_user": seg.locked_by_user,
                 }
@@ -694,6 +1247,8 @@ def update_mv_settings(
                 source_kind="fps_reprojection",
                 preserve_candidates=False,
             )
+    if lyrics_changed and settings is not None and mv_proj.current_master_id:
+        queue_mv_audio_analysis_if_ready(db, settings, project_id)
     db.flush()
     return mv_proj
 
@@ -717,14 +1272,14 @@ def _resolve_binding_reference_files(
             ver = db.get(LibraryVersion, ver_id)
             if ver is None:
                 raise HTTPException(404, {"code": "MV_REFERENCE_NOT_FOUND", "message": f"素材中心版本不存在：{ver_id}"})
-            lib_asset = db.get(LibraryAsset, ver.asset_id)
-            path, ct, sha = resolve_library_version_file(db, settings, ver_id, expected_sha256=ver.sha256)
+            lib_asset = db.get(LibraryAsset, ver.library_asset_id)
+            path, ct, sha = resolve_library_version_file(db, settings, ver_id, expected_sha256=ver.content_sha256)
             family = "video" if ct.startswith("video/") else "image"
             resolved.append(
                 {
                     "source": "library",
                     "library_version_id": ver.id,
-                    "asset_id": ver.asset_id,
+                    "asset_id": ver.library_asset_id,
                     "family": family,
                     "role": role,
                     "name": name or (lib_asset.title if lib_asset else ver.filename),
@@ -759,6 +1314,7 @@ def _resolve_binding_reference_files(
                 {
                     "source": "asset",
                     "asset_id": asset.id,
+                    "entity_id": asset.entity_id,
                     "family": family,
                     "role": role,
                     "name": name or asset.role or asset.filename,
@@ -867,6 +1423,7 @@ def _create_timeline_revision(
     segments_in: list[dict[str, Any]],
     source_kind: str,
     preserve_candidates: bool = True,
+    music_performance: Any = _UNSET,
 ) -> tuple[MVTimelineRevision, list[MVSegment]]:
     if not segments_in:
         raise MVTimelineError("MV_SEGMENTS_EMPTY", "时间轴至少需要 1 个片段。")
@@ -900,11 +1457,35 @@ def _create_timeline_revision(
         )
 
     old_by_key: dict[str, MVSegment] = {}
+    prev_tl = (
+        db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
+        if mv_proj.current_timeline_revision_id
+        else None
+    )
     if preserve_candidates and mv_proj.current_timeline_revision_id:
         for old in db.scalars(
             select(MVSegment).where(MVSegment.timeline_revision_id == mv_proj.current_timeline_revision_id)
         ).all():
             old_by_key[old.segment_key] = old
+
+    if music_performance is _UNSET:
+        resolved_perf = (
+            prev_tl.music_performance_json
+            if (prev_tl is not None and prev_tl.master_id == master.id)
+            else None
+        )
+    elif music_performance is None:
+        resolved_perf = None
+    else:
+        try:
+            resolved_perf = canonicalize_music_performance(
+                music_performance,
+                master_sha256=master.sha256,
+                sample_rate=master.sample_rate,
+                decoded_samples=master.decoded_samples,
+            )
+        except ValueError as exc:
+            raise MVTimelineError("MV_MUSIC_PERFORMANCE_INVALID", f"演唱与声部方案格式无效：{exc}") from exc
 
     max_rev = (
         db.scalar(
@@ -925,6 +1506,7 @@ def _create_timeline_revision(
         tail_residual_s=tail_res,
         source_kind=source_kind,
         frozen=False,
+        music_performance_json=resolved_perf,
         created_at=now,
     )
     db.add(tl)
@@ -967,7 +1549,34 @@ def _create_timeline_revision(
             cont_src = created_segs[-1].segment_key
 
         old_seg = old_by_key.get(seg_key)
+        raw_plan = raw.get("performance_plan") if "performance_plan" in raw else (
+            old_seg.performance_plan_json
+            if (
+                old_seg is not None
+                and old_seg.start_sample == span.start_sample
+                and old_seg.end_sample == span.end_sample
+            )
+            else None
+        )
+        try:
+            clean_plan = canonicalize_segment_performance_plan(
+                raw_plan,
+                segment_start_sample=span.start_sample,
+                segment_end_sample=span.end_sample,
+            )
+        except ValueError as exc:
+            raise MVTimelineError("MV_PERFORMANCE_PLAN_INVALID", f"第 {span.ordinal} 段表演计划无效：{exc}") from exc
 
+        bindings = list(raw.get("reference_bindings") or [])
+        if (
+            isinstance(music_performance, dict) and resolved_perf
+            and perf_mode == "singing" and not raw.get("locked_by_user")
+        ):
+            bound = {_ref_identity_key(ref) for ref in bindings}
+            bindings.extend(
+                ref for ref in _cast_reference_bindings(resolved_perf, span.start_sample, span.end_sample, clean_plan)
+                if _ref_identity_key(ref) not in bound
+            )
         seg = MVSegment(
             project_id=mv_proj.project_id,
             timeline_revision_id=tl.id,
@@ -983,7 +1592,8 @@ def _create_timeline_revision(
             continuity_mode=cont_mode,
             continuity_source_segment_key=cont_src,
             prompt_text=str(raw.get("prompt_text") or "").strip(),
-            reference_bindings_json=list(raw.get("reference_bindings") or []),
+            reference_bindings_json=bindings,
+            performance_plan_json=clean_plan,
             seed=int(raw["seed"]) if raw.get("seed") is not None and str(raw.get("seed")).strip() != "" else None,
             locked_by_user=bool(raw.get("locked_by_user", False)),
             revision=(old_seg.revision + 1) if old_seg is not None else 1,
@@ -1001,6 +1611,7 @@ def _create_timeline_revision(
                 and not scope.placement_reasons(seg, selected)
             ):
                 seg.active_candidate_job_id = selected.id
+                seg.selection_facts_sha256 = old_seg.selection_facts_sha256
         db.add(seg)
         created_segs.append(seg)
 
@@ -1189,6 +1800,15 @@ def import_music_master(
         },
         project_id=project_id,
     )
+    # Enhanced lyrics / singer analysis is queued, never waited for: the import returns with the
+    # lightweight waveform, and the resident Worker advances the optional analysis in the background.
+    queued_analysis = (
+        queue_mv_audio_analysis_if_ready(db, settings, project_id, master_id=master.id)
+        if settings is not None
+        else None
+    )
+    analysis_task_id = (queued_analysis or {}).get("task_id")
+
     db.flush()
     return {
         "master_id": master.id,
@@ -1197,7 +1817,68 @@ def import_music_master(
         "timeline_revision_no": tl.revision_no,
         "segment_count": len(segs),
         "analysis_status": analysis_status,
+        "audio_analysis_task_id": analysis_task_id,
     }
+
+
+def _validate_performance_targets(db: Session, project_id: str, payload: dict[str, Any]) -> None:
+    """A cast or staging target must name a real project asset or a real Asset Center version.
+
+    Only the existence of what the user picked is checked here; who a singer is mapped to stays
+    the user's decision, and nothing is promoted, approved or created by a mapping.
+    """
+    refs: list[Any] = []
+    cast = payload.get("singer_cast_map")
+    if isinstance(cast, dict):
+        refs.extend(entry.get("target") for entry in cast.values() if isinstance(entry, dict))
+    if isinstance(payload.get("singing_assignments"), list):
+        refs.extend(item.get("target") for item in payload["singing_assignments"] if isinstance(item, dict))
+    for key in ("on_screen_refs", "listener_refs"):
+        if isinstance(payload.get(key), list):
+            refs.extend(payload[key])
+    character_assets: list[dict[str, Any]] | None = None
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        asset_id = str(ref.get("asset_id") or "").strip()
+        version_id = str(ref.get("library_version_id") or "").strip()
+        if version_id:
+            version = db.get(LibraryVersion, version_id)
+            if version is None or version.kind not in {"image", "video"}:
+                raise HTTPException(
+                    400,
+                    {
+                        "code": "MV_SINGER_TARGET_NOT_FOUND",
+                        "message": f"映射的画面角色（素材中心版本 {version_id}）不存在，请重新选择。",
+                    },
+                )
+        elif asset_id:
+            asset = db.get(Asset, asset_id)
+            if asset is None or asset.project_id != project_id or asset.kind not in {"image", "video"}:
+                raise HTTPException(
+                    400,
+                    {
+                        "code": "MV_SINGER_TARGET_NOT_FOUND",
+                        "message": "映射的画面角色不是本作品的素材，请重新选择。",
+                    },
+                )
+        elif ref.get("entity_id"):
+            if character_assets is None:
+                character_assets = [
+                    {"id": row.id, "entity_id": row.entity_id, "kind": row.kind, "role": row.role}
+                    for row in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.approved.is_(True)))
+                ]
+            resolved = resolve_character_asset(str(ref["entity_id"]), character_assets)
+            if not resolved:
+                raise HTTPException(
+                    400, {"code": "MV_SINGER_TARGET_NOT_FOUND", "message": "画面角色无法唯一对应到本作品的素材。"},
+                )
+            ref.update(source="asset", asset_id=resolved["id"], entity_id=resolved["entity_id"])
+        else:
+            raise HTTPException(
+                400,
+                {"code": "MV_SINGER_TARGET_INVALID", "message": "画面角色引用缺少资产或版本标识。"},
+            )
 
 
 def save_timeline_segments(
@@ -1207,14 +1888,26 @@ def save_timeline_segments(
     expected_revision_no: int | None,
     segments_in: list[dict[str, Any]],
     source_kind: str = "manual_edit",
+    expected_master_sha256: str | None = None,
+    music_performance: Any = _UNSET,
+    clear_music_performance: bool = False,
 ) -> dict[str, Any]:
     """Save an edited full-coverage MV timeline with optimistic revision concurrency."""
+    _begin_mv_write(db)
     _, mv_proj = require_mv_project(db, project_id)
     if not mv_proj.current_master_id:
         raise HTTPException(409, {"code": "MV_MASTER_REQUIRED", "message": "请先导入原始音乐母带。"})
     master = db.get(MVMusicMaster, mv_proj.current_master_id)
     if master is None:
         raise HTTPException(404, {"code": "MV_MASTER_NOT_FOUND", "message": "当前音乐母带记录缺失。"})
+    if expected_master_sha256 and master.sha256 != expected_master_sha256:
+        raise HTTPException(
+            409,
+            {
+                "code": "MV_MASTER_SHA_MISMATCH",
+                "message": "当前音乐母带已切换，请刷新页面后再保存时间轴与声部方案。",
+            },
+        )
     cur_tl = (
         db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
         if mv_proj.current_timeline_revision_id
@@ -1232,6 +1925,54 @@ def save_timeline_segments(
                 "current_revision_no": cur_tl.revision_no,
             },
         )
+    if clear_music_performance and music_performance is not _UNSET:
+        raise HTTPException(
+            400,
+            {
+                "code": "MV_MUSIC_PERFORMANCE_CONFLICT",
+                "message": "不能同时提交采用与清除声部方案，请只保留其中一个。",
+            },
+        )
+    if isinstance(music_performance, dict):
+        _validate_performance_targets(db, project_id, music_performance)
+        analysis_id = music_performance.get("source_analysis_id")
+        if analysis_id:
+            analysis = db.get(MVMusicAnalysis, str(analysis_id))
+            if analysis is None or analysis.project_id != project_id or analysis.master_id != master.id:
+                raise HTTPException(
+                    409, {"code": "MV_ANALYSIS_OUTDATED", "message": "采用的分析不属于当前母带，请重新载入建议。"},
+                )
+    previous_segments = []
+    adopting = music_performance is not _UNSET or clear_music_performance
+    if adopting and cur_tl is not None:
+        previous_segments = list(db.scalars(select(MVSegment).where(MVSegment.timeline_revision_id == cur_tl.id)))
+        segments_in = _preserve_locked_segments(segments_in, previous_segments)
+    for ordinal, raw in enumerate(segments_in, start=1):
+        plan = raw.get("performance_plan")
+        if not isinstance(plan, dict):
+            continue
+        _validate_performance_targets(db, project_id, plan)
+        # An explicitly cast lip-sync names who is seen singing.  A character who is not in
+        # this shot's references cannot be seen: refused here, never quietly turned off-screen.
+        bound: set[str] = set()
+        for ref in raw.get("reference_bindings") or []:
+            bound |= _ref_keys(ref)
+        for item in plan.get("singing_assignments") or []:
+            target = item.get("target") if isinstance(item, dict) else None
+            if isinstance(target, dict) and target and not (_ref_keys(target) & bound):
+                who = str(target.get("name") or "").strip() or "所选角色"
+                raise HTTPException(
+                    400,
+                    {
+                        "code": "MV_SINGER_TARGET_NOT_BOUND",
+                        "message": (
+                            f"第 {ordinal} 段指派对口型的角色「{who}」不在本段参考素材里；"
+                            "请先在该段绑定该角色的参考图。"
+                        ),
+                        "segment_key": str(raw.get("segment_key") or ""),
+                    },
+                )
+    perf_arg = None if clear_music_performance else music_performance
     try:
         tl, segs = _create_timeline_revision(
             db,
@@ -1240,6 +1981,7 @@ def save_timeline_segments(
             segments_in=segments_in,
             source_kind=source_kind,
             preserve_candidates=True,
+            music_performance=perf_arg,
         )
     except MVTimelineError as exc:
         raise HTTPException(400, {"code": exc.code, "message": exc.message, "details": exc.details}) from exc
@@ -1249,16 +1991,82 @@ def save_timeline_segments(
         "MV_TIMELINE_SAVED",
         "mv_timeline_revision",
         tl.id,
-        {"revision_no": tl.revision_no, "source_kind": source_kind, "segments": len(segs)},
+        {
+            "revision_no": tl.revision_no,
+            "source_kind": source_kind,
+            "segments": len(segs),
+            "has_music_performance": tl.music_performance_json is not None,
+        },
         project_id=project_id,
     )
-    return {
+    result = {
         "timeline_revision_id": tl.id,
         "revision_no": tl.revision_no,
         "total_frames": tl.total_frames,
         "tail_residual_s": tl.tail_residual_s,
         "segment_count": len(segs),
     }
+    if adopting:
+        before_by_key = {s.segment_key: s for s in previous_segments}
+        scope = _CandidateScope(db, mv_proj, master=master, tl=tl, segs=segs)
+        affected = []
+        for s in segs:
+            previous = before_by_key.get(s.segment_key)
+            if previous is not None and (
+                (s.start_sample, s.end_sample) == (previous.start_sample, previous.end_sample)
+                and _segment_production_facts(mv_proj, s, tl=tl)
+                == _segment_production_facts(mv_proj, previous, tl=cur_tl)
+            ):
+                continue
+            validity = scope.verdict(s, scope.job(s.active_candidate_job_id))
+            affected.append({"segment_key": s.segment_key, "ordinal": s.ordinal, "selection": validity["status"]})
+        result["adoption_impact"] = {
+            "affected_segments": affected,
+            "locked_count": sum(s.locked_by_user for s in previous_segments),
+        }
+    return result
+
+
+def _preserve_locked_segments(
+    segments: list[dict[str, Any]], previous: list[MVSegment],
+) -> list[dict[str, Any]]:
+    locked_by_key = {seg.segment_key: seg for seg in previous if seg.locked_by_user}
+    if not locked_by_key:
+        return segments
+    occurrences: set[str] = set()
+    merged = []
+    for item in segments:
+        key = str(item.get("segment_key") or "")
+        locked = locked_by_key.get(key)
+        if locked is None:
+            merged.append(item)
+            continue
+        if key in occurrences or (locked.start_sample, locked.end_sample) != (
+            int(item["start_sample"]), int(item["end_sample"]),
+        ):
+            break
+        occurrences.add(key)
+        merged.append({
+            "segment_key": key,
+            "start_sample": locked.start_sample,
+            "end_sample": locked.end_sample,
+            "performance_mode": locked.performance_mode,
+            "audio_lock_mode": locked.audio_lock_mode,
+            "continuity_mode": locked.continuity_mode,
+            "continuity_source_segment_key": locked.continuity_source_segment_key,
+            "prompt_text": locked.prompt_text,
+            "reference_bindings": list(locked.reference_bindings_json or []),
+            "performance_plan": locked.performance_plan_json,
+            "seed": locked.seed,
+            "locked_by_user": True,
+        })
+    else:
+        if occurrences == locked_by_key.keys():
+            return merged
+    raise HTTPException(409, {
+        "code": "MV_LOCKED_SEGMENT_PLACEMENT",
+        "message": "这次操作会移动或移除锁定片段。请保留该片段的区间，或先手动解除锁定。",
+    })
 
 
 def propose_mv_arrangement(
@@ -1285,11 +2093,36 @@ def propose_mv_arrangement(
 
     analysis = db.scalar(
         select(MVMusicAnalysis)
-        .where(MVMusicAnalysis.master_id == master.id)
+        .where(MVMusicAnalysis.master_id == master.id, MVMusicAnalysis.analyzer_name == "ffmpeg_energy_v1")
         .order_by(MVMusicAnalysis.created_at.desc())
         .limit(1)
     )
+    cur_tl = (
+        db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
+        if mv_proj.current_timeline_revision_id
+        else None
+    )
+    # The same read projection the overview uses: a suggestion only counts when it belongs to the
+    # current master + lyrics input.
+    analysis_block = audio_analysis_overview(
+        db, project_id=project_id, mv_proj=mv_proj, master=master, tl=cur_tl, settings=settings
+    )
+    enhanced_analysis_id = (analysis_block.get("current_analysis") or {}).get("id")
+    adopted_perf = (
+        cur_tl.music_performance_json
+        if (cur_tl is not None and cur_tl.master_id == master.id and isinstance(cur_tl.music_performance_json, dict))
+        else None
+    )
     cut_samples = [c["sample"] for c in (analysis.candidate_silences_json or [])] if analysis else []
+    if adopted_perf:
+        prev_singers: tuple[str, ...] | None = None
+        for sp in adopted_perf.get("vocal_spans") or []:
+            sids = tuple(sp.get("singer_ids") or [])
+            if prev_singers is not None and sids and sids != prev_singers:
+                cut_samples.append(int(sp["start_sample"]))
+            if sids:
+                prev_singers = sids
+        cut_samples = sorted(set(cut_samples))
     boundaries = default_segment_boundaries(
         master.decoded_samples,
         master.sample_rate,
@@ -1386,6 +2219,22 @@ def propose_mv_arrangement(
         perf = str(llm_item.get("performance_mode") or "singing").strip().lower()
         if perf not in MV_PERFORMANCE_MODES:
             perf = "singing"
+        seg_bindings = list(default_bindings)
+        if adopted_perf:
+            inter_spans = [
+                vs
+                for vs in (adopted_perf.get("vocal_spans") or [])
+                if min(sp.end_sample, int(vs.get("end_sample", 0)))
+                > max(sp.start_sample, int(vs.get("start_sample", 0)))
+            ]
+            if (
+                inter_spans
+                and all(vs.get("vocal_role") == "instrumental" for vs in inter_spans)
+                and not llm_item.get("performance_mode")
+            ):
+                perf = "narrative"
+            if perf == "singing":
+                seg_bindings = _cast_reference_bindings(adopted_perf, sp.start_sample, sp.end_sample) or seg_bindings
         prompt_text = str(llm_item.get("prompt_text") or "").strip()
         if not prompt_text:
             base_cam = camera_cycle[idx % len(camera_cycle)]
@@ -1412,7 +2261,7 @@ def propose_mv_arrangement(
                 "continuity_mode": "independent" if idx == 0 else MV_DEFAULT_CONTINUITY_MODE,
                 "continuity_source_segment_key": None if idx == 0 else f"seg-{sp.ordinal - 1:02d}",
                 "prompt_text": prompt_text,
-                "reference_bindings": default_bindings,
+                "reference_bindings": seg_bindings,
                 "locked_by_user": False,
             }
         )
@@ -1422,6 +2271,10 @@ def propose_mv_arrangement(
         "total_frames": total_frames,
         "llm_used": llm_used,
         "source": llm_note,
+        "used_adopted_performance": adopted_perf is not None,
+        "unadopted_analysis_advisory": (
+            enhanced_analysis_id if (enhanced_analysis_id and adopted_perf is None) else None
+        ),
         "segments": proposal_segments,
     }
 
@@ -1434,6 +2287,7 @@ def apply_mv_arrangement_proposal(
     expected_revision_no: int | None = None,
 ) -> dict[str, Any]:
     """Apply an arrangement proposal while strictly preserving any user-locked segments."""
+    _begin_mv_write(db)
     _, mv_proj = require_mv_project(db, project_id)
     cur_segs: list[MVSegment] = []
     if mv_proj.current_timeline_revision_id:
@@ -1443,39 +2297,11 @@ def apply_mv_arrangement_proposal(
             .order_by(MVSegment.ordinal)
         ).all()
 
-    locked_by_key = {s.segment_key: s for s in cur_segs if s.locked_by_user}
-    merged: list[dict[str, Any]] = []
-    for item in proposal_segments:
-        key = str(item.get("segment_key") or "")
-        locked = locked_by_key.get(key)
-        if (
-            locked is not None
-            and locked.start_sample == int(item["start_sample"])
-            and locked.end_sample == int(item["end_sample"])
-        ):
-            merged.append(
-                {
-                    "segment_key": locked.segment_key,
-                    "start_sample": locked.start_sample,
-                    "end_sample": locked.end_sample,
-                    "performance_mode": locked.performance_mode,
-                    "audio_lock_mode": locked.audio_lock_mode,
-                    "continuity_mode": locked.continuity_mode,
-                    "continuity_source_segment_key": locked.continuity_source_segment_key,
-                    "prompt_text": locked.prompt_text,
-                    "reference_bindings": list(locked.reference_bindings_json or []),
-                    "seed": locked.seed,
-                    "locked_by_user": True,
-                }
-            )
-        else:
-            merged.append(item)
-
     return save_timeline_segments(
         db,
         project_id,
         expected_revision_no=expected_revision_no,
-        segments_in=merged,
+        segments_in=_preserve_locked_segments(proposal_segments, cur_segs),
         source_kind="ai_proposal_applied",
     )
 
@@ -1865,6 +2691,16 @@ def _freeze_run_jobs(
                 }
             )
 
+        perf_projection = resolve_mv_performance(
+            mv_proj,
+            tl,
+            seg,
+            resolved_refs,
+            sample_rate=master.sample_rate,
+            trim_start_frame=window_plan.trim_start_frame,
+            render_frames=window_plan.render_frames,
+            pad_audio_frames=window_plan.pad_audio_frames,
+        )
         try:
             compiled = compiler.compile_mv(
                 director_prompt=seg.prompt_text,
@@ -1876,6 +2712,7 @@ def _freeze_run_jobs(
                 continuity_mode=seg.continuity_mode,
                 pre_roll_s=pre_roll_s,
                 song_language=mv_proj.song_language,
+                performance_projection=perf_projection if perf_projection.get("has_adopted_contract") else None,
             )
         except PromptCompilationError as exc:
             raise HTTPException(400, {"code": exc.code, "message": str(exc), "details": exc.details}) from exc
@@ -1912,7 +2749,7 @@ def _freeze_run_jobs(
             else (int(seg.seed) if seg.seed is not None else random.SystemRandom().randint(1, 2**31 - 1))
         )
         job_idem = f"mv-job:{run.id}:{seg.segment_key}:{uuid4().hex[:8]}"
-        job_facts = _segment_production_facts(mv_proj, seg)
+        job_facts = _segment_production_facts(mv_proj, seg, tl=tl)
         if sliced is not None:
             # The driving WAV's provenance, frozen with the request: which master bytes H3 is
             # being asked to sing against.
@@ -2593,7 +3430,12 @@ def _serialize_job(
     }
 
 
-def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
+def get_mv_workspace_overview(
+    db: Session,
+    project_id: str,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
     """Single authoritative read projection for the MV Studio 4-stage workbench and ProjectPortfolio."""
     project, mv_proj = require_mv_project(db, project_id)
     masters = db.scalars(
@@ -2605,10 +3447,17 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
     if current_master is not None:
         analysis = db.scalar(
             select(MVMusicAnalysis)
-            .where(MVMusicAnalysis.master_id == current_master.id)
+            .where(MVMusicAnalysis.master_id == current_master.id, MVMusicAnalysis.analyzer_name == "ffmpeg_energy_v1")
             .order_by(MVMusicAnalysis.created_at.desc())
             .limit(1)
         )
+        if analysis is None:
+            analysis = db.scalar(
+                select(MVMusicAnalysis)
+                .where(MVMusicAnalysis.master_id == current_master.id)
+                .order_by(MVMusicAnalysis.created_at.desc())
+                .limit(1)
+            )
 
     tl = (
         db.get(MVTimelineRevision, mv_proj.current_timeline_revision_id)
@@ -2620,6 +3469,26 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
         if tl is not None
         else []
     )
+
+    # One read projection for the lyrics / singer analysis block: capability, the task of the
+    # current input, the current result and the cast-migration hints.  A result that belongs to
+    # another master or another lyrics version is never reported as the current one.
+    audio_analysis = audio_analysis_overview(
+        db,
+        project_id=project_id,
+        mv_proj=mv_proj,
+        master=current_master,
+        tl=tl,
+        settings=settings,
+    )
+
+    perf_projections_by_key: dict[str, dict[str, Any]] = {}
+    perf_advice_by_key: dict[str, list[dict[str, Any]]] = {}
+    sr_for_proj = current_master.sample_rate if current_master is not None else 44100
+    for s in segs:
+        proj = resolve_mv_performance(mv_proj, tl, s, sample_rate=sr_for_proj)
+        perf_projections_by_key[s.segment_key] = proj
+        perf_advice_by_key[s.segment_key] = mv_performance_advice(mv_proj, tl, s, proj)
     # A historical work that still carries a retired continuation strategy.  Read off the rows
     # it already has - no extra state, no extra check service - and shown by the same
     # projection the production entrance refuses with.
@@ -2769,6 +3638,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
             if analysis is not None
             else None
         ),
+        "audio_analysis": audio_analysis,
         "references": [
             {
                 "id": a.id,
@@ -2797,6 +3667,7 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
                 "tail_residual_s": tl.tail_residual_s,
                 "source_kind": tl.source_kind,
                 "frozen": tl.frozen,
+                "music_performance": tl.music_performance_json,
                 "segments": [
                     {
                         "id": s.id,
@@ -2820,6 +3691,9 @@ def get_mv_workspace_overview(db: Session, project_id: str) -> dict[str, Any]:
                         "compiled_prompt_sha256": s.compiled_prompt_sha256,
                         "compiler_version": s.compiler_version,
                         "reference_bindings": s.reference_bindings_json,
+                        "performance_plan": s.performance_plan_json,
+                        "performance_projection": perf_projections_by_key.get(s.segment_key),
+                        "performance_advice": perf_advice_by_key.get(s.segment_key, []),
                         "seed": s.seed,
                         "locked_by_user": s.locked_by_user,
                         "active_candidate_job_id": s.active_candidate_job_id,

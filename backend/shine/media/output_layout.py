@@ -839,12 +839,25 @@ def _referenced_paths(db, project_id: str | None = None) -> set[str]:
         source = (provenance or {}).get("source") if isinstance(provenance, dict) else None
         if isinstance(source, dict) and source.get("storage_path"):
             paths.add(str(source["storage_path"]))
-    from shine.mv.models import MVDelivery, MVMusicMaster, MVRenderJob
+    from shine.mv.models import MVDelivery, MVMusicAnalysis, MVMusicMaster, MVRenderJob
 
     for value in owned(MVMusicMaster, MVMusicMaster.storage_path):
         if value:
             paths.add(str(value))
-    for col in (MVRenderJob.driving_audio_path, MVRenderJob.raw_video_path, MVRenderJob.trimmed_video_path):
+    for derived in owned(MVMusicAnalysis, MVMusicAnalysis.derived_artifacts_json):
+        if isinstance(derived, dict):
+            for rel in derived.get("files") or []:
+                if rel:
+                    paths.add(str(rel))
+            for key in ("vocals_path", "final_report_path"):
+                if derived.get(key):
+                    paths.add(str(derived[key]))
+    for col in (
+        MVRenderJob.driving_audio_path,
+        MVRenderJob.raw_video_path,
+        MVRenderJob.trimmed_video_path,
+        MVRenderJob.tail_latent_path,
+    ):
         for value in owned(MVRenderJob, col):
             if value:
                 paths.add(str(value))

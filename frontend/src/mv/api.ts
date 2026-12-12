@@ -5,6 +5,209 @@ export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
 export type MVAudioLockMode = 'latent_mask' | 'add_guide' | 'none';
 export type MVContinuityMode = 'latent_hold' | 'video_context' | 'internal_cut' | 'independent';
 export type MVDeliveryProfile = 'lossless_mkv' | 'prores_mov' | 'stream_copy' | 'lossless_master' | 'high_quality_aac';
+export type MVVocalRole = 'lead' | 'harmony' | 'unison' | 'overlap' | 'adlib' | 'instrumental' | 'unknown';
+
+export type MVLyricWord = {
+  word_id: string;
+  text: string;
+  start_sample: number;
+  end_sample: number;
+  char_start?: number | null;
+  char_end?: number | null;
+  chunk_index?: number | null;
+  confidence?: number | null;
+  origin?: string;
+};
+
+export type MVLyricLine = {
+  line_id: string;
+  occurrence_id?: string;
+  text: string;
+  start_sample: number | null;
+  end_sample: number | null;
+  origin: string;
+  user_overridden?: boolean;
+  held_tail_suggestion_sample?: number | null;
+  warnings?: string[];
+  words?: MVLyricWord[];
+};
+
+export type MVVocalSpan = {
+  span_id: string;
+  start_sample: number;
+  end_sample: number;
+  singer_ids: string[];
+  vocal_role: MVVocalRole;
+  uncertainty_reason?: string | null;
+  overlap_suspected?: boolean;
+  origin?: string;
+  user_overridden?: boolean;
+};
+
+export type MVSingerTargetRef = {
+  source: 'asset' | 'library' | 'entity';
+  asset_id?: string;
+  library_version_id?: string;
+  entity_id?: string;
+  name?: string;
+};
+
+export type MVSingerCastEntry = {
+  label: string;
+  role_mode: 'on_screen' | 'off_screen' | 'unassigned';
+  target: MVSingerTargetRef | null;
+  cluster_ids?: string[];
+};
+
+export type MVMusicPerformance = {
+  schema_version: string;
+  master_sha256: string;
+  sample_rate: number;
+  decoded_samples: number;
+  source_analysis_id?: string | null;
+  lyrics_source_text?: string;
+  lyrics_origin?: string;
+  lyric_lines: MVLyricLine[];
+  vocal_spans: MVVocalSpan[];
+  singer_cast_map: Record<string, MVSingerCastEntry>;
+};
+
+export type MVSingingAssignment = {
+  start_sample: number;
+  end_sample: number;
+  singer_id?: string | null;
+  target: MVSingerTargetRef | null;
+  vocal_role: MVVocalRole;
+  origin?: string;
+  user_overridden?: boolean;
+};
+
+export type MVSegmentPerformancePlan = {
+  on_screen_refs?: MVSingerTargetRef[];
+  listener_refs?: MVSingerTargetRef[];
+  singing_assignments?: MVSingingAssignment[];
+  off_screen_singer_ids?: string[];
+};
+
+export type MVSegmentPerformanceProjection = {
+  segment_key: string;
+  has_adopted_contract: boolean;
+  held_preroll_end_s: number;
+  phrases: Array<{
+    start_sample: number;
+    end_sample: number;
+    start_s: number;
+    end_s: number;
+    local_start_s: number;
+    local_end_s: number;
+    vocal_role: MVVocalRole;
+    singer_ids: string[];
+    on_screen_singers: MVSingerTargetRef[];
+    listeners: MVSingerTargetRef[];
+    off_screen_singers: string[];
+    off_screen_singer_count: number;
+    unassigned_singers: string[];
+    uncertainty_reason?: string | null;
+  }>;
+  on_screen_singers: string[];
+  listeners: string[];
+  off_screen_singers: string[];
+  mismatched_singers: Array<{
+    singer_id: string;
+    label?: string;
+    target?: MVSingerTargetRef;
+    start_s: number;
+    end_s: number;
+  }>;
+  unconfirmed_span_count: number;
+  has_instrumental_only: boolean;
+  summary_text: string;
+};
+
+export type MVPerformanceAdvice = {
+  code: string;
+  severity: 'info' | 'warn' | 'err';
+  message: string;
+};
+
+export type MVSingerCluster = {
+  cluster_id: string;
+  singer_id: string;
+  label: string;
+  window_count: number;
+  total_duration_s: number;
+  representative_clips: Array<{
+    window_id: string;
+    start_sample: number;
+    end_sample: number;
+    start_s: number;
+    end_s: number;
+    score?: number;
+  }>;
+};
+
+export type MVAudioAnalysisReport = {
+  schema_version?: string;
+  audio_source?: 'separated_vocals' | 'master_fallback' | string;
+  lyrics_source_text?: string;
+  lyrics_origin?: string;
+  asr_draft_text?: string | null;
+  needs_manual_sync?: boolean;
+  separation_delay?: { note?: string | null };
+  lyric_lines?: MVLyricLine[];
+  vocal_spans?: MVVocalSpan[];
+  clusters?: MVSingerCluster[];
+  warnings?: string[];
+};
+
+export type MVAudioAnalysisOverview = {
+  capability_ready: boolean;
+  capability_readiness?: Record<string, unknown>;
+  current_input_sha256: string | null;
+  lyrics_sha256?: string;
+  task: {
+    id: string;
+    status: string;
+    input_sha256: string | null;
+    stage: string | null;
+    progress_message: string | null;
+    step_results: Record<string, unknown>;
+    error_code: string | null;
+    error_detail: string | null;
+    analysis_id: string | null;
+    created_at: string;
+  } | null;
+  current_analysis: {
+    id: string;
+    source_task_id: string | null;
+    input_sha256: string | null;
+    schema_version: string | null;
+    status: string;
+    report: MVAudioAnalysisReport | null;
+    vocals_media_url: string | null;
+    vocals_offset_s?: number;
+    created_at: string;
+  } | null;
+  cast_migration_suggestions?: Record<string, {
+    suggested_from_singer_id: string;
+    overlap_ratio: number;
+    cast_entry: MVSingerCastEntry;
+  }>;
+};
+
+export type MVAdoptionImpact = {
+  affected_segments: Array<{ segment_key: string; ordinal: number; selection: string }>;
+  locked_count: number;
+};
+
+export type MVAnchorResult = {
+  analysis_id: string;
+  start_sample: number;
+  end_sample: number;
+  window_count: number;
+  scores: Array<{ cluster_id: string; cosine_similarity: number }>;
+  note: string;
+};
 
 export type MVReferenceBinding = {
   source: 'asset' | 'library';
@@ -148,6 +351,9 @@ export type MVSegment = {
   compiled_prompt_sha256: string;
   compiler_version: string;
   reference_bindings: MVReferenceBinding[];
+  performance_plan?: MVSegmentPerformancePlan | null;
+  performance_projection?: MVSegmentPerformanceProjection | null;
+  performance_advice?: MVPerformanceAdvice[];
   seed: number | null;
   locked_by_user: boolean;
   active_candidate_job_id: string | null;
@@ -268,6 +474,7 @@ export type MVOverview = {
     lyrics_cues: Array<{ time_s: number; sample: number; text: string; source: string }>;
     error_detail: string | null;
   } | null;
+  audio_analysis?: MVAudioAnalysisOverview | null;
   references: MVReferenceItem[];
   timeline: {
     id: string;
@@ -279,6 +486,7 @@ export type MVOverview = {
     tail_residual_s: number;
     source_kind: string;
     frozen: boolean;
+    music_performance?: MVMusicPerformance | null;
     segments: MVSegment[];
   } | null;
   runs: MVProductionRun[];
@@ -351,6 +559,7 @@ export type MVSegmentPayload = {
   continuity_source_segment_key?: string | null;
   prompt_text: string;
   reference_bindings: MVReferenceBinding[];
+  performance_plan?: MVSegmentPerformancePlan | null;
   seed?: number | null;
   locked_by_user: boolean;
 };
@@ -403,9 +612,38 @@ export const mvApi = {
 
   saveTimeline: (
     projectId: string,
-    payload: { expected_revision_no: number | null; segments: MVSegmentPayload[]; source_kind?: string },
+    payload: {
+      expected_revision_no: number | null;
+      expected_master_sha256?: string | null;
+      segments: MVSegmentPayload[];
+      source_kind?: string;
+      music_performance?: MVMusicPerformance | null;
+      clear_music_performance?: boolean;
+    },
   ) =>
-    api<{ revision_no: number; overview: MVOverview }>(`/mv/projects/${projectId}/timeline`, json('PUT', payload)),
+    api<{ revision_no: number; overview: MVOverview; adoption_impact?: MVAdoptionImpact }>(
+      `/mv/projects/${projectId}/timeline`, json('PUT', payload),
+    ),
+
+  triggerAnalysis: (
+    projectId: string,
+    payload: {
+      action: 'start' | 'cancel';
+      force_retry?: boolean;
+      master_id?: string;
+      expected_master_sha256?: string;
+      lyrics_sha256?: string;
+      idempotency_key?: string;
+      task_id?: string;
+    },
+  ) =>
+    api<{ status: string; task_id?: string | null; overview: MVOverview }>(
+      `/mv/projects/${projectId}/analysis`,
+      json('POST', payload),
+    ),
+
+  compareSingerAnchor: (projectId: string, anchor: { analysis_id: string; start_sample: number; end_sample: number }) =>
+    api<MVAnchorResult>(`/mv/projects/${projectId}/analysis`, json('POST', { action: 'anchor', anchor })),
 
   proposeTimeline: (
     projectId: string,

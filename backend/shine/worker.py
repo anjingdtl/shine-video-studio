@@ -4882,6 +4882,19 @@ def run_configured_once(session_factory, provider, worker_id, *, settings, comfy
     else:
         _text_preparation_ticks = 0
 
+    # MV lyrics alignment & singer analysis is pre-runtime bounded work: it must stay
+    # reachable even without an active H3 video runtime, while yielding after one bounded
+    # stage/chunk so H3 and other queues are never starved.
+    try:
+        from shine.mv.audio_analysis import advance_mv_audio_analysis
+
+        mv_audio_step = advance_mv_audio_analysis(session_factory, settings, worker_id)
+    except Exception as exc:  # noqa: BLE001 - audio analysis must not kill the tick
+        logger.warning("mv_audio_analysis_step_failed error=%s", type(exc).__name__)
+        mv_audio_step = None
+    if mv_audio_step:
+        return mv_audio_step
+
     # A queued resource deep-scan is read-only directory work: advance one
     # bounded batch per tick so a closed page never stops the scan.  It runs
     # after the text queues on purpose - it is background work and must not take
