@@ -136,8 +136,12 @@ export function StoryboardBookPanel({
   const [styleLoaded, setStyleLoaded] = useState(false);
   /** 比已确认版本更新的一版草稿：需要重新生成预览并确认。 */
   const [pendingDraft, setPendingDraft] = useState<number | null>(null);
-  /** 计划时长超出目标容差窗：服务端具名拒绝后，由用户显式接受或调整目标/分集。 */
-  const [planDeviation, setPlanDeviation] = useState<string | null>(null);
+  // Only the service decides the window. An older server may expose the same
+  // verdict only at confirmation; never carry that refusal over to a new book.
+  const [refusedPlan, setRefusedPlan] = useState<string | null>(null);
+  const deviations = book?.preview.confirmation_deviations ?? [];
+  const planDeviation = deviations.length > 0 || (refusedPlan !== null
+    && refusedPlan === (book?.plan_sha256 ?? basisPlan?.sha256));
 
   const loadProfileDimensions = useCallback(async (id: string, isCancelled?: () => boolean) => {
     if (!id) return;
@@ -300,6 +304,7 @@ export function StoryboardBookPanel({
         tolerance_seconds: 10,
       });
       setBook(body);
+      setRefusedPlan(null);
       // 新生成的一版尚未确认：旧的确认态不能继续挡住确认按钮。
       setConfirmedPlan(null);
       setPendingDraft(null);
@@ -347,7 +352,7 @@ export function StoryboardBookPanel({
       setConfirmedPlan({ version: plan.version });
       setBasisPlan(plan);
       setPendingDraft(null);
-      setPlanDeviation(null);
+      setRefusedPlan(null);
       setDimensionsTouched(false);
       setPersistedStyle({
         ...(sevenDimensions ?? {}),
@@ -361,7 +366,8 @@ export function StoryboardBookPanel({
       onConfirmed?.();
     } catch (error) {
       if (error instanceof ApiError && error.code === 'EPISODE_PLAN_DURATION_DEVIATION') {
-        setPlanDeviation(error.message);
+        setRefusedPlan(plan.sha256);
+        return;
       }
       setProblem(describeError(error));
     }
@@ -441,9 +447,9 @@ export function StoryboardBookPanel({
         <input type="number" min={8} max={3600} value={targetSeconds}
           onChange={(event) => setTargetSeconds(Math.max(8, Number(event.target.value) || 60))} />
       </label>
-      <button type="button" className="btn-secondary" disabled={busy} onClick={() => void generate()}>
-        <Sparkles size={13} /> 生成分镜书
-      </button>
+      {(!railPresent || book || confirmedPlan) && <button type="button" className="btn-secondary" disabled={busy} onClick={() => void generate()}>
+        <Sparkles size={13} /> {book || confirmedPlan ? '重新生成分镜书' : '生成分镜书'}
+      </button>}
     </div>
     <p className="run-hint">
       单镜由导演按表演在 4–10 秒内自动分配（10 秒为显存安全红线），每集允许 ±10 秒自然弹性。
@@ -575,25 +581,35 @@ export function StoryboardBookPanel({
       <p>风格选择已修改。素材出图与下游只读<b>已冻结</b>的风格：点「重新确认分镜书」后新风格才会冻结生效。</p>
       {!railPresent && <button type="button" className="btn-secondary" disabled={busy || !styleLoaded}
         onClick={() => void confirm(Boolean(planDeviation))}>
-        <Check size={13} /> 重新确认分镜书（冻结新风格）
+        <Check size={13} /> {planDeviation ? '接受偏差并重新确认（冻结新风格）' : '重新确认分镜书（冻结新风格）'}
       </button>}
     </div>}
     {problem && <p role="alert" className="form-error">{problem}</p>}
     {failure != null && <RequiredActionNotice error={failure} onGoStage={onGoStage} />}
-    {planDeviation && (!confirmedPlan || styleDirty) && <div className="notice" role="alert">
-      <p>{planDeviation} 可调整目标时长/分集后重新生成，或显式接受当前偏差继续。</p>
-      {!railPresent && <button type="button" className="btn-secondary" disabled={busy}
-        onClick={() => void confirm(true)}>接受偏差并确认分镜书</button>}
+    {planDeviation && (!confirmedPlan || styleDirty) && <div className="notice" role="status">
+      <div>
+        <b>{book?.preview.mode === 'sections' ? '原文估时超出分集预算范围，不是成片时长。' : '分集计划超出目标范围。'}</b>
+        {deviations.length > 0 && <ul>
+          {deviations.map((item) => {
+            const episode = book?.preview.episodes.find((row) => row.episode_id === item.episode_id);
+            return <li key={item.episode_id}>{episode ? `第 ${episode.order} 集` : item.episode_id}：
+              {book?.preview.mode === 'sections' ? '按原文估算' : '计划'} {item.actual_seconds} 秒，
+              目标 {item.target_seconds} 秒（允许 {item.window_low_s}–{item.window_high_s} 秒）。</li>;
+          })}
+        </ul>}
+        <p>可调整集数或每集目标后重新生成，也可以接受偏差，按当前分镜书继续。不会替你删减镜头。</p>
+      </div>
     </div>}
 
     {book && <div className="book-preview">
       <div className="book-preview-head">
         <b>
-          {book.preview.episode_count} 集 · 每集目标 {book.preview.target_seconds} 秒（±10 秒弹性）· 单镜上限{' '}
+          {book.preview.episode_count} 集 · 每集目标 {book.preview.target_seconds} 秒（±{book.preview.tolerance_seconds} 秒弹性）· 单镜上限{' '}
           {book.preview.max_shot_seconds ?? DEFAULT_MAX_SHOT_SECONDS} 秒 · 计划总时长 {Math.round(book.preview.total_planned_seconds)} 秒
         </b>
-        {!confirmedPlan && !railPresent && <button type="button" className="btn-primary" disabled={busy} onClick={() => void confirm()}>
-          <Check size={13} /> 确认分镜书（分集 + 风格）
+        {!confirmedPlan && !railPresent && <button type="button" className="btn-primary" disabled={busy || !styleLoaded}
+          onClick={() => void confirm(planDeviation)}>
+          <Check size={13} /> {planDeviation ? '接受偏差并确认分镜书' : '确认分镜书（分集 + 风格）'}
         </button>}
       </div>
       {book.preview.covered_scope && <p className="run-hint">
@@ -603,10 +619,9 @@ export function StoryboardBookPanel({
         <TriangleAlert size={13} />
         <p>{book.preview.out_of_scope.note}</p>
       </div>}
-      {book.preview.scope_warning && <div className="notice" role="status">
-        <TriangleAlert size={13} />
-        <p>{book.preview.scope_warning}</p>
-      </div>}
+      {book.preview.scope_warning && (planDeviation && (!confirmedPlan || styleDirty)
+        ? <details><summary>查看原文覆盖估算</summary><p>{book.preview.scope_warning}</p></details>
+        : <div className="notice" role="status"><TriangleAlert size={13} /><p>{book.preview.scope_warning}</p></div>)}
       <ol className="run-episode-plan">
         {book.preview.episodes.map((episode) => (
           <li key={episode.episode_id}>
@@ -903,7 +918,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
       expected_revision: shot.revision,
       continuity_mode: isInherited ? 'cut' : 'last_frame',
     });
-  }, shot.continuity_mode === 'last_frame' ? '已改为切开（显式断开继承）。' : '已改为接拍（延续上一镜末帧）。');
+  }, shot.continuity_mode === 'last_frame' ? '已改为切开（显式断开继承）。' : '已改为接拍（钉住续写，保留上一镜尾段）。');
 
   /** 字幕按集读取一次，找到这一镜现有的行；保存后由子面板回调刷新。 */
   const openSubtitle = async (episodeId: string, shot: EpisodeShotRow) => {
@@ -1209,11 +1224,11 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                       title={
                         shot.continuity_mode === 'last_frame' && shot.continuity_boundary_kind === 'internal_cut'
                           ? `继承上镜尾帧并在镜内约 ${shot.pre_roll_s ?? 0.5}s 硬切，后期自动剪除预卷；点击改为切开（显式断开）`
-                          : '点击切换衔接：接拍延续上一镜末帧（画面连贯），切开为独立镜头'
+                          : '接拍使用钉住续写，保留上一镜尾段；切开为独立镜头。'
                       }
                       onClick={() => void toggleContinuity(shot)}>
                       {shot.continuity_mode === 'last_frame'
-                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切' : '接拍')
+                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切' : '接拍（钉住续写）')
                         : '切开'}
                     </button>
                   </td>
@@ -1354,7 +1369,7 @@ const FAMILY_LABEL: Record<string, string> = {
   character: '人物', scene: '场景', prop: '道具',
 };
 
-export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone, onAdvance, onJourneyRefresh }: {
+export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone, onAdvance, advanceLabel, onJourneyRefresh }: {
   projectId: string;
   onMessage?: (message: string) => void;
   /** 必做动作失败时，把「下一步」送到对应阶段。 */
@@ -1363,6 +1378,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
   assetsDone?: boolean;
   /** 进入 journey.next_stage 对应页面（与阶段衔接同一导航执行者）。 */
   onAdvance?: () => void;
+  advanceLabel?: string;
   /** 同步刷新外层 journey / director overview，使第 5 阶段等下游与台账保持同一事实。 */
   onJourneyRefresh?: () => void;
 }) {
@@ -1828,6 +1844,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
       setBusy('');
     }
   }
+  const railPresent = useRailPresent();
   const pendingChoice = requirements.some((row) => !decisions[row.requirement_id]);
   const missingCritical = requirements.filter(
     (row) => row.critical && !row.matched_master).length;
@@ -1835,8 +1852,10 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
   // 未完成→「确认决策并开始准备素材」。不在前端另算就绪（三原则）。
   const readyToAdvance = Boolean(assetsDone && onAdvance);
   const primary: RailAction | null = !requirements.length
-    ? { label: '按已确认镜头生成素材清单', onClick: () => void derive(),
-        loading: busy === 'derive', icon: <Film size={14} /> }
+    ? readyToAdvance
+      ? { label: advanceLabel ?? '进入下一步', onClick: () => onAdvance?.(), disabled: busy !== '' }
+      : { label: '按已确认镜头生成素材清单', onClick: () => void derive(),
+          loading: busy === 'derive', icon: <Film size={14} /> }
     : { label: busy === 'commit' ? '正在提交…'
         : readyToAdvance ? '确认并进入下一步'
         : generating ? '素材生成中…' : '确认决策并开始准备素材',
@@ -1851,7 +1870,7 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
         loading: busy === 'commit', disabled: busy !== '', icon: <RefreshCw size={14} /> }]
     : [];
   useStageRail('shot-materials', { priority: 1, primary, secondary },
-    [view, decisions, busy, assetsDone, onAdvance, generating, characterSheetMode, sceneSheetMode, engineRequest]);
+    [view, decisions, busy, assetsDone, onAdvance, advanceLabel, generating, characterSheetMode, sceneSheetMode, engineRequest]);
 
   return <section className="card section-card" id="shot-materials">
     <div className="section-heading">
@@ -1861,10 +1880,10 @@ export function ShotMaterialsPanel({ projectId, onMessage, onGoStage, assetsDone
         <p>清单直接来自你确认过的镜头：人物、场景、道具各自的真实引用与使用镜头。
           已有主素材自动标为复用；缺的<b>必需项</b>只暂停用到它的镜头，可选项可以跳过。</p>
       </div>
-      <button type="button" className="btn-secondary" disabled={busy !== ''}
+      {(!railPresent || readyToAdvance || requirements.length > 0) && <button type="button" className="btn-secondary" disabled={busy !== ''}
         onClick={() => void derive()}>
-        <RefreshCw size={12} /> {busy === 'derive' ? '正在生成…' : '重新按镜头生成清单'}
-      </button>
+        <RefreshCw size={12} /> {busy === 'derive' ? '正在生成…' : requirements.length ? '重新按镜头生成清单' : '按已确认镜头生成素材清单'}
+      </button>}
     </div>
 
     {view?.capacity && <p className="run-hint">

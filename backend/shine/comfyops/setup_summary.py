@@ -1478,9 +1478,9 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "READY", "MV 歌词对时与演唱者建议已就绪，导入歌曲母带后可后台分析。", None
         if capability in {"image", *moss_krea2.SETUP_CAPABILITIES}:
             return "READY", "权重与本机 ComfyUI 节点已就绪，可直接在素材中心与作品中使用。", None
-        return "READY", "视频制作环境已就绪，可在作品「⑥ 视频生产」正式出片。", {
+        return "READY", "视频制作环境已就绪。返回作品，在当前流程的生产阶段开始制作。", {
             "code": "TRIAL_NOT_RUN", "label": "去作品正式出片",
-            "reason": "运行合同已核对，首次真实出片在作品「⑥ 视频生产」进行。", "action": "TRIAL",
+            "reason": "制作环境已核对，首次出片可直接在作品的生产阶段进行。", "action": "TRIAL",
         }
     return "VERIFIED_RENDER", "已经在本机真实生成并留证。", None
 

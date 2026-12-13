@@ -115,6 +115,7 @@ describe('素材生成进度（与素材页同一台账）', () => {
       masters={[{ requirement_id: 'r1', entity_id: '沈砚', family: 'character', asset_id: 'asset-1' }]} />);
     expect(await screen.findByText(/选定并采用/)).toBeInTheDocument();
     expect(screen.getAllByText(/已采用/).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/后台 Worker|正在排队或出图/)).toBeNull();
   });
 });
 
@@ -157,6 +158,10 @@ describe('素材页下一步由 journey 驱动', () => {
     render(<App />);
     const next = await screen.findByRole('button', { name: '下一步：导演包' });
     expect(next).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '去这一步' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '下一阶段' })).toBeNull();
+    await userEvent.setup().click(next);
+    expect(window.location.hash).toBe('#d/package');
   });
 });
 

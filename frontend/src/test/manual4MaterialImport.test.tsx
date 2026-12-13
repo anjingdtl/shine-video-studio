@@ -1019,7 +1019,8 @@ it('四阶排片重拍前提示用户是否需要调整提示词，产出成片�
       pattern: /manual4\/projects\/p1\/shots\/shot-1\/retake$/,
       respond: () => {
         retakeCalls += 1;
-        return jsonResponse({ run: { id: 'retake-run-1', status: 'PENDING', jobs: [] }, state: prodState }, 201);
+        const run = { id: 'retake-run-1', status: 'PENDING', jobs: [], config: {} };
+        return jsonResponse({ run, state: { ...prodState, runs: [run] } }, 201);
       },
     },
     { method: 'GET', pattern: /manual4\/projects\/p1\/delivery\/state$/, respond: () => jsonResponse(delivState) },
@@ -1081,6 +1082,13 @@ it('四阶排片重拍前提示用户是否需要调整提示词，产出成片�
   await user.click(screen.getByRole('button', { name: '单镜开拍 / 重拍' }));
   await user.click(await screen.findByRole('button', { name: '冻结修改并重拍' }));
   expect(freezeCalls).toBe(1);
+  expect(retakeCalls).toBe(1);
+  // 复用原批次事实；一旦服务端已接单，不再提供会被其拒绝的单镜操作。
+  const activeRetake = screen.getByRole('button', { name: '单镜开拍 / 重拍' });
+  expect(activeRetake).toBeDisabled();
+  expect(activeRetake).toHaveAttribute('title', expect.stringContaining('已有进行中的排片'));
+  await user.click(activeRetake);
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   expect(retakeCalls).toBe(1);
   prodView.unmount();
 
@@ -1158,12 +1166,15 @@ it('Manual4App 在无 initialStage 时仅首次自动落到推荐阶段，手动
 
   const user = userEvent.setup();
   const rendered = render(<Manual4App projectId="p-done" onBackToProjects={() => {}} onMessage={() => {}} />);
-  await screen.findByText(/按①冻结顺序从本次四阶已通过的真实视频产物/);
+  await screen.findByRole('heading', { name: '④ 产出成片' });
+  expect(screen.getByText(/系统会按①的分镜顺序拼接已通过的镜头/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: '成片验收完成' })).toBeNull();
   expect(overviewCalls).toBe(1);
 
   await user.click(screen.getByRole('button', { name: /③ 排片生产/ }));
   const prodTab = screen.getByRole('button', { name: /③ 排片生产/ });
   expect(prodTab).toHaveClass('active');
+  expect(prodTab).toHaveAttribute('aria-current', 'step');
 
   // Re-rendering with a fresh inline onMessage callback must NOT re-trigger refresh or kick back to delivery.
   rendered.rerender(<Manual4App projectId="p-done" onBackToProjects={() => {}} onMessage={() => {}} />);

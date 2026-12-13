@@ -33,6 +33,19 @@ afterEach(() => {
 });
 
 describe('EngineStatusEntry', () => {
+  it.each([['agent', '文本模型工作中'], ['mv', 'MV 制作中']])('正常 %s 租约只显示当前工作，不提供错误的引擎恢复命令', async (owner, label) => {
+    stub = new StudioStub([
+      { method: 'GET', pattern: /runtime-orchestrator\/status$/, respond: () => snapshot({
+        state: 'BUSY', current: { owner_kind: owner, task: 'work' },
+        recovery: { required: false, reason_code: 'WORK_IN_FLIGHT', safe_action: null, advice: '工作中' },
+      }) },
+    ]);
+    render(<EngineStatusEntry apiOnline />);
+    expect(await screen.findByText(label)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /核对恢复|启动引擎|停止引擎/ })).toBeNull();
+    expect(stub.callsOf('POST', /runtime-orchestrator/)).toHaveLength(0);
+  });
+
   it('shows the derived state and only the backend safe action', async () => {
     stub = new StudioStub([
       { method: 'GET', pattern: /runtime-orchestrator\/status$/, respond: () => snapshot({ state: 'STOPPED' }) },

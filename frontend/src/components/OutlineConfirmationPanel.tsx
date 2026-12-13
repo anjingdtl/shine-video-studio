@@ -114,9 +114,6 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
   const outlineBlockReason = modelMissing
     ? '编剧角色还没有配置模型，无法提取大纲'
     : consentMissing ? '先在上方授权剧本文字发送' : undefined;
-  const outlineGuide = modelMissing
-    ? { label: '去配置文本模型', go: () => onGoSetupModels?.() }
-    : undefined;
 
   async function act(call: () => Promise<unknown>, success?: string) {
     if (submitting.current) return;
@@ -186,12 +183,12 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
   let outlineSecondary: RailAction | null = null;
   if (needsConsentResume) {
     outlinePrimary = { label: '恢复大纲任务', onClick: resumeOutline, loading: busy, disabled: busy || !scriptwriterAllowed,
-      disabledReason: outlineBlockReason, guide: outlineGuide };
+      disabledReason: outlineBlockReason };
   } else if (!display) {
     outlinePrimary = { label: '后台提取并归并总体大纲', onClick: extractOutline, loading: busy,
       disabled: busy || running || blockedSameInput || !scriptwriterAllowed,
       disabledReason: outlineBlockReason ?? (blockedSameInput ? '该输入已有待核对结果，先核对再继续' : undefined),
-      guide: outlineGuide };
+    };
   } else if (!confirmed) {
     outlinePrimary = { label: '确认这版总体大纲', onClick: confirmOutline, loading: busy,
       disabled: busy || display.stale };
@@ -201,7 +198,7 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
     outlineSecondary = { label: '补充锁定事实后重新提取大纲', onClick: extractOutline, loading: busy,
       disabled: busy || running || blockedSameInput || !scriptwriterAllowed,
       disabledReason: outlineBlockReason ?? (blockedSameInput ? '该输入已有待核对结果，先核对再继续' : undefined),
-      guide: outlineGuide };
+    };
   }
   useStageRail('outline-confirm', {
     priority: 1,
@@ -225,7 +222,7 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
     {modelMissing && (
       <RequiredAction
         what="先给「编剧」角色配置一个文本模型。"
-        why="总体大纲由编剧角色调用模型提取。角色没有模型时，授权与提取都不会真正发生，按多少次授权也解不开主按钮。"
+        why="剧本已导入。提取大纲需要文本模型，添加一个可用模型即可自动分配给编剧。"
         action={{ label: '去配置文本模型', go: () => onGoSetupModels?.() }}
       />
     )}
@@ -235,7 +232,7 @@ export function OutlineConfirmationPanel({ projectId, documentId, documentHash, 
       <textarea value={facts} rows={3} onChange={(event) => setFacts(event.target.value)} />
     </label>
     <fieldset className="pacing-picker">
-      <legend>影片类型（决定大纲的叙事密度与后续门禁，切换后重新提取才生效）</legend>
+      <legend>影片类型（影响故事节奏；更改后重新提取大纲才生效）</legend>
       {pacingOptions.map(([value, label, hint]) => (
         <label key={value} className={`pacing-option${pacing === value ? ' active' : ''}`}>
           <input type="radio" name="outline-pacing" value={value} checked={pacing === value}

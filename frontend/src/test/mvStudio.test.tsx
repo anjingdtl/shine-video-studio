@@ -375,6 +375,52 @@ describe('MV master-clock preview', () => {
 });
 
 describe('MV preparation', () => {
+  it('保存镜头再前往制片：旧版拒绝保留原稿，重试只保存时间轴，不采用演唱分工或发单', async () => {
+    const ov = importedSong();
+    const changed = importedSong();
+    changed.timeline!.revision_no = ov.timeline!.revision_no + 1;
+    changed.timeline!.segments[0].prompt_text = '排练。';
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const save = vi.spyOn(mvApi, 'saveTimeline').mockRejectedValueOnce(new Error('服务器拒绝这次保存'))
+      .mockResolvedValue({ revision_no: changed.timeline!.revision_no, overview: changed });
+    const run = vi.spyOn(mvApi, 'startRun');
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    fireEvent.change(await screen.findByPlaceholderText(/中近景镜头/), { target: { value: '排练。' } });
+    expect(screen.getAllByRole('button', { name: '保存时间轴' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /保存并前往.*独立制片/ }));
+    await screen.findByText(/服务器拒绝这次保存/);
+    expect(screen.getByPlaceholderText(/中近景镜头/)).toHaveValue('排练。');
+    expect(save).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /^③ MV 独立制片/ }));
+    await screen.findByRole('button', { name: /全曲一键开拍/ });
+    expect(save).toHaveBeenCalledTimes(2);
+    const write = save.mock.calls[1][1];
+    expect(write.segments[0].prompt_text).toBe('排练。');
+    expect(write.expected_revision_no).toBe(ov.timeline!.revision_no);
+    expect(write).not.toHaveProperty('music_performance');
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /② 音乐导演与排片/ }));
+    expect(screen.getByPlaceholderText(/中近景镜头/)).toHaveValue('排练。');
+    fireEvent.click(screen.getByRole('button', { name: /^前往.*独立制片/ }));
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it('续作初次按服务端阶段落位，刷新不抢走用户主动切换的页面', async () => {
+    const ov = importedSong();
+    ov.summary.next_stage = 'produce';
+    const overview = vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    render(<MVStudioApp projectId="mv-p1" resume onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    await screen.findByRole('button', { name: /全曲一键开拍/ });
+    expect(window.location.hash).toBe('#mv/produce');
+    fireEvent.click(screen.getByRole('button', { name: /② 音乐导演与排片/ }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(2));
+    expect(await screen.findByPlaceholderText(/中近景镜头/)).toBeVisible();
+    expect(screen.queryByText(/镜头修改尚未保存/)).toBeNull();
+  });
+
   it('keeps creative input across import and saves the local first arrangement without starting a shoot', async () => {
     const ov = importedSong();
     const draft = makeOverview();

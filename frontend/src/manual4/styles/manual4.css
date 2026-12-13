@@ -773,6 +773,14 @@
   font-size: 13px;
 }
 
+@media (min-width: 940px) and (min-height: 620px) {
+  .m4-command-strip.is-ready {
+    position: sticky;
+    top: 8px;
+    z-index: 3;
+  }
+}
+
 .m4-command-metrics {
   display: flex;
   flex-wrap: wrap;

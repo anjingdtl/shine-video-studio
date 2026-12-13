@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, Clapperboard, Plus, Trash2, Unlock } from 'lucide-react';
+import { AlertTriangle, Check, Clapperboard, Trash2, Unlock } from 'lucide-react';
 import {
   api, type Asset, type Journey, type Project, type ProjectDeletionPreview, type ProjectDeletionResult,
   type ProjectLockReleaseCounts, type ProjectLockReleaseResult, type StyleVersion, type WorkflowKind,
@@ -7,6 +7,7 @@ import {
 import type { M4Overview } from '../manual4/api/client';
 import type { MVOverview } from '../mv/api';
 import { RequiredAction } from './RequiredAction';
+import { ProjectCreate } from './ProjectCreate';
 
 type ProjectRow = {
   id: string;
@@ -16,7 +17,7 @@ type ProjectRow = {
   totalAssets: number;
   styleVersion: number | null;
   shots: number;
-  outputs: number;
+  outputs: number | null;
   nextStage: string | null;
   state: 'loading' | 'ready' | 'error';
 };
@@ -69,7 +70,7 @@ type Props = {
   onChangeNewWorkflowKind?: (kind: WorkflowKind) => void;
   busy: boolean;
   refreshEpoch: number;
-  onOpen: (projectId: string) => void;
+  onOpen: (projectId: string, nextStage?: string | null) => void;
   onCreate: () => void;
   /** 两个都在时才出现「删除所选」。能否删除、会释放哪些锁定、会关哪些后台、会删哪些文件，全部由服务端的预览回答。 */
   onPreviewDeletion?: (projectIds: string[]) => Promise<ProjectDeletionPreview>;
@@ -130,6 +131,7 @@ export function ProjectPortfolio({
   const [rows, setRows] = useState<ProjectRow[]>(() =>
     projects.map((project) => emptyRow(project, workflowKinds?.[project.id] ?? 'director7')),
   );
+  const [refreshing, setRefreshing] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [phase, setPhase] = useState<'idle' | 'checking' | 'confirming' | 'deleting' | 'confirming_release' | 'releasing'>('idle');
   const [preview, setPreview] = useState<ProjectDeletionPreview | null>(null);
@@ -143,6 +145,7 @@ export function ProjectPortfolio({
 
   useEffect(() => {
     let alive = true;
+    setRefreshing(true);
     // 刷新时保留上一次读到的值，只给新出现的作品显示“读取中”，避免整表闪烁。
     setRows((current) => projects.map((project) => {
       const kind = workflowKinds?.[project.id] ?? 'director7';
@@ -200,12 +203,12 @@ export function ProjectPortfolio({
         api<Asset[]>(`/projects/${project.id}/assets`),
         api<StyleVersion[]>(`/projects/${project.id}/styles`),
         api<Journey>(`/projects/${project.id}/journey`),
-        api<unknown[]>(`/projects/${project.id}/deliveries`),
+        api<Array<{ deleted?: boolean }>>(`/projects/${project.id}/deliveries`),
       ]);
       const assets = valueOf(assetResult, [] as Asset[]);
       const styles = valueOf(styleResult, [] as StyleVersion[]);
       const journey = valueOf(journeyResult, null as Journey | null);
-      const deliveries = valueOf(deliveryResult, [] as unknown[]);
+      const deliveries = deliveryResult.status === 'fulfilled' ? deliveryResult.value : null;
       const currentStyle = styles.find((style) => style.id === project.frozen_style_version_id)
         ?? styles.at(-1) ?? null;
       const failed = [assetResult, styleResult, journeyResult]
@@ -227,7 +230,7 @@ export function ProjectPortfolio({
         totalAssets: assets.length,
         styleVersion: currentStyle?.version ?? null,
         shots: confirmedShots,
-        outputs: deliveries.length,
+        outputs: deliveries?.filter((item) => !item.deleted).length ?? null,
         nextStage: journey?.next_stage ?? null,
         state: failed ? 'error' : 'ready',
       };
@@ -235,7 +238,7 @@ export function ProjectPortfolio({
       if (alive) setRows(loaded);
     }).catch(() => {
       if (alive) setRows((current) => current.map((row) => ({ ...row, state: 'error' })));
-    });
+    }).finally(() => { if (alive) setRefreshing(false); });
     return () => { alive = false; };
   }, [projects, workflowKinds, refreshEpoch]);
 
@@ -338,7 +341,7 @@ export function ProjectPortfolio({
     <header className="portfolio-head">
       <div>
         <h2>全部作品</h2>
-        <p>每个作品一行；换作品不用先切换。</p>
+        <p>{refreshing ? '正在更新作品进度，更新前保留上次读取的结果。' : '点击作品右侧按钮，接着上次的进度继续。'}</p>
       </div>
       <span className="portfolio-count">{projects.length} 个作品</span>
     </header>
@@ -346,30 +349,13 @@ export function ProjectPortfolio({
     <div className="portfolio-create">
       <div className="portfolio-create-copy">
         <b>新建作品</b>
-        <span>起个名字就能开始，所有内容留在本机。</span>
+        <span>{newWorkflowKind === 'mv' ? '先导入歌曲，再选人物并自动排片。'
+          : newWorkflowKind === 'manual4' ? '直接导入分镜书或 H3 提示词。'
+            : '导入小说或剧本，自动整理大纲、拆解镜头。'}</span>
       </div>
-      <div className="portfolio-create-actions">
-        {onChangeNewWorkflowKind && (
-          <select
-            className="new-project-inline"
-            aria-label="选择生产线"
-            value={newWorkflowKind}
-            onChange={(event) => onChangeNewWorkflowKind(event.target.value as WorkflowKind)}
-          >
-            <option value="director7">AI 导演 · 七阶段</option>
-            <option value="manual4">H3 自主制片 · 四阶段</option>
-            <option value="mv">Shine MV · 音乐驱动四阶段</option>
-          </select>
-        )}
-        <input className="new-project-inline" value={projectTitle}
-          onChange={(event) => setProjectTitle(event.target.value)}
-          placeholder="新作品名称"
-          onKeyDown={(event) => event.key === 'Enter' && onCreate()}
-          aria-label="新作品名称" />
-        <button className="btn-primary" disabled={busy || !projectTitle.trim()} onClick={onCreate}>
-          <Plus size={15} aria-hidden="true" />新建作品
-        </button>
-      </div>
+      <ProjectCreate inline projectTitle={projectTitle} setProjectTitle={setProjectTitle}
+        newWorkflowKind={newWorkflowKind} onChangeNewWorkflowKind={onChangeNewWorkflowKind}
+        busy={busy} onCreate={onCreate} />
     </div>
 
     {canBatch && selected.size > 0 && <div className="library-toolbar portfolio-toolbar" role="region" aria-label="批量操作所选作品">
@@ -392,7 +378,7 @@ export function ProjectPortfolio({
     {releaseError && phase === 'idle' && <p className="failure" role="alert">{releaseError}</p>}
 
     <div className="portfolio-table-wrap">
-      <table className="portfolio-table">
+      <table className="portfolio-table" aria-busy={refreshing}>
         <thead>
           <tr>
             <th scope="col">
@@ -451,6 +437,7 @@ export function ProjectPortfolio({
               <td>
                 <span className={`portfolio-metric ${row.outputs ? '' : 'muted'}`}>
                   {row.state === 'loading' ? '读取中…'
+                    : row.outputs == null || row.state === 'error' ? '暂不可用'
                     : <>{row.outputs}<small> 个成片</small></>}
                 </span>
               </td>
@@ -465,7 +452,7 @@ export function ProjectPortfolio({
               </td>
               <td className="portfolio-action">
                 <button type="button" className={`portfolio-open ${current ? 'current' : ''}`}
-                  onClick={() => onOpen(row.id)}
+                  onClick={() => onOpen(row.id, row.state === 'ready' ? row.nextStage : undefined)}
                   title={current ? `继续处理「${row.title}」` : `切换到「${row.title}」并继续`}>
                   {current ? '继续处理' : '打开作品'}
                 </button>

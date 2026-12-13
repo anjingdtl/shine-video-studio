@@ -129,6 +129,8 @@ function coverVersion(asset: LibraryAsset): LibraryVersion | null {
   return asset.current_version ?? asset.latest_version ?? null;
 }
 
+type ImageShortcut = 'T2I' | 'I2I' | 'INPAINT';
+
 export function AssetsWorkspace({
   page, onNavigate, onWorkspace, projects, projectId, projectAssets, onOpenImageSetup,
 }: {
@@ -157,7 +159,9 @@ export function AssetsWorkspace({
   }, [capabilityRevision]);
   const title = PAGES.find((item) => item.id === page)?.label ?? '创作首页';
 
-  function navigate(next: AssetCenterPage) {
+  const [imageShortcut, setImageShortcut] = useState<ImageShortcut>();
+  function navigate(next: AssetCenterPage, shortcut?: ImageShortcut) {
+    setImageShortcut(shortcut);
     onNavigate(next);
     window.history.pushState(null, '', `#a/${next}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -199,7 +203,7 @@ export function AssetsWorkspace({
         <div className="asset-center-page">
           {page === 'home' && <HomePage capabilities={capabilities} onNavigate={navigate} projectId={projectId}
             setupCapabilities={setupCapabilities} onOpenImageSetup={onOpenImageSetup} />}
-          {page === 'images' && <ImageWorkshop capabilities={capabilities} onNavigate={navigate}
+          {page === 'images' && <ImageWorkshop capabilities={capabilities} onNavigate={navigate} shortcut={imageShortcut}
             onValidated={refreshCapabilities} onOpenImageSetup={onOpenImageSetup} projectId={projectId} />}
           {page === 'voices' && <VoiceWorkshop capabilities={capabilities} onNavigate={navigate} />}
           {page === 'library' && <LibraryPage />}
@@ -221,7 +225,7 @@ function setupCardBlocked(card: SetupCapabilityVerdict | null | undefined): bool
 }
 
 function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOpenImageSetup }: {
-  capabilities: CapabilityReport | null; onNavigate: (page: AssetCenterPage) => void; projectId: string;
+  capabilities: CapabilityReport | null; onNavigate: (page: AssetCenterPage, shortcut?: ImageShortcut) => void; projectId: string;
   setupCapabilities: Record<string, SetupCapabilityVerdict> | null;
   onOpenImageSetup?: () => void;
 }) {
@@ -245,9 +249,9 @@ function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOp
   const shortcuts = [
     { icon: WandSparkles, title: '从文字开始', description: '写下画面想法，准备生成图片候选。', page: 'images' as const, mode: 'T2I' },
     { icon: ImagePlus, title: '编辑一张图片', description: '保留原图，添加修改指令和参考。', page: 'images' as const, mode: 'I2I' },
-    { icon: Brush, title: '局部修订', description: '用画布涂出要修改的像素区域。', page: 'images' as const, mode: 'INPAINT' },
-    { icon: AudioLines, title: '整理声音', description: '导入对白、音色、音效或音乐。', page: 'voices' as const, mode: '' },
-  ];
+    { icon: Brush, title: '局部修订', description: '用 Qwen 画布涂出要修改的区域。', page: 'images' as const, mode: 'INPAINT' },
+    { icon: AudioLines, title: '整理声音', description: '导入对白、音色、音效或音乐。', page: 'voices' as const, mode: undefined },
+  ] as const;
   const imageCard = setupCapabilities?.image;
   const imageBlocked = setupCardBlocked(imageCard);
   return <>
@@ -258,14 +262,14 @@ function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOp
       <div className="asset-welcome-art"><div className="asset-art-card art-one"><FileImage size={23} /></div><div className="asset-art-card art-two"><AudioLines size={22} /></div><div className="asset-art-orbit" /></div>
     </section>
     {imageCard && imageBlocked && <div className="required-action asset-capability-next" role="status">
-      <p>本机尚未在「基础配置」完成出图环境整备，完成一次整备即可在工坊直接生成。</p>
+      <p>本机尚未在「基础配置」完成出图环境整备。只想导入已有素材？可直接去全局素材库。</p>
       {onOpenImageSetup && <button type="button" className="must-button" onClick={onOpenImageSetup}>前往基础配置</button>}
     </div>}
     {projectId && <MaterialGenerationProgress projectId={projectId} onOpenLibrary={() => onNavigate('library')} />}
     <section className="asset-section">
       <div className="asset-section-heading"><div><h2>开始创作</h2><p>选择一种常见操作。</p></div></div>
       <div className="asset-shortcuts">
-        {shortcuts.map((item) => { const Icon = item.icon; return <button key={item.title} className="asset-shortcut" onClick={() => onNavigate(item.page)}>
+        {shortcuts.map((item) => { const Icon = item.icon; return <button key={item.title} className="asset-shortcut" onClick={() => onNavigate(item.page, item.mode)}>
           <span className="asset-shortcut-icon"><Icon size={19} /></span><b>{item.title}</b><span>{item.description}</span><i><ArrowRight size={15} /></i>
         </button>; })}
       </div>
@@ -275,14 +279,15 @@ function HomePage({ capabilities, onNavigate, projectId, setupCapabilities, onOp
         {taskError && <p className="asset-error-text">{taskError}</p>}
         {tasks.length ? <div className="asset-task-list">{tasks.slice(0, 5).map((task) => <TaskRow key={task.id} task={task} />)}</div> : <div className="asset-empty-small">{capabilities ? '还没有任务。' : '正在读取任务状态…'}</div>}
       </div>
-      <div className="asset-card asset-recent-card"><div className="asset-card-heading"><div><h2>最近素材</h2><p>全局库中的素材及版本，不依赖任何影视项目。</p></div><button className="btn-text" onClick={() => onNavigate('library')}>查看全部 <ArrowRight size={14} /></button></div>
-        {loading ? <p className="asset-muted">正在读取素材…</p> : error ? <p className="asset-error-text">{error}</p> : assets.length ? <div className="asset-compact-grid">{assets.slice(0, 6).map((asset) => <MiniAsset key={asset.id} asset={asset} />)}</div> : <div className="asset-empty-small">素材库是空的。可以先在图片工坊导入一张图片。</div>}
+      <div className="asset-card asset-recent-card"><div className="asset-card-heading"><div><h2>最近素材</h2><p>全局库中的素材及版本，不依赖任何影视项目。</p></div><button className="btn-text" onClick={() => onNavigate('library')}>{assets.length ? '查看全部' : '去全局素材库导入图片'} <ArrowRight size={14} /></button></div>
+        {loading ? <p className="asset-muted">正在读取素材…</p> : error ? <p className="asset-error-text">{error}</p> : assets.length ? <div className="asset-compact-grid">{assets.slice(0, 6).map((asset) => <MiniAsset key={asset.id} asset={asset} />)}</div> : <div className="asset-empty-small">还没有素材。在全局素材库点「导入图片」，检查并确认入库后即可复用。</div>}
       </div>
     </section>
   </>;
 }
 
-function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup, projectId }: {
+function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup, projectId, shortcut }: {
+  shortcut?: ImageShortcut;
   capabilities: CapabilityReport | null;
   onNavigate: (page: AssetCenterPage) => void;
   onValidated: () => void;
@@ -292,12 +297,17 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const draftStorageKey = 'shine-assets-image-draft-v1';
   const base = storedObject(draftStorageKey);
   const pendingIntentStorageKey = 'shine-assets-pending-image-intent-v1';
-  const [imageEngine, setImageEngine] = useState<ImageEngine>(base.imageEngine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1');
+  // A named home shortcut picks a tool, never submits a task. Direct workshop
+  // entry resumes the stored draft. Match selectMode's RGBA mask boundary.
+  const startMask = shortcut && base.mode === 'RGBA' ? null : base.maskMedia ?? null;
+  const [imageEngine, setImageEngine] = useState<ImageEngine>(
+    shortcut !== 'INPAINT' && base.imageEngine === 'moss_krea2' ? 'moss_krea2' : 'qwen_image_2_1',
+  );
   const [refinerDenoise, setRefinerDenoise] = useState(Number(base.refinerDenoise) || 0.35);
   const [mossVariant, setMossVariant] = useState<'sft' | 'base'>(base.mossVariant === 'base' ? 'base' : 'sft');
   const [mossFast, setMossFast] = useState(mossVariant === 'sft' && Boolean(base.mossFast));
   const [mossSheet, setMossSheet] = useState(Boolean(base.mossSheet));
-  const [mode, setMode] = useState(typeof base.mode === 'string' ? base.mode : 'T2I');
+  const [mode, setMode] = useState(shortcut ?? (typeof base.mode === 'string' ? base.mode : 'T2I'));
   const [title, setTitle] = useState(typeof base.title === 'string' ? base.title : '');
   const [prompt, setPrompt] = useState(typeof base.prompt === 'string' ? base.prompt : '');
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(Array.isArray(base.styleLoras) ? base.styleLoras : []);
@@ -312,7 +322,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     typeof base.characterSheetNote === 'string' ? base.characterSheetNote : '',
   );
   const [references, setReferences] = useState<ReferenceMedia[]>(Array.isArray(base.references) ? base.references : []);
-  const [maskMedia, setMaskMedia] = useState<ReferenceMedia | null>(base.maskMedia ?? null);
+  const [maskMedia, setMaskMedia] = useState<ReferenceMedia | null>(startMask);
   const [targetAssetId, setTargetAssetId] = useState<string>(base.targetAssetId ?? '');
   const [pendingIntent, setPendingIntent] = useState<PendingIntent | null>(() => readPendingIntent(pendingIntentStorageKey));
   const [reusableAssets, setReusableAssets] = useState<LibraryAsset[]>([]);
@@ -325,7 +335,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [savedMask, setSavedMask] = useState(Boolean(base.maskMedia));
+  const [savedMask, setSavedMask] = useState(Boolean(startMask));
   const fileInput = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLElement>(null);
   const refreshTasks = useCallback(() => setTaskRefresh((value) => value + 1), []);

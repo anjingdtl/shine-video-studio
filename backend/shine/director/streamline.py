@@ -256,6 +256,20 @@ def _section_beats_view(db, project_id: str, section: dict[str, Any]) -> dict[st
     return view
 
 
+def _plan_duration_deviations(payload) -> list[dict[str, Any]]:
+    """The same plan estimate verdict at preview and at explicit confirmation."""
+    from shine.director.contracts import duration_target_verdict
+
+    deviations = []
+    for episode in payload.episodes:
+        verdict = duration_target_verdict(
+            float(episode.planned_seconds), float(payload.target_seconds),
+            float(payload.tolerance_seconds))
+        if verdict:
+            deviations.append({"episode_id": episode.episode_id, **verdict})
+    return deviations
+
+
 def storyboard_book_preview(db, project_id: str, plan_payload: dict[str, Any]) -> dict[str, Any]:
     """The readable storyboard book: episodes -> sections -> beats/dialogue."""
     from shine.director.contracts import (
@@ -412,6 +426,7 @@ def storyboard_book_preview(db, project_id: str, plan_payload: dict[str, Any]) -
         "max_shot_seconds": float(max_shot_seconds) if max_shot_seconds is not None else None,
         "episode_count": len(episodes),
         "total_planned_seconds": round(total, 3),
+        "confirmation_deviations": _plan_duration_deviations(payload),
         "episodes": episodes,
         "covered_scope": covered_scope,
         "out_of_scope": out_of_scope,
@@ -562,18 +577,8 @@ def confirm_storyboard_book(
     from shine.api_director import _section_plan_problems
 
     payload = EpisodePlanPayload.model_validate(row.payload)
-    # The plan's duration goal is a verdict, not just a displayed deviation: an
-    # episode whose planned total sits outside the target window must be adjusted
-    # or explicitly acknowledged before it can become the production basis.
-    from shine.director.contracts import duration_target_verdict
-
-    deviations = []
-    for episode in payload.episodes:
-        verdict = duration_target_verdict(
-            float(episode.planned_seconds), float(payload.target_seconds),
-            float(payload.tolerance_seconds))
-        if verdict:
-            deviations.append({"episode_id": episode.episode_id, **verdict})
+    # Never trust a preview for authorization; recheck the hash-bound payload here.
+    deviations = _plan_duration_deviations(payload)
     if deviations and not acknowledge_deviation:
         raise HTTPException(409, {"code": "EPISODE_PLAN_DURATION_DEVIATION",
                                   "message": "计划时长超出目标容差窗：请调整分集/目标，或显式确认接受偏差",

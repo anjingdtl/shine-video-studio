@@ -1342,14 +1342,14 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               {(state?.options.accelerators?.length
                 ? state.options.accelerators
                 : [
-                    { id: 'pdd8', steps: 8, requires_pdd: true, label: 'PDD 8 步' },
-                    { id: 'native20', steps: 20, requires_pdd: false, label: '原生 20 步' },
+                    { id: 'pdd8', steps: 8, requires_pdd: true, label: 'PDD' },
+                    { id: 'native20', steps: 20, requires_pdd: false, label: '原生' },
                   ]
               )
                 .filter((a) => a.requires_pdd !== null)
                 .map((a) => (
                   <option key={a.id} value={a.id} disabled={a.verified === false}>
-                    {a.label} ({a.steps} 步){a.verified === false ? '（可选未就绪）' : ''}
+                    {a.label?.trim() || (a.id === 'pdd8' ? 'PDD' : a.id === 'native20' ? '原生' : a.id)} ({a.steps} 步){a.verified === false ? '（可选未就绪）' : ''}
                   </option>
                 ))}
             </select>
@@ -2704,7 +2704,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       <button
                         type="button"
                         className="btn-secondary"
-                        disabled={busyKey !== null}
+                        disabled={busyKey !== null || hasActiveRun}
+                        title={hasActiveRun ? '已有进行中的排片，待本批结束后可单独重拍' : undefined}
                         onClick={() => {
                           if (isRetake || hasUnfrozenEdits) {
                             setRetakeConfirmShotId(sh.id);
@@ -2738,7 +2739,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                     )}
                   </div>
 
-                  {retakeConfirmShotId === sh.id && (
+                  {!hasActiveRun && retakeConfirmShotId === sh.id && (
                     <div className="m4-blocker-box" role="alertdialog" aria-label={`重拍 ${sh.shot_code} 提示词确认`}>
                       <div>
                         {hasUnfrozenEdits

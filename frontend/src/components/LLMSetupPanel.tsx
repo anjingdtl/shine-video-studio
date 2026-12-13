@@ -6,6 +6,7 @@ import {
 import { routeRoleLabels } from '../constants';
 import { AgentModelRouting } from './AgentModelRouting';
 import { LLMConfiguration } from './LLMConfiguration';
+import { textSetupSummary } from './llmReadiness';
 
 type MutationStatus = 'idle' | 'succeeded' | 'failed' | 'unconfirmed';
 type RefreshStatus = 'idle' | 'succeeded' | 'failed';
@@ -55,7 +56,10 @@ function legacyRole(role: Record<string, unknown>, route?: AgentRoute): LlmRole 
   };
 }
 
-export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<void> }) {
+export function LLMSetupPanel({ onChanged, onReadiness }: {
+  onChanged?: () => void | Promise<void>;
+  onReadiness?: (state: LlmReadiness) => void;
+}) {
   const [profiles, setProfiles] = useState<ProviderProfile[]>([]);
   const [routes, setRoutes] = useState<AgentRoute[]>([]);
   const [roles, setRoles] = useState<LlmRole[]>([]);
@@ -70,7 +74,8 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
   const [routingOpen, setRoutingOpen] = useState(false);
   const mounted = useRef(true);
   const locked = useRef(false);
-  const autoRan = useRef(false);
+  const autoRan = useRef<string | null>(null);
+  const retryAfterRelease = useRef(false);
 
   async function api<T>(path: string, init?: RequestInit, timeoutMs = 60_000): Promise<T> {
     return request<T>(path, { ...init, signal: init?.signal ?? timeoutSignal(timeoutMs) });
@@ -85,6 +90,7 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
       setRoles(overview.roles);
       setRouteRevision(overview.route_revision);
       setReadiness(overview.readiness);
+      onReadiness?.(overview.readiness);
       setMultimodal(overview.multimodal_capabilities ?? []);
       return;
     } catch {
@@ -107,6 +113,7 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     setRoles(state.roles.map(role => legacyRole(role as unknown as Record<string, unknown>, routeMap.get(role.role))));
     setRouteRevision(revision);
     setReadiness(state);
+    onReadiness?.(state);
     setMultimodal(multi ?? []);
   }
 
@@ -117,6 +124,7 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     if (locked.current) return false;
     locked.current = true;
     setBusy(true);
+    setNotice('');
     setMutationStatus('unconfirmed');
     setRefreshStatus('idle');
     let succeeded = false;
@@ -155,50 +163,45 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     return () => { mounted.current = false; };
   }, []);
 
-  /** 只有一个可用模型时：自动分配给全部工种，并各做一次真实检查。
-   *
-   * 这是用户明确要求的默认动作：不需要逐个点。已经有分配、或有多个模型时
-   * 不自动改派，避免覆盖用户自己的安排。 */
+  async function checkProfile(id: string, generation = false) {
+    const endpoint = generation ? 'test-generation' : 'test';
+    const result = await api<ProviderTestResult>(`/provider-profiles/${id}/${endpoint}`, { method: 'POST' }, timeoutFor(id));
+    if (!result.ok) throw new ProviderCheckFailed(result);
+  }
+
+  /** 单模型只补空位；自动与手动共用同一写锁、检查、刷新与错误恢复。 */
   useEffect(() => {
-    if (autoRan.current || busy || locked.current) return;
-    if (!profiles.length || !roles.length || !routeRevision) return;
+    if (busy || locked.current || !roles.length || !routeRevision || !readiness) return;
     const usable = profiles.filter((row) => row.enabled && row.kind !== 'mock' && row.model.trim());
     if (usable.length !== 1) return;
     const profileId = usable[0].id;
+    if (autoRan.current === profileId) return;
     const assigned = new Set(routes.map((route) => route.role));
-    const missing = roles.filter((role) => !assigned.has(role.role));
-    const needsTest = readiness?.status !== 'READY' || roles.some((role) => role.code);
-    if (missing.length === 0 && !needsTest) return;
-    autoRan.current = true;
-    void (async () => {
-      try {
-        if (missing.length > 0) {
-          const preview = await api<AgentRoutePreview>('/agent-routes/preview', json('POST', {
-            updates: roles.map((role) => ({ role: role.role, provider_profile_id: profileId })),
-          }));
-          if (!preview.can_apply) {
-            setAutoNote('还有未结束的任务占用模型分配；结束后再点一次「重新读取」即可自动补齐。');
-            return;
-          }
-          await api('/agent-routes/batch', json('PUT', {
-            updates: preview.updates,
-            expected_revision: preview.expected_revision || routeRevision,
-          }));
+    const missing = roles.filter((role) => !assigned.has(role.role) && !role.profile_id);
+    const needsTest = readiness.status !== 'READY' && roles.some((role) =>
+      role.required !== false && role.profile_id === profileId && role.code);
+    if (!missing.some((role) => role.required !== false) && !needsTest) return;
+    autoRan.current = profileId;
+    retryAfterRelease.current = false;
+    void run(async () => {
+      if (missing.length) {
+        setAutoNote('正在给未配置的环节分配模型，已有分配不变…');
+        const preview = await previewRoutes(missing.map((role) => ({ role: role.role, provider_profile_id: profileId })));
+        if (!preview?.can_apply) {
+          retryAfterRelease.current = true;
+          throw new Error('有任务正在使用模型。结束后点「重新读取」即可重试。');
         }
-        // 只有一个模型时，连接与生成检查也自动做一次：用户不必逐个工种点。
-        const connRes = await api<ProviderTestResult>(`/provider-profiles/${profileId}/test`, { method: 'POST' }, timeoutFor(profileId));
-        if (!connRes.ok) throw new ProviderCheckFailed(connRes);
-        const genRes = await api<ProviderTestResult>(`/provider-profiles/${profileId}/test-generation`, { method: 'POST' }, timeoutFor(profileId));
-        if (!genRes.ok) throw new ProviderCheckFailed(genRes);
-        setAutoNote(missing.length > 0
-          ? `只有一个模型：已自动分配给全部 ${roles.length} 个工种，并完成连接与生成检查。`
-          : '只有一个模型：已自动完成连接与生成检查。');
-        await load();
-        await onChanged?.();
-      } catch (error) {
-        setAutoNote('自动配置没有完成：' + describeFailure(error));
+        await api('/agent-routes/batch', json('PUT', {
+          updates: preview.updates, expected_revision: preview.expected_revision || routeRevision,
+        }));
       }
-    })();
+      setAutoNote('正在自动测试连接，随后会测试生成，无需重复点击。');
+      await checkProfile(profileId);
+      setAutoNote('连接成功，正在自动测试生成，无需重复点击。');
+      await checkProfile(profileId, true);
+    }, { successMessage: missing.length
+      ? `已补齐 ${missing.length} 个环节，模型连接和生成测试通过。`
+      : '模型连接和生成测试通过。' }).finally(() => setAutoNote(''));
   }, [profiles, roles, routes, routeRevision, readiness, busy, onChanged]);
 
   function timeoutFor(profileId: string): number {
@@ -222,31 +225,21 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
     })), { successMessage: `已保存 ${preview.changed_role_count} 项 Agent 模型分配。` });
   }
 
-  // 就绪摘要只说真话：区分「还没分配」和「已分配但没通过就绪检查」。
-  const unassignedCount = (readiness?.roles ?? []).filter((role) => !role.profile_id).length;
-  const blockedCount = (readiness?.roles ?? []).filter((role) => role.code).length;
-  const readinessSummary = readiness?.status === 'READY'
-    ? '全部创作环节已配好并通过测试'
-    : unassignedCount > 0
-      ? `还有 ${unassignedCount} 个环节未分配模型`
-      : `还有 ${blockedCount} 个环节未通过就绪检查`;
+  const { summary: readinessSummary, blocked: blockedCount, scope } = textSetupSummary(readiness);
 
   return <div data-testid="llm-setup" className="llm-setup-panel">
     {notice && <p role="alert" className="llm-notice">{notice}</p>}
-    {autoNote && <p className="llm-auto-note" role="status">{autoNote}</p>}
+    {autoNote ? <p className="llm-auto-note" role="status">{autoNote}</p>
+      : <p className="llm-compact-hint">{scope && <b>{scope}。 </b>}
+        只有一个可用模型时，系统会为未配置的必需环节补齐分配并测试连接与生成。已有分配不变，可选环节不影响创作。
+      </p>}
 
     <LLMConfiguration profiles={profiles} routes={routes} busy={busy}
-      onCreateProfile={body => run(() => api('/provider-profiles', json('POST', body)), { successMessage: '模型配置已保存，可点击测试连接与测试生成。' })}
+      onCreateProfile={body => run(() => api('/provider-profiles', json('POST', body)), { successMessage: '模型配置已保存。' })}
       onUpdateProfile={(id, body) => run(() => api('/provider-profiles/' + id, json('PUT', body)), { successMessage: '模型配置已保存，请重新测试连接与生成。' })}
       onDuplicateProfile={(id, body) => run(() => api('/provider-profiles/' + id + '/duplicate', json('POST', body)), { successMessage: '模型副本已创建。' })}
-      onTestProfile={id => run(async () => {
-        const result = await api<ProviderTestResult>('/provider-profiles/' + id + '/test', { method: 'POST' }, timeoutFor(id));
-        if (!result.ok) throw new ProviderCheckFailed(result);
-      }, { successMessage: '连接测试通过。' })}
-      onTestGeneration={id => run(async () => {
-        const result = await api<ProviderTestResult>('/provider-profiles/' + id + '/test-generation', { method: 'POST' }, timeoutFor(id));
-        if (!result.ok) throw new ProviderCheckFailed(result);
-      }, { successMessage: '生成测试通过，可用于创作。' })}
+      onTestProfile={id => run(() => checkProfile(id), { successMessage: '连接测试通过。' })}
+      onTestGeneration={id => run(() => checkProfile(id, true), { successMessage: '生成测试通过，可用于创作。' })}
       onSetKey={(id, key) => run(() => api('/provider-profiles/' + id + '/key', json('PUT', { api_key: key })), { successMessage: '新密钥已安全保存。' })}
       onDeleteProfile={id => void run(() => api('/provider-profiles/' + id, { method: 'DELETE' }), { successMessage: '模型配置已删除。' })} />
 
@@ -254,23 +247,23 @@ export function LLMSetupPanel({ onChanged }: { onChanged?: () => void | Promise<
       <div className="llm-readiness-summary" aria-label="LLM 就绪状态">
         <span>
           {readinessSummary}
-          {' · '}共 {profiles.length} 个模型{readiness?.text_agent_ready ? ' · 生成测试通过' : ''}
+          {' · '}共 {profiles.length} 个模型
         </span>
         <div className="llm-write-state" role="status">
           {mutationStatus !== 'idle' && (
             <span>
-              {mutationStatus === 'succeeded' ? '已保存'
+              {busy ? '处理中…' : mutationStatus === 'succeeded' ? '已完成'
                 : mutationStatus === 'failed' ? '未完成' : '结果未知，请重新读取'}
               {refreshStatus === 'failed' ? ' · 刷新失败' : ''}
             </span>
           )}
           <button className="btn-text" type="button" disabled={busy} onClick={() => void run(async () => {
-            await load();
+            if (retryAfterRelease.current) autoRan.current = null;
           }, { successMessage: '已刷新模型与分配状态。' })}>重新读取</button>
         </div>
       </div>
       {blockedCount > 0 && <p className="llm-compact-hint">
-        还有 {blockedCount} 个环节未通过就绪检查，展开下方列表可查看原因并一键批量分配。
+        可展开分配列表查看未通过的原因，或为多个环节批量分配模型。
       </p>}
 
       <details className="llm-routing-fold" open={routingOpen} onToggle={(event) => setRoutingOpen((event.target as HTMLDetailsElement).open)}>

@@ -791,7 +791,9 @@ font-family:'DM Sans','Noto Sans SC',sans-serif;color:var(--ink);background:var(
 .first-run h2{font-size:var(--fs-page);margin:4px 0 0}
 .first-run p{color:var(--muted);font-size:var(--fs-body);line-height:var(--lh-body);margin:0}
 .first-run .create-project{width:100%;max-width:none;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center}
-.first-run .create-project select{width:auto;flex:0 0 auto}
+.first-run .create-project select{width:auto;max-width:100%;flex:0 1 auto}
+.setup-needs-project .create-project{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.setup-needs-project .create-project :is(select,input){min-width:0;max-width:100%;flex:1 1 13rem}
 .first-run .create-project input{flex:1 1 210px;min-width:190px;width:auto}
 .first-run .create-project button{flex:0 0 auto;white-space:nowrap}
 .advanced-fold{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:0}
@@ -2219,9 +2221,6 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .material-select-cell{width:36px;text-align:center}
 .material-select-cell input{accent-color:var(--olive)}
 /* 阶段下一步：由服务端 journey 的 next_stage 驱动，不在前端另算就绪 */
-.stage-next-step{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;border:1px solid var(--ok-line);background:var(--ok-bg);border-radius:10px;padding:12px 16px;margin:12px 0}
-.stage-next-step .sns-text{font-size:var(--fs-body);color:var(--ink-2)}
-.stage-next-step .sns-text b{color:var(--ok-ink)}
 .segment-filter{display:flex;align-items:center;gap:8px;font-size:var(--fs-caption);color:var(--muted);margin:2px 0 8px}
 .segment-filter select{width:auto;min-width:200px}
 /* ③ 镜头表：表格行不能复用 .shot-row 的 flex 布局，否则表头与内容会错位 */
@@ -2575,7 +2574,11 @@ fieldset.binding-list{max-height:360px;overflow-y:auto;padding-right:4px;scrollb
 .llm-routing-card .llm-routing-fold{border:1px solid var(--line-soft);border-radius:10px;background:var(--surface-2);padding:10px 12px}
 .setup-choice{border:1px solid var(--warn-line);background:var(--warn-bg-3);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
 .setup-choice span{font-size:var(--fs-caption);color:var(--muted-2)}
-.setup-choice-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left}
+.setup-choice-filter{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.setup-choice-filter input{min-width:0;flex:1 1 13rem}
+.setup-choice-options{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;max-height:min(32vh,16rem);overflow:auto;padding:3px}
+.setup-choice-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;height:auto;white-space:normal}
+.setup-choice-row span{overflow-wrap:anywhere;color:var(--ink)}
 .setup-choice-row em{font-style:normal;font-size:.72rem;color:var(--muted)}
 .setup-missing{border-top:1px dashed var(--line-2);padding-top:8px;display:flex;flex-direction:column;gap:5px}
 .setup-missing p{margin:0;font-size:var(--fs-caption);color:var(--muted-2)}

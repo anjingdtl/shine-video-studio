@@ -808,6 +808,7 @@ export type LlmRole = {
 
 export type LlmReadiness = {
   status: string; workflow: string; role_count: number; roles: LlmRole[];
+  required_role_count?: number; optional_missing?: string[];
   verification: string; generation_verification: string; generation_status: string;
   text_agent_ready: boolean;
 };
@@ -1819,6 +1820,10 @@ export type StoryboardBook = {
     max_shot_seconds?: number | null;
     episode_count: number;
     total_planned_seconds: number;
+    confirmation_deviations?: Array<{
+      episode_id: string; actual_seconds: number; target_seconds: number;
+      tolerance_seconds: number; window_low_s: number; window_high_s: number;
+    }>;
     episodes: StoryboardBookEpisode[];
     covered_scope?: {
       covered_section_count: number;

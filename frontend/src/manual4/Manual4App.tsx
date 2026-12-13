@@ -228,6 +228,7 @@ export function Manual4App({ projectId, initialStage, onBackToProjects, onGoSetu
                 key={key}
                 type="button"
                 className={`m4-stage-tab ${isActive ? 'active' : ''} ${summary?.done ? 'done' : ''}`}
+                aria-current={isActive ? 'step' : undefined}
                 onClick={() => selectStage(key)}
               >
                 <span className="m4-stage-tab-head">

@@ -93,6 +93,7 @@ function errMsg(err: unknown): string {
 type Props = {
   projectId: string;
   initialStage?: MVStageKey;
+  resume?: boolean;
   onBackToProjects: () => void;
   onGoSetup: () => void;
   onMessage?: (text: string) => void;
@@ -173,6 +174,7 @@ function MVSyncPreview({ timeline, audioRef, playing, playheadS }: {
 export function MVStudioApp({
   projectId,
   initialStage,
+  resume = false,
   onBackToProjects,
   onGoSetup,
   onMessage,
@@ -202,7 +204,11 @@ export function MVStudioApp({
   // Timeline editing state
   const [draftSegments, setDraftSegments] = useState<MVSegmentPayload[]>([]);
   const [draftPerformance, setDraftPerformance] = useState<MVMusicPerformance | null>(null);
-  const draftBase = useRef<{ revision: number; masterSha: string; segments: MVSegmentPayload[] } | null>(null);
+  const draftBase = useRef<{
+    revision: number; masterSha: string; segments: MVSegmentPayload[]; performance: MVMusicPerformance | null;
+  } | null>(null);
+  const landedProject = useRef<string | null>(null);
+  const overviewEpoch = useRef(0);
   const [selectedSegKey, setSelectedSegKey] = useState<string>('');
   const [splitAtSeconds, setSplitAtSeconds] = useState<string>('');
   const [proposal, setProposal] = useState<MVProposal | null>(null);
@@ -229,6 +235,8 @@ export function MVStudioApp({
   }, [onMessage]);
 
   const syncLocalFromOverview = useCallback((ov: MVOverview, resetDrafts: boolean, keepSettings = false) => {
+    // A refresh started before a save must not put an older timeline back on screen.
+    overviewEpoch.current += 1;
     setOverview(ov);
     if (!resetDrafts) return;
     if (!keepSettings) {
@@ -259,7 +267,10 @@ export function MVStudioApp({
         seed: s.seed,
         locked_by_user: s.locked_by_user,
       }));
-      draftBase.current = { revision: ov.timeline.revision_no, masterSha: ov.master.sha256, segments: nextDraft };
+      draftBase.current = {
+        revision: ov.timeline.revision_no, masterSha: ov.master.sha256, segments: nextDraft,
+        performance: ov.timeline.music_performance ?? null,
+      };
       setDraftSegments(nextDraft);
       setDraftPerformance(ov.timeline.music_performance ?? null);
       setSelectedSegKey((prev) =>
@@ -274,12 +285,14 @@ export function MVStudioApp({
   }, []);
 
   const loadOverview = useCallback(async (resetDrafts = false) => {
+    const epoch = overviewEpoch.current;
     try {
       const ov = await mvApi.overview(projectId);
+      if (epoch !== overviewEpoch.current) return;
       syncLocalFromOverview(ov, resetDrafts);
       setError('');
     } catch (err) {
-      setError(errMsg(err));
+      if (epoch === overviewEpoch.current) setError(errMsg(err));
     } finally {
       setLoading(false);
     }
@@ -292,8 +305,21 @@ export function MVStudioApp({
   }, [projectId, loadOverview]);
 
   useEffect(() => {
-    if (initialStage) setStage(initialStage);
-  }, [initialStage]);
+    if (initialStage) {
+      landedProject.current = projectId;
+      setStage(initialStage);
+    }
+  }, [initialStage, projectId]);
+
+  useEffect(() => {
+    if (resume && !initialStage && overview && landedProject.current !== projectId) {
+      // Use the same next step shown in the portfolio. Later polling must not move the user.
+      landedProject.current = projectId;
+      const target = overview.summary.all_done ? 'deliver' : overview.summary.next_stage ?? 'creative';
+      setStage(target);
+      window.history.replaceState(null, '', `#mv/${target}`);
+    }
+  }, [initialStage, resume, overview, projectId]);
 
   const switchStage = (next: MVStageKey) => {
     if (next === 'deliver') playRangeEndRef.current = null;
@@ -462,8 +488,9 @@ export function MVStudioApp({
 
   // All draft edits replace the array. Never auto-arrange over a local edit, an
   // existing arrangement or another tab's newer revision.
-  const hasDraftEdits = draftBase.current?.segments !== draftSegments
-    || draftPerformance !== (overview?.timeline?.music_performance ?? null);
+  const segmentsEdited = !!draftBase.current && draftBase.current.segments !== draftSegments;
+  const performanceEdited = !!draftBase.current && draftBase.current.performance !== draftPerformance;
+  const hasDraftEdits = segmentsEdited || performanceEdited;
   const freshImport = overview?.timeline?.source_kind === 'initial_import'
     && !overview.timeline.music_performance && !proposal && !hasDraftEdits
     && overview.timeline.revision_no === draftBase.current?.revision
@@ -613,9 +640,9 @@ export function MVStudioApp({
     );
   };
 
-  const handleSaveTimeline = async () => {
+  const handleSaveTimeline = async (next?: MVStageKey) => {
     const base = draftBase.current;
-    if (!base) return;
+    if (!base || busy) return;
     setBusy(true);
     setError('');
     try {
@@ -626,12 +653,22 @@ export function MVStudioApp({
         source_kind: 'manual_edit',
       });
       syncLocalFromOverview(res.overview, true);
-      setDraftPerformance(draftPerformance);
+      // A singer proposal is never adopted as a side-effect of saving shot edits.
+      if (performanceEdited) setDraftPerformance(draftPerformance);
       reportInfo(`时间轴 v${res.revision_no} 已保存并完成全局帧映射校验。`);
+      if (next) switchStage(next);
     } catch (err) {
       setError(errMsg(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const goToStage = (next: MVStageKey) => {
+    if (segmentsEdited && (next === 'produce' || next === 'deliver')) {
+      void handleSaveTimeline(next);
+    } else {
+      switchStage(next);
     }
   };
 
@@ -793,14 +830,21 @@ export function MVStudioApp({
             key={item.key}
             type="button"
             className={`mv-stage-tab ${stage === item.key ? 'active' : ''}`}
-            onClick={() => switchStage(item.key)}
+            aria-current={stage === item.key ? 'step' : undefined}
+            disabled={busy}
+            onClick={() => goToStage(item.key)}
           >
             <strong>{item.num} {item.label}</strong>
-            <span>{item.hint}</span>
+            <span>{segmentsEdited && (item.key === 'produce' || item.key === 'deliver')
+              ? '保存镜头修改后前往' : item.hint}</span>
           </button>
         ))}
       </nav>
 
+      {hasDraftEdits && <div className="mv-advisory warn" role="status">
+        {segmentsEdited && '镜头修改尚未保存。前往③或④会先保存，离开作品前请保存时间轴。'}
+        {performanceEdited && '演唱分工未采用。要用于开拍，请在②单独「采用并保存到排片」。'}
+      </div>}
       {error && (
         <div className="mv-card" role="alert" style={{ borderColor: '#ef4444' }}>
           <strong>操作未完成</strong>
@@ -1105,7 +1149,7 @@ export function MVStudioApp({
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handlePropose(false)}>
                     按音乐节奏分镜
                   </button>
-                  <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleSaveTimeline()}>
+                  <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleSaveTimeline()}>
                     保存时间轴
                   </button>
                 </div>
@@ -1214,7 +1258,7 @@ export function MVStudioApp({
             />
 
             {selectedDraft && (
-              <div className="mv-grid-2">
+              <fieldset className="mv-grid-2 mv-shot-edits" disabled={busy}>
                 <div className="mv-card">
                   <div className="mv-row" style={{ justifyContent: 'space-between' }}>
                     <h3>编辑片段 #{selectedDraftIndex + 1} ({selectedDraft.segment_key})</h3>
@@ -1439,15 +1483,12 @@ export function MVStudioApp({
                   )}
 
                   <div className="mv-row" style={{ marginTop: 'auto', paddingTop: 12 }}>
-                    <button type="button" className="btn-primary" disabled={busy} onClick={() => void handleSaveTimeline()}>
-                      保存时间轴
-                    </button>
-                    <button type="button" className="btn-secondary" onClick={() => switchStage('produce')}>
-                      前往 ③ MV 独立制片 →
+                    <button type="button" className="btn-primary" onClick={() => goToStage('produce')}>
+                      {segmentsEdited ? '保存并前往' : '前往'} ③ MV 独立制片 →
                     </button>
                   </div>
                 </div>
-              </div>
+              </fieldset>
             )}
           </>
         )}

@@ -1110,7 +1110,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         {isImageFamily && phase !== 'declined' && <div className="m4-prompt-card">
           <div className="m4-toolbar">
             <span className={`m4-badge ${req.compiled_prompt ? 'ok' : ''}`}>
-              {req.compiled_prompt?.user_edited ? '已手动锁定' : req.compiled_prompt ? '已深度解析' : '待解析'}
+              {req.compiled_prompt?.user_edited ? '已手动锁定' : req.compiled_prompt ? '已深度解析' : '生图提示词（可选）'}
             </span>
             <button type="button" className="btn-text" disabled={busyKey !== null}
               onClick={() => void handleCompilePrompts([req.id], Boolean(req.compiled_prompt))}>
@@ -1208,7 +1208,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         {unpromotedCandidates.length > 0 && (
           <div className="m4-cand-gallery" aria-label={`${req.entity_name} 候选素材`}>
             <div className="m4-footer-note">
-              {req.bound_asset ? `另有 ${unpromotedCandidates.length} 张候选可切换采用：` : `已生成 ${unpromotedCandidates.length} 张候选图，点击放大核对后确认采用：`}
+              {req.bound_asset ? `另有 ${unpromotedCandidates.length} 张候选可切换采用：` : `${unpromotedCandidates.every((item) => item.source_kind === 'upload') ? '已上传' : '现有'} ${unpromotedCandidates.length} 项候选素材，核对后请确认采用：`}
             </div>
             <div className="m4-cand-grid">
               {unpromotedCandidates.map((cand) => (
@@ -1422,14 +1422,9 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         <div>
           <h2>② 素材生成</h2>
           <p className="m4-panel-desc">
-            按「定基调 → 备素材 → 核对镜头绑定」三步完成人物 / 场景 / 道具定稿；每镜具备至少 1 张已定稿图片参考即可进入排片。
+            已有图片可以直接上传或从素材中心选取，确认采用后自动绑定。需要 AI 生图时再选风格、解析提示词。每镜至少需要 1 张已定稿的图片参考。
           </p>
         </div>
-        <span className={`m4-badge ${stage?.done ? 'ok' : 'warn'}`}>
-          {shotsTotal > 0
-            ? `镜头就绪 ${shotsReady} / ${shotsTotal} · 素材定稿 ${phaseCounts.bound} / ${activeRequirements.length}`
-            : `素材定稿 ${phaseCounts.bound} / ${activeRequirements.length} 项`}
-        </span>
       </div>
 
       <div className="m4-toolbar m4-prompt-toolbar">
@@ -1440,7 +1435,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         {promptCompileReport && <span role="status">{promptCompileReport}</span>}
       </div>
 
-      <div className="m4-command-strip" role="status" aria-label="素材准备总览">
+      <div className={stage?.done ? 'm4-command-strip is-ready' : 'm4-command-strip'} role="status" aria-label="素材准备总览">
         <div className="m4-command-metrics">
           <span>
             <strong>素材定稿</strong> {phaseCounts.bound} / {activeRequirements.length}（人物 {familyCounts.character} · 场景{' '}
@@ -1456,7 +1451,7 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
         <div className="m4-toolbar">
           {stage?.done && (
             <button type="button" className="btn-primary m4-btn-sm" onClick={onNextStage}>
-              所有镜头就绪 · 下一步：排片生产
+              下一步：排片生产
             </button>
           )}
         </div>
@@ -2244,18 +2239,6 @@ export function MaterialsStagePage({ overview, stage, onRefresh, onNextStage, on
           </div>
         </>
       )}
-
-      {/* Footer Action Bar */}
-      <div className="m4-footer-bar">
-        <span className="m4-footer-note">
-          {stage?.done
-            ? `全部 ${shotsTotal} 个镜头已具备 Ref2VA 参考素材，可进入 ③ 排片生产核对提示词并开拍。`
-            : '所有素材版本、采用授权与镜头绑定独立存于四阶库；补齐缺参考镜头后即可进入排片生产。'}
-        </span>
-        <button type="button" className="btn-primary" disabled={!stage?.done} onClick={onNextStage}>
-          下一步：排片生产
-        </button>
-      </div>
 
       {/* Single Public Asset Center Picker Modal */}
       {centerPickerReq && (

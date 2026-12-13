@@ -51,9 +51,8 @@ describe('创意与剧本：大纲主按钮的禁用理由必须是真实阻塞'
     expect(required?.textContent).toContain('为什么必须做');
     expect(required?.textContent).toContain('配置');
 
-    const go = await screen.findAllByRole('button', { name: '去配置文本模型' });
-    expect(go.length).toBeGreaterThan(0);
-    await userEvent.setup().click(go[0]);
+    const go = await screen.findByRole('button', { name: '去配置文本模型' });
+    await userEvent.setup().click(go);
     expect(onGoSetupModels).toHaveBeenCalled();
   });
 

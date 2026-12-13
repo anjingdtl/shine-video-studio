@@ -34,6 +34,7 @@ import type { RailBlocker } from './components/ActionRail';
 import { describeBlocker, type ErrorActionTarget } from './errorActions';
 import { ABANDONED_RENDER_FAILURE_CODE, UNCERTAIN_RENDER_FAILURE_CODES } from './constants';
 import { ProjectPortfolio } from './components/ProjectPortfolio';
+import { ProjectCreate } from './components/ProjectCreate';
 import { getDirectorOverview, getJourney, presencePing, previewProjectDeletion, restartStack, restartStatus, supervisorPort, type DirectorOverview, type Journey, type JourneyStage } from './api';
 import { AssetsWorkspace, type AssetCenterPage } from './asset-center/AssetsWorkspace';
 import { ShineCopilot } from './components/ShineCopilot';
@@ -101,8 +102,9 @@ function resolveHash(hash: string): {
   mvStage?: MVStageKey;
 } {
   const raw = hash.replace(/^#/, '');
-  if (raw.startsWith('mv/') || raw === 'mv') {
-    const stageRaw = raw.startsWith('mv/') ? (raw.slice(3).split('?')[0] as MVStageKey) : 'creative';
+  if (raw === 'mv' || raw === 'm4') return { ui: 'director', page: 'creative' };
+  if (raw.startsWith('mv/')) {
+    const stageRaw = raw.slice(3).split('?')[0] as MVStageKey;
     const valid: MVStageKey[] = ['creative', 'timeline', 'produce', 'deliver'];
     return { ui: 'director', page: 'creative', mvStage: valid.includes(stageRaw) ? stageRaw : 'creative' };
   }
@@ -162,6 +164,15 @@ function StageDock({ id, title, children }: { id: string; title: string; childre
     <summary className="produce-focus-summary"><span className="focus-summary-label">{title}</span></summary>
     {children}
   </details>;
+}
+
+function showDock(id: 'film-crew' | 'audit') {
+  const dock = document.getElementById(id);
+  if (dock instanceof HTMLDetailsElement) {
+    dock.open = true;
+    dock.querySelector('summary')?.focus();
+    dock.scrollIntoView({ block: 'start' });
+  }
 }
 
 function App() {
@@ -231,32 +242,53 @@ function App() {
     const kind = workflowKinds[row.id] ?? 'director7';
     return kind !== 'manual4' && kind !== 'mv';
   });
-  const handleSwitchProject = (nextId: string) => {
-    setProjectId(nextId);
-    const targetKind: WorkflowKind = nextId ? (workflowKinds[nextId] ?? 'director7') : 'director7';
-    if (directorPage === 'projects' || directorPage === 'setup' || directorPage === 'advanced' || directorPage === 'copilot') {
+  // The portfolio already knows the destination work's next step. Never reuse
+  // the previous work's journey; standalone apps read their own fresh projection.
+  // Quick switch has no portfolio row. Reuse the target's normal /journey
+  // response once, without fetching again or overriding a later explicit tab.
+  const resumeSeven = useRef<string | null>(null);
+  function journeyPage(step: string | null | undefined): DirectorPage {
+    return step === null ? 'deliver' : DIRECTOR_STAGES.find((item) => item.id === step)?.page ?? 'creative';
+  }
+  function openWork(id: string, step?: string | null, productionPage?: 'run' | 'produce') {
+    resumeSeven.current = null;
+    if (id !== projectId) setProjectId(id);
+    const kind = workflowKinds[id] ?? 'director7';
+    if (kind === 'director7') {
+      const target = step === undefined && journey?.project_id === id && !directorPackageId
+        ? journey.next_stage : step;
+      goToDirectorPage(productionPage ?? journeyPage(target));
+      if (!productionPage && target === undefined) resumeSeven.current = id;
       return;
     }
-    if (targetKind === 'manual4') {
-      setM4Stage(undefined);
-      setUi('director');
-      setDirectorPage('creative');
-      window.history.pushState(null, '', '#m4');
-    } else if (targetKind === 'mv') {
-      setMvStage('creative');
-      setUi('director');
-      setDirectorPage('creative');
-      window.history.pushState(null, '', '#mv/creative');
-    } else {
-      setUi('director');
-      window.history.pushState(null, '', `#d/${directorPage}`);
+    const m4 = kind === 'manual4';
+    setM4Stage(m4 && productionPage ? 'production' : undefined);
+    setMvStage(!m4 && productionPage ? 'produce' : undefined);
+    setDirectorPackageId(undefined);
+    setRetakeFocus(undefined);
+    setUi('director');
+    setDirectorPage('creative');
+    const line = m4 ? '#m4' : '#mv';
+    window.history.pushState(null, '', productionPage ? line + (m4 ? '/production' : '/produce') : line);
+    window.scrollTo({ top: 0 });
+  }
+  const handleSwitchProject = (nextId: string) => {
+    if (['projects', 'setup', 'advanced', 'copilot'].includes(directorPage)) {
+      setProjectId(nextId);
+      return;
     }
+    if (directorPage === 'library' && (workflowKinds[nextId] ?? 'director7') === 'director7') {
+      setProjectId(nextId);
+      goToDirectorPage(directorPage);
+      return;
+    }
+    openWork(nextId);
   };
   /** The exact package a deep link named, so the workbench opens that one. */
   const [directorPackageId, setDirectorPackageId] = useState<string | undefined>(
     () => resolveHash(window.location.hash).packageId);
   const [setupFocusTab, setSetupFocusTab] = useState<'env' | 'models' | 'extra'>('env');
-  /** 建好作品后直接进入第一步：按所选生产线分流进入七阶或四阶入口。 */
+  /** 新建从所选生产线的第 1 步进入；续作才读取服务端下一步。 */
   const createProjectAndEnter = async () => {
     if (newWorkflowKind === 'manual4') {
       const created = await createManual4Project();
@@ -388,6 +420,12 @@ function App() {
       .then((row) => {
         if (!alive) return;
         hasJourneyForScopeRef.current = true;
+        if (resumeSeven.current === row.project_id && row.project_id === projectId) {
+          resumeSeven.current = null;
+          const page = journeyPage(row.next_stage);
+          setDirectorPage(page);
+          window.history.replaceState(null, '', `#d/${page}`);
+        }
         setJourney(row);
         setJourneyState('ready');
         setJourneyError('');
@@ -565,16 +603,16 @@ function App() {
     // 待核对的是某部作品的拍摄：直达它的视频生产页，而不是把人送进基础配置。
     if (action === 'check_fix' && production?.code === 'LEASE_RECONCILE_REQUIRED'
         && production.focus?.project_id) {
-      setProjectId(production.focus.project_id);
-      goToDirectorPage('run');
+      openWork(production.focus.project_id, undefined, 'run');
       return;
     }
     if (action === 'enable_real' || action === 'check_fix') goToDirectorSetup('env');
-    else if (action === 'view_progress') goToDirectorPage('run');
-    else goToDirectorPage('produce');
+    else if (projectId) openWork(projectId, undefined, action === 'view_progress' ? 'run' : 'produce');
+    else goToDirectorPage('projects');
   }
 
   function goToDirectorPage(page: DirectorPage, stageId?: string) {
+    resumeSeven.current = null;
     setUi('director');
     setDirectorPage(page);
     setRetakeFocus(undefined);
@@ -589,6 +627,7 @@ function App() {
   }
 
   function goToAssets(page: AssetCenterPage = 'home') {
+    resumeSeven.current = null;
     if (ui !== 'assets') setAssetReturnHash(window.location.hash || `#d/${directorPage}`);
     setAssetPage(page);
     setUi('assets');
@@ -602,6 +641,8 @@ function App() {
       setUi('director');
       setDirectorPage(route.page);
       setDirectorPackageId(route.packageId);
+      setM4Stage(route.m4Stage);
+      setMvStage(route.mvStage);
       window.history.pushState(null, '', assetReturnHash);
       window.scrollTo({ top: 0 });
     } else {
@@ -610,6 +651,7 @@ function App() {
   }
 
   function goToDirectorSetup(tab: 'env' | 'models' | 'extra' = 'env') {
+    resumeSeven.current = null;
     setSetupFocusTab(tab);
     setUi('director');
     setDirectorPage('setup');
@@ -627,6 +669,7 @@ function App() {
   /** 浏览器前进/后退：按地址栏恢复页面。旧专业深链同样落到导演工作台。 */
   useEffect(() => {
     const onPop = () => {
+      resumeSeven.current = null;
       const target = resolveHash(window.location.hash);
       if (target.ui === 'assets') {
         setUi('assets');
@@ -830,7 +873,9 @@ function App() {
             projectId={projectId}
             projectTitle={projectTitle}
             setProjectTitle={setProjectTitle}
-            createProject={createProject}
+            createProject={createProjectAndEnter}
+            newWorkflowKind={newWorkflowKind}
+            onChangeNewWorkflowKind={setNewWorkflowKind}
             system={system}
             profiles={profiles}
             routes={routes}
@@ -853,12 +898,17 @@ function App() {
           {directorPage === 'advanced' && <div className="director-page" id="advanced">
             {directorPageIntro(
               '高级设置',
-              <>显示偏好、制片规范与<em>审计追踪。</em></>,
-              '环境整备、工作流映射与项目策略都在「基础配置」;排产与进度在各制作阶段,这里不再重复一份。',
+              project && !isStandaloneLine ? <>显示偏好、制片规范与<em>审计追踪。</em></> : <>主题与<em>字号。</em></>,
+              project && !isStandaloneLine ? '显示偏好用于本机，制片规范和审计记录来自当前作品。'
+                : '主题和字号对全部作品生效。模型和环境请到「基础配置」调整。',
               <button type="button" className="btn-secondary" onClick={() => goToDirectorSetup('env')}>
                 <Settings2 size={13} /> 回到基础配置
               </button>,
             )}
+            {project && !isStandaloneLine && <nav aria-label="当前作品高级选项" className="inline-actions">
+              <button type="button" className="btn-secondary" aria-controls="film-crew" onClick={() => showDock('film-crew')}>制片团队与 H3 规范</button>
+              <button type="button" className="btn-secondary" aria-controls="audit" onClick={() => showDock('audit')}>审计记录</button>
+            </nav>}
             <PreferencesPanel />
             {project && !isStandaloneLine && <>
               <StageDock id="film-crew" title="影视制片团队与 H3 官方规范(高级)">
@@ -892,44 +942,43 @@ function App() {
           <SchemaNotice />
           {directorPage !== 'setup' && directorPage !== 'advanced' && directorPage !== 'copilot' && !project && <section className="first-run card gf-ornate-card is-hero">
             <ThemeWatermark placement="hero" />
-            <PlaqueHeader compact as="span" kicker="SHINE" title="国风短剧工作台" />
+            <PlaqueHeader compact as="span" kicker="SHINE" title={newWorkflowKind === 'mv' ? '音乐影像工作台' : '国风短剧工作台'} />
             <div className="first-run-art"><Clapperboard size={30} /></div>
             {projectsLoaded ? <>
-              <h2>创建我的第一部AI短剧</h2>
-              <p>建好作品后按七个阶段推进，所有内容都保存在你自己的电脑上。现在只需要先起个名字：</p>
+              <h2>{newWorkflowKind === 'mv' ? '为一首歌制作 MV'
+                : newWorkflowKind === 'manual4' ? '按分镜书或提示词拍片' : '创建我的第一部AI短剧'}</h2>
+              <p>{newWorkflowKind === 'mv' ? '用原曲做时间轴，选好人物后自动排片。'
+                : newWorkflowKind === 'manual4' ? '已有分镜或 H3 提示词？直接导入，不必先编剧。'
+                  : '从故事或剧本开始，按七个阶段完成一部短剧。'}</p>
+              <ProjectCreate projectTitle={projectTitle} setProjectTitle={setProjectTitle} busy={busy}
+                newWorkflowKind={newWorkflowKind} onChangeNewWorkflowKind={setNewWorkflowKind}
+                onCreate={createProjectAndEnter} />
               <ol className="first-run-journey" aria-label="制作全旅程">
-                <li className="now"><b>① 创意与剧本</b><span>输入想法，或导入现成剧本</span></li>
-                <li><b>② 剧本统筹</b><span>分集，并冻结风格</span></li>
-                <li><b>③ 镜头拆解</b><span>逐场拆成可拍的镜头</span></li>
-                <li><b>④ 拍摄素材准备</b><span>按分镜清单备料并确认</span></li>
-                <li><b>⑤ 导演包</b><span>确认范围与执行政策</span></li>
-                <li><b>⑥ 视频生产</b><span>一次启动，持续生产</span></li>
-                <li><b>⑦ 后期成片</b><span>逐集剪辑与交付</span></li>
+                {newWorkflowKind === 'mv' ? <>
+                  <li className="now"><b>① 音乐与创意</b><span>导入原曲和人物图</span></li>
+                  <li><b>② 音乐导演与排片</b><span>试听，核对镜头与分工</span></li>
+                  <li><b>③ MV 独立制片</b><span>整曲开拍或按段重拍</span></li>
+                  <li><b>④ 成片与交付</b><span>按原曲同步预览、导出</span></li>
+                </> : newWorkflowKind === 'manual4' ? <>
+                  <li className="now"><b>① 人工分镜书</b><span>导入分镜书或提示词</span></li>
+                  <li><b>② 素材生成</b><span>上传或生成，确认采用</span></li>
+                  <li><b>③ 排片生产</b><span>核对提示词和范围，开拍</span></li>
+                  <li><b>④ 产出成片</b><span>预览、剪辑与交付</span></li>
+                </> : DIRECTOR_STAGES.map((stage, index) => (
+                  <li key={stage.id} className={index === 0 ? 'now' : undefined}>
+                    <b>{'①②③④⑤⑥⑦'[index]} {stage.text}</b><span>{stage.hint}</span>
+                  </li>
+                ))}
               </ol>
-              <div className="create-project">
-                <select
-                  aria-label="选择生产线"
-                  value={newWorkflowKind}
-                  onChange={(event) => setNewWorkflowKind(event.target.value as WorkflowKind)}
-                >
-                  <option value="director7">AI 导演 · 七阶段</option>
-                  <option value="manual4">H3 自主制片 · 四阶段</option>
-                  <option value="mv">Shine MV · 音乐驱动四阶段</option>
-                </select>
-                <input value={projectTitle} onChange={(event) => setProjectTitle(event.target.value)} placeholder="给作品起个名字（如：巷口的灯）" onKeyDown={(event) => event.key === 'Enter' && void createProjectAndEnter()} />
-                <button className="btn-secondary" title="创建后直接进入第 1 阶段" disabled={busy || !projectTitle.trim()} onClick={() => void createProjectAndEnter()}>创建作品</button>
-                <GuideTip>起个名字，点这里开始第 1 步</GuideTip>
-              </div>
               <div className="first-run-setup">
-                <b>第一次使用？先花两分钟把机器调好。</b>
-                <span>配置文本模型、检测/安装本机 ComfyUI 与 H3、登记生成方案——都在导演模式内完成。</span>
+                <b>先建作品，按需配置</b>
+                <span>{newWorkflowKind === 'director7' ? '提取大纲、生成分镜前配置文本模型，开拍前准备视频环境。'
+                  : newWorkflowKind === 'manual4' ? '手工导入不需要文本模型，开拍前准备视频环境。'
+                    : '开拍前准备视频环境。歌词自动匹配是可选能力，未安装也能排片。'}</span>
                 <button className="btn-secondary" onClick={() => goToDirectorSetup('env')}>
                   <Settings2 size={13} /> 打开基础配置
                 </button>
               </div>
-              <p className="empty-setup-hint">
-                制作环境不足也不影响创建作品、导入剧本和整理素材；真正开拍前补上即可。
-              </p>
             </> : <>
               <h2>{projectsLoadError ? '本机工作区暂时不可用' : '正在读取本机作品'}</h2>
               <p>{projectsLoadError || '正在连接本机服务。稍等片刻，已有作品会自动显示。'}</p>
@@ -954,6 +1003,7 @@ function App() {
                 key={`mv-${projectId}`}
                 projectId={projectId}
                 initialStage={mvStage}
+                resume={mvStage === undefined}
                 onBackToProjects={() => goToDirectorPage('projects')}
                 onGoSetup={() => goToDirectorSetup('env')}
                 onMessage={report}
@@ -992,26 +1042,12 @@ function App() {
                 </div>
                 <button className="btn-primary" disabled={!isStandaloneLine && journeyState === 'loading' && !journey}
                   onClick={() => {
-                    if (isManual4) {
-                      setM4Stage(undefined);
-                      setUi('director');
-                      setDirectorPage('creative');
-                      window.history.pushState(null, '', '#m4');
-                      return;
-                    }
-                    if (isMV) {
-                      setMvStage('creative');
-                      setUi('director');
-                      setDirectorPage('creative');
-                      window.history.pushState(null, '', '#mv/creative');
-                      return;
-                    }
-                    if (journeyState === 'error') setJourneyRetry((n) => n + 1);
-                    else goToDirectorPage(heroGuidance.page);
+                    if (!isStandaloneLine && journeyState === 'error') setJourneyRetry((n) => n + 1);
+                    else openWork(projectId, journey?.next_stage);
                   }}>
                   {!isStandaloneLine && journeyState === 'error' ? '重新读取进度' : '打开当前作品'}
                 </button>
-                <GuideTip>接着上次停下的那一步继续</GuideTip>
+                <GuideTip>按当前作品的制作进度继续</GuideTip>
               </section>
               {workflowKindError && (
                 <div className="notice" role="alert">
@@ -1030,24 +1066,7 @@ function App() {
                 onChangeNewWorkflowKind={setNewWorkflowKind}
                 busy={busy}
                 refreshEpoch={dataEpoch}
-                onOpen={(id) => {
-                  if (id !== projectId) setProjectId(id);
-                  if ((workflowKinds[id] ?? 'director7') === 'manual4') {
-                    setM4Stage(undefined);
-                    setUi('director');
-                    setDirectorPage('creative');
-                    window.history.pushState(null, '', '#m4');
-                    return;
-                  }
-                  if ((workflowKinds[id] ?? 'director7') === 'mv') {
-                    setMvStage('creative');
-                    setUi('director');
-                    setDirectorPage('creative');
-                    window.history.pushState(null, '', '#mv/creative');
-                    return;
-                  }
-                  goToDirectorPage(nextStage?.page ?? 'creative');
-                }}
+                onOpen={openWork}
                 onCreate={() => void createProjectAndEnter()}
                 onPreviewDeletion={previewProjectDeletion}
                 onDelete={removeProjects}
@@ -1177,18 +1196,11 @@ function App() {
                 <ShotMaterialsPanel key={`shot-materials-${projectId}`} projectId={projectId}
                   onMessage={report}
                   assetsDone={stageDone.assets}
+                  advanceLabel={`下一步：${nextStage && nextStage.page !== 'materials' ? nextStage.text : '导演包'}`}
                   onJourneyRefresh={() => refreshAll().catch(() => undefined)}
-                  onAdvance={() => { if (nextStage) goToDirectorPage(nextStage.page, nextStage.id); }}
+                  onAdvance={() => nextStage && nextStage.page !== 'materials'
+                    ? goToDirectorPage(nextStage.page, nextStage.id) : goToDirectorPage('package', 'package')}
                   onGoStage={(target) => { resolveBlockerTarget(target)(); }} />
-
-                {nextStage && nextStage.page !== 'materials' && <div className="stage-next-step">
-                  <span className="sns-text">素材已按清单准备并确认，下一步：<b>{nextStage.text}</b>。
-                    缺的必需素材只暂停用到它的镜头，不挡住其余镜头开拍。</span>
-                  <button type="button" className="btn-primary"
-                    onClick={() => goToDirectorPage(nextStage.page, nextStage.id)}>
-                    下一步：{nextStage.text}
-                  </button>
-                </div>}
               </StageRailProvider>
             </div>
 
@@ -1279,8 +1291,8 @@ function App() {
               <StageRailProvider stageId="post" stageLabel="第⑦步 · 后期成片" blockers={railBlockers('post')}>
               {directorPageIntro(
                 '第 7 阶段',
-                <>逐集播放，<em>确认后交付。</em></>,
-                '技术完成不等于认可；先播放核对，再导出最终文件。',
+                <>逐集播放，<em>核对成片。</em></>,
+                '镜头通过后会自动合成。播放并核对画面、声音和字幕，再决定是否采用。',
                 <span className={`head-chip ${deliverableReady ? 'ok' : ''}`}>{deliverableReady ? '全部选定镜头已出片'
                   : productionNeedsReview ? '拍摄待处理' : '等待镜头完成'}</span>,
               )}
@@ -1322,6 +1334,7 @@ function App() {
               <JourneyBridge
                 stages={DIRECTOR_STAGES}
                 activeStageId={activeDirectorStage.id}
+                advanceInRail={activeDirectorStage.id === 'storyboard' || activeDirectorStage.id === 'assets'}
                 onNavigate={(stage) => goToDirectorPage(stage.page, stage.id)}
                 onHome={() => goToDirectorPage('projects')}
               />
@@ -1344,20 +1357,21 @@ function App() {
         <div className="help-modal" onClick={(event) => event.stopPropagation()}>
           <button className="modal-close" aria-label="关闭帮助" onClick={() => setHelpOpen(false)}><X size={16} /></button>
           <PlaqueHeader title="三分钟看懂这个工作台" as="h2" />
-          <p className="help-lead">这是一台装在你自己电脑上的「迷你制片厂」：你定剧本和分镜，AI 按你的安排一镜一镜生成视频。所有素材、记录都留在本机，不经过云端。</p>
+          <p className="help-lead">这是一台装在你自己电脑上的「迷你制片厂」：你定剧本和分镜，AI 按你的安排一镜一镜生成视频。作品保存在本机。配置远程模型时，相应任务内容会发送给所选服务。</p>
           <CloudDivider />
           <div className="help-section">
-            <h3>制作七阶段（和顶部进度条一致）</h3>
+            <h3>从哪一步开始？</h3>
+            <p>已有分镜书或 H3 提示词，选「H3 自主制片」；为歌曲拍 MV，选「Shine MV」。从故事开始，选「AI 导演」：</p>
             <ol className="help-steps">
               <li><b>创意与剧本</b> — 写想法或导入剧本，确认大纲。</li>
               <li><b>剧本统筹</b> — 定分集方案，选一套风格「冻结」。</li>
               <li><b>镜头拆解</b> — 剧组链把剧本拆成一个个镜头，逐场核对后应用。</li>
-              <li><b>素材准备</b> — 按分镜清单准备素材并确认为主素材；缺的图 H3 会自行生成，不卡流程。</li>
+              <li><b>素材准备</b> — 按分镜清单上传或生成素材，确认采用并查看镜头绑定。</li>
               <li><b>导演包</b> — 冻结这次要拍的全部内容与执行政策。</li>
               <li><b>视频生产</b> — 一次启动，后台按批次跑完全部分集。</li>
               <li><b>后期成片</b> — 逐集剪辑、字幕、声音与交付。</li>
             </ol>
-            <p className="help-note">「项目管理」一眼看全部作品；不知道下一步做什么时，看顶部进度条上高亮的阶段。装环境、配模型走「基础配置」，开拍前补上即可。</p>
+            <p className="help-note">「项目管理」一眼看全部作品；不知道下一步做什么时，看顶部进度条上高亮的阶段。需要文本模型、视频或图片生成环境时，打开「基础配置」。</p>
           </div>
           <div className="help-section">
             <h3>演示与真实制作</h3>

@@ -349,7 +349,7 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
         <div>
           <h2>④ 产出成片</h2>
           <p className="m4-panel-desc">
-            按①冻结顺序从本次四阶已通过的真实视频产物生成 EDL、FFmpeg 装配、校验哈希并逐集观看验收。
+            选择一集并合成成片，再逐集观看。系统会按①的分镜顺序拼接已通过的镜头，自动核对文件完整性。
           </p>
         </div>
         <div className="m4-toolbar">
@@ -872,7 +872,8 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={busyKey !== null || deliv.is_mock}
+                    disabled={busyKey !== null || deliv.is_mock || !watchedByDeliv[deliv.id]}
+                    title={!watchedByDeliv[deliv.id] ? '请先完整观看并勾选画音与字幕核对项' : undefined}
                     onClick={() => void handleAcceptance(deliv.id, deliv.sha256, 'accepted')}
                   >
                     验收通过
@@ -897,20 +898,7 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
         })
       )}
 
-      <div className="m4-footer-bar">
-        <span className="m4-footer-note">仅接受来自四阶本轮已通过真实产物的 FFmpeg 装配结果，每次重装不覆盖历史版本。</span>
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={!stage?.done}
-          onClick={() => {
-            void onRefresh();
-            onMessage?.('已核对并确认本集四阶成片验收完成。', 'success');
-          }}
-        >
-          成片验收完成
-        </button>
-      </div>
+      <p className="m4-footer-note">每次合成都保留旧版。完整观看后，勾选核对项并点击该版本的「验收通过」即可。</p>
     </section>
   );
 }

@@ -322,6 +322,25 @@ it('用户手动切换目标作品后，作品列表再次到达也不会把选�
   await waitFor(() => expect(screen.getByLabelText('目标作品')).toHaveValue('project-b'));
 });
 
+
+it.each([
+  ['编辑一张图片', '图生图'],
+  ['局部修订', '局部修订'],
+])('首页快捷「%s」直接打开对应编辑模式，不回到文生图', async (label, mode) => {
+  const user = userEvent.setup();
+  const navigate = vi.fn();
+  const view = (page: 'home' | 'images') => <AssetsWorkspace page={page} onNavigate={navigate}
+    onWorkspace={vi.fn()} projects={[]} projectId="" projectAssets={[]} />;
+  const { rerender } = render(view('home'));
+  await user.click(await screen.findByRole('button', { name: new RegExp(label) }));
+  expect(navigate).toHaveBeenCalledWith('images');
+  rerender(view('images'));
+  const editor = await screen.findByRole('button', { name: mode });
+  await waitFor(() => expect(editor).toHaveAttribute('aria-pressed', 'true'));
+  expect(screen.getByRole('button', { name: '文生图' })).toHaveAttribute('aria-pressed', 'false');
+  expect(await screen.findByText('底图和参考图')).toBeVisible();
+});
+
 it('素材中心可以在没有影视项目时独立打开并进入图片工坊', async () => {
   const onNavigate = vi.fn();
   const user = userEvent.setup();
@@ -337,7 +356,10 @@ it('素材中心可以在没有影视项目时独立打开并进入图片工坊'
   );
 
   expect(await screen.findByText('不需要先创建影视项目')).toBeInTheDocument();
-  expect(await screen.findByText('素材库是空的。可以先在图片工坊导入一张图片。')).toBeInTheDocument();
+  expect(await screen.findByText(/还没有素材。在全局素材库点「导入图片」/)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: '去全局素材库导入图片' }));
+  expect(onNavigate).toHaveBeenCalledWith('library');
+  expect(window.location.hash).toBe('#a/library');
   await user.click(screen.getByRole('button', { name: '图片工坊' }));
   expect(onNavigate).toHaveBeenCalledWith('images');
   expect(window.location.hash).toBe('#a/images');

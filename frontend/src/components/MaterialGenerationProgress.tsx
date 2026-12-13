@@ -212,8 +212,11 @@ export function MaterialGenerationProgress({ projectId, onOpenLibrary, onPromote
 
   return <section className="material-generation-progress" aria-label="素材生成进度">
     <div className="mgp-title"><RefreshCw size={13} className={active.length ? 'spin' : ''} />
-      <b>素材生成进度</b>
-      <span className="muted">后台 Worker 正在按你确认的决策出图，刷新或切页不会中断。</span>
+      <b>{inFlight ? '素材生成进度' : '素材与候选'}</b>
+      <span className="muted">{inFlight
+        ? '后台任务正在排队或出图，刷新或切页不会中断。'
+        : pendingTiles.length ? `还有 ${pendingTiles.length} 项候选可供选择。`
+        : masters.length ? `已采用 ${masters.length} 项主素材。镜头绑定请看下方清单。` : '以下为最近的任务记录。'}</span>
     </div>
     {promoNote && <p className="mgp-done"><Check size={12} /> {promoNote}</p>}
     {promoError && <p role="alert" className="form-error">{promoError}</p>}

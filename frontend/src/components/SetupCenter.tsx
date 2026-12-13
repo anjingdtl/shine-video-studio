@@ -145,7 +145,6 @@ function writeSnapshot(patch: Partial<DetectionSnapshot>) {
 type Props = {
   projectId: string;
   refreshEpoch?: number;
-  onNeedProject?: () => void;
   onPrepSubmitted?: () => void;
 };
 

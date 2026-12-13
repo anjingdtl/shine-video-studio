@@ -4,12 +4,13 @@
  *  3. 建立第一个项目后，导演模式四步流程完整出现；
  *  4. 已有项目时默认进入导演模式，专业模式保留完整四板块。
  *  历史契约（空库可达设置板块）继续被第 1、2 条覆盖。 */
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from '../App';
-import { StudioStub, SYSTEM_STATUS, baseProject, baseRoutes, jsonResponse } from './studioStub';
+import { SetupEnvironmentStatus } from '../components/SetupEnvironmentStatus';
+import { StudioStub, SYSTEM_STATUS, baseProject, baseRoutes, jsonResponse, setupSummary } from './studioStub';
 
 let stub: StudioStub;
 
@@ -27,6 +28,62 @@ afterEach(() => {
 });
 
 describe('空数据库与两层界面入口', () => {
+  it('多个 ComfyUI 候选可筛选，选择失败不丢失筛选，保留键盘重试与清空', async () => {
+    const user = userEvent.setup();
+    const projects = Array.from({ length: 6 }, (_, i) => ({
+      root: 'F:\\ShineExample\\Folder-' + i, port: 8123, source: 'discovered',
+    }));
+    stub.add({ method: 'GET', pattern: /\/setup\/summary/, respond: () => jsonResponse(setupSummary({
+      installation: { choice_required: true, candidates: projects, selected: null },
+    })) });
+    let reject = true;
+    stub.add({ method: 'POST', pattern: /\/setup\/installation-choice$/, respond: () => {
+      if (reject) { reject = false; return jsonResponse({ detail: '所选目录不可用' }, 409); }
+      return jsonResponse({});
+    } });
+    render(<SetupEnvironmentStatus projectId="proj-1" />);
+    const filter = await screen.findByRole('searchbox', { name: '筛选 ComfyUI 目录' });
+    await user.type(filter, 'example/folder-8');
+    expect(screen.getByText(/没有匹配目录/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '清除筛选' }));
+    expect(screen.getByText('显示 6 / 6 个候选目录')).toBeVisible();
+    await user.type(filter, 'example/folder-3');
+    expect(screen.getByText('显示 1 / 6 个候选目录')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: /Folder-3/ }));
+    expect(await screen.findByText(/所选目录不可用/)).toBeVisible();
+    expect(filter).toHaveValue('example/folder-3');
+    const button = screen.getByRole('button', { name: /Folder-3/ });
+    button.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(filter).toHaveValue(''));
+    expect(stub.callsOf('POST', /installation-choice/).map((row) => row.body)).toEqual([
+      { path: projects[3].root, port: 8123, project_id: 'proj-1' },
+      { path: projects[3].root, port: 8123, project_id: 'proj-1' },
+    ]);
+    expect(stub.callsOf('POST', /prepare|download/)).toHaveLength(0);
+  });
+
+  it('空库按所选生产线提示第一步，切换和中文输入法选词不创建项目', async () => {
+    emptyDatabase();
+    const user = userEvent.setup();
+    render(<App />);
+    const line = await screen.findByRole('combobox', { name: '选择生产线' });
+    const title = screen.getByLabelText('新作品名称');
+    await user.type(title, '排练');
+    fireEvent.keyDown(title, { key: 'Enter', keyCode: 229, isComposing: true });
+    fireEvent.keyDown(title, { key: 'Enter', repeat: true });
+    await user.selectOptions(line, 'mv');
+    expect(screen.getByRole('heading', { name: '为一首歌制作 MV' })).toBeVisible();
+    expect(screen.queryByText(/按七个阶段/)).toBeNull();
+    await user.selectOptions(line, 'manual4');
+    expect(screen.getByText('按分镜书或提示词拍片')).toBeVisible();
+    expect(screen.getByText(/不必先编剧/)).toBeVisible();
+    await user.selectOptions(line, 'director7');
+    expect(screen.getByText('创建我的第一部AI短剧')).toBeVisible();
+    expect(title).toHaveValue('排练');
+    expect(stub.callsOf('POST', /projects/)).toHaveLength(0);
+  });
+
   it('中央重新连接显示检查进度、失联原因和恢复后的作品读取进度', async () => {
     // 唯一性原则：连接探针归一到 /system/status（与制作模式同源），作品读取仍走
     // /projects。本用例分别控制这两条请求的落定时刻，验证重连两段进度与失败原因。

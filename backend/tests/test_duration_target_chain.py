@@ -76,6 +76,10 @@ def test_book_confirm_refuses_duration_deviation_until_acknowledged(api):
         headers=LOCAL)
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "EPISODE_PLAN_DURATION_DEVIATION"
+    assert book["preview"]["confirmation_deviations"] == refused.json()["detail"]["deviations"]
+    assert book["preview"]["confirmation_deviations"][0]["actual_seconds"] == 120
+    latest = client.get(f"/api/v1/projects/{project}/director/storyboard-book")
+    assert latest.json()["preview"]["confirmation_deviations"] == book["preview"]["confirmation_deviations"]
 
     accepted = client.post(
         f"/api/v1/projects/{project}/director/storyboard-book/confirm",

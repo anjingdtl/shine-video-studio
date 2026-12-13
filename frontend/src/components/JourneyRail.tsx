@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowLeft, ArrowRight, Check, ChevronRight, Loader2 } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ArrowRight, Check, Loader2 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 export type JourneyStageView<P extends string = string> = {
@@ -34,7 +34,7 @@ export function JourneyRail<P extends string>({
   stages, currentPage, activeStageId, done, blockers, nextStage, state, error, onNavigate, onRetry,
 }: RailProps<P>) {
   const doneCount = stages.filter((stage) => done[stage.id]).length;
-  const nextIsCurrent = !!nextStage && nextStage.id === activeStageId;
+  const nextIsCurrent = !!nextStage && nextStage.id === activeStageId && nextStage.page === currentPage;
 
   return (
     <nav className={`journey-rail journey-${state}`} aria-label="制作七阶段">
@@ -99,11 +99,6 @@ export function JourneyRail<P extends string>({
               <b>{nextIsCurrent ? nextStage.hint : nextStage.text}</b>
               {!nextIsCurrent && <span>{nextStage.hint}</span>}
             </div>
-            {nextStage.page !== currentPage && currentPage !== 'projects' && (
-              <button type="button" className="btn-secondary" onClick={() => onNavigate(nextStage)}>
-                去这一步 <ChevronRight size={14} />
-              </button>
-            )}
           </>
         ) : (
           <>
@@ -125,10 +120,12 @@ type BridgeProps<P extends string> = {
   activeStageId: string | null;
   onNavigate: (stage: JourneyStageView<P>) => void;
   onHome: () => void;
+  /** 有专属主操作时，不再提供会绕过保存/确认的通用“下一阶段”。 */
+  advanceInRail?: boolean;
 };
 
 /** 页尾衔接：上一阶段 / 项目管理 / 下一阶段，避免做完一步不知道该去哪。 */
-export function JourneyBridge<P extends string>({ stages, activeStageId, onNavigate, onHome }: BridgeProps<P>) {
+export function JourneyBridge<P extends string>({ stages, activeStageId, onNavigate, onHome, advanceInRail }: BridgeProps<P>) {
   const index = stages.findIndex((stage) => stage.id === activeStageId);
   const previous = index > 0 ? stages[index - 1] : null;
   const next = index >= 0 && index < stages.length - 1 ? stages[index + 1] : null;
@@ -146,13 +143,13 @@ export function JourneyBridge<P extends string>({ stages, activeStageId, onNavig
         <span>{previous ? '上一阶段' : '已经是第一阶段'}</span>
       </button>
       <button type="button" className="bridge-home" onClick={onHome}>回到项目管理</button>
-      <span className="bridge-hint">{bridgeHint}</span>
+      {!advanceInRail && <><span className="bridge-hint">{bridgeHint}</span>
       <button type="button" className="bridge-step next" disabled={!next}
         title={next ? '前往下一阶段' : '已经是最后一个阶段'}
         onClick={() => next && onNavigate(next)}>
         <span>{next ? '下一阶段' : '最后阶段'}</span>
         <ArrowRight size={14} />
-      </button>
+      </button></>}
     </nav>
   );
 }

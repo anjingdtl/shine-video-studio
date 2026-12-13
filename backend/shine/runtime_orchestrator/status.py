@@ -90,7 +90,7 @@ def _probe_http(base_url: str) -> bool:
 
 def _classify(
     activity: dict[str, Any], *, live_image: str | None, h3_verified: bool,
-    http_up: bool | None, workflow: str,
+    http_up: bool | None, workflow: str, mv_listening: bool = False,
 ) -> str:
     reconcile_leases = [lease for lease in activity["gpu_leases"]
                         if lease["status"] == "RECONCILE_REQUIRED"]
@@ -116,11 +116,9 @@ def _classify(
         return "BLOCKED_UNVERIFIED"
     h3_active = any(record["state"] == "ACTIVE" for record in activity["h3_records"])
     m4_active = bool(m4_record and m4_record.get("state") == "ACTIVE")
-    busy = bool(
-        activity["in_flight_h3_jobs"]
-        or activity["in_flight_image_work"]
-        or [lease for lease in activity["gpu_leases"] if lease["status"] == "ACTIVE"]
-    )
+    active_leases = [lease for lease in activity["gpu_leases"] if lease["status"] == "ACTIVE"]
+    renderer_work = bool(activity["in_flight_h3_jobs"] or activity["in_flight_image_work"])
+    busy = renderer_work or bool(active_leases)
     if live_image == "RUNNING":
         if busy:
             return "BUSY"
@@ -132,6 +130,14 @@ def _classify(
         return "BUSY" if http_up is True else "DEGRADED"
     if m4_active:
         return "BUSY"
+    if mv_listening and http_up is True:
+        return "BUSY"
+    # A live text slot has no ComfyUI renderer by design. This is display only:
+    # scheduler admission, lease expiry/recovery and process ownership are unchanged.
+    if not renderer_work and len(active_leases) == 1 and active_leases[0].get("unexpired"):
+        kind, _, slot_id = (active_leases[0].get("owner") or "").partition(":")
+        if kind == "agent" and slot_id:
+            return "BUSY"
     if busy:
         # Work is recorded but no renderer can be proven: reconcile, do not
         # start a second one on top of an unknown outcome.
@@ -222,6 +228,33 @@ def _workflow_health(settings, *, live_state: str | None, image_record: dict[str
     return "VERIFIED" if image_record.get("graph_verified") is True else "UNVERIFIED"
 
 
+def _current_mv_renderer(db, data_dir, activity: dict[str, Any]) -> dict[str, Any] | None:
+    """Join the existing lease, claimed run and owned process. Never infer BUSY from an MV prefix."""
+    leases = activity["gpu_leases"]
+    if (len(leases) != 1 or leases[0]["status"] != "ACTIVE" or not leases[0].get("unexpired")
+            or activity["renderer_state"] != "NONE" or activity["in_flight_h3_jobs"]
+            or activity["in_flight_image_work"]):
+        return None
+    lease = leases[0]
+    parts = (lease.get("owner") or "").split(":")
+    if len(parts) != 3 or parts[0] != "mv" or not parts[1] or not parts[2]:
+        return None
+    from shine.mv.models import MV_CLAIMED_RUN_STATUSES, MVProductionRun
+    from shine.platform_gpu import read_mv_renderer_record
+
+    run = db.get(MVProductionRun, parts[1])
+    if (not run or run.status not in MV_CLAIMED_RUN_STATUSES or not run.worker_id
+            or run.lease_id != lease["lease_id"] or run.lease_owner != lease["owner"]):
+        return None
+    record = read_mv_renderer_record(data_dir, lease)
+    if not record:
+        return None
+    facts = verified_live_record(record)
+    if not facts.get("alive") or not facts.get("owned"):
+        return None
+    return {**record, "run_id": run.id}
+
+
 def runtime_snapshot(db, settings) -> dict[str, Any]:
     """One installation's derived state, ownership, work and recovery advice.
 
@@ -286,9 +319,13 @@ def runtime_snapshot(db, settings) -> dict[str, Any]:
     active_h3 = next((record for record in activity["h3_records"] if record["state"] == "ACTIVE"), None)
     m4_record = activity.get("m4_record")
     active_m4 = m4_record if (m4_record and m4_record.get("state") in ("ACTIVE", "STARTING")) else None
+    active_mv = (
+        _current_mv_renderer(db, settings.data_dir, activity) if live_image in {"STOPPED", "NOT_STARTED"} else None
+    )
     port = (
         (active_h3 or {}).get("port")
         or (active_m4 or {}).get("port")
+        or (active_mv or {}).get("port")
         or renderer_facts.get("port")
         or port_hint
     )
@@ -298,6 +335,7 @@ def runtime_snapshot(db, settings) -> dict[str, Any]:
     m4_verified = bool(m4_facts.get("alive") and m4_facts.get("owned"))
     process = ((active_h3 or {}).get("process") if h3_verified else
                (active_m4 or {}).get("process") if m4_verified else
+               active_mv["process"] if active_mv else
                (image_record or {}).get("process") if live_image == "RUNNING" else None)
     listener_pid = _owned_listener_pid(port, process)
     http_up = _http_up(f"http://127.0.0.1:{port}", job_name=process["job_name"]) if listener_pid else None
@@ -311,6 +349,7 @@ def runtime_snapshot(db, settings) -> dict[str, Any]:
         workflow = "VERIFIED"
     state = _classify(
         activity, live_image=live_image, h3_verified=h3_verified, http_up=http_up, workflow=workflow,
+        mv_listening=bool(active_mv and listener_pid),
     )
     if state == "STOPPED" and _external_conflict(port):
         state = "EXTERNAL_CONFLICT"
@@ -330,9 +369,16 @@ def runtime_snapshot(db, settings) -> dict[str, Any]:
         "h3" if active_h3
         else ("m4" if active_m4 else ("image" if live_image == "RUNNING" else None))
     )
+    if state == "BUSY" and active_mv:
+        owner_kind = "mv"
+        snapshot["recovery"]["advice"] = "MV 正在制作，可在作品中查看进度。"
+    elif state == "BUSY" and owner_kind is None:
+        owner_kind = "agent"
+        snapshot["recovery"]["advice"] = "文本模型正在本机执行任务，无需启动或恢复视频引擎。"
     snapshot["current"]["owner_kind"] = owner_kind
-    snapshot["current"]["task"] = (active_h3 or {}).get("job_id") or (active_m4 or {}).get("lease_owner") or (
-        activity["in_flight_image_work"][0]["id"] if activity["in_flight_image_work"] else None
+    snapshot["current"]["task"] = (
+        (active_h3 or {}).get("job_id") or (active_m4 or {}).get("lease_owner") or (active_mv or {}).get("run_id")
+        or (activity["in_flight_image_work"][0]["id"] if activity["in_flight_image_work"] else None)
     )
     pending = db.scalar(
         select(RuntimeControlOperation)
@@ -355,10 +401,10 @@ def runtime_snapshot(db, settings) -> dict[str, Any]:
         "waiting_leases": 0,
     }
     snapshot["ownership"] = {
-        "managed": bool(live_image == "RUNNING" or active_h3 or active_m4),
+        "managed": bool(live_image == "RUNNING" or active_h3 or active_m4 or active_mv),
         # "verified" is an OS fact, not the presence of a record: PID + birth +
         # named Job Object membership must agree.
-        "verified": bool(live_image == "RUNNING" or h3_verified or m4_verified),
+        "verified": bool(live_image == "RUNNING" or h3_verified or m4_verified or (active_mv and listener_pid)),
         "port": port,
         "pid": listener_pid or (process or {}).get("pid"),
     }

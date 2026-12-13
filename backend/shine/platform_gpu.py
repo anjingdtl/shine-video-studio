@@ -289,6 +289,37 @@ _MV_RUNTIME_STATE_RELPATH = Path("mv") / "_runtime" / "runtime_state.json"
 _MV_JOB_NAME_RE = re.compile(r"Local\\ShineMVHandoff-[a-f0-9]{32}")
 
 
+def _mv_runtime_state(data_dir: Path | str) -> dict[str, Any] | None:
+    """Single read of the worker's existing record; missing is not unreadable."""
+    path = Path(data_dir) / _MV_RUNTIME_STATE_RELPATH
+    if not path.is_file():
+        return None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("MV_RUNTIME_STATE_INVALID")
+    return state
+
+
+def read_mv_renderer_record(data_dir: Path | str, lease: dict[str, Any]) -> dict[str, Any] | None:
+    """Read-only projection, never grants control or releases a lease."""
+    if isinstance(data_dir, str) and data_dir.startswith("memory:"):
+        return None
+    try:
+        state = _mv_runtime_state(data_dir)
+    except (OSError, ValueError):
+        return None
+    if not state or state.get("lease_id") != lease["lease_id"] or state.get("lease_owner") != lease["owner"]:
+        return None
+    port, name = state.get("port"), state.get("job_name")
+    if (type(port) is not int or not 0 < port < 65536
+            or not isinstance(name, str) or not _MV_JOB_NAME_RE.fullmatch(name)):
+        return None
+    return {
+        "port": port,
+        "process": {"job_name": name, "pid": state.get("pid"), "birth": state.get("birth_time")},
+    }
+
+
 def is_mv_renderer_gone_for_lease(data_dir: Path | str, lease_id: str) -> bool:
     """Prove whether the MV managed renderer that owned ``lease_id`` has genuinely exited.
 
@@ -300,15 +331,12 @@ def is_mv_renderer_gone_for_lease(data_dir: Path | str, lease_id: str) -> bool:
     """
     if isinstance(data_dir, str) and data_dir.startswith("memory:"):
         return False
-    state_path = Path(data_dir) / _MV_RUNTIME_STATE_RELPATH
-    if not state_path.is_file():
-        return True
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = _mv_runtime_state(data_dir)
     except (OSError, ValueError):
         return False
-    if not isinstance(state, dict):
-        return False
+    if state is None:
+        return True
     if state.get("lease_id") not in (None, lease_id):
         # The record already moved on to another lease; the old lease has no live renderer.
         return True

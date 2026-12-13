@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LLMConfiguration } from '../components/LLMConfiguration';
 import { LLMSetupPanel } from '../components/LLMSetupPanel';
-import { StudioStub, jsonResponse } from './studioStub';
+import { StudioStub, jsonResponse, type StubResponse } from './studioStub';
 
 const PROFILE = {
   id: 'profile-1', name: '本地文本模型', kind: 'openai_compatible',
@@ -105,6 +105,56 @@ describe('密钥草稿只在服务端确认后清空', () => {
 });
 
 describe('文本工种事务性路由', () => {
+  it('单模型自动补空位不覆盖旧分配：手动按钮共用同一把锁，连接和生成各发一次', async () => {
+    const missing = { role: 'editor', profile_id: null, code: 'LLM_ROUTE_REQUIRED', required: true };
+    const retained = { role: 'director', profile_id: 'older', profile_name: '原分配', required: true };
+    const roles = [retained, missing];
+    const updates = [{ role: 'editor', provider_profile_id: PROFILE.id }];
+    const rev = 'r'.repeat(64);
+    let finish!: (response: StubResponse) => void;
+    const connection = new Promise<StubResponse>((resolve) => { finish = resolve; });
+    stub.add({ method: 'GET', pattern: /\/llm\/overview$/, respond: () => jsonResponse({
+      profiles: [PROFILE], roles, route_revision: rev, routes: [{ role: 'director', provider_profile_id: 'older' }],
+      readiness: { status: 'BLOCKED', roles, role_count: 2, required_role_count: 2 },
+    }) });
+    stub.add({ method: 'POST', pattern: /\/agent-routes\/preview$/, respond: () => jsonResponse({
+      updates, can_apply: true, expected_revision: rev,
+    }) });
+    stub.add({ method: 'PUT', pattern: /\/agent-routes\/batch$/, respond: () => jsonResponse({}) });
+    stub.add({ method: 'POST', pattern: /\/profile-1\/test$/, respond: () => connection });
+    stub.add({ method: 'POST', pattern: /\/profile-1\/test-generation$/, respond: () => jsonResponse({ ok: true }) });
+    render(<LLMSetupPanel />);
+    await screen.findByText(/正在自动测试连接/);
+    const test = screen.getByRole('button', { name: '测试连接' });
+    expect(test).toBeDisabled();
+    await userEvent.setup().click(test);
+    expect(stub.callsOf('POST', /\/agent-routes\/preview$/).map((call) => call.body)).toEqual([{ updates }]);
+    expect(stub.callsOf('PUT', /\/agent-routes\/batch$/).map((call) => call.body)).toEqual([
+      { updates, expected_revision: rev },
+    ]);
+    finish(jsonResponse({ ok: true }));
+    expect(await screen.findByText(/已补齐 1 个环节/)).toBeVisible();
+    expect(stub.callsOf('POST', /\/profile-1\/test$/)).toHaveLength(1);
+    expect(stub.callsOf('POST', /\/profile-1\/test-generation$/)).toHaveLength(1);
+    expect(test).toBeEnabled();
+  });
+
+  it('可选项缺失不改派也不重测，不把只连通误报为生成已验证', async () => {
+    const roles = [
+      { role: 'director', required: true, profile_id: PROFILE.id },
+      { role: 'support_agent', required: false, profile_id: null, code: 'LLM_ROUTE_REQUIRED' },
+    ];
+    stub.add({ method: 'GET', pattern: /\/llm\/overview$/, respond: () => jsonResponse({
+      profiles: [PROFILE], roles, route_revision: 'r'.repeat(64), routes: [{ role: 'director', provider_profile_id: PROFILE.id }],
+      readiness: { status: 'READY', roles, role_count: 2, required_role_count: 1, text_agent_ready: false },
+    }) });
+    render(<LLMSetupPanel />);
+    expect(await screen.findByText(/连接已就绪，尚未确认生成结果/)).toBeVisible();
+    expect(screen.getByText(/1 个必需环节 · 1 个可选/)).toBeInTheDocument();
+    expect(stub.callsOf('POST', /test|agent-routes/)).toHaveLength(0);
+    expect(stub.callsOf('PUT', /agent-routes/)).toHaveLength(0);
+  });
+
   it('先预览影响，再以版本号发送一笔异构批量保存', async () => {
     const user = userEvent.setup();
     vi.spyOn(window, 'confirm').mockReturnValue(true);

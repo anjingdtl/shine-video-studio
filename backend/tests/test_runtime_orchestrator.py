@@ -481,6 +481,112 @@ def test_orchestrator_flag_restores_the_direct_path(api, installation_row, tmp_p
 # --- unified snapshot (P3) ------------------------------------------------------
 
 
+@pytest.mark.parametrize("fault", [
+    None, "expired", "reconcile", "different_lease", "different_owner", "bad_group", "pid_changed",
+    "unowned_listener", "dead_http", "unclaimed", "missing_run", "missing_worker", "malformed",
+])
+def test_mv_progress_requires_live_owner_and_claimed_run(api, installation_row, tmp_path, monkeypatch, fault):
+    """A correctly named slot alone cannot mask an unknown outcome."""
+    from datetime import timedelta
+
+    from shine.models import utcnow
+    from shine.mv.models import MVProductionRun
+    from shine.runtime_orchestrator import status
+
+    _, factory, settings = api
+    _write_recipe(api, tmp_path)
+    owner = "mv:run-test:abcd0123"
+    row = MVProductionRun(
+        id="run-test", worker_id=None if fault == "missing_worker" else "worker-test",
+        lease_id="lease-1", lease_owner=owner, status="QUEUED" if fault == "unclaimed" else "RUNNING",
+    )
+    with factory.begin() as db:
+        _lease(db, owner=owner, status="RECONCILE_REQUIRED" if fault == "reconcile" else "ACTIVE")
+        if fault == "expired":
+            db.flush()
+            db.get(ResourceLease, "lease-1").expires_at = utcnow() - timedelta(seconds=1)
+    path = settings.data_dir / "mv" / "_runtime" / "runtime_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{" if fault == "malformed" else json.dumps({
+        "pid": 12345, "birth_time": "known", "port": 8208,
+        "lease_id": "other" if fault == "different_lease" else "lease-1",
+        "lease_owner": "mv:other:1234" if fault == "different_owner" else owner,
+        "job_name": "unknown" if fault == "bad_group" else "Local\\ShineMVHandoff-" + "a" * 32,
+    }), encoding="utf-8")
+    monkeypatch.setattr(status, "verified_live_record", lambda _r: {"alive": fault != "pid_changed", "owned": True})
+    monkeypatch.setattr(status, "_owned_listener_pid", lambda port, p: (
+        12345 if p and port == 8208 and fault != "unowned_listener" else None
+    ))
+    monkeypatch.setattr(status, "_http_up", lambda *args, **kwargs: fault != "dead_http")
+    with factory() as db:
+        get = db.get
+
+        def get_with_claim(model, ident, **kw):
+            if model is MVProductionRun and ident == row.id:
+                return None if fault == "missing_run" else row
+            return get(model, ident, **kw)
+
+        monkeypatch.setattr(db, "get", get_with_claim)
+        snapshot = status.runtime_snapshot(db, settings)
+        assert snapshot["state"] == ("RECONCILING" if fault else "BUSY")
+        assert snapshot["recovery"]["safe_action"] == ("reconcile" if fault else None)
+        assert snapshot["current"]["owner_kind"] == (None if fault else "mv")
+        if not fault:
+            assert snapshot["current"]["task"] == row.id
+            assert snapshot["ownership"] == {"managed": True, "verified": True, "pid": 12345, "port": 8208}
+        assert not db.dirty
+
+
+@pytest.mark.parametrize(("owner", "status", "expired", "expected"), [
+    ("agent:story", "ACTIVE", False, "BUSY"),
+    ("agent:story", "ACTIVE", True, "RECONCILING"),
+    ("agent:story", "RECONCILE_REQUIRED", False, "RECONCILING"),
+    ("agent:", "ACTIVE", False, "RECONCILING"),
+    ("unknown:story", "ACTIVE", False, "RECONCILING"),
+    ("h3:shot", "ACTIVE", False, "RECONCILING"),
+])
+def test_text_slot_does_not_suggest_restoring_a_renderer(
+    api, installation_row, tmp_path, owner, status, expired, expected,
+):
+    from datetime import timedelta
+
+    from shine.models import utcnow
+    from shine.runtime_orchestrator.status import runtime_snapshot
+
+    _, factory, settings = api
+    _write_recipe(api, tmp_path)
+    with factory.begin() as db:
+        _lease(db, owner=owner, status=status)
+        if expired:
+            db.flush()
+            db.get(ResourceLease, "lease-1").expires_at = utcnow() - timedelta(seconds=1)
+    with factory() as db:
+        snapshot = runtime_snapshot(db, settings)
+        assert snapshot["state"] == expected
+        assert snapshot["recovery"]["safe_action"] == (None if expected == "BUSY" else "reconcile")
+        assert snapshot["current"]["owner_kind"] == ("agent" if expected == "BUSY" else None)
+        assert snapshot["ownership"]["managed"] is False
+        assert db.get(ResourceLease, "lease-1").status == status
+        assert not db.dirty
+
+
+@pytest.mark.parametrize("extra", [
+    {"in_flight_h3_jobs": [{"job_id": "shot"}]},
+    {"in_flight_image_work": [{"id": "image"}]},
+    {"renderer_state": "UNCERTAIN_H3"},
+])
+def test_agent_slot_never_masks_missing_or_uncertain_renderer(extra):
+    from shine.runtime_orchestrator.status import _classify
+
+    activity = {
+        "renderer_state": "INACTIVE", "h3_records": [],
+        "gpu_leases": [{"status": "ACTIVE", "owner": "agent:live", "unexpired": True}],
+        "in_flight_h3_jobs": [], "in_flight_image_work": [], **extra,
+    }
+    state = _classify(activity, live_image=None, h3_verified=False, http_up=None, workflow="NOT_RUNNING")
+    assert state == ("BLOCKED_UNVERIFIED" if "renderer_state" in extra else "RECONCILING")
+
+
 def test_snapshot_states_and_recovery_advice(api, installation_row, tmp_path, monkeypatch):
     import os
 

@@ -246,7 +246,9 @@ export function EngineStatusEntry({ apiOnline }: { apiOnline: boolean }) {
         onClick={() => setDetailOpen((open) => !open)}
       >
         <Icon size={13} aria-hidden="true" />
-        <span className="engine-entry-label">{visual.label}</span>
+        <span className="engine-entry-label">{state === 'BUSY' && snapshot?.current?.owner_kind === 'agent'
+          ? '文本模型工作中' : state === 'BUSY' && snapshot?.current?.owner_kind === 'mv'
+            ? 'MV 制作中' : visual.label}</span>
       </button>
       {safeAction && actionLabel && (
         <button

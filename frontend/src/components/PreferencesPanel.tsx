@@ -52,10 +52,10 @@ export default function PreferencesPanel() {
       <div className="pref-grid">
         <div className="pref-block">
           <h3><Type size={13} /> 文字大小</h3>
-          <p>整体缩放界面文字与控件，不改变任何内容排版。</p>
-          <div className="pref-options">
+          <p>调整界面文字大小，立即生效。不会改变视频字幕或输出画面。</p>
+          <div className="pref-options" role="group" aria-label="文字大小">
             {FONT_STEPS.map((step) => (
-              <button key={step.key} className={`pref-option ${fontKey === step.key ? 'active' : ''}`} onClick={() => setFontKey(step.key)}>
+              <button type="button" key={step.key} aria-pressed={fontKey === step.key} className={`pref-option ${fontKey === step.key ? 'active' : ''}`} onClick={() => setFontKey(step.key)}>
                 {step.text}
               </button>
             ))}

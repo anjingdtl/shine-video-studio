@@ -21,6 +21,66 @@ const BOOK = {
   },
 };
 
+
+it('展示服务端同一估时裁决，一次明确接受后确认，不先故意发起被拒请求', async () => {
+  const stub = new StudioStub([
+    { method: 'GET', pattern: /\/director-styles$/, respond: () => jsonResponse([]) },
+    { method: 'GET', pattern: /\/episode-plans$/, respond: () => jsonResponse([]) },
+    { method: 'POST', pattern: /\/director\/storyboard-book$/, respond: () => jsonResponse({
+      ...BOOK, preview: { ...BOOK.preview, confirmation_deviations: [
+        { episode_id: 'e1', actual_seconds: 91.4, target_seconds: 60, window_low_s: 45, window_high_s: 75 },
+      ] },
+    }) },
+    { method: 'POST', pattern: /\/director\/storyboard-book\/confirm$/, respond: () => jsonResponse({
+      plan_version: 1, style: { style_version_id: 'style-1' },
+    }) },
+  ]);
+  render(<StageRailProvider stageId="plan">
+    <StoryboardBookPanel projectId="proj-1" onMessage={vi.fn()} />
+  </StageRailProvider>);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: /生成分镜书/ }));
+  expect(await screen.findByText(/按原文估算.*91.4.*45–75/)).toBeVisible();
+  const confirm = screen.getByRole('button', { name: '接受偏差并确认分镜书' });
+  expect(stub.callsOf('POST', /storyboard-book\/confirm$/)).toHaveLength(0);
+  await user.click(confirm);
+  expect(stub.callsOf('POST', /storyboard-book\/confirm$/).map((call) => call.body)).toEqual([
+    expect.objectContaining({ acknowledge_deviation: true, expected_sha256: BOOK.plan_sha256 }),
+  ]);
+  stub.restore();
+});
+
+it('旧服务端在确认时才报告偏差，也只提示一次且不把偏差带给新分镜书', async () => {
+  let version = 0;
+  const secondHash = 'f'.repeat(64);
+  const stub = new StudioStub([
+    { method: 'GET', pattern: /\/director-styles$/, respond: () => jsonResponse([]) },
+    { method: 'GET', pattern: /\/episode-plans$/, respond: () => jsonResponse([]) },
+    { method: 'POST', pattern: /\/director\/storyboard-book$/, respond: () => jsonResponse({
+      ...BOOK, plan_version: ++version, plan_sha256: version === 1 ? BOOK.plan_sha256 : secondHash,
+    }) },
+    { method: 'POST', pattern: /\/director\/storyboard-book\/confirm$/, respond: () => version === 1
+      ? jsonResponse({ detail: { code: 'EPISODE_PLAN_DURATION_DEVIATION', message: '分集偏差' } }, 409)
+      : jsonResponse({ plan_version: 2, style: { style_version_id: 'style-1' } }) },
+  ]);
+  render(<StageRailProvider stageId="plan">
+    <StoryboardBookPanel projectId="proj-1" onMessage={vi.fn()} />
+  </StageRailProvider>);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: '生成分镜书' }));
+  await user.click(await screen.findByRole('button', { name: /^确认分镜书/ }));
+  expect(await screen.findByRole('button', { name: '接受偏差并确认分镜书' })).toBeEnabled();
+  expect(screen.queryByText(/EPISODE_PLAN_DURATION_DEVIATION/)).not.toBeInTheDocument();
+  expect(stub.callsOf('POST', /storyboard-book\/confirm$/)).toHaveLength(1);
+  await user.click(screen.getByRole('button', { name: '重新生成分镜书' }));
+  await user.click(await screen.findByRole('button', { name: /^确认分镜书/ }));
+  expect(stub.callsOf('POST', /storyboard-book\/confirm$/).map((call) => call.body)).toEqual([
+    expect.objectContaining({ acknowledge_deviation: false, expected_sha256: BOOK.plan_sha256 }),
+    expect.objectContaining({ acknowledge_deviation: false, expected_sha256: secondHash }),
+  ]);
+  stub.restore();
+});
+
 it('旁白设定随分镜书一起提交并进入冻结风格，小说入口不再设对白占比 KPI', async () => {
   const confirms: Array<Record<string, unknown>> = [];
   const stub = new StudioStub([

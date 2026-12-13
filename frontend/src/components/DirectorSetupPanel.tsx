@@ -1,21 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Cpu, RefreshCw, ShieldCheck, Wand2 } from 'lucide-react';
-import { api, type AgentRoute, type Project, type ProviderProfile, type SystemStatus, type WorkflowProfile } from '../api';
+import { api, type AgentRoute, type Project, type ProviderProfile, type SystemStatus, type WorkflowProfile, type WorkflowKind, type LlmReadiness } from '../api';
+import { ProjectCreate } from './ProjectCreate';
 import { SetupCenter } from './SetupCenter';
 import { MachineProgressBanner } from './MachineProgressBanner';
 import OutputDirectoryPanel from './OutputDirectoryPanel';
 import StorageSettings from './StorageSettings';
 import WorkflowProfileManager from './WorkflowProfileManager';
 import { LLMSetupPanel } from './LLMSetupPanel';
+import { textSetupSummary } from './llmReadiness';
 
 type FocusTab = 'env' | 'models' | 'extra';
 type ActiveTab = 'env' | 'models';
-
-type LlmReadiness = {
-  status: string;
-  roles: Array<{ role: string; profile_name: string | null; code: string | null; required?: boolean; label_zh?: string }>;
-  optional_missing?: string[];
-};
 
 type Props = {
   focusTab?: FocusTab;
@@ -25,6 +21,8 @@ type Props = {
   projectTitle: string;
   setProjectTitle: (value: string) => void;
   createProject: () => void;
+  newWorkflowKind?: WorkflowKind;
+  onChangeNewWorkflowKind?: (kind: WorkflowKind) => void;
   system: SystemStatus | null;
   profiles: ProviderProfile[];
   routes: AgentRoute[];
@@ -53,6 +51,7 @@ type Props = {
  */
 export default function DirectorSetupPanel({
   focusTab = 'env', projectId, project, isManual4 = false, projectTitle, setProjectTitle, createProject,
+  newWorkflowKind, onChangeNewWorkflowKind,
   system, refreshEpoch, onRefresh, workflowProfiles, busy, onProjectSettings,
   onRegisterWorkflow, onValidateWorkflow, onDeleteWorkflow, onBindStandardParameters,
 }: Props) {
@@ -77,7 +76,8 @@ export default function DirectorSetupPanel({
     } catch { /* 保持上次结果 */ }
   }, []);
 
-  useEffect(() => { void load(); }, [load, refreshEpoch]);
+  // The visible model panel already gets the same readiness in /llm/overview.
+  useEffect(() => { if (tab !== 'models') void load(); }, [load, refreshEpoch, tab]);
 
   useEffect(() => {
     const bump = () => setStorageTick((n) => n + 1);
@@ -87,21 +87,14 @@ export default function DirectorSetupPanel({
 
   const mode = system?.production_mode?.mode ?? null;
   const ready = mode === 'READY' || mode === 'RUNNING';
-  const llmReady = llm?.status === 'READY';
-  const missingRoles = (llm?.roles ?? []).filter((row) => row.code && row.required !== false);
-  const optionalMissing = llm?.optional_missing ?? [];
+  const { ready: llmReady, summary: llmSummary } = textSetupSummary(llm);
   const verdictPending = system?.production_mode == null;
   const envSummary = ready
-    ? '已就绪，可用于视频与图片生成'
+    ? '视频制作环境已就绪，图片能力按需整备'
     : verdictPending
       ? '正在检查本机环境…'
       : (system?.production_mode?.detail || '还需要完成本机环境整备');
   const envTone = ready ? 'ok' : verdictPending ? 'checking' : 'pending';
-  const llmSummary = llmReady
-    ? (optionalMissing.length ? '已就绪（AI 管家辅助模型未配，不影响创作）' : '已就绪，可用于剧本与分镜')
-    : missingRoles.length
-      ? `还有 ${missingRoles.length} 个环节未通过就绪检查`
-      : '尚未配置文本模型';
 
   return <div className="director-page director-setup" id="director-setup">
     <section className="welcome-row">
@@ -168,11 +161,9 @@ export default function DirectorSetupPanel({
         <b>没有作品也可以先整备机器</b>
         <p>模型下载与环境配置都是全机通用的，建好作品后，已准备的能力会自动绑定到它。</p>
       </div>
-      <div className="create-project">
-        <input value={projectTitle} onChange={(event) => setProjectTitle(event.target.value)}
-          placeholder="给作品起个名字（如：巷口的灯）" onKeyDown={(event) => event.key === 'Enter' && createProject()} />
-        <button type="button" className="btn-secondary" title="也可以稍后再建" disabled={!projectTitle.trim()} onClick={createProject}>创建作品</button>
-      </div>
+      <ProjectCreate projectTitle={projectTitle} setProjectTitle={setProjectTitle} busy={busy}
+        newWorkflowKind={newWorkflowKind} onChangeNewWorkflowKind={onChangeNewWorkflowKind}
+        onCreate={createProject} />
     </section>}
 
     {tab === 'env' && <div className="setup-tab-body">
@@ -180,7 +171,6 @@ export default function DirectorSetupPanel({
         projectId={isManual4 ? '' : projectId}
         refreshEpoch={refreshEpoch + storageTick}
         onPrepSubmitted={() => setPrepTick((n) => n + 1)}
-        onNeedProject={createProject}
       />
 
       <div className="setup-dirs-grid">
@@ -228,8 +218,7 @@ export default function DirectorSetupPanel({
     </div>}
 
     {tab === 'models' && <div className="setup-tab-body">
-      <LLMSetupPanel onChanged={async () => {
-        await load();
+      <LLMSetupPanel onReadiness={setLlm} onChanged={async () => {
         window.dispatchEvent(new CustomEvent('shine:copilot-llm-updated'));
         await onRefresh();
       }} />

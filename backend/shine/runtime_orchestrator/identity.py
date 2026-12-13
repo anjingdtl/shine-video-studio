@@ -23,7 +23,7 @@ from sqlalchemy import select
 
 from shine.comfy.workflow import graph_hash
 from shine.comfyops.models import ComfyInstance, ResourceLease
-from shine.models import AppSetting, Job
+from shine.models import AppSetting, Job, utcnow
 from shine.runtime_orchestrator.contracts import IMAGE_STARTUP_PREFIX
 
 STARTUP_PREFIX = "renderer-startup:"
@@ -162,9 +162,11 @@ def lease_facts(db, *, exclude_lease_id: str | None = None) -> list[dict[str, An
     rows = db.scalars(
         select(ResourceLease).where(ResourceLease.status.in_(("ACTIVE", "RECONCILE_REQUIRED")))
     ).all()
+    now = utcnow()
     return [
         {
             "lease_id": row.id,
+            "unexpired": row.expires_at is not None and row.expires_at > now,
             "owner": row.owner,
             "status": row.status,
         }

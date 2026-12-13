@@ -296,6 +296,7 @@ export function SetupEnvironmentStatus({
   const [actionError, setActionError] = useState<{ capability: CapabilityKey; message: string } | null>(null);
   const submitting = useRef(false);
   const [openFiles, setOpenFiles] = useState<CapabilityKey | null>(null);
+  const [installationSearch, setInstallationSearch] = useState('');
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -369,20 +370,34 @@ export function SetupEnvironmentStatus({
   }
 
   async function chooseInstallation(row: InstallationCandidate) {
+    if (submitting.current || readOnly) return;
+    submitting.current = true;
+    setError('');
     setBusy('正在记住这套安装…');
     try {
       await api('/setup/installation-choice', json('POST', {
         path: row.root, port: row.port ?? null, project_id: projectId || null,
       }));
       await load();
-    } finally { setBusy(''); }
+      if (mounted.current) setInstallationSearch('');
+    } catch (problem) {
+      if (mounted.current) setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      submitting.current = false;
+      if (mounted.current) setBusy('');
+    }
   }
 
+  const candidates = summary?.installation.candidates ?? [];
+  const query = installationSearch.trim().toLowerCase().replaceAll('/', '\\');
+  const choices = candidates.filter((row) => row.root.toLowerCase().replaceAll('/', '\\').includes(query));
   const preparation = summary?.preparation;
   const prepActive = preparation?.status === 'QUEUED' || preparation?.status === 'RUNNING';
   const prepWaitHint = prepActive ? '后台正在整备另一项能力，请等待完成后继续' : undefined;
   const verdict = summary
-    ? (summary.action_required
+    ? (summary.installation.choice_required
+      ? '请选择平时启动 ComfyUI 的目录。系统会记住这次选择。'
+      : summary.action_required
       ? cleanCopy(summary.action_required.reason)
       : '本机制作环境已就绪，可以开始创作。')
     : (error ? `读取本机环境失败：${formatSetupError(undefined, error)}` : '正在检测这台电脑的环境…');
@@ -421,19 +436,34 @@ export function SetupEnvironmentStatus({
       {chosen && <p className="setup-install-line" data-testid="setup-installation">
         当前 ComfyUI：{chosen.root}
         {chosen.port ? ` · 端口 ${chosen.port}` : ''}
-        {chosen.adopted ? ' · 复用本机模型与插件' : ' · 工作台内置环境'}
+        {chosen.adopted ? ' · 复用本机模型与插件' : chosen.managed ? ' · 工作台受管环境' : ' · 已选目录'}
       </p>}
 
       {hardwareSlot}
 
-      {summary?.installation.choice_required && <div className="setup-choice" role="group" aria-label="选择本机安装">
-        <b>这台电脑上找到不止一套 ComfyUI</b>
-        <span>选择一套作为默认环境，之后会自动记住。</span>
-        {summary.installation.candidates.map((row) => <button key={row.root} type="button"
-          className="btn-secondary setup-choice-row" onClick={() => void chooseInstallation(row)}>
-          <span>{row.root}</span><em>{row.reason}</em>
-        </button>)}
-      </div>}
+      {summary && error && <p className="form-error" role="alert">
+        {formatSetupError(undefined, error)} 请重新检查以确认当前状态。
+      </p>}
+      {summary?.installation.choice_required && !readOnly &&
+        <div className="setup-choice" role="group" aria-label="选择本机安装">
+          <b>选择 ComfyUI 目录</b>
+          <span>扫描结果可能包含测试目录。选中目录不会下载模型，整备时按实际文件核验。</span>
+          {(candidates.length > 4 || installationSearch) && <div className="setup-choice-filter">
+            <input type="search" aria-label="筛选 ComfyUI 目录" placeholder="输入盘符或文件夹名筛选"
+              value={installationSearch} onChange={(event) => setInstallationSearch(event.target.value)} />
+            {installationSearch && <button type="button" className="btn-text"
+              onClick={() => setInstallationSearch('')}>清除筛选</button>}
+          </div>}
+          <span role="status">{busy || (choices.length
+            ? `显示 ${choices.length} / ${candidates.length} 个候选目录`
+            : '没有匹配目录，请换个关键词或清除筛选。')}</span>
+          <div className="setup-choice-options">
+            {choices.map((row) => <button key={row.root} type="button" disabled={!!busy || prepActive}
+              className="btn-secondary setup-choice-row" onClick={() => void chooseInstallation(row)}>
+              <span>{row.root}</span>{row.source !== 'discovered' && <em>{row.reason}</em>}
+            </button>)}
+          </div>
+        </div>}
 
       {preparation && preparation.status !== 'IDLE' && (() => {
         const FILE_STEPS = ['SCAN', 'RECONCILE', 'DOWNLOAD', 'INSTANCE', 'TARGET'];
@@ -564,7 +594,7 @@ export function SetupEnvironmentStatus({
                 if (key === 'h3_fl2va') return null;
                 const action = cap.next_step;
                 if (action?.action === 'TRIAL' && key === 'h3') {
-                  return <p className="run-hint">环境已就绪，可在作品的「视频生产」开始出片。</p>;
+                  return <p className="run-hint">环境已就绪，可返回作品，在当前流程的生产阶段开始制作。</p>;
                 }
                 let label = '一键整备并启用';
                 if (cap.two_step.files.state === 'MISSING') {

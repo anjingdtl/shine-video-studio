@@ -919,7 +919,7 @@ export type M4ProductionState = {
       id: string;
       steps: number;
       requires_pdd: boolean | null;
-      label: string;
+      label?: string;
       verified?: boolean;
       unverified_reason?: string | null;
       blockers?: Array<{ code?: string; detail?: string }>;

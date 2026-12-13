@@ -59,15 +59,13 @@ export function ModeStatusEntry({ system, onAction }: { system: SystemStatus | n
 
 /** 导演模式页面顶部的提示条：演示体验必须始终可见，不允许悄悄消失。 */
 export function DemoRibbon({ production, onEnable }: { production: ProductionModeStatus; onEnable: () => void }) {
-  if (production.mode !== 'DEMO' && production.mode !== 'SETUP_REQUIRED') return null;
+  if (production.mode !== 'DEMO') return null;
   return (
     <div className="demo-ribbon" role="status">
       <Clapperboard size={15} />
-      <span>{production.mode === 'DEMO'
-        ? '演示体验：当前只演练流程，不会生成真实影片。'
-        : '真实制作配置尚未完成，当前仍是演示体验。'}</span>
+      <span>演示体验：当前只演练流程，不会生成真实影片。</span>
       <button type="button" className="btn-text" onClick={onEnable}>
-        {production.mode === 'DEMO' ? '启用真实制作' : '继续完成配置'}
+        启用真实制作
       </button>
     </div>
   );
