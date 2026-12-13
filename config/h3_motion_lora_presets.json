@@ -43,6 +43,20 @@
         }
       ]
     },
+    "motion_repair": {
+      "display_name": "动作连贯修复（手动试用）",
+      "explicit_only": true,
+      "description": "行走、转身或舞蹈可试用。自动模式不启用；对白和演唱特写建议先用原生画面。",
+      "loras": [
+        {
+          "lora_id": "h3-motion-repair-v2",
+          "stem": "Motion_Repair_V2",
+          "strength_model": 0.5,
+          "trigger_source": "none",
+          "required": true
+        }
+      ]
+    },
     "combat_melee": {
       "display_name": "徒手搏斗专用 LoRA 组合",
       "loras": [

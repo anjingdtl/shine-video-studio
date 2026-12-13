@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from pydantic import Field, model_validator
@@ -315,6 +315,45 @@ def planned_seconds(shot: Any) -> float:
     return round(max(0.0, gen_s - pre_s), 3)
 
 
+def _visual_times(spec: ShotSpec, at: Callable[[float], float]) -> dict[str, Any]:
+    """Map staging, visual cuts and performance beats on one clock."""
+    new_timeline = [
+        beat.model_copy(update={"start_s": at(beat.start_s), "end_s": at(beat.end_s)})
+        for beat in spec.timeline
+    ]
+    new_cuts = [
+        cut.model_copy(update={"start_s": at(cut.start_s)})
+        for cut in spec.internal_cuts
+    ]
+    new_blocking = spec.blocking
+    if new_blocking is not None and new_blocking.state_changes:
+        new_blocking = new_blocking.model_copy(update={
+            "state_changes": [
+                change.model_copy(update={"start_s": at(change.start_s), "end_s": at(change.end_s)})
+                for change in new_blocking.state_changes
+            ]
+        })
+    return {"timeline": new_timeline, "internal_cuts": new_cuts, "blocking": new_blocking}
+
+
+def shorten_visual_timeline(spec: ShotSpec, duration_s: float) -> dict[str, Any]:
+    """Fit visual beats to a shorter shot. Dialogue and technical pre-roll keep their original times."""
+    source = spec.duration_target_s
+    if duration_s >= source:
+        return {}
+    anchor = float(spec.continuity.pre_roll_s or 0.0)
+    ratio = (duration_s - anchor) / (source - anchor)
+
+    def at(t: float) -> float:
+        if t <= anchor:
+            return t
+        if t >= source:
+            return duration_s
+        return anchor + (t - anchor) * ratio
+
+    return _visual_times(spec, at)
+
+
 def _shift_shot_timeline(
     spec: ShotSpec,
     *,
@@ -333,22 +372,6 @@ def _shift_shot_timeline(
         line.model_copy(update={"start_s": _shift(line.start_s), "end_s": _shift(line.end_s)})
         for line in spec.dialogue
     ]
-    new_timeline = [
-        beat.model_copy(update={"start_s": _shift(beat.start_s), "end_s": _shift(beat.end_s)})
-        for beat in spec.timeline
-    ]
-    new_cuts = [
-        cut.model_copy(update={"start_s": _shift(cut.start_s)})
-        for cut in spec.internal_cuts
-    ]
-    new_blocking = spec.blocking
-    if new_blocking is not None and new_blocking.state_changes:
-        new_blocking = new_blocking.model_copy(update={
-            "state_changes": [
-                change.model_copy(update={"start_s": _shift(change.start_s), "end_s": _shift(change.end_s)})
-                for change in new_blocking.state_changes
-            ]
-        })
     cont_patch: dict[str, Any] = {
         "pre_roll_s": pre_roll_s if pre_roll_s > 0.0 else None,
     }
@@ -362,9 +385,7 @@ def _shift_shot_timeline(
     return spec.model_copy(update={
         "duration_target_s": round(float(spec.duration_target_s) + delta, 3),
         "dialogue": new_dialogue,
-        "timeline": new_timeline,
-        "internal_cuts": new_cuts,
-        "blocking": new_blocking,
+        **_visual_times(spec, _shift),
         "continuity": new_cont,
     })
 

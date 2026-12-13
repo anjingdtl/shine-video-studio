@@ -1806,8 +1806,9 @@ class PrepareRequest(BaseModel):
     capabilities: list[Literal[
         "h3", "image", "moss_krea2", "moss_fast_lora", "moss_base",
         "vlm", "asr", "relayvsr", "h3_lms", "image_loras", "character_sheet", "h3_motion_loras",
+        "mv_audio_analysis",
     ]] = Field(
-        min_length=1, max_length=12,
+        min_length=1, max_length=13,
     )
     installation_path: str | None = Field(default=None, max_length=1024)
     port: int | None = Field(default=None, ge=1024, le=65535)

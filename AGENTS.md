@@ -223,7 +223,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 大纲确认 / 确认依据 | `confirm_outline_artifact` / `director/basis.py::outline_for_document` |
 | 风格应用 / 镜头绑定采纳 | `api_freezes.apply_frozen_style_to_shots` / `materialprep.service.bind_adopted_masters_to_shots` |
 | 人物与主素材连接 / 镜头素材缺口 | `entity_id`（`resolve_character_asset`） / journey `_shot_material_problems` |
-| LoRA 选择 / 挂载 / 注词 | `evaluate_style_lora_selection()` / `attach_qwen_style_loras()` / `apply_image_lora_prompts()` |
+| LoRA 选择 / 挂载 / 注词 | 风格登记与校验 `evaluate_style_lora_selection()`；图片 `attach_qwen_style_loras()` / `apply_image_lora_prompts()`；H3 的显式预设与结构化意图由 `comfyops/loras.py::project_h3_motion_loras` 同源解析，`comfy/graph_compiler.py::distinct_motion_loras` 按 SHA 去重。独立修复仅手选，默认不挂；不从剧情、歌词猜动作。 |
+| MV 动作与风格 / 生产冻结 | `MVProject/MVSegment.lora_selection_json` 记录偏好；段落分通道继承，空列表或关闭可取消。只由 `mv/service.py::start_mv_production_run` 在既有事务按镜写入 `MVRenderJob.production_facts_json`，Worker 只消费冻结值，绝不重判预设、改排片或重写母带。（2026-12-13） |
 | 显存适配建议 / 实测显存准入 | `comfyops/capability.py::image_vram_advice()`（永不拦截） / `comfyops/image_renderer.py` 启动处 |
 | 外部结果分类 / UNKNOWN 重发 | `agent_call.classify_external_outcome()` / 三处 `…/resend-unknown` 入口（story-preparation、film-runs、material-preparation/scenes），各一次 |
 | 一次授权的新尝试 / 四阶段任务对账 | `start_pipeline_new_attempt` / `POST /projects/{id}/pipeline/tasks/{id}/reconcile` |

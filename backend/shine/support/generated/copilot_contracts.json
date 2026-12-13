@@ -4040,7 +4040,7 @@
       "body": {
         "fields": {
           "capabilities": {
-            "maxItems": 12,
+            "maxItems": 13,
             "minItems": 1,
             "type": "array"
           },
@@ -4086,11 +4086,12 @@
                   "h3_lms",
                   "image_loras",
                   "character_sheet",
-                  "h3_motion_loras"
+                  "h3_motion_loras",
+                  "mv_audio_analysis"
                 ],
                 "type": "string"
               },
-              "maxItems": 12,
+              "maxItems": 13,
               "minItems": 1,
               "type": "array"
             },
@@ -4152,7 +4153,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "9daed7b844409eb3bc340215f2c492f2aa6cae7130e47527b77fb8d06389ed25"
+        "schema_digest": "735d7c97b983a18813e858982673fb631d6839c4533f384aceff98d78b93b781"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4863,7 +4864,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "9902a659de5500deac3f5e7a2e224d1c5b870430fc2c4e396ec8e66c41838626",
+      "api_contract_digest": "6bad8498f2c02fec7970befee2c50ff650f94f6279e2bb4f578770ebc2dd8033",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4872,8 +4873,8 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "40bcfa8be804ef4290d711e75833a9c59c28c69519cce9fb85b678799e711a5b",
-      "contract_revision": 8,
+      "contract_digest": "051c8ec4e301e34237925f36c667e85a6401add9e70a66d611e0d6fa8553e684",
+      "contract_revision": 9,
       "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色二视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
@@ -4908,10 +4909,11 @@
             "h3_lms",
             "image_loras",
             "character_sheet",
-            "h3_motion_loras"
+            "h3_motion_loras",
+            "mv_audio_analysis"
           ],
           "has_default": false,
-          "max_length": 12,
+          "max_length": 13,
           "min_length": 1,
           "name": "capabilities",
           "nullable": false,
@@ -5023,7 +5025,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "9902a659de5500deac3f5e7a2e224d1c5b870430fc2c4e396ec8e66c41838626",
+      "api_contract_digest": "6bad8498f2c02fec7970befee2c50ff650f94f6279e2bb4f578770ebc2dd8033",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -9428,9 +9430,9 @@
     }
   ],
   "digests": {
-    "api_contract": "fdffcbba50ba9a268a6d0ae8d1e4bb1f3ac71604d5ddff2399aac296ddb317b1",
-    "api_schema": "ec49179a8b87afdbdee22649bff5e48c0134fac0ac7b67ccdeae1f0e04aca85d",
-    "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
+    "api_contract": "a037b8ed5bb1983545367f98fbb29e4e3ddffc6ee7633e0a9a0ad448cb5d8f14",
+    "api_schema": "692e1c24311e13bb78b5ebf74bdfbd856048c79f69fd169657155c1f8cfd2949",
+    "contracts": "701c21666ac30bfdffe6ba12bf8197a10cfedae5255ba5b37136f12fe6f94968"
   },
   "discovered": [
     {

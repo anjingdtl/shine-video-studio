@@ -27,7 +27,7 @@ from typing import Any
 from sqlalchemy import select
 
 from shine.comfyops import deployment
-from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS, LMS_CATALOG
+from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS, CAPABILITY_MV_AUDIO, LMS_CATALOG
 from shine.comfyops.instances import instance_identity, instance_root
 from shine.comfyops.models import ComfyInstance
 from shine.materialprep.engines import moss_krea2
@@ -44,8 +44,6 @@ RELAYVSR_CATALOG = deployment.RELAYVSR_CATALOG
 RELAYVSR_COMPONENTS = deployment.RELAYVSR_COMPONENTS
 #: capability -> catalog file stem (the name load_deployment_catalog accepts).
 #: The catalog's own ``catalog_id`` (shine-…) is an identity, not a file name.
-CAPABILITY_MV_AUDIO = "mv_audio_analysis"
-
 CATALOG_FILE_BY_CAPABILITY = {
     "image": IMAGE_CATALOG,
     "moss_krea2": deployment.MOSS_KREA2_CATALOG,
@@ -73,7 +71,7 @@ CAPABILITY_LABELS = {
     CAPABILITY_H3_FL2VA: "H3 FL2VA（首帧 / 首尾帧）",
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色二视图定妆照",
-    "h3_motion_loras": "H3 专用 Motion LoRA（5 组预设 / 6 个权重）",
+    "h3_motion_loras": "H3 专用 Motion LoRA",
     CAPABILITY_MV_AUDIO: "歌词对时与演唱者建议",
 }
 
@@ -928,7 +926,12 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     else:
         catalog = _catalog_for(capability)
         component_ids = _component_ids_for(capability, catalog, engine_params) if catalog is not None else set()
-    if catalog is None:
+    catalog_components = _catalog_components(catalog or {})
+    # MV declares both model and wheel IDs. An incomplete optional catalogue
+    # is not proof that those files are present or need downloading.
+    if catalog is None or (capability == CAPABILITY_MV_AUDIO and any(
+        not catalog_components.get(cid, {}).get("files") for cid in component_ids
+    )):
         return {
             "key": capability, "label": CAPABILITY_LABELS[capability], "state": "UNKNOWN",
             "optional": capability in OPTIONAL_CAPABILITIES,
@@ -939,7 +942,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         }
     served_root = (
         None
-        if capability in IMAGE_LORA_PACK_CAPABILITIES
+        if capability in IMAGE_LORA_PACK_CAPABILITIES or capability == CAPABILITY_MV_AUDIO
         else _effective_models_root(settings, capability, installation)
     )
     # 审片模型与生图 LoRA 包的消费根是隔离包目录（与 advisory_review_readiness / loras 同一根），
@@ -1015,10 +1018,9 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             }
     unplaced = [item for item in presence["missing"]
                 if item["component_id"] not in evidence["in_place"]]
-    if capability in IMAGE_LORA_PACK_CAPABILITIES or capability == CAPABILITY_H3_LMS:
-        # Sizes alone do not clear the optional pack. A stale or corrupt placed file
-        # remains a candidate for the installer to restore from verified bytes.
-        catalog_components = _catalog_components(catalog)
+    if capability in IMAGE_LORA_PACK_CAPABILITIES or capability in {CAPABILITY_H3_LMS, CAPABILITY_MV_AUDIO}:
+        # Include MV wheels even though they are not model files. Restore stale
+        # or corrupt packages from verified bytes rather than trusting size.
         for cid in component_ids - evidence["in_place"]:
             if not any(row["component_id"] == cid for row in unplaced):
                 unplaced.extend({**item, "component_id": cid} for item in catalog_components[cid]["files"])
@@ -1028,7 +1030,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                if (item["component_id"], Path(str(item["relative_path"])).as_posix()) not in unknown_keys]
     unknown_files = [item for item in raw_missing
                      if (item["component_id"], Path(str(item["relative_path"])).as_posix()) in unknown_keys]
-    required = [row for row in (_catalog_components(catalog).get(cid) for cid in component_ids) if row]
+    required = [catalog_components[cid] for cid in component_ids if cid in catalog_components]
     complete_components = {
         cid for cid in component_ids
         if all(item["component_id"] != cid for item in missing)

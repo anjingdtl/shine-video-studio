@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
@@ -22,6 +23,7 @@ from shine.asset_center.models import LibraryAsset, LibraryVersion
 from shine.asset_identity import resolve_character_asset
 from shine.comfy.graph_compiler import (
     INT8_VARIANT_ID,
+    MAX_STYLE_LORAS,
     MV_AUDIO_LOCK_MODES,
     VARIANT_ACCELERATORS,
 )
@@ -30,6 +32,13 @@ from shine.config import Settings
 from shine.foundation.delivery_format import (
     DELIVERY_FORMAT_LOSSLESS_MKV,
     DELIVERY_FORMAT_PRORES_MOV,
+)
+from shine.foundation.h3 import (
+    StyleLoraConfig,
+    StyleLoraError,
+    evaluate_style_lora_selection,
+    project_h3_motion_loras,
+    validate_motion_lora_preset,
 )
 from shine.foundation.materials import resolve_library_version_file
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
@@ -91,10 +100,76 @@ from shine.mv.timeline import (
 )
 from shine.platform_projects import WORKFLOW_DIRECTOR7
 from shine.services import add_audit
+from shine.strategy import model_variant_options
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _UNSET: Any = object()
 _LOCKED_MUSIC_REVISION = "_locked_music_revision_id"
+
+
+class MVLoraSelection(BaseModel):
+    """Only user choices, never file paths or pre-resolved motion nodes."""
+
+    model_config = ConfigDict(extra="forbid")
+    style_loras: list[StyleLoraConfig] | None = Field(default=None, max_length=MAX_STYLE_LORAS)
+    motion_lora_preset: str | None = Field(default=None, max_length=80)
+
+    @field_validator("motion_lora_preset")
+    @classmethod
+    def _check_motion(cls, value: str | None) -> str | None:
+        return validate_motion_lora_preset(value) if value is not None else None
+
+    def canonical(self) -> dict[str, Any] | None:
+        result: dict[str, Any] = {}
+        if self.style_loras is not None:
+            result["style_loras"] = [item.canonical_dict() for item in self.style_loras]
+        if self.motion_lora_preset is not None:
+            result["motion_lora_preset"] = self.motion_lora_preset
+        return result or None
+
+
+def _effective_lora_selection(mv_proj: MVProject, seg: MVSegment) -> dict[str, Any]:
+    """Omitted segment channels inherit. Disabled choices and legacy rows have no execution footprint."""
+    selected = {**(mv_proj.lora_selection_json or {}), **(seg.lora_selection_json or {})}
+    if not selected.get("style_loras"):
+        selected.pop("style_loras", None)
+    if selected.get("motion_lora_preset") in {"none", "auto"}:
+        # No verified automatic camera intent in MV. Never infer one from lyrics or singing mode.
+        selected.pop("motion_lora_preset")
+    return selected
+
+
+def _freeze_mv_loras(
+    db: Session, settings: Settings, mv_proj: MVProject, target_segs: list[MVSegment],
+) -> dict[str, dict[str, Any]]:
+    """Resolve each distinct selection once under the original MV batch write transaction."""
+    cache: dict[str, dict[str, Any]] = {}
+    by_key: dict[str, dict[str, Any]] = {}
+    for seg in target_segs:
+        selection = _effective_lora_selection(mv_proj, seg)
+        if not selection:
+            continue
+        identity = _canonical_sha(selection)
+        if identity not in cache:
+            try:
+                style = evaluate_style_lora_selection(
+                    db, settings, selection.get("style_loras"), variant_id=mv_proj.variant_id,
+                )
+            except StyleLoraError as exc:
+                raise HTTPException(exc.http_status, {
+                    "code": exc.code, "message": exc.message, "details": exc.details, "segment_key": seg.segment_key,
+                }) from exc
+            motion = project_h3_motion_loras(
+                None, explicit_preset=selection.get("motion_lora_preset", "none"),
+                generation_mode="Ref2VA", variant_id=mv_proj.variant_id,
+                db=db, settings=settings, style_loras=style,
+            )
+            cache[identity] = {
+                "style_loras": [item.canonical_dict() for item in style],
+                "motion_lora_resolution": motion,
+            }
+        by_key[seg.segment_key] = cache[identity]
+    return by_key
 
 
 def _safe_filename(name: str, fallback: str = "master.wav") -> str:
@@ -155,6 +230,7 @@ def _mv_run_request_sha(
     scope_kind: str,
     segment_keys: list[str],
     seed_override: int | None,
+    lora_plan: dict[str, Any] | None = None,
 ) -> str:
     """Canonical identity of one production request (never its random batch id)."""
     return _canonical_sha(
@@ -165,6 +241,7 @@ def _mv_run_request_sha(
             "scope_kind": scope_kind,
             "segment_keys": sorted(segment_keys),
             "seed_override": seed_override,
+            **({"lora_plan": lora_plan} if lora_plan else {}),
         }
     )
 
@@ -213,6 +290,7 @@ _PRODUCTION_FACT_LABELS: dict[str, str] = {
     "song_language": "演唱语言",
     "director_intent": "导演意图",
     "performance_facts": "演唱与声部分工",
+    "lora_selection": "本段动作与风格 LoRA",
 }
 
 
@@ -803,6 +881,9 @@ def _segment_production_facts(
         "song_language": mv_proj.song_language,
         "director_intent": str(mv_proj.director_intent or "").strip(),
     }
+    selection = _effective_lora_selection(mv_proj, seg)
+    if selection:
+        facts["lora_selection"] = selection
     perf_facts = _segment_performance_facts(mv_proj, tl, seg)
     if perf_facts is not None:
         facts["performance_facts"] = perf_facts
@@ -933,7 +1014,7 @@ class _CandidateScope:
         current = _segment_production_facts(self.mv_proj, seg, tl=self.tl)
         changed: list[str] = []
         for key, label in _PRODUCTION_FACT_LABELS.items():
-            if key == "performance_facts":
+            if key in {"performance_facts", "lora_selection"}:
                 cur_val = current.get(key)
                 frz_val = frozen.get(key)
                 if cur_val is None and frz_val is None:
@@ -1175,9 +1256,12 @@ def update_mv_settings(
     song_language: str | None = None,
     director_intent: str | None = None,
     lyrics_text: str | None = None,
+    lora_selection: Any = _UNSET,
     settings: Settings | None = None,
 ) -> MVProject:
     project, mv_proj = require_mv_project(db, project_id)
+    if lora_selection is not _UNSET:
+        mv_proj.lora_selection_json = MVLoraSelection.model_validate(lora_selection or {}).canonical()
     fps_changed = False
     if fps_num is not None or fps_den is not None:
         new_num = fps_num if fps_num is not None else mv_proj.fps_num
@@ -1259,6 +1343,7 @@ def update_mv_settings(
                     "prompt_text": seg.prompt_text,
                     "reference_bindings": list(seg.reference_bindings_json or []),
                     "performance_plan": _director_plan(seg),
+                    "lora_selection": seg.lora_selection_json,
                     "seed": seg.seed,
                     "locked_by_user": seg.locked_by_user,
                 }
@@ -1629,6 +1714,11 @@ def _create_timeline_revision(
             prompt_text=str(raw.get("prompt_text") or "").strip(),
             reference_bindings_json=bindings,
             performance_plan_json=clean_plan,
+            lora_selection_json=(
+                MVLoraSelection.model_validate(raw.get("lora_selection") or {}).canonical()
+                if "lora_selection" in raw
+                else old_seg.lora_selection_json if old_seg is not None else None
+            ),
             seed=int(raw["seed"]) if raw.get("seed") is not None and str(raw.get("seed")).strip() != "" else None,
             locked_by_user=bool(raw.get("locked_by_user", False)),
             revision=(old_seg.revision + 1) if old_seg is not None else 1,
@@ -2099,6 +2189,7 @@ def _preserve_locked_segments(
             "prompt_text": locked.prompt_text,
             "reference_bindings": list(locked.reference_bindings_json or []),
             "performance_plan": _director_plan(locked),
+            "lora_selection": locked.lora_selection_json,
             "seed": locked.seed,
             "locked_by_user": True,
         })
@@ -2438,14 +2529,22 @@ def start_mv_production_run(
     # message the workbench shows is the refusal here.
     _refuse_retired_continuity(all_segs)
 
-    request_sha = _mv_run_request_sha(
-        project_id=project_id,
-        timeline_revision_id=tl.id,
-        master_sha256=master.sha256,
-        scope_kind=scope_kind,
-        segment_keys=[s.segment_key for s in target_segs],
-        seed_override=seed_override,
-    )
+    def request_identity(frozen: dict[str, dict[str, Any]]) -> str:
+        # A retry compares current choices with the *original* resolution. It never rediscovers
+        # weights, changes a frozen fallback or fails merely because the installation changed.
+        plan = {
+            seg.segment_key: {
+                "selection": selected, "frozen": frozen.get(seg.segment_key),
+                "variant_id": mv_proj.variant_id, "accelerator_id": mv_proj.accelerator_id,
+            }
+            for seg in target_segs if (selected := _effective_lora_selection(mv_proj, seg))
+        }
+        return _mv_run_request_sha(
+            project_id=project_id, timeline_revision_id=tl.id, master_sha256=master.sha256,
+            scope_kind=scope_kind, segment_keys=[s.segment_key for s in target_segs],
+            seed_override=seed_override, lora_plan=plan,
+        )
+
     if client_key:
         scoped_key = _mv_run_key(project_id, client_key)
         existing_run = db.scalar(
@@ -2459,7 +2558,11 @@ def start_mv_production_run(
             ).order_by((MVProductionRun.idempotency_key == scoped_key).desc()).limit(1)
         )
         if existing_run is not None:
-            if existing_run.request_sha256 != request_sha:
+            previous = db.scalars(
+                select(MVRenderJob).where(MVRenderJob.run_id == existing_run.id).order_by(MVRenderJob.ordinal)
+            ).all()
+            prior_frozen = {job.segment_key: (job.production_facts_json or {}).get("frozen_loras") for job in previous}
+            if existing_run.request_sha256 != request_identity(prior_frozen):
                 raise HTTPException(
                     409,
                     {
@@ -2467,7 +2570,7 @@ def start_mv_production_run(
                         "message": (
                             "历史请求缺少身份摘要，请先核对原批次，不要重复发起。"
                             if not existing_run.request_sha256
-                            else "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段或种子不同），"
+                            else "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段、种子或 LoRA 不同），"
                             "不会复用旧批次；请换一个幂等键后重新发起。"
                         ),
                         "run_id": existing_run.id,
@@ -2476,14 +2579,7 @@ def start_mv_production_run(
             return {
                 "run_id": existing_run.id,
                 "status": existing_run.status,
-                "job_ids": [
-                    job.id
-                    for job in db.scalars(
-                        select(MVRenderJob)
-                        .where(MVRenderJob.run_id == existing_run.id)
-                        .order_by(MVRenderJob.ordinal)
-                    ).all()
-                ],
+                "job_ids": [job.id for job in previous],
                 "reused": True,
             }
 
@@ -2501,6 +2597,9 @@ def start_mv_production_run(
                 "run_id": active_run.id,
             },
         )
+
+    frozen_loras = _freeze_mv_loras(db, settings, mv_proj, target_segs)
+    request_sha = request_identity(frozen_loras)
 
     # The master is verified once for the whole batch, before any GPU time is spent: every
     # slice below is cut from these very bytes, so a file replaced, rewritten or deleted after
@@ -2530,6 +2629,8 @@ def start_mv_production_run(
         "variant_id": mv_proj.variant_id,
         "accelerator_id": mv_proj.accelerator_id,
     }
+    if frozen_loras:
+        style_snap["frozen_loras_by_segment"] = frozen_loras
     mv_proj.style_snapshot_json = style_snap
     mv_proj.style_snapshot_sha256 = _canonical_sha(style_snap)
     tl.frozen = True
@@ -2584,6 +2685,7 @@ def start_mv_production_run(
             queued_job_by_key=queued_job_by_key,
             planned_pad_by_job=planned_pad_by_job,
             driving_dir=driving_dir,
+            frozen_loras=frozen_loras,
             run=run,
             seed_override=seed_override,
             now=now,
@@ -2638,6 +2740,7 @@ def _freeze_run_jobs(
     queued_job_by_key: dict[str, str],
     planned_pad_by_job: dict[str, int],
     driving_dir: Path,
+    frozen_loras: dict[str, dict[str, Any]],
     run: MVProductionRun,
     seed_override: int | None,
     now,
@@ -2757,8 +2860,11 @@ def _freeze_run_jobs(
             render_frames=window_plan.render_frames,
             pad_audio_frames=window_plan.pad_audio_frames,
         )
+        loras = frozen_loras.get(seg.segment_key, {})
         try:
             compiled = compiler.compile_mv(
+                style_loras=loras.get("style_loras", ()),
+                motion_loras=loras.get("motion_lora_resolution", {}).get("motion_loras", ()),
                 director_prompt=seg.prompt_text,
                 references=compile_refs,
                 performance_mode=seg.performance_mode,
@@ -2806,6 +2912,8 @@ def _freeze_run_jobs(
         )
         job_idem = f"mv-job:{run.id}:{seg.segment_key}:{uuid4().hex[:8]}"
         job_facts = _segment_production_facts(mv_proj, seg, tl=tl)
+        if loras:
+            job_facts["frozen_loras"] = loras
         if sliced is not None:
             # The driving WAV's provenance, frozen with the request: which master bytes H3 is
             # being asked to sing against.
@@ -3436,6 +3544,7 @@ def _serialize_job(
         "continuity_source_job_id": job.continuity_source_job_id,
         "variant_id": job.variant_id,
         "accelerator_id": job.accelerator_id,
+        "frozen_loras": (job.production_facts_json or {}).get("frozen_loras"),
         "seed": job.seed,
         "prompt_text": job.prompt_text,
         "prompt_sha256": job.prompt_sha256,
@@ -3635,6 +3744,12 @@ def get_mv_workspace_overview(
             "director_intent": mv_proj.director_intent,
             "lyrics_text": mv_proj.lyrics_text,
             "style_snapshot_sha256": mv_proj.style_snapshot_sha256,
+            "lora_selection": mv_proj.lora_selection_json,
+            "lora_supported": next(
+                (item["lora_supported"] for item in model_variant_options()
+                 if item["variant_id"] == mv_proj.variant_id),
+                False,
+            ),
             "revision": mv_proj.revision,
         },
         "master": (
@@ -3742,6 +3857,7 @@ def get_mv_workspace_overview(
                         "compiler_version": s.compiler_version,
                         "reference_bindings": s.reference_bindings_json,
                         "performance_plan": _director_plan(s),
+                        "lora_selection": s.lora_selection_json,
                         "performance_projection": perf_projections_by_key.get(s.segment_key),
                         "performance_advice": perf_advice_by_key.get(s.segment_key, []),
                         "seed": s.seed,

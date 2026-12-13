@@ -11,7 +11,7 @@ from alembic.config import Config
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "f180f0010017"
+HEAD_REVISION = "f180f0010018"
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -23,6 +23,41 @@ def alembic_config(db_path: Path) -> Config:
     config = Config(str(REPO / "backend" / "alembic.ini"))
     config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
     return config
+
+
+def test_mv_lora_columns_preserve_foreign_keys_and_refuse_lossy_downgrade(tmp_path, monkeypatch):
+    path = tmp_path / "mv-loras.db"
+    monkeypatch.setenv("SHINE_DATABASE_URL", f"sqlite:///{path.as_posix()}")
+    monkeypatch.setenv("SHINE_DATA_DIR", str(tmp_path))
+    config = alembic_config(path)
+    command.upgrade(config, "f180f0010017")
+    with sqlite3.connect(path) as conn:
+        before = conn.execute("PRAGMA foreign_key_list(mv_segments)").fetchall()
+        assert before
+    command.upgrade(config, "head")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA foreign_key_list(mv_segments)").fetchall() == before
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        for table in ("mv_projects", "mv_segments"):
+            assert "lora_selection_json" in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    command.downgrade(config, "f180f0010017")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA foreign_key_list(mv_segments)").fetchall() == before
+        assert "lora_selection_json" not in {row[1] for row in conn.execute("PRAGMA table_info(mv_segments)")}
+    command.upgrade(config, "head")
+    from shine.db import make_engine, make_session_factory
+    from shine.mv.service import create_mv_project, update_mv_settings
+
+    engine = make_engine(f"sqlite:///{path.as_posix()}")
+    with make_session_factory(engine).begin() as db:
+        project = create_mv_project(db, title="LoRA migration")
+        update_mv_settings(db, project["id"], lora_selection={"motion_lora_preset": "motion_repair"})
+    engine.dispose()
+    with pytest.raises(RuntimeError, match="refusing destructive downgrade"):
+        command.downgrade(config, "f180f0010017")
+    with sqlite3.connect(path) as conn:
+        assert "motion_repair" in conn.execute("SELECT lora_selection_json FROM mv_projects").fetchone()[0]
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_image_lora_migration_round_trip_preserves_legacy_identity(tmp_path, monkeypatch):

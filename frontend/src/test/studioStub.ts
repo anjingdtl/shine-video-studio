@@ -163,7 +163,7 @@ export function setupSummary(overrides: Record<string, unknown> = {}) {
     installation: { selected: null, candidates: [], choice_required: false },
     capabilities: {
       h3: empty('h3', 'H3 视频生成'),
-      h3_motion_loras: empty('h3_motion_loras', 'H3 专用 Motion LoRA（5 组预设 / 6 个权重）'),
+      h3_motion_loras: empty('h3_motion_loras', 'H3 专用 Motion LoRA'),
       h3_lms: empty('h3_lms', 'H3 LMS 细节精修（实验性）'),
       image: empty('image', '素材出图（Qwen-Image 2.1）'),
       moss_krea2: empty('moss_krea2', 'MOSS + Krea 2 电影质感出图'),

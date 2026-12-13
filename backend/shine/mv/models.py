@@ -58,6 +58,8 @@ class MVProject(Base):
     song_language: Mapped[str] = mapped_column(String(32), nullable=False, default="Chinese")
     director_intent: Mapped[str] = mapped_column(Text, nullable=False, default="")
     lyrics_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Sparse, user-selected defaults, never the result of resolving installed files.
+    lora_selection_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     style_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     style_snapshot_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -196,6 +198,8 @@ class MVSegment(Base):
     #: User's visual staging plan for this segment (who is on screen, who lip-syncs, who listens,
     #: and which vocalists stay off-screen). Distinct from objective audio vocal truth.
     performance_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Missing key = inherit. An empty style list / motion "none" explicitly switches that channel off.
+    lora_selection_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     locked_by_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     active_candidate_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

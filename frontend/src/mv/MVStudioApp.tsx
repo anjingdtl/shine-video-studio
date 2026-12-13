@@ -9,6 +9,7 @@ import {
   type MVAudioLockMode,
   type MVContinuityMode,
   type MVDeliveryProfile,
+  type MVLoraSelection,
   type MVMusicPerformance,
   type MVOverview,
   type MVPerformanceMode,
@@ -18,6 +19,7 @@ import {
   type MVStageKey,
   type SharedLibraryAssetSummary,
 } from './api';
+import { MVLoraOptions, MVLoraReceipt } from './MVLoraOptions';
 import { LyricsPerformancePanel } from './LyricsPerformancePanel';
 import { SegmentPerformanceEditor } from './SegmentPerformanceEditor';
 import './mv.css';
@@ -192,6 +194,7 @@ export function MVStudioApp({
   const [maxSegmentS, setMaxSegmentS] = useState(8);
   const [audioLockMode, setAudioLockMode] = useState<MVAudioLockMode>('latent_mask');
   const [acceleratorId, setAcceleratorId] = useState('pdd8');
+  const [projectLoras, setProjectLoras] = useState<MVLoraSelection>({});
 
   // Shared asset center picker
   const [libraryAssets, setLibraryAssets] = useState<SharedLibraryAssetSummary[]>([]);
@@ -237,6 +240,7 @@ export function MVStudioApp({
       setMaxSegmentS(ov.settings.max_segment_s);
       setAudioLockMode(ov.settings.audio_lock_mode);
       setAcceleratorId(ov.settings.accelerator_id);
+      setProjectLoras(ov.settings.lora_selection ?? {});
     }
     setProposal(null);
     if (ov.timeline && ov.master) {
@@ -251,6 +255,7 @@ export function MVStudioApp({
         prompt_text: s.prompt_text,
         reference_bindings: s.reference_bindings,
         performance_plan: s.performance_plan ?? null,
+        lora_selection: s.lora_selection ?? null,
         seed: s.seed,
         locked_by_user: s.locked_by_user,
       }));
@@ -489,6 +494,7 @@ export function MVStudioApp({
         max_segment_s: maxSegmentS,
         audio_lock_mode: audioLockMode,
         accelerator_id: acceleratorId,
+        lora_selection: projectLoras,
         song_language: songLanguage,
         director_intent: directorIntent,
         lyrics_text: lyricsText,
@@ -1044,6 +1050,8 @@ export function MVStudioApp({
             </label>
           </div>
           </details>
+          <MVLoraOptions value={projectLoras} onChange={setProjectLoras}
+            supported={!!overview.settings.lora_supported} disabled={busy} />
           <small className="mv-prep-next">
             {!master ? '导入歌曲后就能排片。也可以先保存想法。'
               : autoArrange
@@ -1315,6 +1323,10 @@ export function MVStudioApp({
                     </button>
                   </div>
 
+                  <MVLoraOptions key={selectedDraft.segment_key} value={selectedDraft.lora_selection}
+                    defaults={overview.settings.lora_selection ?? {}} supported={!!overview.settings.lora_supported}
+                    disabled={busy} onChange={(lora_selection) => updateSelectedDraft({ lora_selection })} />
+
                   <label className="mv-field">
                     <span>自然语言表演与运镜提示词（可用 &lt;Picture 1&gt; 引用下方绑定素材；支持手写 [Shot 2] At 00:03.000 做镜内切镜）</span>
                     <textarea
@@ -1578,6 +1590,7 @@ export function MVStudioApp({
                             <span className={`mv-badge ${latest.status === 'PASSED' ? 'ok' : latest.status === 'FAILED' || latest.status === 'NEEDS_REVIEW' ? 'err' : 'warn'}`}>
                               {latest.status}
                             </span>
+                            <MVLoraReceipt frozen={latest.frozen_loras} />
                             {latest.elapsed_seconds != null && <span style={{ marginLeft: 6, fontSize: '0.78rem' }}>{latest.elapsed_seconds.toFixed(1)}s</span>}
                             {latest.provider_job_id && <div style={{ fontSize: '0.72rem', opacity: 0.65 }}>prompt: {latest.provider_job_id.slice(0, 10)}…</div>}
                             {latest.failure_detail && <div style={{ color: '#f87171', fontSize: '0.78rem' }}>{latest.failure_code}: {latest.failure_detail}</div>}

@@ -2844,6 +2844,7 @@ def make_render_request(
         else project_h3_motion_loras(
             spec.camera, explicit_preset=spec.motion_lora_preset, generation_mode=compiled.mode.value,
             variant_id=strategy.model_variant_id if strategy is not None else "h3-ref2va-int8-convrot",
+            style_loras=strategy.style_lora_specs() if strategy else (),
             db=db, settings=settings,
         )
     )
@@ -3754,7 +3755,9 @@ def revise_shot_record(
         explicit = (shot.spec or {}).get("explicit_reference_asset_ids")
         if explicit:
             spec = spec.model_copy(update={"explicit_reference_asset_ids": list(explicit)})
-    previous_style_id = ShotSpec.model_validate(shot.spec).style_version_id
+    # Only the prior style identity is needed here. An explicit correction can repair
+    # an older shot with an out-of-bounds visual window; do not re-validate the stale row.
+    previous_style_id = shot.spec.get("style_version_id")
     if not spec.style_version_id:
         spec = spec.model_copy(update={"style_version_id": previous_style_id or project.frozen_style_version_id})
     validate_shot_style(db, project.id, spec, existing_style_version_id=previous_style_id)

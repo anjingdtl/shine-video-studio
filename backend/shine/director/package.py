@@ -306,6 +306,7 @@ def _build_shot_generation_snapshot(
             spec.camera, explicit_preset=spec.motion_lora_preset,
             generation_mode=mode_resolution.mode.value,
             variant_id=projection.variant_id if projection is not None else "h3-ref2va-int8-convrot",
+            style_loras=projection.effective_strategy.style_lora_specs() if projection else (),
             db=db, settings=settings,
         ),
         "reference_manifest_sha256": reference_manifest_identity_sha256(reference_manifest),

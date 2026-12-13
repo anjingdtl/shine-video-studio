@@ -1195,12 +1195,6 @@ def _build_snapshot_payload(
         eff_variant_id = projection.variant_id
         eff_accelerator_id = projection.accelerator_id
         eff_sp_spec = eff_strategy.second_pass_spec()
-        motion_resolution = project_h3_motion_loras(
-            motion_intent, explicit_preset=motion_preset, generation_mode=shot_mode,
-            variant_id=eff_variant_id, db=platform_db, settings=settings,
-        )
-        motion_loras = tuple(MotionLoraSpec(**item) for item in motion_resolution["motion_loras"])
-
         shot_resolved_loras: tuple[StyleLoraSpec, ...] = ()
         if raw_loras:
             if eff_variant_id in resolved_loras_by_variant:
@@ -1252,6 +1246,12 @@ def _build_snapshot_payload(
                 resolved_loras_by_variant[eff_variant_id] = shot_resolved_loras
             if not resolved_loras:
                 resolved_loras = shot_resolved_loras
+
+        motion_resolution = project_h3_motion_loras(
+            motion_intent, explicit_preset=motion_preset, generation_mode=shot_mode,
+            variant_id=eff_variant_id, db=platform_db, settings=settings, style_loras=shot_resolved_loras,
+        )
+        motion_loras = tuple(MotionLoraSpec(**item) for item in motion_resolution["motion_loras"])
 
         # Freeze the identity of the strategy that actually compiled the graph,
         # including the target-variant LoRAs resolved above.

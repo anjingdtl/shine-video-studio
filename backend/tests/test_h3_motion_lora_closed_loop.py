@@ -61,8 +61,11 @@ def test_motion_api_discovers_imports_without_a_parallel_registry(api, tmp_path)
         response = client.get(f"/api/v1/loras?base_model={base}")
         assert response.status_code == 200, response.text
         presets = {row["id"]: row for row in response.json()["motion_presets"]}
-        assert len(presets) == 5 and presets["crash_zoom"]["status"] == "READY"
+        assert len(presets) == 6 and presets["crash_zoom"]["status"] == "READY"
         assert presets["crash_zoom"]["loras"][0]["download_managed"] is True
+        assert presets["motion_repair"]["explicit_only"]
+        assert presets["motion_repair"]["loras"][0]["lora_id"] == "h3-motion-repair-v2"
+        assert presets["motion_repair"]["status"] == "NATIVE_FALLBACK"
         assert presets["dutch_angle"]["status"] == "NATIVE_FALLBACK"
     with factory() as db:
         specs = loras.resolve_h3_motion_loras(None, explicit_preset="crash_zoom", db=db, settings=settings)
@@ -84,6 +87,49 @@ def test_explicit_selection_falls_back_for_final_mode_and_variant(tmp_path, mode
     strategy = GenerationStrategy(model_variant_id=variant, accelerator_id="native20")
     projected = project_strategy_for_shot_mode(strategy, mode, has_motion_lora_intent=True)
     assert any(item["feature"] == "motion_loras" for item in projected.excluded_features)
+
+
+def test_repair_opt_in_reuses_bytes_is_ref_only_and_never_double_mounts(api):
+    from shine.comfy.graph_compiler import StyleLoraSpec
+
+    _, factory, settings = api
+    path = _write_safetensors(settings.comfyops_dir / "isolated-packages/h3-motion-repair-v2/"
+                             "Motion_Repair_V2.safetensors")
+    _write_safetensors(settings.comfyops_dir / "models/loras/Crash_Zoom_MinimaxH3_v1.safetensors",
+                       payload_seed=b"xy")
+    with factory() as db:
+        def resolve(intent=None, **kwargs):
+            return loras.resolve_h3_motion_loras(intent, db=db, settings=settings, **kwargs)
+
+        for intent in ("walk", "dance", "motion_repair", "singing", {"move": "turn"}, None):
+            assert not loras.has_specialized_motion_lora_intent(intent)
+            assert not resolve(intent)
+        assert resolve({"motion_intent": "motion_repair", "move": "crash_zoom"})[0].intent == "crash_zoom"
+        assert not resolve("crash_zoom", explicit_preset="none")
+        specs = resolve("crash_zoom", explicit_preset="motion_repair")
+        assert len(specs) == 1 and specs[0].sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert specs[0].strength_model == 0.5 and specs[0].intent == "motion_repair"
+        assert not resolve(explicit_preset="motion_repair", variant_id=W6A8_VARIANT_ID)
+        for mode in ("I2VA", "L2VA", "FL2VA"):
+            assert not resolve(explicit_preset="motion_repair", generation_mode=mode)
+        style = StyleLoraSpec("imported", "other-name.safetensors", specs[0].sha256, 0.3)
+        projected = loras.project_h3_motion_loras(
+            None, explicit_preset="motion_repair", db=db, settings=settings, style_loras=(style,),
+        )
+        assert not projected["motion_loras"] and "重复" in projected["fallback_reason"]
+        base = compile_ref2va_workflow(image_count=1)
+        repaired = compile_ref2va_workflow(image_count=1, motion_loras=specs)
+        assert repaired.recipe_sha256 != base.recipe_sha256
+        assert repaired.graph_sha256 != base.graph_sha256
+        assert set(repaired.graph).difference(base.graph) == {"121"}
+        assert repaired.graph["121"]["class_type"] == "LoraLoaderModelOnly"
+        once = compile_ref2va_workflow(image_count=1, style_loras=(style,))
+        both = compile_ref2va_workflow(image_count=1, style_loras=(style,), motion_loras=specs)
+        assert both.graph_sha256 == once.graph_sha256 and both.recipe_sha256 == once.recipe_sha256
+        assert not both.motion_loras
+        assert not resolve(explicit_preset="motion_repair", object_info={})
+        path.unlink()
+        assert not resolve(explicit_preset="motion_repair")
 
 
 def test_auto_none_explicit_and_shared_graph_and_trigger_contract(api):

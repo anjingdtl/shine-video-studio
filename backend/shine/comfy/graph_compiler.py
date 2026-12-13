@@ -431,10 +431,19 @@ def _is_forbidden_motion_lora_name(name: str) -> bool:
     return base in FORBIDDEN_AUTO_MOTION_LORAS or stem in FORBIDDEN_AUTO_MOTION_LORAS
 
 
+def distinct_motion_loras(
+    motion_loras: Sequence[MotionLoraSpec], style_loras: Sequence[StyleLoraSpec],
+) -> tuple[MotionLoraSpec, ...]:
+    """An explicit style selection owns its bytes (including renamed imports) and strength."""
+    style_hashes = {item.sha256.strip().lower() for item in style_loras}
+    return tuple(spec for spec in motion_loras if spec.sha256.strip().lower() not in style_hashes)
+
+
 def validate_motion_lora_specs(
     motion_loras: Sequence[MotionLoraSpec],
     *,
     variant_id: str,
+    style_loras: Sequence[StyleLoraSpec] = (),
 ) -> tuple[MotionLoraSpec, ...]:
     """Compiler-level last line of defense for specialized H3 motion/combat LoRAs."""
     specs = tuple(motion_loras or ())
@@ -522,7 +531,7 @@ def validate_motion_lora_specs(
                 intent=str(item.intent or "").strip(),
             )
         )
-    return tuple(normalized)
+    return distinct_motion_loras(normalized, style_loras)
 
 
 #: The one node that samples a whole take jointly through overlapping context windows
@@ -1233,7 +1242,9 @@ def compile_ref2va_workflow(
     if candidate and (accelerator_id not in VARIANT_ACCELERATORS[variant] or second_pass is not None):
         raise GraphCompileError("VARIANT_RECIPE_UNVERIFIED", "该候选模型仅登记 native20 单采配方。")
     normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
-    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=variant)
+    normalized_motion_loras = validate_motion_lora_specs(
+        motion_loras, variant_id=variant, style_loras=normalized_loras,
+    )
     if _legacy_realism_lora and (candidate or normalized_loras or normalized_motion_loras):
         raise GraphCompileError(
             "VARIANT_LORA_UNSUPPORTED",
@@ -1682,7 +1693,9 @@ def compile_fl2va_workflow(
             {"generation_mode": mode, "recipe_id": second_pass.recipe_id},
         )
     normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
-    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=INT8_VARIANT_ID)
+    normalized_motion_loras = validate_motion_lora_specs(
+        motion_loras, variant_id=INT8_VARIANT_ID, style_loras=normalized_loras,
+    )
 
     if low_vram_attention is not None:
         effective_low_vram = bool(low_vram_attention)
@@ -2322,7 +2335,9 @@ def compile_mv_ref2va_workflow(
         raise GraphCompileError("VARIANT_RECIPE_UNVERIFIED", "该候选模型仅登记 native20 单采配方。")
 
     normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
-    normalized_motion_loras = validate_motion_lora_specs(motion_loras, variant_id=variant)
+    normalized_motion_loras = validate_motion_lora_specs(
+        motion_loras, variant_id=variant, style_loras=normalized_loras,
+    )
     checkpoint, candidate_digest = _candidate_weights() if candidate else (UNET_BASELINE, None)
     steps = int(ACCELERATORS[accelerator_id]["steps"])
     if low_vram_attention is not None:

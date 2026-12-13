@@ -47,6 +47,7 @@ def test_motion_lora_catalog_forbids_jojocodex_and_defaults_to_zero_on_ordinary_
         "orbit_360",
         "crash_zoom",
         "dutch_angle",
+        "motion_repair",
         "combat_melee",
         "combat_weapon",
     }

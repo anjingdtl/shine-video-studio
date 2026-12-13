@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MVStudioApp } from '../mv/MVStudioApp';
+import { StudioStub, jsonResponse } from './studioStub';
 import { mvApi, type MVCandidateValidity, type MVOverview, type MVProductionRun } from '../mv/api';
 
 const CURRENT: MVCandidateValidity = {
@@ -460,6 +461,75 @@ describe('MV preparation', () => {
     await waitFor(() => expect(screen.getByText(/v2 · 共 384 帧/)).toBeVisible());
     expect(propose).not.toHaveBeenCalled();
     expect(apply).not.toHaveBeenCalled();
+  });
+});
+
+describe('MV optional H3 assembly', () => {
+  function registry() {
+    return new StudioStub([{
+      method: 'GET', pattern: /\/loras(?:\?base_model=h3)?$/,
+      respond: () => jsonResponse({
+        items: [{ id: 'realism', display_name: '人像写实', origin: 'discovered', sha256: 'e'.repeat(64),
+          filename: 'realism.safetensors', status: 'READY', default_strength: 0.5,
+          usage_hint: '真人电影或真人 MV 可选。' }],
+        motion_presets: [{ id: 'motion_repair', display_name: '动作修复', description: '仅显式选择',
+          status: 'READY', motion_loras: [], loras: [] }],
+      }),
+    }]);
+  }
+
+  it('keeps project choices opt-in, reads registry only on opening and preserves the timeline', async () => {
+    const ov = makeOverview();
+    ov.settings.lora_supported = true;
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const update = vi.spyOn(mvApi, 'updateSettings').mockResolvedValue(ov);
+    const save = vi.spyOn(mvApi, 'saveTimeline');
+    const stub = registry();
+    try {
+      render(<MVStudioApp projectId="mv-p1" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+      const entry = await screen.findByText(/全片动作与风格.*默认关闭/);
+      expect(stub.callsOf('GET', /\/loras/)).toHaveLength(0);
+      fireEvent.click(entry);
+      const preset = await screen.findByLabelText('全片动作预设');
+      expect(preset).toHaveValue('none');
+      expect(await within(preset).findByRole('option', { name: '动作修复' })).toBeEnabled();
+      expect(within(preset).queryByText('自动')).toBeNull();
+      expect(await screen.findByText('真人电影或真人 MV 可选。')).toBeTruthy();
+      fireEvent.change(preset, { target: { value: 'motion_repair' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+      await waitFor(() => expect(update).toHaveBeenCalledWith('mv-p1', expect.objectContaining({
+        lora_selection: { motion_lora_preset: 'motion_repair' },
+      })));
+      expect(save).not.toHaveBeenCalled();
+    } finally { stub.restore(); }
+  });
+
+  it('lets a single segment switch both channels off while neighbors continue following the project', async () => {
+    const ov = makeOverview();
+    ov.settings.lora_supported = true;
+    ov.settings.lora_selection = { motion_lora_preset: 'motion_repair' };
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const save = vi.spyOn(mvApi, 'saveTimeline').mockResolvedValue({ revision_no: 2, overview: ov });
+    const stub = registry();
+    try {
+      render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+      fireEvent.click(await screen.findByText(/本段动作与风格.*跟随全片/));
+      const preset = await screen.findByLabelText('本段动作预设');
+      expect(preset).toHaveValue('');
+      expect(await within(preset).findByRole('option', { name: '动作修复' })).toBeEnabled();
+      fireEvent.change(preset, { target: { value: 'none' } });
+      fireEvent.click(screen.getByRole('checkbox', { name: /风格跟随全片/ }));
+      fireEvent.click(screen.getAllByRole('button', { name: '保存时间轴' })[0]);
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      const submitted = save.mock.calls[0][1].segments;
+      expect(submitted.map((s) => s.lora_selection)).toEqual([
+        { motion_lora_preset: 'none', style_loras: [] }, null,
+      ]);
+      expect(submitted.map((s) => [s.start_sample, s.end_sample, s.prompt_text])).toEqual(
+        ov.timeline!.segments.map((s) => [s.start_sample, s.end_sample, s.prompt_text]));
+    } finally { stub.restore(); }
   });
 });
 

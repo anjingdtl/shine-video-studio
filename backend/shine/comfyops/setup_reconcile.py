@@ -36,7 +36,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from shine.comfyops import deployment, verification_receipts
-from shine.comfyops.capability import CAPABILITY_H3_LMS, CAPABILITY_RELAYVSR, LMS_CATALOG
+from shine.comfyops.capability import CAPABILITY_H3_LMS, CAPABILITY_RELAYVSR
 from shine.materialprep.engines import moss_krea2
 
 logger = logging.getLogger(__name__)
@@ -44,27 +44,13 @@ logger = logging.getLogger(__name__)
 _active: set[tuple[str, str]] = set()
 _active_lock = threading.Lock()
 
-#: The image capability's catalogue.  Kept here as a name, not as a second
-#: deployment model: the catalogue itself lives in ``config/``.
-IMAGE_CAPABILITY_CATALOG = deployment.IMAGE_CAPABILITY_CATALOG
-
 
 def _capability_catalog(capability: str) -> dict:
-    if capability == "image":
-        return deployment.load_deployment_catalog(IMAGE_CAPABILITY_CATALOG)
-    if capability in moss_krea2.SETUP_CAPABILITIES:
-        return deployment.load_deployment_catalog(deployment.MOSS_KREA2_CATALOG)
-    if capability == "relayvsr":
-        return deployment.load_deployment_catalog(deployment.RELAYVSR_CATALOG)
-    if capability == CAPABILITY_H3_LMS:
-        return deployment.load_deployment_catalog(LMS_CATALOG)
-    if capability == "h3_motion_loras":
-        return deployment.load_deployment_catalog(deployment.H3_MOTION_LORA_CATALOG)
-    if capability == "image_loras":
-        return deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG)
-    if capability == "character_sheet":
-        return deployment.load_deployment_catalog(deployment.CHARACTER_SHEET_CATALOG)
-    return deployment.load_default_catalog()
+    # Preparation, summary and reconciliation must select the same pinned files.
+    from shine.comfyops.setup_summary import CATALOG_FILE_BY_CAPABILITY
+
+    name = CATALOG_FILE_BY_CAPABILITY.get(capability)
+    return deployment.load_deployment_catalog(name) if name else deployment.load_default_catalog()
 
 
 def _required_keys(catalog: dict, capability: str) -> set[tuple[str, str, str, int]]:

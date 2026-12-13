@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 
 from shine.comfy.workflow import graph_hash
+from shine.comfyops.capability import MV_AUDIO_CATALOG as MV_AUDIO_CATALOG
 from shine.comfyops.capability import REVIEW_RUNTIME_REQUIREMENTS
 from shine.comfyops.installer import TRUSTED_DOWNLOAD_HOSTS, PackageFile, PackageSpec, SourceWheelBuild, safe_target
 from shine.comfyops.managed_recipe import adapter_identity as managed_recipe_adapter_identity
@@ -772,7 +773,6 @@ MOSS_KREA2_COMPONENTS = (
 MOSS_FAST_LORA_COMPONENTS = ("moss-fast-lora",)
 MOSS_BASE_COMPONENTS = ("moss-base",)
 MOSS_OPTIONAL_COMPONENTS = (*MOSS_FAST_LORA_COMPONENTS, *MOSS_BASE_COMPONENTS)
-MV_AUDIO_CATALOG = "mv-audio-analysis-windows-x64"
 MV_AUDIO_COMPONENTS = (
     "melband-roformer-vocals",
     "qwen3-forced-aligner-0.6b",

@@ -1,4 +1,15 @@
-import { api, json } from '../api';
+import { api, json, type MotionLoraResolution } from '../api';
+import type { StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
+
+export type MVLoraSelection = {
+  style_loras?: StyleLoraConfig[];
+  motion_lora_preset?: string;
+};
+
+export type MVFrozenLoras = {
+  style_loras: StyleLoraConfig[];
+  motion_lora_resolution: MotionLoraResolution;
+};
 
 export type MVStageKey = 'creative' | 'timeline' | 'produce' | 'deliver';
 export type MVPerformanceMode = 'singing' | 'dance' | 'narrative' | 'plate';
@@ -277,6 +288,7 @@ export type MVSeamAnalysis = {
 };
 
 export type MVRenderJob = {
+  frozen_loras?: MVFrozenLoras | null;
   id: string;
   run_id: string;
   segment_id: string;
@@ -351,6 +363,7 @@ export type MVSegment = {
   compiled_prompt_sha256: string;
   compiler_version: string;
   reference_bindings: MVReferenceBinding[];
+  lora_selection?: MVLoraSelection | null;
   performance_plan?: MVSegmentPerformancePlan | null;
   performance_projection?: MVSegmentPerformanceProjection | null;
   performance_advice?: MVPerformanceAdvice[];
@@ -432,6 +445,8 @@ export type MVOverview = {
     director_intent: string;
     lyrics_text: string;
     style_snapshot_sha256: string | null;
+    lora_supported?: boolean;
+    lora_selection?: MVLoraSelection | null;
     revision: number;
   };
   master: {
@@ -545,6 +560,7 @@ export type MVProposal = {
     continuity_source_segment_key: string | null;
     prompt_text: string;
     reference_bindings: MVReferenceBinding[];
+    lora_selection?: MVLoraSelection | null;
     locked_by_user: boolean;
   }>;
 };
@@ -559,6 +575,7 @@ export type MVSegmentPayload = {
   continuity_source_segment_key?: string | null;
   prompt_text: string;
   reference_bindings: MVReferenceBinding[];
+  lora_selection?: MVLoraSelection | null;
   performance_plan?: MVSegmentPerformancePlan | null;
   seed?: number | null;
   locked_by_user: boolean;

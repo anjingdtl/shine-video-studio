@@ -2809,6 +2809,7 @@ def revise_director_shot(
     from shine.director.contracts import (
         DEFAULT_INTERNAL_CUT_PREROLL_S,
         retime_shot_spec_preroll,
+        shorten_visual_timeline,
         shot_boundary_kind,
         shot_pre_roll_seconds,
     )
@@ -2825,7 +2826,14 @@ def revise_director_shot(
             409,
             {"code": "SHOT_REVISION_CHANGED", "message": "镜头已更新，请刷新", "current_revision": shot.revision},
         )
-    spec = ShotSpec.model_validate(shot.spec)
+    raw = shot.spec
+    if duration_target_s is not None and raw.get("timeline"):
+        # Old edits changed only the outer duration. Recover the original visual clock
+        # on an explicit re-save, never on read, retry or historical graph replay.
+        last_end = raw["timeline"][-1]["end_s"]
+        if last_end > raw["duration_target_s"]:
+            raw = {**raw, "duration_target_s": last_end}
+    spec = ShotSpec.model_validate(raw)
     frozen_style = (
         db.get(StyleVersion, project.frozen_style_version_id)
         if project.frozen_style_version_id
@@ -2845,6 +2853,7 @@ def revise_director_shot(
                 {"code": "SHOT_DURATION_BELOW_DIALOGUE", "message": "成片秒数装不下这一镜的台词"},
             )
         update["duration_target_s"] = duration_target_s
+        update.update(shorten_visual_timeline(spec, duration_target_s))
     continuity_patch: dict[str, Any] = {}
     target_mode = ContinuityMode(continuity_mode) if continuity_mode is not None else spec.continuity.mode
     target_kind = continuity_boundary_kind
@@ -2949,7 +2958,17 @@ def revise_director_shot(
         update["story_beat"] = story_beat.strip()
     if not update:
         return {"shot_id": shot.id, "revision": shot.revision, "changed": False}
-    result = revise_shot_record(db, project, shot, spec=spec.model_copy(update=update), actor=actor)
+    edited = spec.model_copy(update=update)
+    if duration_target_s is not None:
+        # model_copy(update=...) skips validation. Do not persist a row the next stage cannot read.
+        try:
+            edited = ShotSpec.model_validate(edited.model_dump(mode="json"))
+        except ValueError as exc:
+            raise HTTPException(
+                422,
+                {"code": "SHOT_DURATION_OUT_OF_RANGE", "message": "时长无法容纳预卷或表演时序，请调整成片秒数。"},
+            ) from exc
+    result = revise_shot_record(db, project, shot, spec=edited, actor=actor)
     return {
         "shot_id": shot.id,
         "revision": result["revision"],

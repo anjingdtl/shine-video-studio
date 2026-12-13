@@ -166,7 +166,7 @@ export const CAPABILITY_ORDER: CapabilityKey[] = CAPABILITY_GROUPS.flatMap((grou
 const CLEAN_TITLES: Partial<Record<CapabilityKey, { raw: string; display: string }>> = {
   h3: { raw: 'H3 视频生成', display: 'H3 视频生成' },
   h3_fl2va: { raw: 'H3 FL2VA（首帧 / 首尾帧）', display: 'H3 首帧 / 首尾帧' },
-  h3_motion_loras: { raw: 'H3 专用 Motion LoRA（5 组预设 / 6 个权重）', display: 'H3 运镜预设' },
+  h3_motion_loras: { raw: 'H3 专用 Motion LoRA', display: 'H3 运镜预设' },
   h3_lms: { raw: 'H3 LMS 细节精修（实验性）', display: 'H3 细节精修' },
   image: { raw: '素材出图（Qwen-Image 2.1）', display: '素材出图（Qwen）' },
   moss_krea2: { raw: 'MOSS + Krea 2 电影质感出图', display: 'MOSS + Krea 2 电影质感' },
@@ -181,7 +181,7 @@ const CLEAN_TITLES: Partial<Record<CapabilityKey, { raw: string; display: string
 const CAPABILITY_ROLE_HINT: Partial<Record<CapabilityKey, string>> = {
   h3: '核心视频生成引擎，用于拍摄每集镜头。',
   h3_fl2va: '支持纯空镜首帧和首尾帧续拍。',
-  h3_motion_loras: '提供 5 组镜头运动风格预设。',
+  h3_motion_loras: '按镜选用运镜或动作连贯修复，无需重复下载共享权重。',
   h3_lms: '同分辨率画面细节增强（按需开启）。',
   image: '用于人物二视图定妆照、场景与道具参考图。',
   moss_krea2: '更高电影质感的角色与场景出图引擎。',

@@ -38,6 +38,7 @@ export type StyleLoraAssetItem = {
   trigger_position?: 'prefix' | 'suffix';
   origin: 'discovered' | 'imported' | string;
   comfy_lora_name: string | null;
+  usage_hint?: string | null;
   status: 'READY' | 'COMFY_UNREACHABLE' | 'NEEDS_COMFY_REFRESH' | 'MISSING_FILE' | 'HASH_MISMATCH' | string;
   created_at: string;
   updated_at: string;
@@ -650,6 +651,7 @@ export function StyleLoraAssemblyPanel({
               <div key={item.id} className="style-lora-lib-row">
                 <div className="style-lora-lib-info">
                   <strong>{item.display_name}</strong>
+                  {item.usage_hint && <span className="style-lora-meta">{item.usage_hint}</span>}
                   <span className="style-lora-origin">
                     {item.origin === 'discovered' ? '内置发现' : '本地导入'}
                   </span>

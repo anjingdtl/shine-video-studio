@@ -426,6 +426,39 @@ class _ScriptedOOMComfyClient:
         return self.output_bytes
 
 
+@pytest.mark.parametrize("save_tail", [False, True])
+def test_hold_only_does_not_report_a_missing_unrequested_tail(tmp_path: Path, caplog, save_tail):
+    """A last take consumes the previous tail without promising a new one."""
+    import hashlib
+
+    from tests.mv_closeout_support import latent_tail_bytes
+
+    client = _ScriptedOOMComfyClient(["ok"])
+    image = tmp_path / "ref.png"
+    image.write_bytes(_png_bytes())
+    tail = tmp_path / "previous.latent"
+    tail.write_bytes(latent_tail_bytes())
+    prompt = "<Picture 1> turns to the window."
+    req = H3ExecutionRequest(
+        prompt_text=prompt, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+        duration_s=7, width=672, height=384, seed=77, idempotency_key="test-held-head",
+        references=[H3ReferenceInput(
+            "image", image, image.name, "image/png", hashlib.sha256(image.read_bytes()).hexdigest(),
+        )],
+        hold_latent=H3ReferenceInput(
+            "latent", tail, tail.name, "application/octet-stream", hashlib.sha256(tail.read_bytes()).hexdigest(),
+        ),
+        tail_latent=save_tail,
+    )
+    receipt = ComfyH3Executor().execute(client, req, poll_interval_s=0.05)
+    assert receipt.status == "completed"
+    nodes = {node["class_type"] for node in client.submitted_prompts[0].values()}
+    assert "LoadLatent" in nodes
+    assert ("SaveLatent" in nodes) is save_tail
+    # This fake returns a video only. Missing output is noteworthy only if actually requested.
+    assert any(r.getMessage() == "h3_tail_latent_not_saved" for r in caplog.records) is save_tail
+
+
 def test_comfy_executor_oom_fallback_and_no_double_retry(tmp_path: Path):
     import hashlib
 

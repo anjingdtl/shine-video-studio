@@ -4072,6 +4072,8 @@ class H3PromptCompiler:
         pre_roll_s: float = 0.0,
         song_language: str = "Chinese",
         performance_projection: dict[str, Any] | None = None,
+        style_loras: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        motion_loras: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     ) -> CompiledPrompt:
         """Compile an MV Ref2VA prompt under the single H3PromptCompiler authority.
 
@@ -4449,6 +4451,12 @@ class H3PromptCompiler:
                 f"[Shot 1] At 00:00.000: {continuity_clause}{first_frame_clause}"
                 f"{anchor_prefix}{user_prose} {perf_clause}{intent_clause}"
             ).strip()
+
+        if style_loras or motion_loras:
+            # Freeze triggers once in the visual section. Do not append to music or rewrite source prose.
+            from shine.comfyops.loras import apply_motion_lora_triggers, apply_style_lora_triggers
+
+            detailed = apply_motion_lora_triggers(apply_style_lora_triggers(detailed, style_loras), motion_loras)
 
         summary_text = (
             f"A {duration_s:.2f}s music video segment ({perf} mode, audio lock: {audio_lock_mode}) "

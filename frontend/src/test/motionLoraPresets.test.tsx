@@ -14,24 +14,25 @@ const resolution: MotionLoraResolution = {
   motion_loras: [{ lora_id: 'zoom', lora_name: 'Crash_Zoom_MinimaxH3_v1.safetensors', sha256: 'a'.repeat(64),
     strength_model: 1, trigger_word: '', intent: 'crash_zoom' }],
 };
-const presets = ['orbit_360', 'crash_zoom', 'dutch_angle', 'combat_melee', 'combat_weapon'].map((id) => ({
+const presets = ['orbit_360', 'crash_zoom', 'dutch_angle', 'combat_melee', 'combat_weapon', 'motion_repair'].map((id) => ({
   ...resolution, id, display_name: `预设 ${id}`, status: id === 'crash_zoom' ? 'READY' : 'NATIVE_FALLBACK',
   visibility_checked: true,
   loras: [{ lora_id: id, stem: `weight_${id}`, strength_model: 1, ready: id === 'crash_zoom', download_managed: false }],
 }));
 const presetRoute = { method: 'GET', pattern: /\/loras\?base_model=h3$/, respond: () => jsonResponse({ motion_presets: presets }) };
 
-it('共享卡片显示五组只读状态与本地导入标签，选择立即回传且缺件仍可选', async () => {
+it('共享卡片显示六组只读状态与本地导入标签，选择立即回传且缺件仍可选', async () => {
   const stub = new StudioStub([presetRoute]);
   const changed = vi.fn();
   try {
     render(<><MotionLoraPresetPanel /><MotionLoraPresetPanel onChange={changed} /></>);
     const cards = screen.getByRole('region', { name: 'H3 专用 Motion LoRA 预设' });
-    expect(await within(cards).findAllByRole('article')).toHaveLength(5);
+    expect(await within(cards).findAllByRole('article')).toHaveLength(6);
     expect(within(cards).getByRole('link', { name: '前往基础配置' })).toHaveAttribute('href', '#setup');
     expect(within(cards).getByText('已就绪')).toBeInTheDocument();
     const select = screen.getByLabelText('Motion LoRA');
-    expect(within(select).getAllByRole('option')).toHaveLength(7);
+    expect(within(select).getAllByRole('option')).toHaveLength(8);
+    expect(within(select).getByRole('option', { name: '预设 motion_repair' })).toBeEnabled();
     expect(within(select).getByRole('option', { name: '预设 dutch_angle' })).toBeEnabled();
     fireEvent.change(select, { target: { value: 'dutch_angle' } });
     expect(changed).toHaveBeenCalledTimes(1);

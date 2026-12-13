@@ -1174,7 +1174,8 @@ class ComfyH3Executor:
         # A take whose renderer saved no usable tail is still a valid take: it just cannot be
         # continued from, and the continuation refuses by name.  So the fetch is allowed to
         # answer nothing here.
-        fetched_tail = fetch_tail_latent(client, history_rec) if tail_inputs else None
+        # A terminal hold consumes its predecessor but does not request a SaveLatent output.
+        fetched_tail = fetch_tail_latent(client, history_rec) if tail_inputs.get("tail_latent") else None
         tail_bytes, tail_sha = fetched_tail if fetched_tail else (None, None)
         return H3ExecutionReceipt(
             status="completed",

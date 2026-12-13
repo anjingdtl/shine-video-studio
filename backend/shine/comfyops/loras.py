@@ -46,6 +46,7 @@ from shine.comfy.graph_compiler import (
     GraphCompileError,
     MotionLoraSpec,
     StyleLoraSpec,
+    distinct_motion_loras,
     validate_style_lora_trigger_word,
 )
 from shine.comfyops.models import StyleLoraAsset
@@ -248,29 +249,32 @@ def _motion_lora_file(name: str, roots: Sequence[Path]) -> Path | None:
     return next(iter(matches)) if len(matches) == 1 else None
 
 
+def _motion_preset_key(motion_intent: str | Mapping[str, str] | None, explicit_preset: str) -> str:
+    """One decision for strategy projection and freeze. Never classify free-form prompts or lyrics."""
+    catalog = h3_motion_lora_presets()
+    if explicit_preset == "none" or catalog.get("policy") != "specialized_only_fallback_native":
+        return ""
+    presets = catalog.get("presets") or {}
+    if explicit_preset != "auto":
+        return explicit_preset if presets.get(explicit_preset, {}).get("loras") else ""
+    values = (
+        [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
+        if isinstance(motion_intent, Mapping) else [motion_intent]
+    )
+    for value in values:
+        key = str(value or "").strip().lower()
+        preset = presets.get(key)
+        if preset and preset.get("loras") and not preset.get("explicit_only"):
+            return key
+    return ""
+
+
 def has_specialized_motion_lora_intent(
     motion_intent: str | Mapping[str, str] | None,
     *, explicit_preset: str = "auto",
 ) -> bool:
     """Return True when ``motion_intent`` matches a configured specialized H3 motion LoRA preset."""
-    if explicit_preset != "auto":
-        return explicit_preset in h3_motion_lora_presets().get("presets", {})
-    values = (
-        [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
-        if isinstance(motion_intent, Mapping) else [motion_intent]
-    )
-    intents = [str(value).strip().lower() for value in values if value]
-    if not intents:
-        return False
-    catalog = h3_motion_lora_presets()
-    if catalog.get("policy") != "specialized_only_fallback_native":
-        return False
-    presets = catalog.get("presets") or {}
-    intent = next((value for value in intents if value in presets), "")
-    preset = presets.get(intent)
-    if not isinstance(preset, Mapping):
-        return False
-    return bool(preset.get("loras"))
+    return bool(_motion_preset_key(motion_intent, explicit_preset))
 
 
 def resolve_h3_motion_loras(
@@ -293,28 +297,13 @@ def resolve_h3_motion_loras(
     - Missing/uninstalled safetensors silently fall back to native H3 (empty tuple),
       never raising or blocking production.
     """
-    if explicit_preset == "none" or variant_id != INT8_VARIANT_ID or generation_mode != "Ref2VA":
+    if variant_id != INT8_VARIANT_ID or generation_mode != "Ref2VA":
         return ()
-    values = (
-        [motion_intent.get(key) for key in ("motion_intent", "move", "movement", "camera_setup")]
-        if isinstance(motion_intent, Mapping) else [motion_intent]
-    )
-    intents = [str(value).strip().lower() for value in values if value]
-    if explicit_preset != "auto":
-        intents = [explicit_preset]
-    if not intents:
+    intent = _motion_preset_key(motion_intent, explicit_preset)
+    if not intent:
         return ()
     catalog = h3_motion_lora_presets()
-    if catalog.get("policy") != "specialized_only_fallback_native":
-        return ()
-    presets = catalog.get("presets") or {}
-    intent = next((value for value in intents if value in presets), "")
-    preset = presets.get(intent)
-    if not isinstance(preset, Mapping):
-        return ()
-    entries = preset.get("loras") or []
-    if not entries:
-        return ()
+    entries = catalog["presets"][intent]["loras"]
 
     forbidden = {str(n).casefold() for n in (catalog.get("forbidden_auto_loras") or ())} | {
         n.casefold() for n in FORBIDDEN_AUTO_MOTION_LORAS
@@ -341,7 +330,7 @@ def resolve_h3_motion_loras(
                 return ()
             continue
         try:
-            digest_sha = _validated_motion_lora_sha256(path)
+            digest_sha = _validated_lora_sha256(path)
         except (StyleLoraError, OSError):
             if entry.get("required", True):
                 return ()
@@ -362,10 +351,10 @@ def resolve_h3_motion_loras(
     return tuple(resolved_specs)
 
 
-def _validated_motion_lora_sha256(path: Path) -> str:
+def _validated_lora_sha256(path: Path) -> str:
     """Reuse validated bytes across read projections; changed stat invalidates the existing digest cache."""
     stat = path.stat()
-    key = (f"motion-validated:{path.resolve()}", stat.st_mtime_ns, stat.st_size)
+    key = (f"validated:{path.resolve()}", stat.st_mtime_ns, stat.st_size)
     digest = _LORA_HASH_CACHE.get(key)
     if digest is None:
         digest, _size = _validate_safetensors_and_hash(path)
@@ -385,6 +374,7 @@ def project_h3_motion_loras(
     motion_intent: str | Mapping[str, str] | None, *, explicit_preset: str = "auto",
     generation_mode: str = "Ref2VA", variant_id: str = INT8_VARIANT_ID,
     db: Session | None = None, settings: Any = None, object_info: dict[str, Any] | None = None,
+    style_loras: Sequence[StyleLoraSpec] = (),
 ) -> dict[str, Any]:
     """Read-only resolution and native fallback explanation for every surface."""
     specs = resolve_h3_motion_loras(
@@ -392,8 +382,11 @@ def project_h3_motion_loras(
         variant_id=variant_id, db=db, settings=settings, object_info=object_info,
     )
     intended = has_specialized_motion_lora_intent(motion_intent, explicit_preset=explicit_preset)
+    selected = distinct_motion_loras(specs, style_loras)
     reason = None
-    if intended and not specs:
+    if len(selected) < len(specs):
+        reason = "与风格 LoRA 重复的权重只按风格强度加载一次。"
+    elif intended and not specs:
         if generation_mode != "Ref2VA":
             reason = f"本镜使用 {generation_mode}，Motion LoRA 仅用于 Ref2VA + INT8，已回退原生 H3。"
         elif variant_id != INT8_VARIANT_ID:
@@ -402,8 +395,8 @@ def project_h3_motion_loras(
             reason = "所需 Motion LoRA 缺失、不可读或暂未被 ComfyUI 发现，已回退原生 H3。"
     return {
         "preset": explicit_preset,
-        "resolved_preset": specs[0].intent if specs else None,
-        "motion_loras": [spec.canonical_dict() for spec in specs],
+        "resolved_preset": selected[0].intent if selected else None,
+        "motion_loras": [spec.canonical_dict() for spec in selected],
         "fallback_reason": reason,
     }
 
@@ -411,7 +404,7 @@ def project_h3_motion_loras(
 def list_h3_motion_lora_presets(
     db: Session, settings: Any, *, object_info: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Project the five presets from the routing catalog and installed bytes; never write a ledger."""
+    """Project the presets from the routing catalog and installed bytes; never write a ledger."""
     from shine.comfyops.deployment import H3_MOTION_LORA_CATALOG, load_deployment_catalog
 
     managed_stems = {
@@ -426,6 +419,7 @@ def list_h3_motion_lora_presets(
         resolved_ids = {item["lora_id"] for item in projection["motion_loras"]}
         rows.append({
             "id": preset_id, "display_name": preset["display_name"],
+            "description": preset.get("description", ""), "explicit_only": bool(preset.get("explicit_only")),
             "status": "READY" if projection["motion_loras"] else "NATIVE_FALLBACK",
             "visibility_checked": object_info is not None,
             "loras": [
@@ -502,8 +496,10 @@ def _image_package_lora_roots(base: Path) -> list[Path]:
 
 
 def _motion_package_lora_roots(base: Path) -> list[Path]:
-    return [base / "isolated-packages" / entry["lora_id"]
-            for preset in h3_motion_lora_presets()["presets"].values() for entry in preset["loras"]]
+    return list(dict.fromkeys(
+        base / "isolated-packages" / entry["lora_id"]
+        for preset in h3_motion_lora_presets()["presets"].values() for entry in preset["loras"]
+    ))
 
 
 def _comfyops_dir(settings: Any) -> Path | None:
@@ -698,7 +694,8 @@ def _cached_file_sha256(path: Path) -> str:
     stat = path.stat()
     resolved = str(path.resolve())
     key = (resolved, stat.st_mtime_ns, stat.st_size)
-    hit = _LORA_HASH_CACHE.get(key)
+    # A previous header validation also read the entire file; never hash the same bytes twice.
+    hit = _LORA_HASH_CACHE.get(key) or _LORA_HASH_CACHE.get((f"validated:{resolved}", *key[1:]))
     if hit is not None:
         return hit
     with path.open("rb") as stream:
@@ -864,8 +861,8 @@ def sync_discovered_loras(
     if found is None:
         return []
     try:
-        sha256, size_bytes = _validate_safetensors_and_hash(found)
-    except StyleLoraError:
+        sha256, size_bytes = _validated_lora_sha256(found), found.stat().st_size
+    except (StyleLoraError, OSError):
         return []
 
     existing = db.scalar(select(StyleLoraAsset).where(StyleLoraAsset.sha256 == sha256))
@@ -1313,6 +1310,11 @@ def project_style_lora_asset(
         "negative_trigger_word": asset.negative_trigger_word or "",
         "trigger_position": asset.trigger_position,
         "origin": asset.origin,
+        "usage_hint": (
+            "真人电影或真人 MV 可选。作者提示词为 r34l1sm，可在挂载后手填。"
+            "先与原生画面对比脸型、肤色和白衣；动画、演唱特写建议先不挂载。"
+            if asset.id == REALISM_LORA_ID and asset.origin == "discovered" else None
+        ),
         "comfy_lora_name": comfy_name,
         "status": status,
         "created_at": asset.created_at.isoformat() + "Z",
@@ -1484,7 +1486,13 @@ def evaluate_style_lora_selection(
             details={"variant_id": variant_id},
         )
 
-    if db is not None and not (base_model in IMAGE_LORA_BASES and frozen_image_metadata):
+    # A typed H3 spec has already been selected and frozen. Do not rediscover
+    # defaults or write the registry during GPU replay. The ledger, actual
+    # file digest and currently visible alias are still checked below.
+    frozen_h3 = base_model == H3_LORA_BASE and all(
+        isinstance(item, StyleLoraSpec) and item.sha256 for item in entries
+    )
+    if db is not None and not frozen_h3 and not (base_model in IMAGE_LORA_BASES and frozen_image_metadata):
         sync_discovered_loras(db, settings, base_model=base_model)
     lora_roots = _known_lora_roots(db, settings, base_model)
     available_names = extract_comfy_lora_names(object_info) if object_info is not None else None
@@ -1716,6 +1724,20 @@ def _ensure_lora_not_in_use(
                     details={"lora_id": asset.id, "task_id": row.id},
                 )
         return
+
+    from shine.mv.models import MV_ACTIVE_RUN_STATUSES, MVProductionRun, MVRenderJob
+
+    for mv_job in db.scalars(
+        select(MVRenderJob).join(MVProductionRun, MVRenderJob.run_id == MVProductionRun.id).where(
+            MVProductionRun.status.in_((*MV_ACTIVE_RUN_STATUSES, "PAUSED", "NEEDS_REVIEW")),
+        )
+    ):
+        frozen = (mv_job.production_facts_json or {}).get("frozen_loras")
+        if _strategy_references_lora(frozen, asset.id, asset.sha256):
+            raise StyleLoraError(
+                "LORA_IN_USE", f"风格 LoRA「{asset.display_name}」正被 MV 批次 {mv_job.run_id[:8]} 引用，无法删除。",
+                details={"lora_id": asset.id, "run_id": mv_job.run_id},
+            )
 
     active_runs = db.scalars(
         select(ProductionRun).where(

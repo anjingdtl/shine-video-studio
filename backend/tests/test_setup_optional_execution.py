@@ -14,6 +14,45 @@ from shine.comfyops.models import InstallationAttempt, InstallationPlan, ModelPa
 pytestmark = pytest.mark.integration
 
 
+def test_incomplete_mv_audio_catalogue_is_unknown_and_does_not_break_other_cards(studio, monkeypatch):
+    client, _, _, _ = studio
+    key = setup_summary.CAPABILITY_MV_AUDIO
+    load = setup_summary._catalog_for
+    partial = copy.deepcopy(load(key))
+    partial["components"] = [row for row in partial["components"] if row["component_id"] != "mv-audio-wheels"]
+    monkeypatch.setattr(setup_summary, "_catalog_for", lambda cap: partial if cap == key else load(cap))
+    response = client.get("/api/v1/setup/summary")
+    assert response.status_code == 200, response.text
+    cards = response.json()["capabilities"]
+    assert "h3" in cards and cards[key]["optional"]
+    assert cards[key]["state"] == "UNKNOWN"
+    assert cards[key]["missing_files"] == []
+    assert cards[key]["next_step"]["code"] == "CATALOG_UNAVAILABLE"
+
+
+def test_mv_audio_card_and_reconcile_use_the_same_optional_catalogue(studio):
+    from shine.api_setup import PrepareRequest
+    from shine.comfyops.capability import catalog_capability
+    from shine.comfyops.setup_reconcile import _capability_catalog
+    from shine.copilot.params import ParamError, validate_params
+
+    client, _, _, _ = studio
+    key = setup_summary.CAPABILITY_MV_AUDIO
+    payload = {"capabilities": [key]}
+    assert PrepareRequest.model_validate(payload).capabilities == [key]
+    response = client.post("/api/v1/setup/prepare-plan", json=payload)
+    assert response.status_code == 200, response.text
+    plans = {row["capability"]: row for row in response.json()["plans"]}
+    assert set(plans) == {"asr", key}
+    catalog = _capability_catalog(key)
+    assert catalog["catalog_id"] == plans[key]["catalog"]
+    assert catalog_capability(deployment.MV_AUDIO_CATALOG, catalog) == key
+    with pytest.raises(ParamError):
+        validate_params("setup_repair", payload)
+    assert set(plans[key]["components"]) == set(deployment.MV_AUDIO_COMPONENTS)
+    assert plans["asr"]["components"] == ["qwen3-asr-0.6b"]
+
+
 @pytest.mark.parametrize("capability,catalog_name,components", [
     ("h3_motion_loras", deployment.H3_MOTION_LORA_CATALOG, deployment.H3_MOTION_LORA_COMPONENTS),
     ("h3_lms", "h3-lms-sharpness-windows-x64", ("h3-lms-sharpness-v1",)),

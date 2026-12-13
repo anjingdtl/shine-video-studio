@@ -19,6 +19,7 @@ from shine.mv.audio_analysis import cancel_mv_audio_analysis, queue_mv_audio_ana
 from shine.mv.delivery import DEFAULT_MV_DELIVERY_PROFILE
 from shine.mv.models import MVDelivery, MVMusicAnalysis, MVMusicMaster, MVRenderJob
 from shine.mv.service import (
+    MVLoraSelection,
     apply_mv_arrangement_proposal,
     assemble_mv_delivery,
     control_mv_run,
@@ -63,6 +64,7 @@ class MVSettingsPatchBody(BaseModel):
     song_language: str | None = None
     director_intent: str | None = None
     lyrics_text: str | None = None
+    lora_selection: MVLoraSelection | None = None
 
 
 class MVSegmentInputBody(BaseModel):
@@ -78,6 +80,7 @@ class MVSegmentInputBody(BaseModel):
     prompt_text: str = ""
     reference_bindings: list[dict[str, Any]] = Field(default_factory=list)
     performance_plan: dict[str, Any] | None = None
+    lora_selection: MVLoraSelection | None = None
     seed: int | None = None
     locked_by_user: bool = False
 
@@ -351,7 +354,7 @@ def post_mv_apply_proposal(
     res = apply_mv_arrangement_proposal(
         db,
         project_id,
-        proposal_segments=[s.model_dump() for s in body.segments],
+        proposal_segments=[s.model_dump(exclude_unset=True) for s in body.segments],
         expected_revision_no=body.expected_revision_no,
     )
     db.commit()

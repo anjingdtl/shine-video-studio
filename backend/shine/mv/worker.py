@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -33,8 +34,13 @@ from shine.config import Settings
 from shine.foundation.h3 import (
     H3ExecutionError,
     H3ReferenceInput,
+    MotionLoraSpec,
+    StyleLoraError,
+    StyleLoraSpec,
+    evaluate_style_lora_selection,
     extract_continuity_video_segment,
     extract_last_frame_png,
+    verify_frozen_motion_loras,
 )
 from shine.models import utcnow
 from shine.mv import MV_RETIRED_CONTINUITY_MESSAGE, MV_RETIRED_CONTINUITY_MODES
@@ -480,7 +486,11 @@ def run_mv_production_once(
                     if job.continuity_mode == "internal_cut" and job.trim_start_frame > 0
                     else 0.0
                 )
+                frozen_loras = (job.production_facts_json or {}).get("frozen_loras") or {}
+                frozen_motion = frozen_loras.get("motion_lora_resolution") or {}
                 spec = MVSegmentRenderSpec(
+                    style_loras=tuple(StyleLoraSpec(**item) for item in frozen_loras.get("style_loras", ())),
+                    motion_loras=tuple(MotionLoraSpec(**item) for item in frozen_motion.get("motion_loras", ())),
                     prompt_text=job.prompt_text,
                     prompt_sha256=job.prompt_sha256,
                     window_plan=window_plan,
@@ -613,6 +623,20 @@ def run_mv_production_once(
                 return status
 
             try:
+                execution_options = {}
+                if spec.style_loras or spec.motion_loras:
+                    # File identity and live visibility only. Never re-run the preset selector here.
+                    info = client.object_info()
+                    with session_factory() as db:
+                        if spec.style_loras:
+                            live = evaluate_style_lora_selection(
+                                db, settings, spec.style_loras, variant_id=spec.variant_id, object_info=info,
+                            )
+                            # Like Manual4, resolve only the visible alias of the exact frozen SHA.
+                            spec = replace(spec, style_loras=live)
+                        if spec.motion_loras:
+                            verify_frozen_motion_loras(db, settings, spec.motion_loras, object_info=info)
+                    execution_options["object_info"] = info
                 receipt = driver.execute(
                     client,
                     spec,
@@ -622,6 +646,7 @@ def run_mv_production_once(
                     on_submitted=_on_submitted,
                     on_heartbeat=heartbeat_fn,
                     poll_timeout_s=window_plan.poll_timeout_s,
+                    **execution_options,
                 )
             except ComfySubmissionUncertain as exc:
                 # The ACK could not be recovered by identity: the prompt may or may not be
@@ -629,7 +654,7 @@ def run_mv_production_once(
                 # be continuations of this one.
                 _finish("NEEDS_REVIEW", "COMFY_SUBMISSION_UNCERTAIN", str(exc))
                 break
-            except (H3ExecutionError, MVTimelineError) as exc:
+            except (H3ExecutionError, MVTimelineError, StyleLoraError) as exc:
                 _finish("FAILED", str(exc.code), exc.message)
                 continue
             except Exception as exc:  # noqa: BLE001
