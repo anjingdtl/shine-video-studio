@@ -3699,10 +3699,12 @@ def get_mv_workspace_overview(
         select(MVDelivery).where(MVDelivery.project_id == project_id).order_by(MVDelivery.version_no.desc())
     ).all()
 
+    # 参考图按上传顺序展示：第一张卡片对应分镜绑定里的第一个 <Picture> 槽位，
+    # 避免“界面图1是女、绑定图1是男”这种顺序错位。
     refs = db.scalars(
         select(Asset)
         .where(Asset.project_id == project_id, Asset.kind.in_(("image", "video")))
-        .order_by(Asset.created_at.desc())
+        .order_by(Asset.created_at.asc())
     ).all()
 
     def _selection_count(predicate) -> int:
