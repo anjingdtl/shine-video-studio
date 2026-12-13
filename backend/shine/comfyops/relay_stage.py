@@ -22,9 +22,9 @@ Discipline kept from the rest of the pipeline:
   submitted: when the native node contract is missing every item
   fails with the named backend blocker instead of pretending to run.
 """
+
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session
 
 from shine.comfyops import relayvsr
 from shine.comfyops.scheduler import resource_slot
-from shine.models import Job, MediaArtifact, RelayUpscaleItem, utcnow
+from shine.models import Job, MediaArtifact, PostEnhancementOrder, RelayUpscaleItem, utcnow
 from shine.security import sha256_bytes
 
 #: Item states.  ``SUBMIT_INTENT``/``RUNNING`` are live; ``NEEDS_REVIEW``
@@ -72,28 +72,32 @@ def enqueue_relay_items_for_episode(db: Session, run, episode, passed_jobs: dict
         job = passed_jobs.get(shot_id)
         if job is None or not job.artifact_id:
             continue
-        existing = db.scalar(select(RelayUpscaleItem.id).where(
-            RelayUpscaleItem.project_id == run.project_id,
-            RelayUpscaleItem.job_id == job.id,
-            RelayUpscaleItem.stage == "relayvsr_x2",
-        ))
+        existing = db.scalar(
+            select(RelayUpscaleItem.id).where(
+                RelayUpscaleItem.project_id == run.project_id,
+                RelayUpscaleItem.job_id == job.id,
+                RelayUpscaleItem.stage == "relayvsr_x2",
+            )
+        )
         if existing:
             continue
         artifact = db.get(MediaArtifact, job.artifact_id)
         if artifact is None or artifact.is_mock:
             continue
-        db.add(RelayUpscaleItem(
-            project_id=run.project_id,
-            run_id=run.id,
-            series_id=None,
-            job_id=job.id,
-            shot_id=shot_id,
-            stage="relayvsr_x2",
-            source_artifact_id=artifact.id,
-            source_sha256=artifact.sha256,
-            status="PENDING",
-            payload={"engine": "relayvsr", "variant": "x2", "detail": 1.0},
-        ))
+        db.add(
+            RelayUpscaleItem(
+                project_id=run.project_id,
+                run_id=run.id,
+                series_id=None,
+                job_id=job.id,
+                shot_id=shot_id,
+                stage="relayvsr_x2",
+                source_artifact_id=artifact.id,
+                source_sha256=artifact.sha256,
+                status="PENDING",
+                payload={"engine": "relayvsr", "variant": "x2", "detail": 1.0},
+            )
+        )
         db.flush()  # the unique key must see this transaction's own rows
         created += 1
     return created
@@ -109,16 +113,19 @@ def episode_relay_items_unfinished(db: Session, run_id: str, episode) -> int:
     shot_ids = list(episode.shot_ids or [])
     if not shot_ids:
         return 0
-    jobs = db.scalars(select(Job).where(
-        Job.shot_id.in_(shot_ids), Job.status == "PASSED", Job.stale.is_(False))).all()
+    jobs = db.scalars(select(Job).where(Job.shot_id.in_(shot_ids), Job.status == "PASSED", Job.stale.is_(False))).all()
     if not jobs:
         return 0
     job_ids = [job.id for job in jobs]
-    return len(db.scalars(select(RelayUpscaleItem.id).where(
-        RelayUpscaleItem.run_id == run_id,
-        RelayUpscaleItem.job_id.in_(job_ids),
-        RelayUpscaleItem.status.in_(RELAY_ITEM_LIVE_STATUSES),
-    )).all())
+    return len(
+        db.scalars(
+            select(RelayUpscaleItem.id).where(
+                RelayUpscaleItem.run_id == run_id,
+                RelayUpscaleItem.job_id.in_(job_ids),
+                RelayUpscaleItem.status.in_(RELAY_ITEM_LIVE_STATUSES),
+            )
+        ).all()
+    )
 
 
 def episode_relay_gate(db: Session, run_id: str, episode, passed_jobs: dict[str, Job]) -> dict[str, Any]:
@@ -131,10 +138,12 @@ def episode_relay_gate(db: Session, run_id: str, episode, passed_jobs: dict[str,
     shot_ids = list(episode.shot_ids or [])
     if not shot_ids:
         return {"ready": True, "status": "PASSED"}
-    items = db.scalars(select(RelayUpscaleItem).where(
-        RelayUpscaleItem.run_id == run_id,
-        RelayUpscaleItem.stage == "relayvsr_x2",
-    )).all()
+    items = db.scalars(
+        select(RelayUpscaleItem).where(
+            RelayUpscaleItem.run_id == run_id,
+            RelayUpscaleItem.stage == "relayvsr_x2",
+        )
+    ).all()
     by_job = {row.job_id: row for row in items}
     for shot_id in shot_ids:
         job = passed_jobs.get(shot_id)
@@ -159,10 +168,15 @@ def relay_artifact_for_job(db: Session, job_id: str) -> MediaArtifact | None:
     The delivery EDL prefers this artifact when the strategy enabled the
     upscale: it is the same shot's approved highest stage.
     """
-    item = db.scalar(select(RelayUpscaleItem).where(
-        RelayUpscaleItem.job_id == job_id,
-        RelayUpscaleItem.status == "PASSED",
-    ).order_by(RelayUpscaleItem.updated_at.desc()))
+    item = db.scalar(
+        select(RelayUpscaleItem)
+        .where(
+            RelayUpscaleItem.order_id.is_(None),
+            RelayUpscaleItem.job_id == job_id,
+            RelayUpscaleItem.status == "PASSED",
+        )
+        .order_by(RelayUpscaleItem.updated_at.desc())
+    )
     if item is None or not item.output_artifact_id:
         return None
     artifact = db.get(MediaArtifact, item.output_artifact_id)
@@ -172,25 +186,59 @@ def relay_artifact_for_job(db: Session, job_id: str) -> MediaArtifact | None:
 
 
 def claim_relay_item(db: Session, worker_id: str) -> RelayUpscaleItem | None:
-    """CAS-claim the oldest pending item with a bounded lease."""
-    item = db.scalar(select(RelayUpscaleItem).where(
-        RelayUpscaleItem.status == "PENDING",
-    ).order_by(RelayUpscaleItem.created_at, RelayUpscaleItem.id).limit(1))
+    """Lease one unit. An interrupted external call is never submitted a second time."""
+    from uuid import uuid4
+
+    from sqlalchemy import update
+
+    now = utcnow()
+    for stale in db.scalars(
+        select(RelayUpscaleItem).where(
+            RelayUpscaleItem.order_id.is_not(None),
+            RelayUpscaleItem.status.in_(("RUNNING", "SUBMIT_INTENT")),
+            RelayUpscaleItem.lease_expires_at <= now,
+        )
+    ):
+        where = (
+            RelayUpscaleItem.id == stale.id,
+            RelayUpscaleItem.lease_owner == stale.lease_owner,
+            RelayUpscaleItem.lease_expires_at <= now,
+            RelayUpscaleItem.state_version == stale.state_version,
+        )
+        db.execute(
+            update(RelayUpscaleItem)
+            .where(*where)
+            .values(status="PENDING", lease_owner=None, lease_expires_at=None, state_version=stale.state_version + 1)
+            .execution_options(synchronize_session=False)
+        )
+    item = db.scalar(
+        select(RelayUpscaleItem.id)
+        .where(RelayUpscaleItem.status == "PENDING")
+        .order_by(RelayUpscaleItem.created_at, RelayUpscaleItem.id)
+        .limit(1)
+    )
     if item is None:
         return None
-    now = utcnow()
-    item.status = "RUNNING"
-    item.state_version += 1
-    item.worker_id = worker_id
-    item.lease_owner = f"relayvsr:{item.id}"
-    item.lease_expires_at = now + timedelta(seconds=CLAIM_LEASE_SECONDS)
-    item.heartbeat_at = now
-    db.flush()
-    return item
+    result = db.execute(
+        update(RelayUpscaleItem)
+        .where(RelayUpscaleItem.id == item, RelayUpscaleItem.status == "PENDING")
+        .values(
+            status="RUNNING",
+            worker_id=worker_id,
+            state_version=RelayUpscaleItem.state_version + 1,
+            lease_owner=f"relayvsr:{uuid4()}",
+            lease_expires_at=now + timedelta(seconds=CLAIM_LEASE_SECONDS),
+            heartbeat_at=now,
+        )
+    )
+    if result.rowcount == 1:
+        return db.get(RelayUpscaleItem, item, populate_existing=True)
+    return None
 
 
-def _fail_item(db: Session, item: RelayUpscaleItem, code: str, details: dict | None = None,
-               *, needs_review: bool = True) -> None:
+def _fail_item(
+    db: Session, item: RelayUpscaleItem, code: str, details: dict | None = None, *, needs_review: bool = True
+) -> None:
     item.status = "NEEDS_REVIEW" if needs_review else "FAILED"
     item.state_version += 1
     item.error_code = code
@@ -221,33 +269,6 @@ def _record_unknown(db: Session, item: RelayUpscaleItem, reason: str) -> None:
     _fail_item(db, item, "RELAY_SUBMISSION_OUTCOME_UNKNOWN")
 
 
-def _heartbeat(db: Session, item_id: str) -> bool:
-    item = db.get(RelayUpscaleItem, item_id)
-    if item is None or item.status not in RELAY_ITEM_LIVE_STATUSES:
-        return False
-    item.heartbeat_at = utcnow()
-    item.lease_expires_at = utcnow() + timedelta(seconds=CLAIM_LEASE_SECONDS)
-    return True
-
-
-def _wait_terminal(client, prompt_id: str, *, item_heartbeat, timeout_s: float, poll_s: float = 2.0):
-    """Poll the external prompt to completion, keeping the claim alive."""
-    deadline = time.monotonic() + timeout_s
-    last = None
-    while time.monotonic() < deadline:
-        last = client.history(prompt_id)
-        record = (last or {}).get(prompt_id)
-        if isinstance(record, dict):
-            status = (record.get("status") or {})
-            status_str = str(status.get("status_str") or "")
-            if status.get("completed") or status_str in ("success", "error", "failed"):
-                return record
-        if not item_heartbeat():
-            raise RuntimeError("RELAY_CLAIM_LOST")
-        time.sleep(poll_s)
-    return None
-
-
 def _resolve_ffmpeg(settings) -> str:
     """The configured FFmpeg binary, with the bundled fallback of last resort."""
     import shutil
@@ -264,74 +285,150 @@ def _resolve_ffmpeg(settings) -> str:
         return configured
 
 
-def _execute_item(session_factory, settings, item_id: str, worker_id: str,
-                  client, asset_root: Path) -> str | None:
-    """Run one claimed upscale item inside its own resource slot.
+class _ClaimLost(Exception):
+    pass
 
-    Returns the item id when it reached a terminal state this round; None
-    when the slot was busy (the item goes back to PENDING, not FAILED).
-    """
-    from shine.comfy.workflow import apply_parameters
+
+def _owned(db, item_id, token):
+    from sqlalchemy import update
+
+    now = utcnow()
+    result = db.execute(
+        update(RelayUpscaleItem)
+        .where(
+            RelayUpscaleItem.id == item_id,
+            RelayUpscaleItem.lease_owner == token,
+            RelayUpscaleItem.status.in_(("RUNNING", "SUBMIT_INTENT")),
+            RelayUpscaleItem.lease_expires_at > now,
+        )
+        .values(heartbeat_at=now, lease_expires_at=now + timedelta(seconds=CLAIM_LEASE_SECONDS))
+    )
+    if result.rowcount != 1:
+        raise _ClaimLost
+    return db.get(RelayUpscaleItem, item_id, populate_existing=True)
+
+
+def _complete(item):
+    item.status = "PASSED"
+    item.lease_owner = item.lease_expires_at = None
+    item.state_version += 1
+
+
+def _close_segment(factory, settings, root, item, order, work, heartbeat):
+    from shine.media.artifacts import safe_asset_path
+    from shine.media.post_media import finish, items_for, product_dir, require
+
+    with factory.begin() as db:
+        row = _owned(db, item.id, item.lease_owner)
+        current = db.get(PostEnhancementOrder, order.id)
+        if current.cancelled_at:
+            _fail_item(db, row, "POST_CANCELLED", needs_review=False)
+            row.status = "CANCELLED"
+            return
+        items = items_for(db, order.id)
+        next_row = next((x for x in items if x.status == "WAITING"), None)
+        if next_row:
+            _complete(row)
+            next_row.status = "PENDING"
+            return
+        if any(x.status != "PASSED" and x.id != item.id for x in items):
+            raise RuntimeError("POST_INCOMPLETE")
+    result, receipt = finish(settings, root, order, items, work, heartbeat)
+    with factory.begin() as db:
+        row = _owned(db, item.id, item.lease_owner)
+        current = db.get(PostEnhancementOrder, order.id)
+        if current.cancelled_at:
+            row.status = "CANCELLED"
+            row.lease_owner = row.lease_expires_at = None
+            return
+        target = safe_asset_path(product_dir(settings, order), receipt["name"])
+        if target.exists():
+            require(
+                relayvsr.source_digest(target) == receipt["sha256"], "POST_OUTPUT_CONFLICT", "高清文件冲突，未覆盖。"
+            )
+        else:
+            result.replace(target)
+        current.receipt = receipt
+        _complete(row)
+
+
+def _execute_item(session_factory, settings, item, worker_id, client, asset_root, work):
+    """One slot around a single Relay submission, not around the full reel."""
+    from shine.comfy.client import ComfySubmissionUncertain
+    from shine.comfy.provider import reconcile_submission
+    from shine.foundation.h3 import extract_video_output, run_relayvsr_x2_upscale
     from shine.media.artifacts import safe_asset_path, store_artifact
-    from shine.media.probe import probe_file
+    from shine.media.post_media import contract, identity, recipe_digest, require, segment_input, segment_path
     from shine.services import add_audit
 
-    ffprobe = settings.ffprobe_path or "ffprobe"
-    ffmpeg = _resolve_ffmpeg(settings)
+    item_id, token, project_id = item.id, item.lease_owner, item.project_id
+
+    def owned(db):
+        return _owned(db, item_id, token)
 
     def heartbeat():
         with session_factory.begin() as db:
-            return _heartbeat(db, item_id)
+            owned(db)
+
+    def intent(evidence):
+        with session_factory.begin() as db:
+            row = owned(db)
+            if row.order_id and db.get(PostEnhancementOrder, row.order_id).cancelled_at:
+                raise RuntimeError("POST_CANCELLED")
+            _persist_intent(db, row, evidence["intent_sha256"])
+            row.payload = {**row.payload, "submission": evidence}
+            add_audit(
+                db, worker_id, "RELAY_SUBMIT_INTENT", "relay_upscale_item", item_id, evidence, project_id=project_id
+            )
+
+    def submitted(prompt_id):
+        with session_factory.begin() as db:
+            _record_prompt_id(db, owned(db), prompt_id)
 
     with session_factory() as db:
-        item = db.get(RelayUpscaleItem, item_id)
-        if item is None:
+        order = db.get(PostEnhancementOrder, item.order_id) if item.order_id else None
+        if not item.order_id:
+            artifact = db.get(MediaArtifact, item.source_artifact_id or "")
+            require(
+                artifact and artifact.project_id == project_id and not artifact.is_mock,
+                "RELAY_SOURCE_ARTIFACT_MISSING",
+                "原始镜头不存在。",
+            )
+            source_path = safe_asset_path(asset_root, artifact.storage_path)
+            require(
+                source_path.is_file() and relayvsr.source_digest(source_path) == item.source_sha256,
+                "RELAY_SOURCE_HASH_MISMATCH",
+                "原始镜头已变更。",
+            )
+    if item.order_id:
+        require(
+            order and order.project_id == project_id and order.identity == identity(order.plan),
+            "POST_SOURCE_CHANGED",
+            "原版身份或冻结计划已变更。",
+        )
+        if order.cancelled_at:
+            raise RuntimeError("POST_CANCELLED")
+        if item.output_sha256:
+            _close_segment(session_factory, settings, asset_root, item, order, work, heartbeat)
             return item_id
-        project_id = item.project_id
-        # 1. The source bytes are verified before acquiring the GPU slot.
-        artifact = db.get(MediaArtifact, item.source_artifact_id or "")
-        if artifact is None or artifact.is_mock:
-            with session_factory.begin() as fail_db:
-                _fail_item(fail_db, fail_db.get(RelayUpscaleItem, item_id),
-                           "RELAY_SOURCE_ARTIFACT_MISSING")
-            return item_id
-        source_path = safe_asset_path(asset_root, artifact.storage_path)
-        source_bytes = source_path.read_bytes() if source_path.is_file() else b""
+        fps = order.plan["video"]["fps"]
+        require(
+            order.plan["recipe"] == recipe_digest(fps[0] / fps[1]),
+            "POST_RECIPE_CHANGED",
+            "高清配方已升级，请从原版创建新任务。",
+        )
+        source_path = segment_input(settings, asset_root, order, item.ordinal, work)
+    source_bytes = source_path.read_bytes()
+    heartbeat()
 
-        if not source_bytes or sha256_bytes(source_bytes) != item.source_sha256:
-            with session_factory.begin() as fail_db:
-                _fail_item(fail_db, fail_db.get(RelayUpscaleItem, item_id),
-                           "RELAY_SOURCE_HASH_MISMATCH")
-            return item_id
-        source_info = probe_file(source_path, ffprobe_path=ffprobe, ffmpeg_path=ffmpeg)
-        if not source_info.has_video or source_info.width is None or source_info.height is None:
-            with session_factory.begin() as fail_db:
-                _fail_item(fail_db, fail_db.get(RelayUpscaleItem, item_id),
-                           "RELAY_SOURCE_NOT_A_VIDEO")
-            return item_id
-        item.source_width = source_info.width
-        item.source_height = source_info.height
-        item.source_duration_s = source_info.duration_s
-        item.source_fps = source_info.fps
-        db.commit()
-
-    detail = 1.0
-    fps = 24.0
-    with session_factory() as db:
-        item = db.get(RelayUpscaleItem, item_id)
-        detail = float((item.payload or {}).get("detail", 1.0))
-        fps = float((item.source_fps) or 24.0)
-
-    def _requeue_busy(reason: str) -> None:
-        with session_factory.begin() as busy_db:
-            row = busy_db.get(RelayUpscaleItem, item_id)
-            if row is None:
-                return
-            row.status = "PENDING"
+    def _requeue_busy(reason):
+        with session_factory.begin() as db:
+            row = owned(db)
+            cancelled = row.order_id and db.get(PostEnhancementOrder, row.order_id).cancelled_at
+            row.status = "CANCELLED" if cancelled else "PENDING"
             row.state_version += 1
-            row.lease_owner = None
-            row.lease_expires_at = None
-            row.payload = {**(row.payload or {}), "last_requeue": reason[:200]}
+            row.lease_owner = row.lease_expires_at = None
+            row.payload = {**row.payload, "last_requeue": reason[:200]}
 
     renderer_stopped = True
 
@@ -340,8 +437,9 @@ def _execute_item(session_factory, settings, item_id: str, worker_id: str,
             raise RuntimeError("RELAY_RENDERER_STOP_UNVERIFIED")
 
     try:
-        slot = resource_slot(session_factory, "RELAYVSR", 8192, wait_seconds=0,
-                             release_models=require_confirmed_cleanup)
+        slot = resource_slot(
+            session_factory, "RELAYVSR", 8192, wait_seconds=0, release_models=require_confirmed_cleanup
+        )
         slot.__enter__()
     except Exception as exc:  # GPU busy is a re-queue, not a failure.
         message = str(getattr(exc, "detail", "") or exc)
@@ -369,11 +467,16 @@ def _execute_item(session_factory, settings, item_id: str, worker_id: str,
                     recipe = load_image_recipe(settings)
                     instance_id = str((recipe.get("renderer") or {}).get("instance_id") or "")
                     started = ensure_image_renderer(
-                        session_factory, settings, instance_id=instance_id,
+                        session_factory,
+                        settings,
+                        instance_id=instance_id,
                     )
                 except HTTPException as exc:
-                    code = (exc.detail if isinstance(exc.detail, str)
-                            else str((exc.detail or {}).get("code", "RELAY_RENDERER_UNAVAILABLE")))
+                    code = (
+                        exc.detail
+                        if isinstance(exc.detail, str)
+                        else str((exc.detail or {}).get("code", "RELAY_RENDERER_UNAVAILABLE"))
+                    )
                     if code in {
                         "IMAGE_RENDERER_INSTALLATION_BUSY_H3",
                         "IMAGE_RENDERER_INSTALLATION_UNCERTAIN",
@@ -384,12 +487,13 @@ def _execute_item(session_factory, settings, item_id: str, worker_id: str,
                         _requeue_busy(code)
                         return None
                     with session_factory.begin() as fail_db:
-                        _fail_item(fail_db, fail_db.get(RelayUpscaleItem, item_id), code)
+                        row = owned(fail_db)
+                        _fail_item(fail_db, row, code, needs_review=not bool(row.order_id))
+                        row.payload = {**row.payload, "message": "运行环境暂不可用，请检查基础配置后重试。"}
                     return item_id
                 if started.get("adopted_live"):
                     with session_factory.begin() as fail_db:
-                        _fail_item(fail_db, fail_db.get(RelayUpscaleItem, item_id),
-                                   "RELAY_EXTERNAL_RENDERER_PROTECTED")
+                        _fail_item(fail_db, owned(fail_db), "RELAY_EXTERNAL_RENDERER_PROTECTED")
                     return item_id
                 started_managed_instance = instance_id
                 active_client = ComfyUIClient(started["base_url"], max_retries=0, trust_env=False)
@@ -398,137 +502,87 @@ def _execute_item(session_factory, settings, item_id: str, worker_id: str,
 
                 active_client = _renderer_client(settings, max_retries=0)
 
-        # 2. The readiness gate speaks against the live renderer before submitting.
-        try:
-            object_info = active_client.object_info()
-        except Exception:  # noqa: BLE001 - readiness re-check below stays honest
-            object_info = {}
-        readiness = relayvsr.relayvsr_readiness(object_info=object_info)
-        if not readiness["available"]:
-            blockers = readiness["blockers"]
-            with session_factory.begin() as fail_db:
-                target = fail_db.get(RelayUpscaleItem, item_id)
-                _fail_item(fail_db, target, blockers[0]["code"],
-                           {"blockers": blockers[:5]})
-                add_audit(fail_db, worker_id, "RELAY_STAGE_BACKEND_UNAVAILABLE",
-                          "relay_upscale_item", item_id, {"blockers": blockers[:5]},
-                          project_id=project_id)
-            return item_id
-
-        # 3. Upload the source video for the LQ frames input.
-        upload_name = f"shine-relay-{item_id[:12]}.mp4"
-        transfer = relayvsr.VIDEO_TRANSFER
-        uploaded = active_client.upload_file(
-            upload_name, source_bytes,
-            upload_path=transfer["upload_path"], field_name=transfer["field_name"],
-            subfolder=transfer["subfolder"], content_type="video/mp4", style=transfer["style"],
-        )
-        source_name = str(uploaded.get("name") or upload_name)
-        graph = relayvsr.build_relayvsr_x2_graph()
-        prompt = apply_parameters(graph, dict(relayvsr.RELAYVSR_PARAMETER_MAP), {
-            "source_video": source_name,
-            "seed": 0,
-            "fps": fps,
-            "detail": detail,
-        })
-        from shine.comfy.workflow import graph_hash
-
-        intent = relayvsr.stage_intent_digest(
-            source_sha256=_source_digest_bytes(source_bytes),
-            detail=detail, fps=fps,
-        )
-        with session_factory.begin() as db:
-            target = db.get(RelayUpscaleItem, item_id)
-            _persist_intent(db, target, intent)
-            add_audit(db, worker_id, "RELAY_SUBMIT_INTENT", "relay_upscale_item", item_id,
-                      {"intent_sha256": intent, "prompt_graph_sha256": graph_hash(prompt),
-                       "source_sha256": target.source_sha256}, project_id=project_id)
-
-        # 4. The external call.  An uncertain outcome is UNKNOWN, never a retry.
-        try:
-            body = active_client.queue_prompt(prompt, extra_data={
-                "shine": {"item_id": item_id, "intent_sha256": intent,
-                          "engine": "relayvsr", "variant": "x2"},
-            })
-            prompt_id = str(body.get("prompt_id") or "")
-        except Exception as exc:  # noqa: BLE001
-            uncertain = type(exc).__name__ in ("ComfySubmissionUncertain",)
-            with session_factory.begin() as db:
-                target = db.get(RelayUpscaleItem, item_id)
-                if uncertain:
-                    _record_unknown(db, target, str(exc)[:200])
-                else:
-                    _fail_item(db, target, "RELAY_SUBMISSION_REFUSED", {"error": str(exc)[:200]},
-                               needs_review=False)
-            return item_id
-        if not prompt_id:
-            with session_factory.begin() as db:
-                _record_unknown(db, db.get(RelayUpscaleItem, item_id), "NO_PROMPT_ID")
-            return item_id
-        with session_factory.begin() as db:
-            _record_prompt_id(db, db.get(RelayUpscaleItem, item_id), prompt_id)
-
-        # 5. Poll with heartbeat; collect the rendered video.
-        record = _wait_terminal(active_client, prompt_id, item_heartbeat=heartbeat, timeout_s=1800.0)
-        if record is None:
-            with session_factory.begin() as db:
-                _record_unknown(db, db.get(RelayUpscaleItem, item_id), "POLL_TIMEOUT")
-            return item_id
-        status = (record.get("status") or {})
-        if str(status.get("status_str") or "") in ("error", "failed"):
-            with session_factory.begin() as db:
-                _fail_item(db, db.get(RelayUpscaleItem, item_id), "RELAY_RENDER_FAILED",
-                           {"status": status})
-            return item_id
-        output = _output_file(record)
-        rendered = active_client.view(output["filename"], subfolder=output.get("subfolder", ""),
-                                      file_type="output") if output else None
-        if not rendered:
-            with session_factory.begin() as db:
-                _fail_item(db, db.get(RelayUpscaleItem, item_id), "RELAY_OUTPUT_EMPTY")
-            return item_id
-
-        # 6. Mux the original audio back, losslessly.
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            raw_path = tmp_dir / "relay-raw.mp4"
-            raw_path.write_bytes(rendered)
-            muxed_path = tmp_dir / "relay-muxed.mp4"
-            errors = relayvsr.mux_source_audio(raw_path, source_path, muxed_path, ffmpeg=ffmpeg)
-            if errors:
-                with session_factory.begin() as db:
-                    _fail_item(db, db.get(RelayUpscaleItem, item_id), "RELAY_AUDIO_MUX_FAILED",
-                               {"stderr": errors[:5]})
-                return item_id
-            muxed_bytes = muxed_path.read_bytes()
-
-            # 7. Deterministic output contract: exactly 2x, same fps, same duration.
-            output_info = probe_file(muxed_path, ffprobe_path=ffprobe, ffmpeg_path=ffmpeg)
-            violations = relayvsr.verify_upscale_contract(
-                source_width=source_info.width or 0,
-                source_height=source_info.height or 0,
-                source_duration_s=source_info.duration_s or 0.0,
-                source_fps=source_info.fps or 0.0,
-                output_width=output_info.width or 0,
-                output_height=output_info.height or 0,
-                output_duration_s=output_info.duration_s or 0.0,
-                output_fps=output_info.fps or 0.0,
+        # The same submission/reconciliation implementation as synchronous M4.
+        if item.intent_sha256:
+            prior = item.payload.get("submission") or {}
+            pid, state, record = reconcile_submission(
+                active_client,
+                prompt_id=item.prompt_id,
+                prompt_graph_sha256=prior.get("prompt_graph_sha256"),
+                idempotency_key=prior.get("idempotency_key"),
             )
-            if violations:
-                with session_factory.begin() as db:
-                    _fail_item(db, db.get(RelayUpscaleItem, item_id), violations[0],
-                               {"violations": violations})
-                return item_id
+            if state == "failed":
+                raise RuntimeError("RELAY_RENDER_FAILED")
+            if state != "completed" or not record or not pid:
+                raise ComfySubmissionUncertain("请核对原请求，未重新提交。")
+            submitted(pid)
+            filename, subfolder, kind = extract_video_output(record)
+            rendered = active_client.view(filename, subfolder=subfolder, file_type=kind)
+            evidence = {**prior, "prompt_id": pid}
+        else:
+            rendered, evidence = run_relayvsr_x2_upscale(
+                active_client,
+                source_bytes,
+                work_dir=work,
+                idempotency_key=token,
+                on_before_submit=intent,
+                on_submitted=submitted,
+                on_heartbeat=heartbeat,
+                ffmpeg_path=_resolve_ffmpeg(settings),
+                ffprobe_path=settings.ffprobe_path or "ffprobe",
+                release_h3=False,
+                video_only=bool(order),
+                detail_override=float(item.payload.get("detail", 1.0)),
+            )
+    finally:
+        if started_managed_instance:
+            try:
+                from shine.comfyops.image_renderer import stop_image_renderer
 
-        # 8. Store the new artifact (never overwriting the source).
+                stopped = stop_image_renderer(
+                    session_factory,
+                    settings,
+                    instance_id=started_managed_instance,
+                    actor=worker_id,
+                )
+                renderer_stopped = stopped.get("status") == "STOPPED"
+            except Exception:  # noqa: BLE001 - stop failure stays in startup record for reconciliation
+                renderer_stopped = False
+        try:
+            slot.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001 - release failure is reconciliation work
+            pass
+
+    if order:
+        video = order.plan["video"]
+        start, end = order.plan["segments"][item.ordinal]
+        raw = work / "upscaled.mp4"
+        raw.write_bytes(rendered)
+        actual = contract(raw, settings, video, end - start, video["width"] * 2, video["height"] * 2)
+        with session_factory.begin() as db:
+            target = owned(db)
+            raw.replace(segment_path(settings, order, item))
+            target.output_sha256 = sha256_bytes(rendered)
+            target.output_width = actual["width"]
+            target.output_height = actual["height"]
+            target.source_width = video["width"]
+            target.source_height = video["height"]
+            target.source_fps = video["fps"][0] / video["fps"][1]
+            target.source_duration_s = (end - start) / target.source_fps
+            target.payload = {**target.payload, "frames": end - start}
+        _close_segment(session_factory, settings, asset_root, item, order, work, heartbeat)
+    else:
         storage_path, digest, size = store_artifact(
-            asset_root, project_id, item.job_id, muxed_bytes, "video/mp4",
-            filename=f"{item.shot_id or item.job_id}-relayvsr-x2.mp4", subdir="shots",
+            asset_root,
+            project_id,
+            item.job_id,
+            rendered,
+            "video/mp4",
+            filename=f"{item.shot_id or item.job_id}-relayvsr-x2.mp4",
+            subdir="shots",
         )
         with session_factory.begin() as db:
-            target = db.get(RelayUpscaleItem, item_id)
+            target = owned(db)
             artifact_row = MediaArtifact(
                 project_id=project_id,
                 job_id=item.job_id,
@@ -539,54 +593,88 @@ def _execute_item(session_factory, settings, item_id: str, worker_id: str,
                 byte_size=size,
                 content_type="video/mp4",
                 is_mock=False,
-                provenance={
-                    "stage": "relayvsr_x2",
-                    "source_artifact_id": target.source_artifact_id,
-                    "source_sha256": target.source_sha256,
-                    "engine": "relayvsr",
-                    "variant": "x2",
-                    "detail": detail,
-                    "fps": fps,
-                    "prompt_id": prompt_id,
-                    "intent_sha256": target.intent_sha256,
-                },
+                provenance={**evidence, "source_artifact_id": target.source_artifact_id},
             )
             db.add(artifact_row)
             db.flush()
             target.output_artifact_id = artifact_row.id
             target.output_sha256 = digest
-            target.output_width = output_info.width
-            target.output_height = output_info.height
-            target.status = "PASSED"
-            target.state_version += 1
-            target.lease_owner = None
-            target.lease_expires_at = None
-            add_audit(db, worker_id, "RELAY_STAGE_PASSED", "relay_upscale_item", item_id,
-                      {"artifact_id": artifact_row.id, "sha256": digest,
-                       "width": output_info.width, "height": output_info.height},
-                      project_id=project_id)
-        return item_id
-    finally:
-        if started_managed_instance:
-            try:
-                from shine.comfyops.image_renderer import stop_image_renderer
+            for field in (
+                "source_width",
+                "source_height",
+                "source_duration_s",
+                "source_fps",
+                "output_width",
+                "output_height",
+            ):
+                setattr(target, field, evidence.get(field))
+            _complete(target)
+            add_audit(
+                db,
+                worker_id,
+                "RELAY_STAGE_PASSED",
+                "relay_upscale_item",
+                item_id,
+                {
+                    "artifact_id": artifact_row.id,
+                    "sha256": digest,
+                    "width": target.output_width,
+                    "height": target.output_height,
+                },
+                project_id=project_id,
+            )
+    return item_id
 
-                stopped = stop_image_renderer(
-                    session_factory, settings, instance_id=started_managed_instance, actor=worker_id,
-                )
-                renderer_stopped = stopped.get("status") == "STOPPED"
-            except Exception:  # noqa: BLE001 - stop failure stays in startup record for reconciliation
-                renderer_stopped = False
+
+def _run_claim(session_factory, settings, item, worker_id, client, root):
+    import tempfile
+
+    from shine.comfy.client import ComfySubmissionUncertain
+    from shine.foundation.h3 import H3ExecutionError
+    from shine.media.post_media import PostError, product_dir
+    from shine.services import add_audit
+
+    try:
+        parent = settings.data_dir
+        if item.order_id:
+            with session_factory() as db:
+                order = db.get(PostEnhancementOrder, item.order_id)
+                if not order:
+                    return item.id
+                parent = product_dir(settings, order)
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent, prefix="relay-") as tmp:
+            return _execute_item(session_factory, settings, item, worker_id, client, root, Path(tmp))
+    except _ClaimLost:
+        return item.id
+    except Exception as exc:
         try:
-            slot.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001 - release failure is reconciliation work
+            with session_factory.begin() as db:
+                row = _owned(db, item.id, item.lease_owner)
+                if isinstance(exc, ComfySubmissionUncertain):
+                    _record_unknown(db, row, str(exc)[:200])
+                    message = "请核对原任务；提交结果未知，不会重复发起。"
+                else:
+                    code = getattr(exc, "code", None) or (
+                        "POST_IO_FAILED" if isinstance(exc, OSError) else "RELAY_EXECUTION_FAILED"
+                    )
+                    blockers = exc.details.get("blockers") if isinstance(exc, H3ExecutionError) else None
+                    details = {"blockers": blockers[:5]} if blockers else None
+                    _fail_item(db, row, str(code)[:64], details, needs_review=not bool(row.order_id))
+                    if details:
+                        add_audit(
+                            db, worker_id, "RELAY_STAGE_BACKEND_UNAVAILABLE",
+                            "relay_upscale_item", row.id, details, project_id=row.project_id,
+                        )
+                    message = (
+                        str(exc) if isinstance(exc, PostError) else "高清处理未完成，原版仍可使用。请核对运行记录。"
+                    )
+                    if row.order_id and db.get(PostEnhancementOrder, row.order_id).cancelled_at:
+                        row.status = "CANCELLED"
+                row.payload = {**row.payload, "message": message, "diagnostic": str(exc)[:450]}
+        except _ClaimLost:
             pass
-
-
-def _source_digest_bytes(content: bytes) -> str:
-    import hashlib
-
-    return hashlib.sha256(content).hexdigest()
+        return item.id
 
 
 def _output_file(record: dict) -> dict | None:
@@ -601,9 +689,9 @@ def _output_file(record: dict) -> dict | None:
     return find_output(record, ("gifs", "videos", "images"))
 
 
-def run_pending_relay_items(session_factory, *, settings, worker_id: str,
-                            comfy_client=None, asset_root: Path | None = None,
-                            limit: int = 1) -> int:
+def run_pending_relay_items(
+    session_factory, *, settings, worker_id: str, comfy_client=None, asset_root: Path | None = None, limit: int = 1
+) -> int:
     """Drive pending upscale items in one bounded Worker round.
 
     One call claims at most ``limit`` items.  A busy GPU re-queues the item
@@ -621,8 +709,8 @@ def run_pending_relay_items(session_factory, *, settings, worker_id: str,
             item = claim_relay_item(db, worker_id)
             if item is None:
                 break
-            item_id = item.id
-        result = _execute_item(session_factory, settings, item_id, worker_id, client, root)
+            db.expunge(item)
+        result = _run_claim(session_factory, settings, item, worker_id, client, root)
         if result is not None:
             processed += 1
         else:

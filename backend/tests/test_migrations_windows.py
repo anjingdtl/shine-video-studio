@@ -7,7 +7,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 
-HEAD_REVISION = "f180f0010016"
+HEAD_REVISION = "f180f0010017"
 
 
 def alembic_config(db_path: Path) -> Config:

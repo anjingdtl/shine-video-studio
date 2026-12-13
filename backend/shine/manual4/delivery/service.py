@@ -250,7 +250,7 @@ def get_delivery_state(m4_db: Session, project: M4Project) -> dict[str, Any]:
         for acc in m4_db.scalars(
             select(M4DeliveryAcceptance)
             .where(M4DeliveryAcceptance.delivery_id.in_([d.id for d in deliveries]))
-            .order_by(M4DeliveryAcceptance.created_at.asc())
+            .order_by(M4DeliveryAcceptance.created_at.asc(), M4DeliveryAcceptance.id.asc())
         ).all():
             acc_by_deliv[acc.delivery_id] = acc
 
@@ -621,7 +621,7 @@ def assemble_episode_delivery(
             latest_acc = m4_db.scalar(
                 select(M4DeliveryAcceptance)
                 .where(M4DeliveryAcceptance.delivery_id == existing_same.id)
-                .order_by(M4DeliveryAcceptance.created_at.desc())
+                .order_by(M4DeliveryAcceptance.created_at.desc(), M4DeliveryAcceptance.id.desc())
                 .limit(1)
             )
             return _serialize_delivery(existing_same, latest_acc, episode_shot_ids=ep_shot_ids)
@@ -698,6 +698,11 @@ def assemble_episode_delivery(
                     "qc": deliv_qc,
                 },
             )
+
+    for entry, count in zip(edl, out_meta.get("segment_frames", []), strict=False):
+        entry["rendered_frames"] = count
+        entry["burn_subtitles"] = effective_burn
+        entry["subtitle_font_size"] = font_size
 
     delivery = M4Delivery(
         project_id=project.id,

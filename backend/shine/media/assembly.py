@@ -600,6 +600,7 @@ class DeliveryAssembler:
                 "audio_codec": probe.audio_codec,
                 "lossless_video": spec.is_lossless_video,
                 "clips": clip_records,
+                "segment_frames": [frames for _, frames in segments],
                 "fps": fps,
                 "width": width,
                 "height": height,

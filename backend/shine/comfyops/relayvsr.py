@@ -271,7 +271,8 @@ def verify_upscale_contract(
 
 def source_digest(path: Path) -> str:
     """SHA-256 of the source artifact bytes, checked again before the stage."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def mux_source_audio(upscaled_path: Path, source_path: Path, output_path: Path,
@@ -289,8 +290,8 @@ def mux_source_audio(upscaled_path: Path, source_path: Path, output_path: Path,
     command = [
         ffmpeg, "-y", "-loglevel", "error",
         "-i", str(upscaled_path), "-i", str(source_path),
-        "-map", "0:v:0", "-map", "1:a:0?",
-        "-c:v", "copy", "-c:a", "copy",
+        "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map", "1:t?",
+        "-map_metadata", "1", "-map_chapters", "1", "-c", "copy",
         str(output_path),
     ]
     result = subprocess.run(command, capture_output=True, text=True, timeout=600)

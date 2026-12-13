@@ -1,3 +1,4 @@
+import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, Check, Clock3, Film, Loader2, LockKeyhole, Pause, Play, RefreshCw,
@@ -519,6 +520,10 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
                     acceptance: selected.delivery?.acceptance ?? null,
                   })}>观看并确认</button>
                 </div>
+                <PostEnhancementPanel mode="director7" projectId={projectId}
+                  deliveryId={selected.delivery.artifact_id} sha256={selected.delivery.sha256 ?? ''}
+                  originalUrl={API + '/deliveries/' + selected.delivery.artifact_id + '/media'}
+                  accepted={selected.delivery.acceptance?.decision === 'accepted'} />
               </div>
               : productionBlocker ? <>
                 <RunBlockerNotice blocker={productionBlocker} />

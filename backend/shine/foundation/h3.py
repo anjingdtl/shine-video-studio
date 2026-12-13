@@ -1201,6 +1201,9 @@ def run_relayvsr_x2_upscale(
     on_submitted: Callable[[str], None],
     object_info: dict[str, Any] | None = None,
     quality_preset: str = "balanced",
+    release_h3: bool = True,
+    video_only: bool = False,
+    detail_override: float | None = None,
     seed: int = 0,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
@@ -1213,23 +1216,29 @@ def run_relayvsr_x2_upscale(
 
     from shine.comfyops import relayvsr
 
-    live_object_info = client.object_info() if object_info is None else object_info
-    readiness = relayvsr.relayvsr_readiness(object_info=live_object_info)
-    if not readiness.get("available"):
-        blockers = readiness.get("blockers") or [{"code": "RELAYVSR_UNAVAILABLE"}]
-        detail = str(blockers[0].get("detail") or blockers[0].get("code") or "RelayVSR 在本机 ComfyUI 不可用。")
-        raise H3ExecutionError(str(blockers[0].get("code") or "RELAYVSR_UNAVAILABLE"), detail, {"blockers": blockers})
+    if not video_only:
+        live_object_info = client.object_info() if object_info is None else object_info
+        readiness = relayvsr.relayvsr_readiness(object_info=live_object_info)
+        if not readiness.get("available"):
+            blockers = readiness.get("blockers") or [{"code": "RELAYVSR_UNAVAILABLE"}]
+            detail = str(blockers[0].get("detail") or blockers[0].get("code") or "RelayVSR 在本机 ComfyUI 不可用。")
+            raise H3ExecutionError(
+                str(blockers[0].get("code") or "RELAYVSR_UNAVAILABLE"), detail, {"blockers": blockers}
+            )
 
-    try:
-        client.free_models()
-    except ComfyError as exc:
-        raise H3ExecutionError(
-            "RELAY_MODEL_RELEASE_FAILED",
-            f"切换 RelayVSR 前释放 H3 显存失败：{exc}",
-        ) from exc
+    if release_h3:
+        try:
+            client.free_models()
+        except ComfyError as exc:
+            raise H3ExecutionError(
+                "RELAY_MODEL_RELEASE_FAILED",
+                f"切换 RelayVSR 前释放 H3 显存失败：{exc}",
+            ) from exc
 
     preset = str(quality_preset or "balanced").strip().lower()
     detail = {"fast": 0.65, "balanced": 1.0, "quality": 1.25}.get(preset, 1.0)
+    if detail_override is not None:
+        detail = detail_override
     source_sha = hashlib.sha256(source_bytes).hexdigest()
 
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
@@ -1283,6 +1292,8 @@ def run_relayvsr_x2_upscale(
             )
             if prompt_id is None:
                 raise
+        if not prompt_id:
+            raise ComfySubmissionUncertain("RelayVSR 未返回有效 prompt_id。")
         try:
             on_submitted(prompt_id)
         except Exception as exc:
@@ -1306,7 +1317,7 @@ def run_relayvsr_x2_upscale(
             if state == "completed" and rec is not None:
                 return _collect_relay_output(
                     client, rec, source_path, source_info,
-                    evidence={**evidence, "prompt_id": prompt_id},
+                    evidence={**evidence, "prompt_id": prompt_id},video_only=video_only,
                     ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path,
                 )
             if state == "completed_without_output":
@@ -1327,7 +1338,9 @@ def _probe_relay_source(source_path: Path, *, ffmpeg_path: str, ffprobe_path: st
     return info
 
 
-def _collect_relay_output(client, record, source_path, source_info, *, evidence, ffmpeg_path, ffprobe_path):
+def _collect_relay_output(
+    client, record, source_path, source_info, *, evidence, ffmpeg_path, ffprobe_path, video_only=False,
+):
     from shine.comfyops import relayvsr
     from shine.media.probe import probe_file
 
@@ -1335,6 +1348,8 @@ def _collect_relay_output(client, record, source_path, source_info, *, evidence,
     rendered = client.view(filename, subfolder=subfolder, file_type=file_type)
     if not rendered:
         raise H3ExecutionError("RELAY_OUTPUT_EMPTY", "RelayVSR 下载超分视频字节为空。")
+    if video_only:
+        return rendered, evidence
     raw_path = source_path.with_name("relay-raw.mp4")
     raw_path.write_bytes(rendered)
     muxed_path = source_path.with_name("relay-muxed.mp4")
@@ -1358,6 +1373,8 @@ def _collect_relay_output(client, record, source_path, source_info, *, evidence,
         )
     return muxed_path.read_bytes(), {
         **evidence,
+        "source_duration_s":source_info.duration_s,
+        "source_fps":source_info.fps,
         "source_width": source_info.width,
         "source_height": source_info.height,
         "output_width": output_info.width,

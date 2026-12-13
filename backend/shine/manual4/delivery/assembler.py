@@ -376,6 +376,7 @@ def assemble_m4_episode_reel(
 
     return {
         "storage_path": rel_path,
+        "segment_frames": [n for _, n in segments],
         "sha256": digest,
         "byte_size": len(final_bytes),
         "duration_s": out_info.duration_s,

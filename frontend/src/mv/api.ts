@@ -686,7 +686,7 @@ export const mvApi = {
 
   assembleDelivery: (
     projectId: string,
-    payload: { delivery_profile: MVDeliveryProfile; upscale_enabled?: boolean },
+    payload: { delivery_profile: MVDeliveryProfile },
   ) =>
     api<{ delivery: MVDelivery; overview: MVOverview }>(
       `/mv/projects/${projectId}/deliveries`,

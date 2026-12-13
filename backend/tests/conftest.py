@@ -406,6 +406,10 @@ def fake_deployment_host(monkeypatch):
     # The server re-checks the hardware for every install plan.  A contract
     # fixture has no real GPU, so the hardware sections are declared while
     # the real paths and disk of the fixture stay untouched.
+    # These installations contain text placeholders named python.exe. Use the
+    # declared UNKNOWN Torch fact before probing: Windows can wait on an invalid
+    # executable during CreateProcess, before subprocess.run's timeout starts.
+    monkeypatch.setattr(host_env, '_probe_torch', lambda _: qualified_hardware()['cuda']['torch'])
     probed = host_env.probe_host_facts
 
     def declared_host_facts(*args, **kwargs):

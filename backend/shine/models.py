@@ -4,7 +4,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from shine.db import Base
@@ -711,6 +724,22 @@ class RuntimeControlOperation(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, default=None, nullable=True)
 
 
+class PostEnhancementOrder(Base):
+    """One immutable delivery derivative. Progress and failures live on its Relay items."""
+
+    __tablename__ = "post_enhancement_orders"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    owner_mode: Mapped[str] = mapped_column(String(16))
+    source_delivery_id: Mapped[str] = mapped_column(String(36), index=True)
+    identity: Mapped[str] = mapped_column(String(64), unique=True)
+    plan: Mapped[dict[str, Any]] = mapped_column(JSON)
+    requested_by: Mapped[str] = mapped_column(String(100))
+    receipt: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class RelayUpscaleItem(Base):
     """One shot's RelayVSR X2 post-production upscale inside a production run.
 
@@ -728,15 +757,24 @@ class RelayUpscaleItem(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "job_id", "stage", name="uq_relay_upscale_job_stage"),
         Index("ix_relay_upscale_status", "status"),
+        UniqueConstraint("order_id", "ordinal", name="uq_relay_order_segment"),
+        CheckConstraint(
+            "(order_id IS NULL AND ordinal IS NULL AND job_id IS NOT NULL) OR "
+            "(order_id IS NOT NULL AND ordinal >= 0 AND ordinal IS NOT NULL AND job_id IS NULL)",
+            name="ck_relay_owner",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    # order_id is the discriminator: NULL = historical production, otherwise post-delivery.
+    order_id: Mapped[str | None] = mapped_column(ForeignKey("post_enhancement_orders.id", ondelete="CASCADE"))
+    ordinal: Mapped[int | None] = mapped_column(Integer)
     run_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     """The ProductionRun whose policy requested the upscale stage."""
     series_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     """The source ProductionSeries, kept for traceability only."""
-    job_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    job_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     """The source H3 job whose latest PASSED artifact feeds this stage."""
     shot_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     stage: Mapped[str] = mapped_column(String(24), default="relayvsr_x2", nullable=False)

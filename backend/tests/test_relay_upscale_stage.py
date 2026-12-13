@@ -32,7 +32,7 @@ from shine.comfyops.relay_stage import (
     run_pending_relay_items,
 )
 from shine.comfyops.relayvsr import mux_source_audio
-from shine.models import Job, MediaArtifact, RelayUpscaleItem
+from shine.models import AuditEvent, Job, MediaArtifact, RelayUpscaleItem
 from tests.conftest import (
     create_job,
     create_project,
@@ -155,6 +155,12 @@ def test_unavailable_backend_fails_the_item_by_name_without_submitting(studio, f
         assert item.status == "NEEDS_REVIEW"
         assert item.error_code == "RELAYVSR_NODES_MISSING_IN_LIVE"
         assert item.prompt_id is None
+        event = db.scalars(select(AuditEvent).where(
+            AuditEvent.event_type == "RELAY_STAGE_BACKEND_UNAVAILABLE",
+            AuditEvent.entity_id == item.id,
+        )).one()
+        assert event.payload == item.payload["last_error"]
+        assert event.payload["blockers"][0]["code"] == item.error_code
 
 
 def test_full_chain_with_available_backend(studio, fake_comfy, monkeypatch):  # noqa: F811

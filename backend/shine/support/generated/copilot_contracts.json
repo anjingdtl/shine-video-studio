@@ -9429,7 +9429,7 @@
   ],
   "digests": {
     "api_contract": "fdffcbba50ba9a268a6d0ae8d1e4bb1f3ac71604d5ddff2399aac296ddb317b1",
-    "api_schema": "2d341d481f3ef4cb248876d9e521dcc05dd35393edbf6f084ef0c4ee6b3e5b53",
+    "api_schema": "ec49179a8b87afdbdee22649bff5e48c0134fac0ac7b67ccdeae1f0e04aca85d",
     "contracts": "11aeb04c55d5acc9809aa79ce2651b08f32a5d4f064b74b5c9ec176f04423f8d"
   },
   "discovered": [
@@ -9977,6 +9977,24 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "GET /api/v1/platform/projects",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/platform/projects/{}/post-enhancement-orders",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/platform/projects/{}/post-enhancement-orders/{}",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/platform/projects/{}/post-enhancement-orders/{}/media",
       "status": "DISCOVERED"
     },
     {
@@ -11249,6 +11267,30 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/platform/projects/release-locks",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/projects/{}/post-enhancement-orders",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/projects/{}/post-enhancement-orders/{}/cancel",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/projects/{}/post-enhancement-orders/{}/retry",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/platform/projects/{}/post-enhancement-orders/{}/reveal",
       "status": "DISCOVERED"
     },
     {

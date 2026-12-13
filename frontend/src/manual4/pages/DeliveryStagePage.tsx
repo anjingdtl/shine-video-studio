@@ -1,3 +1,4 @@
+import { PostEnhancementPanel } from '../../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen, RotateCcw } from 'lucide-react';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
@@ -885,6 +886,9 @@ export function DeliveryStagePage({ overview, stage, onRefresh, onGoToProduction
                     驳回返修
                   </button>
                 </div>
+                {deliv.media_url && !deliv.is_mock && <PostEnhancementPanel mode="manual4" projectId={projectId}
+                  deliveryId={deliv.id} originalUrl={deliv.media_url} sha256={deliv.sha256}
+                  accepted={deliv.acceptance?.decision === 'accepted'} />}
               </div>
               );
             })}

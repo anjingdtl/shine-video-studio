@@ -624,6 +624,7 @@ def _named_dirs(root: Path, data_dir: Path, m4_root: Path | None, project_id: st
         root / "artifacts" / project_id,
         Path(data_dir) / "evidence" / project_id,
         Path(data_dir) / "mv" / project_id,
+        Path(data_dir) / "post-enhancement" / project_id,
     ]
     if m4_root is not None:
         dirs.append(Path(m4_root) / "projects" / project_id)

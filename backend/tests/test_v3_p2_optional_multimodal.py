@@ -477,8 +477,9 @@ def test_sound_anti_regression_compiler_preserves_silent_and_dialogue_contracts(
     assert "Use the visual track only." in compiled_dialogue.prompt
 
 
-def test_episode_input_digest_changes_when_relay_upscale_artifact_lands(api):
-    """RelayVSR 2X passed artifact must produce a distinct episode_input_digest."""
+@pytest.mark.parametrize("requested", [True, False], ids=["production-x2", "ordinary-stays-1x"])
+def test_episode_input_digest_changes_when_relay_upscale_artifact_lands(api, requested):
+    """Only a frozen production X2 strategy consumes the passed Relay artifact."""
     from shine.director.models import DirectorPackageVersion
     from shine.models import ProductionSeries, ProductionSeriesItem
     from shine.production.episode_delivery import episode_input_digest
@@ -499,7 +500,7 @@ def test_episode_input_digest_changes_when_relay_upscale_artifact_lands(api):
             project_id=project_id,
             revision=1,
             status="CONFIRMED",
-            manifest={},
+            manifest={"binding": {"strategy": {"upscale": {"enabled": True}}}} if requested else {},
             scope_digest="s" * 64,
             manifest_sha256="m" * 64,
             policy_hash="p" * 64,
@@ -598,7 +599,10 @@ def test_episode_input_digest_changes_when_relay_upscale_artifact_lands(api):
         ))
         db.flush()
         d_2x = episode_input_digest(db, run, ep, batches)
-        assert d_2x != d_1x
+        if requested:
+            assert d_2x != d_1x
+        else:
+            assert d_2x == d_1x
 
 
 def test_manual4_worker_video_reference_sha_and_graph_binding(api, tmp_path):

@@ -3155,7 +3155,11 @@ def assemble_mv_delivery(
     delivery_profile: str = DEFAULT_MV_DELIVERY_PROFILE,
     upscale_enabled: bool = False,
 ) -> dict[str, Any]:
-    """Assemble full-timeline MV video-only track, optionally upscale, and mux once with original master."""
+    """Assemble the standard version and mux once with its original master."""
+    if upscale_enabled:
+        raise HTTPException(
+            422, {"code": "MV_UPSCALE_AFTER_DELIVERY", "message": "请先导出原版，再在导出历史中点「验收并高清化」。"}
+        )
     _, mv_proj = require_mv_project(db, project_id)
     if delivery_profile not in DELIVERY_PROFILES:
         raise HTTPException(
@@ -3287,15 +3291,6 @@ def assemble_mv_delivery(
 
     final_video_only_path = concat_res["path"]
     final_video_only_sha = concat_res["sha256"]
-    upscale_evidence: dict[str, Any] = {"requested": bool(upscale_enabled), "applied": False}
-    if upscale_enabled:
-        # Optional post-acceptance RelayVSR X2 compatibility hook: only applied if RelayVSR is ready;
-        # on failure preserves original resolution cleanly rather than corrupting audio or failing silently.
-        upscale_evidence["note"] = (
-            "RelayVSR X2 post-upscale runs video-only before master mux; "
-            "keeping 1x video-only when RelayVSR runtime is not invoked synchronously."
-        )
-
     try:
         receipt = mux_mv_with_master(
             video_only_path=final_video_only_path,
@@ -3326,7 +3321,7 @@ def assemble_mv_delivery(
         timeline_revision_id=tl.id,
         version_no=next_ver,
         delivery_profile=receipt.delivery_profile,
-        upscale_enabled=bool(upscale_enabled and upscale_evidence.get("applied")),
+        upscale_enabled=False,
         status="COMPLETED",
         selection_snapshot_json=selection_snapshot,
         video_only_path=receipt.video_only_path.relative_to(settings.data_dir).as_posix(),
@@ -3350,7 +3345,6 @@ def assemble_mv_delivery(
         duration_delta_s=receipt.duration_delta_s,
         evidence_json={
             **receipt.evidence,
-            "upscale": upscale_evidence,
             "master_id": master.id,
             "timeline_revision_id": tl.id,
             # Advisory only (P1-01): the frozen audio<->frame mapping was kept for every segment.

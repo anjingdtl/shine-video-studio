@@ -1,3 +1,4 @@
+import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Check, Film, Lock, Music, Pause, Play, RefreshCw, Scissors,
@@ -205,7 +206,6 @@ export function MVStudioApp({
 
   // Delivery controls
   const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('lossless_mkv');
-  const [upscaleEnabled, setUpscaleEnabled] = useState(false);
   const [retakeSeed, setRetakeSeed] = useState<string>('');
 
   // Master-clock synced preview (shared with lyrics/cluster audition)
@@ -714,7 +714,6 @@ export function MVStudioApp({
     try {
       const res = await mvApi.assembleDelivery(projectId, {
         delivery_profile: deliveryProfile,
-        upscale_enabled: upscaleEnabled,
       });
       syncLocalFromOverview(res.overview, false);
       reportInfo(`高保真 MV 成片 v${res.delivery.version_no} 导出完成（${res.delivery.container}/${res.delivery.audio_codec}）。`);
@@ -1744,10 +1743,6 @@ export function MVStudioApp({
               ))}
             </select>
           </label>
-          <label className="mv-row" style={{ fontSize: '0.84rem', cursor: 'pointer' }}>
-            <input type="checkbox" checked={upscaleEnabled} onChange={(e) => setUpscaleEnabled(e.target.checked)} />
-            启用验收后纯视频高清化兼容路径（失败时自动保留原清晰度成片，绝不重编码音频）
-          </label>
           <button
             type="button"
             className="btn-primary"
@@ -1793,6 +1788,8 @@ export function MVStudioApp({
                     </a>
                   </div>
                 )}
+                {d.media_url && d.output_sha256 && <PostEnhancementPanel mode="mv" projectId={projectId}
+                  deliveryId={d.id} sha256={d.output_sha256} originalUrl={d.media_url} />}
               </div>
             ))
           )}

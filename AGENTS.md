@@ -215,6 +215,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 续接派生媒体 | `shine/media/continuity.py`（Worker 拥有，按 lineage 校验） |
 | 导演包可否启动 / Run 推进 | `package_readiness`（每次派发重跑） / Worker tick 内的 `advance_runs` |
 | 分集产物来源 / 装配 / 后期合同 | `episode_current_jobs`（含 `run_owned_passed_jobs`） / `DeliveryAssembler.assemble` / `EpisodePostContract` |
+| 三模式已验收成片高清化 | 原交付与验收在各自库，实际帧界由原装配回执给出；统一入口 `api_post_enhancement.py::freeze`，主库 `PostEnhancementOrder` 绑定版本，原 `RelayUpscaleItem` 分段执行（`order_id` 为空仅制片期）；`comfyops/relay_stage.py::run_pending_relay_items` 唯一队列执行，`media/post_media.py::finish` 独立封装，不改原交付。 |
 | 四阶分镜文档导入 / 集镜标题识别 | `manual4/storyboard/service.py::import_storyboard_source` / `manual4/storyboard/parser.py::match_episode_heading`、`match_shot_heading` |
 | 字幕事实与时码 / 字幕字号 | `shot.spec.dialogue` 与 `DeliveryOrder.edl_payload` / `subtitle-style:{project_id}`（裁决 `render_ass`） |
 | 每集秒数 / 画幅 | `director/contracts.py::episode_video_seconds` / ⑤的 `outputFrame.ts` 与 `h3/output_frame.py` |

@@ -132,6 +132,14 @@ def post_contract_digest(episode: ProductionRunEpisode) -> str | None:
     )
 
 
+def _episode_upscale_enabled(db: Session, run) -> bool:
+    from shine.comfyops.relay_stage import run_upscale_enabled
+    from shine.director.models import DirectorPackageVersion
+
+    package = db.get(DirectorPackageVersion, run.package_id) if getattr(run, "package_id", None) else None
+    return run_upscale_enabled(package.manifest if package else None)
+
+
 def episode_input_digest(
     db: Session,
     run: ProductionRun,
@@ -150,13 +158,14 @@ def episode_input_digest(
     from shine.media.subtitles import subtitle_font_size
     from shine.production.runner import episode_current_jobs
 
+    upscale_required = _episode_upscale_enabled(db, run)
     passed = episode_current_jobs(db, run, episode)
     clips: list[list[str]] = []
     for shot_id in episode.shot_ids:
         job = passed.get(shot_id)
         entry = [shot_id, (job.id if job else ""), (job.artifact_id if job else "")]
         if job is not None:
-            relay = relay_artifact_for_job(db, job.id)
+            relay = relay_artifact_for_job(db, job.id) if upscale_required else None
             if relay is not None:
                 entry.append(relay.id)
         clips.append(entry)
@@ -224,13 +233,11 @@ def build_episode_edl(
     if run is None:
         raise DeliveryBlock("EPISODE_RUN_MISSING")
 
-    from shine.comfyops.relay_stage import relay_artifact_for_job, run_upscale_enabled
-    from shine.director.models import DirectorPackageVersion
+    from shine.comfyops.relay_stage import relay_artifact_for_job
     from shine.production.runner import episode_current_jobs
 
-    package = db.get(DirectorPackageVersion, run.package_id)
-    upscale_required = run_upscale_enabled(package.manifest if package else None)
 
+    upscale_required = _episode_upscale_enabled(db, run)
     passed = episode_current_jobs(db, run, episode)
     missing = [shot_id for shot_id in episode.shot_ids if shot_id not in passed]
     if missing:
@@ -248,7 +255,7 @@ def build_episode_edl(
         attempt = max(attempts, key=lambda row: row.attempt_no)
         # The shot's approved highest stage wins: a passed RelayVSR X2 upscale
         # artifact is required when upscale was frozen in the package strategy.
-        relay_artifact = relay_artifact_for_job(db, job.id)
+        relay_artifact = relay_artifact_for_job(db, job.id) if upscale_required else None
         if upscale_required and relay_artifact is None:
             raise DeliveryBlock("EPISODE_UPSCALE_ARTIFACT_MISSING")
         artifact = relay_artifact or (db.get(MediaArtifact, job.artifact_id) if job.artifact_id else None)
@@ -359,6 +366,7 @@ def suggest_episode_cuts(
     from shine.models import Shot
     from shine.production.runner import episode_current_jobs
 
+    upscale_required = _episode_upscale_enabled(db, run)
     passed = episode_current_jobs(db, run, episode)
     current_cuts = {cut["shot_id"]: cut for cut in (episode.post_contract or {}).get("cuts", [])}
     suggestions: list[dict[str, Any]] = []
@@ -373,7 +381,7 @@ def suggest_episode_cuts(
         attempt = max(attempts, key=lambda row: row.attempt_no) if attempts else None
         from shine.comfyops.relay_stage import relay_artifact_for_job
 
-        relay_artifact = relay_artifact_for_job(db, job.id)
+        relay_artifact = relay_artifact_for_job(db, job.id) if upscale_required else None
         artifact = relay_artifact or (db.get(MediaArtifact, job.artifact_id) if job.artifact_id else None)
         if attempt is None or artifact is None or artifact.is_mock or artifact.artifact_kind != "video":
             suggestions.append({**base, "status": "unavailable", "job_id": job.id,
@@ -424,7 +432,7 @@ def suggest_episode_cuts(
             prev_job = passed.get(prev_shot_id) if prev_shot_id else None
             prev_art = (
                 (
-                    relay_artifact_for_job(db, prev_job.id)
+                    (relay_artifact_for_job(db, prev_job.id) if upscale_required else None)
                     or (db.get(MediaArtifact, prev_job.artifact_id) if prev_job.artifact_id else None)
                 )
                 if prev_job is not None

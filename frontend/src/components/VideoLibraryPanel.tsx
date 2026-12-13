@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Film, FolderOpen, RefreshCw, Trash2 } from 'lucide-react';
 import { api, json, type DeliveryAcceptance } from '../api';
 import { formatElapsedSeconds } from '../shared/formatElapsed';
+import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { EpisodeAcceptance } from './EpisodeAcceptance';
 import { VideoPreview } from './GenerationSegmentsPanel';
 import { OpenVideoFolderButton } from './OpenVideoFolderButton';
@@ -323,6 +324,9 @@ export default function VideoLibraryPanel({ projectId, projectTitle, active, ref
                   acceptance: entry.acceptance ?? null,
                 })}>观看并确认</button>}
             </div>
+            {entry.kind === 'delivery' && !entry.is_mock && entry.play_url && <PostEnhancementPanel
+              mode="director7" projectId={projectId} deliveryId={entry.artifact_id}
+              sha256={entry.sha256} originalUrl={entry.play_url} accepted={entry.acceptance?.decision === 'accepted'} />}
             {!entry.deletable && entry.delete_blockers.length > 0 && <p className="library-blocked">
               <AlertTriangle size={12} aria-hidden="true" />
               不可删除：{entry.delete_blockers.map((blocker) => blocker.message).join('；')}
