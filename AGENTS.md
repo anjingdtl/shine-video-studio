@@ -203,7 +203,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 渲染模式裁决 / 执行点 | `h3/mode_policy.py`（`resolve_shot_generation_mode` / `require_project_mode`） / `make_render_request`（七阶）与 `manual4/production/service.py`（四阶） |
 | 七阶边界继承与镜内切策略 / 时长投影与坐标换算 / 预热硬切裁剪 | `agents/continuity_engine.py`（默认 `continuous_internal_cut`，旧项目/回退 `legacy`） / `director/contracts.py`（`planned_seconds`、`generation_seconds`、`retime_shot_spec_preroll`） / `media/seam.py::apply_seam_analysis_to_edl`（实测硬切点裁剪，绝不盲裁固定 0.5s）（2026-12-09 修订） |
 | FL2VA 可选能力包就绪裁决 / 选项矩阵与门禁 | `comfyops/setup_summary.py::fl2va_machine_readiness()` / `strategy.py::strategy_options()`、`strategy_blockers()` |
-| 提示词输出 / crew 提示词 / 分段答案 | `H3PromptCompiler` / `agents/crew_prompts.py` / `editorial_timing_plan` |
+| 提示词输出 / crew 提示词 / 分段答案 | `H3PromptCompiler` / `agents/crew_prompts.py` / `editorial_timing_plan`；短剧 2.25 默认不变，2.26 仅隔离候选。每句只认冻结 `DialogueLine`，有明确文字断点/片尾截断才投影原生标记，不按时长猜；`foundation/h3_audio.py` 纯语法供原 rulebook 与咨询复用，人工原文、MV 与历史版本不重写，不加门禁。 |
 | 图编译入口 / 图形态等价判断 | `comfy/graph_compiler.py` / `low_vram_attention_form_of_graph()` |
 | 二次精修配方合同与可用性（标准 / LMS）/ 冻结执行身份 / LMS 默认强度 | `strategy.py::SecondPassConfig`（经 `GenerationStrategy`、`strategy_options()`、`strategy_blockers()`）/ `SecondPassSpec.canonical_dict()`（权重与节点身份取自 `config/deployment/` 目录清单）/ `comfy/graph_compiler.py::LMS_DEFAULT_STRENGTH` |
 | 可选能力裁决 / 单镜渲染策略门禁 | `sealed_optional_capabilities` / `services.make_render_request` |

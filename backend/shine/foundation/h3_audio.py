@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,118 @@ def sanitize_h3_dialogue_text(text: str) -> str:
     cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
     cleaned = re.sub(r"[，,]\s*$", "", cleaned).strip()
     return cleaned
+
+
+# The compiler and both advisory editors interpret the same physical <d> blocks.
+# This only reads the prompt. It never reformats user text or changes subtitle rows.
+@dataclass(frozen=True)
+class H3Dialogue:
+    speaker: str
+    language: str
+    parts: tuple[str, ...]
+    truncated: bool = False
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+    def marked_part(self, index: int) -> str:
+        prefix = "<scenetrans>" if index else ""
+        suffix = "<scenetrans>" if index + 1 < len(self.parts) else ("<cutoff>" if self.truncated else "")
+        return prefix + self.parts[index] + suffix
+
+
+_QUOTED_OR_SPOKEN = re.compile(
+    r'<d\s*>.*?</d\s*>|"[^"]*"|“[^”]*”|「[^」]*」|『[^』]*』', re.I | re.S,
+)
+_VOCAL_ID = re.compile(r"\((S\d+(?:,\s*S\d+)*)\)")
+_DIALOGUE_LANGUAGE = re.compile(r"^\s*\[([^\[\]]{1,64})\][ \t]?")
+_NATIVE_MARKER = re.compile(r"</?(?:scenetrans|cutoff)\s*>", re.I)
+# Never eat a preceding cut's 'At ...' when the dialogue starts at that same timestamp.
+_TIMED_LINE = re.compile(
+    r"At \d{2}:\d{2}\.\d{3}, (?:(?!At \d{2}:|\[Shot \d+\]|<d>)[^\n])*?"
+    r"\(S\d+(?:,\s*S\d+)*(?:;[^)\n]*)?\)(?:(?!At \d{2}:|\[Shot \d+\]|<d>)[^\n])*?<d>.*?</d>",
+    flags=re.S | re.I,
+)
+
+
+def visual_h3_timeline(text: str) -> str:
+    """Leave only visual timecodes, even for compound speech and off-screen delivery."""
+    return _QUOTED_TEXT_RE.sub("", _D_TAG_PRESENT_RE.sub("", _TIMED_LINE.sub("", text)))
+
+
+def read_h3_dialogue(text: str, *, strict: bool = False) -> list[H3Dialogue] | None:
+    """Reassemble spoken lines, or return None for unpaired/inconsistent marks.
+
+    Preserve word-boundary spaces: an English cut can be immediately before or
+    after a space. Manual text need not supply a request-local speaker mapping.
+    """
+    # Reserved connection marks cannot float between spoken blocks. Printed
+    # text in quotes is visual content, not a request to connect two voices.
+    if _NATIVE_MARKER.search(_QUOTED_OR_SPOKEN.sub("", text)):
+        return None
+    if not strict:
+        text = _QUOTED_OR_SPOKEN.sub(lambda m: m[0] if m[0].startswith("<") else "", text)
+    tags = re.findall(r"</?d\s*>", text, flags=re.I)
+    if not strict:
+        tags = [re.sub(r"\s+", "", t.lower()) for t in tags]
+    if tags != ["<d>", "</d>"] * (len(tags) // 2):
+        return None
+    lines: list[H3Dialogue] = []
+    continuing = False
+    end = 0
+    for match in _D_BLOCK_RE.finditer(text):
+        prefix = text[end:match.start()]
+        end = match.end()
+        speakers = _VOCAL_ID.findall(prefix)
+        speaker = "".join(speakers[-1].split()) if speakers else ""
+        body = match.group(1)
+        label = _DIALOGUE_LANGUAGE.match(body)
+        language = label[1] if label else ""
+        if label:
+            body = body[label.end():]
+        if strict and not (speaker and language):
+            return None
+        incoming = body.startswith("<scenetrans>")
+        outgoing = body.endswith("<scenetrans>")
+        truncated = body.endswith("<cutoff>")
+        part = body.removeprefix("<scenetrans>").removesuffix("<scenetrans>" if outgoing else "<cutoff>")
+        if incoming != continuing or not part.strip() or _NATIVE_MARKER.search(part):
+            return None
+        if incoming:
+            previous = lines.pop()
+            if previous.language != language or (previous.speaker and speaker and previous.speaker != speaker):
+                return None
+            if strict and not re.search(r"(?m)^\[Shot \d+\]", prefix):
+                return None
+            lines.append(H3Dialogue(previous.speaker or speaker, language, (*previous.parts, part), truncated))
+        else:
+            if lines and lines[-1].truncated:
+                return None
+            lines.append(H3Dialogue(speaker, language, (part,), truncated))
+        continuing = outgoing
+    if continuing or len(tags) != 2 * sum(len(row.parts) for row in lines):
+        return None
+    return lines
+
+
+def review_dialogue_lines(text: str, rows: list[dict[str, Any]]) -> tuple[int, int | None]:
+    """Return missing logical rows and logical count for existing advisory findings."""
+    lines = read_h3_dialogue(text)
+    if lines is None:
+        return 0, None
+    available = [line.text.strip() for line in lines]
+    missing = 0
+    for row in rows:
+        raw = str(row.get("text") or "").strip()
+        if not raw:
+            continue
+        target = raw if raw in available else sanitize_h3_dialogue_text(raw) or raw
+        if target in available:
+            available.remove(target)
+        else:
+            missing += 1
+    return missing, len(lines)
 
 
 def sanitize_non_vocal_style_text(text: str) -> str:

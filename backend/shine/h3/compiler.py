@@ -8,6 +8,8 @@ from typing import Any
 from shine.asset_identity import character_reference_matches
 from shine.foundation.h3_audio import (
     DIEGETIC_SOUNDSCAPE_CONTRACT,
+    H3Dialogue,
+    read_h3_dialogue,
     sanitize_foley_sfx_text,
     sanitize_h3_camera_and_motion_text,
     sanitize_h3_dialogue_text,
@@ -220,7 +222,11 @@ NATIVE_MULTIMODAL_COMPILER_VERSION = "shine-h3-compiler/2.24.0"
 # subsequent story internal cuts to [Shot 3]+). Continuous ``last_frame``,
 # independent ``cut``, ``same_scene_cut``, I2VA/FL2VA, and all historical
 # versions (1.2.1..2.24.0) stay byte-identical for exact provenance replay.
-COMPILER_VERSION = "shine-h3-compiler/2.25.0"
+INTERNAL_CUT_V225_COMPILER_VERSION = "shine-h3-compiler/2.25.0"
+# Developer candidate, never selected by ordinary production. Keep the
+# released-version registry separate until blind review supports promotion.
+DIALOGUE_V226_COMPILER_VERSION = "shine-h3-compiler/2.26.0"
+COMPILER_VERSION = INTERNAL_CUT_V225_COMPILER_VERSION
 KNOWN_COMPILER_VERSIONS = (
     LEGACY_AUDIO_COMPILER_VERSION,
     LEGACY_STYLE_COMPILER_VERSION,
@@ -254,7 +260,7 @@ KNOWN_COMPILER_VERSIONS = (
     LEGACY_FL2VA_V222_COMPILER_VERSION,
     LEGACY_FL2VA_EMPTY_CLEAN_V223_COMPILER_VERSION,
     NATIVE_MULTIMODAL_COMPILER_VERSION,
-    COMPILER_VERSION,
+    INTERNAL_CUT_V225_COMPILER_VERSION,
 )
 #: Versions that keep the pre-1.4.0 summary/retention/camera/shot-text behaviour.
 LEGACY_SEMANTIC_VERSIONS = (
@@ -520,6 +526,7 @@ class _Context:
     fl2va_empty_clean_v223: bool = False
     native_multimodal_v224: bool = False
     internal_cut_preroll_v225: bool = False
+    native_dialogue: list[H3Dialogue] | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1060,10 +1067,42 @@ def _delivery_modifier(line: DialogueLine) -> str:
     return ""
 
 
-def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
+def _native_line(ctx: _Context, line: DialogueLine, *, final: bool) -> tuple[H3Dialogue, list[float]]:
+    """Project one frozen line into story blocks without changing its source clock."""
+    spoken = sanitize_h3_dialogue_text(line.text) or line.text
+    cuts = [cut.start_s for cut in ctx.spec.internal_cuts if line.start_s < cut.start_s < line.end_s]
+    offsets = line.cut_text_offsets or []
+    starts = [line.start_s]
+    parts = (spoken,)
+    if offsets:
+        bounds = [0, *offsets, len(spoken)]
+        if len(offsets) == len(cuts) and all(
+            0 <= a < b <= len(spoken) and spoken[a:b].strip() for a, b in zip(bounds, bounds[1:], strict=False)
+        ):
+            starts.extend(cuts)
+            parts = tuple(spoken[a:b] for a, b in zip(bounds, bounds[1:], strict=False))
+        else:
+            ctx.warnings.append(
+                f"At {_format_timestamp(line.start_s)}: ignored uncertain dialogue cut offsets; "
+                "kept the entire spoken line."
+            )
+    cutoff = bool(line.truncated_at_video_end and final and line.end_s == ctx.spec.duration_target_s)
+    if line.truncated_at_video_end and not cutoff:
+        ctx.warnings.append(
+            f"At {_format_timestamp(line.start_s)}: ignored truncation away from the end of the video."
+        )
+    speaker = ",".join(ctx.speaker_labels[name] for name in _speakers_of(line))
+    return H3Dialogue(speaker, ctx.project_language, parts, cutoff), starts
+
+
+def _dialogue_sentence(
+    ctx: _Context, line: DialogueLine, *, native: H3Dialogue | None = None,
+    part_index: int = 0, part_start: float | None = None,
+) -> str:
+    start_s = line.start_s if part_start is None else part_start
     language = _language_tag(line.text, ctx.project_language)
     speakers = _speakers_of(line)
-    visible_here = _visible_characters_at(ctx, line.start_s) if ctx.director_convergence_v221 else None
+    visible_here = _visible_characters_at(ctx, start_s) if ctx.director_convergence_v221 else None
     all_narrator = all(is_narrator_speaker(speaker) for speaker in speakers)
     offscreen_character = (
         ctx.director_convergence_v221
@@ -1091,6 +1130,24 @@ def _dialogue_sentence(ctx: _Context, line: DialogueLine) -> str:
             subject = "The off-screen narrator"
         else:
             subject = "The speaker"
+    if native is not None:
+        modifier = _delivery_modifier(line)
+        delivery = f", {modifier}," if modifier else ""
+        voiceover = all_narrator or offscreen_character
+        if labels and len(labels) < len(speakers):
+            subject += " and an off-screen voice"
+        verb = "says in an off-screen voiceover" if voiceover else (
+            "say together" if len(speakers) > 1 else "says"
+        )
+        sentence = (
+            f"At {_format_timestamp(start_s)}, {subject} ({native.speaker}){delivery} {verb}: "
+            f"<d>[{native.language}] {native.marked_part(part_index)}</d>"
+        )
+        if voiceover and visible_here:
+            sentence += " while the visible performers continue their actions with lips naturally closed."
+        if part_index:
+            sentence += " The voice continues seamlessly across the cut."
+        return sentence
     speaker = ", ".join(ctx.speaker_labels[name] for name in speakers)
     if ctx.native_multimodal_v224:
         voices = [item.label for item in ctx.manifest if item.use_as == ReferenceUse.AUDIO
@@ -1765,6 +1822,10 @@ def _performance_sentence(ctx: _Context) -> str:
             "details unfold naturally with full weight and non-vocal sound."
         )
     if ctx.spec.dialogue:
+        if ctx.native_dialogue is not None:
+            # The soundscape owns fidelity and language. Do not interrupt
+            # a continuing line or force a listener to hold still before speaking.
+            return "Listeners react naturally in silence." if len(_shot_visible_characters(ctx)) > 1 else ""
         if ctx.legacy_sound:
             return (
                 "Perform speech only for the timed dialogue blocks below. Between those lines, "
@@ -2158,7 +2219,10 @@ def _timeline_sentence(beats, *, ctx: _Context | None = None) -> str:
                 sentences.append(cleaned_cam.rstrip("."))
         if sentences:
             body = ". ".join(sentences)
-            opening = f"From {beat.start_s:.1f}s to {beat.end_s:.1f}s, "
+            # A pinned 39-frame prefix ends at 1.625 s. Preserve the same
+            # model-clock precision as its CUT, never shift a frozen window.
+            precision = 3 if ctx and ctx.native_dialogue is not None and ctx.spec.continuity.held_tail_frames else 1
+            opening = f"From {beat.start_s:.{precision}f}s to {beat.end_s:.{precision}f}s, "
             if ctx is not None and ctx.physical_continuity_v220:
                 performers = _window_performers(beat, _resolve_character_tokens(body, ctx), ctx)
                 if performers:
@@ -2553,15 +2617,16 @@ def _shot_text_thin(ctx: _Context) -> str:
     blocks: list[list[str]] = [[] for _ in range(len(cuts) + 1 + main_idx)]
     if has_preroll:
         cont_ref = next((ref for ref in ctx.manifest if ref.role == "continuity_derivative"), None)
+        precision = 3 if ctx.native_dialogue is not None and spec.continuity.held_tail_frames else 2
         if cont_ref is not None:
             blocks[0].append(
-                f"[Shot 1] From 0.00s to {preroll_s:.2f}s, open directly on {cont_ref.label} "
+                f"[Shot 1] From 0.00s to {preroll_s:.{precision}f}s, open directly on {cont_ref.label} "
                 "(the preceding shot's final frame), holding its exact framing, lighting, color grading, "
                 "and existing motion briefly with no spoken dialogue and no new story action."
             )
         else:
             blocks[0].append(
-                f"[Shot 1] From 0.00s to {preroll_s:.2f}s, briefly hold the preceding shot's closing "
+                f"[Shot 1] From 0.00s to {preroll_s:.{precision}f}s, briefly hold the preceding shot's closing "
                 "visual frame with its existing motion and lighting, with no spoken dialogue and no new story action."
             )
     for index, cut in enumerate(cuts, start=1):
@@ -2736,7 +2801,9 @@ def _shot_text_thin(ctx: _Context) -> str:
     facts = _scoped_story_facts(ctx, raw_zh_facts, list(facts))
 
     if ctx.acting_v25:
-        if environment:
+        # The soundtrack already carries sound.environment verbatim.  Leave
+        # visual setting facts and the established silent-scene scope alone.
+        if environment and (ctx.native_dialogue is None or not spec.dialogue):
             blocks[main_idx].append(f"The scene is set in {environment}.")
         blocks[main_idx].extend(_resolve_character_tokens(line, ctx) for line in _environment_sentences(ctx))
         if facts:
@@ -2746,7 +2813,7 @@ def _shot_text_thin(ctx: _Context) -> str:
             )
         if any(is_narrator_speaker(speaker) for speaker in ctx.speaker_order):
             blocks[main_idx].append(narrator_sentence())
-            if ctx.voiceover_lips_v217:
+            if ctx.voiceover_lips_v217 and ctx.native_dialogue is None:
                 blocks[main_idx].append("During narration-only lines, the visible performers keep their lips closed.")
         # Interleave timeline windows and timed dialogue chronologically per [Shot N]
         # block. On equal start_s, dialogue (kind_order=0) precedes the concurrent
@@ -2755,9 +2822,16 @@ def _shot_text_thin(ctx: _Context) -> str:
         # the spoken line.
         per_block_events: list[list[tuple[float, int, int, str]]] = [[] for _ in range(len(blocks))]
         for idx, line in enumerate(sorted(spec.dialogue, key=lambda item: item.start_s)):
-            per_block_events[block_of(line.start_s)].append(
-                (float(line.start_s), 0, idx, _dialogue_sentence(ctx, line))
-            )
+            if ctx.native_dialogue is not None:
+                row, starts = _native_line(ctx, line, final=idx == len(spec.dialogue) - 1)
+                ctx.native_dialogue.append(row)
+                for part, start in enumerate(starts):
+                    sentence = _dialogue_sentence(ctx, line, native=row, part_index=part, part_start=start)
+                    per_block_events[block_of(start)].append((start, 0, idx, sentence))
+            else:
+                per_block_events[block_of(line.start_s)].append(
+                    (float(line.start_s), 0, idx, _dialogue_sentence(ctx, line))
+                )
         for idx, beat in enumerate(sorted(spec.timeline, key=lambda item: item.start_s)):
             per_block_events[block_of(beat.start_s)].append(
                 (float(beat.start_s), 1, idx, _resolve_character_tokens(_timeline_sentence([beat], ctx=ctx), ctx))
@@ -2941,7 +3015,7 @@ def _diegetic_soundscape(
 def _soundscape(
     spec: ShotSpec, style: StyleBible, project_language: str = "", *,
     legacy_sound: bool = False, pre_anchor: bool = False, immersion_foley: bool = False,
-    empty_scene_env: bool = False,
+    empty_scene_env: bool = False, native_performance: bool = False,
 ) -> str:
     style = _prompt_style(spec, style)
     environment = spec.sound.get("environment", "").strip()
@@ -2949,6 +3023,8 @@ def _soundscape(
     if not spec.dialogue and not legacy_sound and not pre_anchor:
         environment = non_vocal_ambience_text(environment)
         ambience = non_vocal_ambience_text(ambience)
+    if native_performance and _prose_key(ambience) == _prose_key(environment):
+        ambience = ""
     if immersion_foley and not spec.dialogue:
         return _diegetic_soundscape(
             spec, environment, ambience, project_language.strip(), empty_scene_env=empty_scene_env,
@@ -2961,6 +3037,8 @@ def _soundscape(
     if not environment and not ambience:
         if spec.dialogue:
             sentences = [
+                # The frozen performance style is already present in the opening.
+                "Natural room ambience continues throughout the video." if native_performance else
                 f"Natural room ambience continues throughout the video, shaped by the frozen sound rule: "
                 f"{style.sound_performance}."
             ]
@@ -3624,8 +3702,53 @@ def _summary(ctx: _Context) -> str:
     )
 
 
+def _moving_references(ctx: _Context) -> set[str]:
+    """Limit state wording to visible, uniquely bound participants in a stated change.
+
+    The director already projects the world and state changes into ShotSpec. This
+    formatting step neither infers movement from prose nor computes an end state.
+    """
+    blocking = ctx.spec.blocking
+    if ctx.native_dialogue is None or not blocking or not blocking.state_changes:
+        return set()
+    tokens = ctx.spec.character_tokens
+    visible = _shot_visible_characters(ctx)
+    moving: set[str] = set()
+    for change in blocking.state_changes:
+        name = tokens.get(change.subject, change.subject)
+        if name not in visible or not (label := _label_for_character(name, ctx)):
+            continue
+        placements = [p for p in blocking.placements if tokens.get(p.character, p.character) == name]
+        placement = placements[0] if len(placements) == 1 else None
+        prop_changed = change.prop_state and (not placement or change.prop_state != placement.prop_state)
+        if (
+            change.movement.strip()
+            or (change.to_position.strip() and change.to_position.strip() != change.from_position.strip())
+            or (change.posture and (not placement or change.posture != _prose_key(placement.posture)))
+            or (change.facing.strip() and (not placement or change.facing.strip() != placement.facing))
+            or prop_changed
+        ):
+            moving.add(label)
+        if not prop_changed or not placement or len(placement.props) != 1:
+            continue
+        # A placement lists held items, not reference IDs. Accept only one
+        # exact, unique match; loose aliases or a second holder are ambiguous.
+        prop = _prose_key(placement.props[0])
+        if not prop or sum(_prose_key(x) == prop for p in blocking.placements for x in p.props) != 1:
+            continue
+        matches = [
+            item.label for item in ctx.manifest
+            if item.use_as == ReferenceUse.PICTURE and item.asset_role == "prop" and not item.frame_role
+            and prop == _prose_key(item.entity_id or "")
+        ]
+        if len(matches) == 1:
+            moving.add(matches[0])
+    return moving
+
+
 def _retention(ctx: _Context) -> str:
     lines: list[str] = []
+    moving = _moving_references(ctx)
     subject_index = 0
     for item in ctx.manifest:
         if item.label in ctx.subject_aliases:
@@ -3639,7 +3762,13 @@ def _retention(ctx: _Context) -> str:
             if ctx.thin_shell:
                 if ctx.anchored_v21:
                     if ctx.director_convergence_v221:
-                        if is_ssc_shot:
+                        if item.label in moving:
+                            lighting = " in the live scene lighting" if is_ssc_shot else ""
+                            lines.append(
+                                f"{item.label}: {marker} - same identity, face, hair, build and outfit when "
+                                f"visible only{lighting}; pose and placement follow the staged action."
+                            )
+                        elif is_ssc_shot:
                             lines.append(
                                 f"{item.label}: {marker} - same face, hair, and outfit when visible, "
                                 "integrated into live scene lighting."
@@ -3711,9 +3840,10 @@ def _retention(ctx: _Context) -> str:
                         "guides the opening framing and lighting from the preceding shot's final frame."
                     )
             elif ctx.anchored_v21 and item.asset_role == "prop":
+                movement = "; its handling and location follow the action" if item.label in moving else ""
                 lines.append(
                     f"{item.label} ({story_shot_tag} prop reference): fully_preserved - "
-                    "the prop keeps its reference appearance whenever visible."
+                    f"the prop keeps its reference appearance whenever visible{movement}."
                 )
             elif ctx.anchored_v21 and item.asset_role == "scene":
                 role_tag = str(item.role or "")
@@ -3945,6 +4075,10 @@ class H3PromptCompiler:
                 compiler_version == NATIVE_MULTIMODAL_COMPILER_VERSION
                 and mode == GenerationMode.REF2VA
             ),
+            native_dialogue=(
+                [] if compiler_version == DIALOGUE_V226_COMPILER_VERSION and mode == GenerationMode.REF2VA
+                else None
+            ),
             internal_cut_preroll_v225=(
                 mode == GenerationMode.REF2VA
                 and compiler_version not in LEGACY_2240_VERSIONS
@@ -3995,6 +4129,7 @@ class H3PromptCompiler:
                 spec, style, spoken_language, legacy_sound=legacy_sound, pre_anchor=pre_anchor,
                 immersion_foley=immersion_foley_v29,
                 empty_scene_env=ctx.native_multimodal_v224 and _shot_explicitly_empty(ctx),
+                native_performance=ctx.native_dialogue is not None and not _shot_explicitly_empty(ctx),
             )
             sections["non_diegetic_music"] = _music(
                 spec, legacy_audio=legacy_audio, legacy_sound=legacy_sound, immersion_foley=immersion_foley_v29,
@@ -4005,7 +4140,10 @@ class H3PromptCompiler:
             prompt = "\n\n".join(f"{name}:\n{sections[name]}" for name in REF_SECTION_ORDER)
             section_order = REF_SECTION_ORDER
 
-        if not legacy_audio and re.findall(r"</?d\s*>", prompt, flags=re.I) != ["<d>", "</d>"] * len(spec.dialogue):
+        if ctx.native_dialogue is not None:
+            if read_h3_dialogue(prompt, strict=True) != ctx.native_dialogue:
+                raise PromptCompilationError("H3_DIALOGUE_TAGS", "Dialogue differs from the frozen logical lines")
+        elif not legacy_audio and re.findall(r"</?d\s*>", prompt, flags=re.I) != ["<d>", "</d>"] * len(spec.dialogue):
             raise PromptCompilationError("H3_DIALOGUE_TAGS", "Only structured dialogue may emit dialogue tags")
 
         defined = {item.label for item in manifest}
@@ -4047,7 +4185,10 @@ class H3PromptCompiler:
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         return CompiledPrompt(
             mode=mode,
-            compiler_version=compiler_version if compiler_version in KNOWN_COMPILER_VERSIONS else COMPILER_VERSION,
+            compiler_version=(
+                compiler_version if compiler_version in (*KNOWN_COMPILER_VERSIONS, DIALOGUE_V226_COMPILER_VERSION)
+                else COMPILER_VERSION
+            ),
             rule_version=RULE_VERSION,
             skill_sha256=SKILL_SHA256,
             base_rule_sha256=BASE_RULE_SHA256,

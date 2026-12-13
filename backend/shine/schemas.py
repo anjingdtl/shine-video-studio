@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -178,6 +179,33 @@ class DialogueLine(APIModel):
         description="Seconds from the start of the containing beat or shot; must fit inside the planned shot duration.",
     )
     delivery: VocalDelivery | None = None
+    cut_text_offsets: list[int] | None = Field(
+        default=None,
+        description="Only explicit source boundaries: Unicode indices in sanitized text, in story-cut order. "
+                    "Omit if unspecified; never estimate from timing.",
+    )
+    truncated_at_video_end: bool | None = Field(
+        default=None,
+        description="Only explicit speech interrupted by the video ending, not punctuation or a pause.",
+    )
+
+    @field_validator("cut_text_offsets", mode="before")
+    @classmethod
+    def _explicit_offsets(cls, value):
+        # Optional direction is not a production requirement. Avoid Pydantic's
+        # coercion of 1.0, '1' or True into an invented Unicode boundary.
+        if value is None or (isinstance(value, list) and all(type(n) is int for n in value)):
+            return value
+        logging.getLogger(__name__).warning("Ignored malformed dialogue cut offsets; preserving the whole line")
+        return None
+
+    @field_validator("truncated_at_video_end", mode="before")
+    @classmethod
+    def _explicit_truncation(cls, value):
+        if value is None or isinstance(value, bool):
+            return value
+        logging.getLogger(__name__).warning("Ignored non-boolean truncation; preserving the whole line")
+        return None
 
     @model_serializer(mode="wrap")
     def _omit_empty_delivery(self, handler):
@@ -185,6 +213,10 @@ class DialogueLine(APIModel):
         if isinstance(data, dict):
             if self.delivery is None or self.delivery.is_empty() or not data.get("delivery"):
                 data.pop("delivery", None)
+            if not self.cut_text_offsets:
+                data.pop("cut_text_offsets", None)
+            if not self.truncated_at_video_end:
+                data.pop("truncated_at_video_end", None)
         return data
 
     @model_validator(mode="after")

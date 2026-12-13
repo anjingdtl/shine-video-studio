@@ -21,6 +21,36 @@ _COMPLETE = (
 )
 
 
+def test_native_split_line_and_user_language_survive_draft_and_freeze_verbatim(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        project_id, shots = _prepare_two_shots_materials_ready(client)
+        shot_id = shots[0]["id"]
+        prefix = f"/api/v1/manual4/projects/{project_id}/shots/{shot_id}/prompt"
+        raw = (
+            "  [Shot 1] The sign reads 「等你」. Do not change the user's own phrasing. "
+            "Both (S1,S2) say together: <d>[Chinese] 我一定<scenetrans></d>\n"
+            "[Shot 2] At 00:03.000, hard cut. The same voices (S1,S2) continue seamlessly across the cut: "
+            "<d>[Chinese] <scenetrans>会回来。<cutoff></d>  \n"
+        )
+        expected = hashlib.sha256(raw.encode()).hexdigest()
+        draft = client.put(prefix + "/draft", headers=LOCAL_ACTION_HEADERS, json={"prompt_text": raw})
+        assert draft.status_code == 200, draft.text
+        assert draft.json()["prompt"]["prompt_text"] == raw
+        preview = client.put(prefix + "/draft", headers=LOCAL_ACTION_HEADERS, json={
+            "operation": "preview", "prompt_text": raw,
+        })
+        assert preview.status_code == 200, preview.text
+        frozen = client.post(prefix + "/freeze", headers=LOCAL_ACTION_HEADERS, json={})
+        assert frozen.status_code == 200, frozen.text
+        row = frozen.json()["prompt"]
+        assert row["prompt_text"] == raw and row["prompt_sha256"] == expected
+        with app.state.m4_session_factory() as db:
+            actual = db.get(M4ManualPromptRevision, row["id"])
+            assert actual.prompt_text == raw and actual.prompt_sha256 == expected
+            assert actual.reference_manifest_sha256 == row["reference_manifest_sha256"]
+
+
 def test_stage3_microfix_only_saves_an_explicit_revision(tmp_path):
     app, _ = _setup_m4_client(tmp_path)
     with TestClient(app) as client:

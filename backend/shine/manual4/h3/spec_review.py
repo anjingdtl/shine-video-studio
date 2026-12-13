@@ -14,6 +14,8 @@ from shine.foundation.h3_audio import (
     find_h3_antipitfall_findings,
     has_narrator_contract,
     has_narrator_dialogue,
+    review_dialogue_lines,
+    visual_h3_timeline,
 )
 
 BASE_SECTION_ORDER = ("integrated_multimodal_description", "overall_soundscape", "non_diegetic_music")
@@ -299,22 +301,22 @@ def review_h3_prompt(
         )
 
     rows = [dict(row) for row in (dialogue or ()) if isinstance(row, dict)]
-    missing_lines = [str(row.get("text") or "") for row in rows if row.get("text") and str(row["text"]) not in text]
+    missing_lines, line_count = review_dialogue_lines(text, rows)
     if missing_lines:
         findings.append(
             _finding(
                 "H3_DIALOGUE",
-                f"分镜中有 {len(missing_lines)} 句台词未包含在提示词内。",
+                f"分镜中有 {missing_lines} 句台词未包含在提示词内。",
                 field="dialogue",
             )
         )
     if rows:
-        tag_count = len(re.findall(r"</?d\s*>", text, flags=re.I))
-        if tag_count != 2 * len(rows):
+        if line_count != len(rows):
             findings.append(
                 _finding(
                     "H3_DIALOGUE",
-                    f"对白标签 <d></d> 数量（{tag_count}）与台词数（{len(rows)}）不一致。",
+                    "对白标签或跨切点的连接标记不成对。" if line_count is None else
+                    f"对白标签还原的台词数（{line_count}）与分镜台词数（{len(rows)}）不一致。",
                     field="dialogue",
                 )
             )
@@ -333,12 +335,7 @@ def review_h3_prompt(
     if duration_s is not None:
         if not 4.0 <= float(duration_s) <= 15.0:
             findings.append(_finding("H3_LIMITS", "H3 单镜时长通常为 4–15 秒。"))
-        visual = re.sub(
-            r"At \d{2}:\d{2}\.\d{3}, [^\n]*?\([^)]*\)(?:,\s*(?:in|with) [^\n]*?)?\s+(?:says|speaks):\s*<d>.*?</d>",
-            "",
-            text,
-            flags=re.S,
-        )
+        visual = visual_h3_timeline(text)
         times = [int(m) * 60 + float(s) for m, s in _TIMESTAMP.findall(visual)]
         if times:
             if times != sorted(times) or len(set(times)) != len(times):

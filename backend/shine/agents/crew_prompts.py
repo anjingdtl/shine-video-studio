@@ -15,6 +15,7 @@ Shine's own words because the official guide text is not redistributed here.
 
 from __future__ import annotations
 
+from shine.h3.compiler import COMPILER_VERSION, DIALOGUE_V226_COMPILER_VERSION
 from shine.literary.drama import (
     filmability_iron_rules_guidance,
     max_beat_speech_seconds,
@@ -31,6 +32,15 @@ SCENE_BOARD_REPAIR_OUTPUT = (
 
 # The official H3 constraints that every crew output must survive.  Each line
 # names the rule id of the locked pack so a rejection can be traced back to it.
+_DIALOGUE_DIRECTION = (
+    "Rule H3_DIALOGUE: keep one structured entry per original spoken line with its exact text and speakers; "
+    "never merge, paraphrase or insert tags. Only preserve cut_text_offsets or truncated_at_video_end "
+    "when explicitly specified in the source; never infer them from timing, punctuation or word count. "
+) if COMPILER_VERSION == DIALOGUE_V226_COMPILER_VERSION else (
+    "Rule H3_DIALOGUE: every original spoken line stays inside one language-tagged dialogue block, "
+    "one block per original line; never merge two lines into one block, never paraphrase one. "
+)
+
 H3_ALIGNMENT = (
     "The final H3 prompt is compiled by the deterministic compiler from the frozen Style Bible, "
     "your structured proposal and the approved reference manifest; you never write the prompt text. "
@@ -42,8 +52,7 @@ H3_ALIGNMENT = (
     "language only for spoken lines and visible on-screen text. "
     "Rule H3_TIMING: cut times increase inside a segment and every spoken line fits inside its own "
     "target interval. "
-    "Rule H3_DIALOGUE: every original spoken line stays inside one language-tagged dialogue block, "
-    "one block per original line; never merge two lines into one block, never paraphrase one. "
+    f"{_DIALOGUE_DIRECTION}"
     "Rule H3_LIMITS: one render segment lasts 4 to 15 seconds and carries at most 9 image references, "
     "3 video references, 3 audio references and 12 references in total. "
     "Rule H3_LABELS: every reference you name must be one of the approved assets listed in the "

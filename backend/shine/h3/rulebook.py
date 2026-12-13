@@ -12,11 +12,12 @@ from typing import Any, Literal
 from pydantic import Field
 from sqlalchemy.orm import Session
 
-from shine.foundation.h3_audio import sanitize_h3_dialogue_text
+from shine.foundation.h3_audio import read_h3_dialogue, sanitize_h3_dialogue_text, visual_h3_timeline
 from shine.h3.compiler import (
     BASE_RULE_SHA256,
     BASE_SECTION_ORDER,
     COMPILER_VERSION,
+    DIALOGUE_V226_COMPILER_VERSION,
     LEGACY_ANCHORED_COMPILER_VERSION,
     LEGACY_ANCHORED_TOKENS_COMPILER_VERSION,
     LEGACY_PRE_ANCHOR_COMPILER_VERSION,
@@ -665,6 +666,7 @@ class H3RulebookRegistry:
             reject("SHINE_PROVENANCE", "rulepack_hash", "Request rule pin does not match the project lock")
         warnings: list[RuleViolation] = []
         replayed_variant: str | None = None
+        compiled = None
         try:
             # The single compiler is also the verifier: arbitrary agent strings cannot be submitted.
             compiled, replayed_variant = recompile_for_provenance(
@@ -720,15 +722,30 @@ class H3RulebookRegistry:
             replayed_variant == LEGACY_PRE_SANITIZE_COMPILER_VERSION
             or request.compiler_version in (*LEGACY_SEMANTIC_VERSIONS, LEGACY_PRE_SANITIZE_COMPILER_VERSION)
         )
-        for line in request.shot_spec.dialogue:
-            expected_text = line.text if uses_raw_line else (sanitize_h3_dialogue_text(line.text) or line.text)
-            if expected_text not in text or line.end_s > request.expected_duration_s:
-                reject("H3_DIALOGUE", "shot_spec.dialogue", "Dialogue changed, missing, or outside duration")
+        native = (
+            request.compiler_version == DIALOGUE_V226_COMPILER_VERSION
+            and request.generation_mode == GenerationMode.REF2VA
+        )
+        if native:
+            lines = read_h3_dialogue(text, strict=True)
+            expected = sorted(request.shot_spec.dialogue, key=lambda item: item.start_s)
+            if (
+                lines is None or compiled is None
+                or lines != read_h3_dialogue(compiled.prompt, strict=True)
+                or [row.text for row in lines] != [sanitize_h3_dialogue_text(row.text) or row.text for row in expected]
+                or any(row.end_s > request.expected_duration_s for row in expected)
+            ):
+                reject("H3_DIALOGUE", "shot_spec.dialogue", "Logical speech differs from the frozen dialogue")
+        else:
+            for line in request.shot_spec.dialogue:
+                expected_text = line.text if uses_raw_line else (sanitize_h3_dialogue_text(line.text) or line.text)
+                if expected_text not in text or line.end_s > request.expected_duration_s:
+                    reject("H3_DIALOGUE", "shot_spec.dialogue", "Dialogue changed, missing, or outside duration")
         # Dialogue intervals are validated above. Their timestamps may precede
         # editorial cuts even though the compiler appends dialogue after visuals.
         # A chorus line credits several speakers in one sentence, so the
         # sentence may carry more than one reference label.
-        visual_timeline = DIALOGUE_SENTENCE_RE.sub("", text)
+        visual_timeline = visual_h3_timeline(text) if native else DIALOGUE_SENTENCE_RE.sub("", text)
         times = [int(m) * 60 + float(s) for m, s in re.findall(r"At (\d{2}):(\d{2}\.\d{3})", visual_timeline)]
         if times != sorted(set(times)) or any(t <= 0 or t >= request.expected_duration_s for t in times):
             reject("H3_TIMING", "compiled_prompt", "Cut timestamps are not increasing inside the duration")

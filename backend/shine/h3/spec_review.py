@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from shine.foundation.h3_audio import find_h3_antipitfall_findings, sanitize_h3_dialogue_text
+from shine.foundation.h3_audio import find_h3_antipitfall_findings, review_dialogue_lines, visual_h3_timeline
 from shine.h3.compiler import BASE_SECTION_ORDER, LABEL_PATTERN, REF_SECTION_ORDER
 from shine.h3.narrator import is_narrator_speaker
 
@@ -155,32 +155,25 @@ def review_h3_prompt(
         ))
 
     rows = _dialogue_fields(dialogue)
-    missing_lines = []
-    for row in rows:
-        raw = str(row.get("text") or "")
-        if not raw:
-            continue
-        cleaned = sanitize_h3_dialogue_text(raw) or raw
-        if raw not in text and cleaned not in text:
-            missing_lines.append(raw)
+    missing_lines, line_count = review_dialogue_lines(text, rows)
     if missing_lines:
         findings.append(_finding(
             "H3_DIALOGUE",
-            f"有 {len(missing_lines)} 句台词没有出现在提示词里，H3 不会把它们说出来",
+            f"有 {missing_lines} 句台词没有出现在提示词里，H3 不会把它们说出来",
             field="dialogue",
         ))
-    tag_count = len(re.findall(r"</?d\s*>", text, flags=re.I))
-    if tag_count != 2 * len(rows):
+    if line_count != len(rows):
         findings.append(_finding(
             "H3_DIALOGUE",
-            f"对白标签数量（{tag_count}）与台词行数（{len(rows)}）不匹配；每句台词应各有一对 <d></d>",
+            "对白标签或跨切点的连接标记不成对。" if line_count is None else
+            f"对白标签还原的台词数（{line_count}）与分镜台词数（{len(rows)}）不一致。",
             field="dialogue",
         ))
 
     if duration_s is not None:
         if not 4 <= float(duration_s) <= 15:
             findings.append(_finding("H3_LIMITS", "H3 单段生成只支持 4–15 秒"))
-        visual = DIALOGUE_SENTENCE_RE.sub("", text)
+        visual = visual_h3_timeline(text)
         times = [int(m) * 60 + float(s) for m, s in _TIMESTAMP.findall(visual)]
         if times:
             if times != sorted(times) or len(set(times)) != len(times):
