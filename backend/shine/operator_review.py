@@ -138,7 +138,7 @@ def context(db, settings, job_id: str):
         or attempt.request_fingerprint != job_fingerprint(job.request)
         or (attempt.request_snapshot and attempt.request_snapshot != job.request)
         or artifact.is_mock
-        or job.provider != "comfyui"
+        or job.provider not in {"comfyui", "tela"}
         or not job.provider_job_id
         or attempt.provider_job_id != job.provider_job_id
         or (artifact.provenance or {}).get("prompt_id") != job.provider_job_id

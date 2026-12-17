@@ -620,6 +620,7 @@ def _create_series_for_batch(
     binding = manifest.get("binding") or {}
     policy = manifest.get("policy") or {}
     frozen_strategy = binding.get("strategy")
+    pkg_provider = str(binding.get("provider") or "comfyui")
     profile = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
     if profile is None and frozen_strategy is None:
         raise RunBlocked("WORKFLOW_PROFILE_MISSING")
@@ -667,8 +668,24 @@ def _create_series_for_batch(
                     raise RunBlocked("SHOT_GENERATION_CONTRACT_TAMPERED", shot_id)
                 if eff_sha not in checked_shas:
                     checked_shas.add(eff_sha)
-                    if strategy_blockers(eff_contract, db, settings):
+                    if pkg_provider == "tela":
+                        from shine.strategy import render_backend_blockers
+
+                        if render_backend_blockers(
+                            "tela", eff_contract, db, settings,
+                            shots_non_ref2va=[shot_id] if eff_contract.generation_mode != "Ref2VA" else None,
+                        ):
+                            raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH", shot_id) from None
+                    elif strategy_blockers(eff_contract, db, settings):
                         raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH", shot_id) from None
+        elif pkg_provider == "tela":
+            from shine.strategy import render_backend_blockers
+
+            if render_backend_blockers(
+                "tela", strategy_contract, db, settings,
+                shots_non_ref2va=["package"] if strategy_contract.generation_mode != "Ref2VA" else None,
+            ):
+                raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH") from None
         elif strategy_blockers(strategy_contract, db, settings):
             raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH") from None
     project = db.get(Project, run.project_id)
@@ -694,7 +711,7 @@ def _create_series_for_batch(
 
     body = CreateJob(
         shot_id=in_order[0].id,
-        provider=RenderProvider.COMFYUI,
+        provider=RenderProvider.TELA if pkg_provider == "tela" else RenderProvider.COMFYUI,
         workflow_profile_id=profile.id if profile is not None else None,
         strategy=frozen_strategy,
         generation_mode=mode,

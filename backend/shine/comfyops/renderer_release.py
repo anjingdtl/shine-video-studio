@@ -78,7 +78,7 @@ def _valid_process(process: Any) -> bool:
         and isinstance(process.get("birth"), str)
         and bool(process["birth"])
         and isinstance(process.get("job_name"), str)
-        and bool(re.fullmatch(r"Local\\ShineHandoff-[a-f0-9]{32}", process["job_name"]))
+        and bool(re.fullmatch(r"Local\\Shine(?:Tela)?Handoff-[a-f0-9]{32}", process["job_name"]))
     )
 
 
@@ -566,6 +566,17 @@ def release_managed_processes_guarded(factory, *, actor: str, reason: str,
             except Exception as exc:  # noqa: BLE001
                 report["refused"].append({
                     "id": "comfyui-mv", "outcome": "unverified",
+                    "reason": getattr(exc, "detail", None) or str(exc),
+                })
+            from shine.tela.managed_server import reconcile_tela_renderer
+
+            try:
+                tela_res = reconcile_tela_renderer(factory, data_dir, interrupt=interrupt)
+                if tela_res.get("reconciled"):
+                    report["stopped"].append({"kind": "renderer", "id": "tela", "outcome": "stopped"})
+            except Exception as exc:  # noqa: BLE001
+                report["refused"].append({
+                    "id": "tela", "outcome": "unverified",
                     "reason": getattr(exc, "detail", None) or str(exc),
                 })
     return report

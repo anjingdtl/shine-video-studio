@@ -696,6 +696,173 @@ def fl2va_options(db=None, settings=None) -> dict:
     }
 
 
+def render_backends_options(db=None, settings=None) -> list[dict]:
+    """Unified execution backend matrix shared by 4-stage, 7-stage, and setup projections."""
+    tela_state = None
+    if db is not None:
+        from shine.tela.binding import tela_machine_readiness
+
+        tela_state = tela_machine_readiness(db, settings)
+    tela_ref = ((tela_state or {}).get("capabilities") or {}).get("ref2va_independent") or {}
+    tela_avail = bool(tela_ref.get("available"))
+    return [
+        {
+            "provider": "comfyui",
+            "label": "ComfyUI（默认）",
+            "default": True,
+            "available": True,
+            "status": "AVAILABLE",
+            "supported_modes": ["Ref2VA", "I2VA", "L2VA", "FL2VA"],
+            "supported_accelerators": list(ACCELERATORS.keys()),
+            "supports_continuity": True,
+            "supports_second_pass": True,
+            "supports_upscale_in_production": True,
+            "supports_loras": True,
+            "blockers": [],
+        },
+        {
+            "provider": "tela",
+            "label": "Tela 本地原生推理（独立 Ref2VA）",
+            "default": False,
+            "bound": bool((tela_state or {}).get("bound")),
+            "available": tela_avail,
+            "status": tela_ref.get("status") or "UNBOUND",
+            "version": ((tela_state or {}).get("binary") or {}).get("version"),
+            "supported_modes": ["Ref2VA"],
+            "supported_accelerators": ["native20"],
+            "supports_continuity": False,
+            "supports_second_pass": False,
+            "supports_upscale_in_production": False,
+            "supports_loras": False,
+            "blockers": list(tela_ref.get("blockers") or []),
+            "limitations": [
+                "当前开放独立单采 Ref2VA（native20 · 20 步 Euler）。",
+                (
+                    "跨镜原始潜变量接续（读前镜或为后镜保存尾段）、PDD8、二采、制片期超分、"
+                    "LoRA 与首尾帧仍由 ComfyUI 执行。"
+                ),
+            ],
+        },
+    ]
+
+
+def render_backend_blockers(
+    provider: str,
+    strategy: GenerationStrategy,
+    db=None,
+    settings=None,
+    *,
+    shots_needing_continuity: list[str] | None = None,
+    shots_needing_tail_save: list[str] | None = None,
+    shots_non_ref2va: list[str] | None = None,
+    shots_with_motion_loras: list[str] | None = None,
+) -> list[dict]:
+    """Single adjudication point for execution-backend compatibility across 4-stage & 7-stage.
+
+    Shot requirements (mode, continuity reads, tail-latent writes, LoRAs) are
+    always computed BEFORE calling this function — never stripped to fit a backend.
+    """
+    norm = str(provider or "comfyui").strip().lower()
+    if norm != "tela":
+        return []
+    blockers: list[dict] = []
+    if db is not None:
+        from shine.tela.binding import tela_machine_readiness
+
+        tela = tela_machine_readiness(db, settings)
+        ref_cap = (tela.get("capabilities") or {}).get("ref2va_independent") or {}
+        if not ref_cap.get("available"):
+            causes = list(ref_cap.get("blockers") or tela.get("blockers") or [])
+            msg = (
+                str(causes[0].get("detail"))
+                if causes and isinstance(causes[0], dict) and causes[0].get("detail")
+                else "本机 Tela 独立 Ref2VA 能力未就绪，请在基础配置核对绑定与复用权重。"
+            )
+            blockers.append({
+                "code": "TELA_BACKEND_UNAVAILABLE",
+                "provider": "tela",
+                "message": msg,
+                "causes": causes,
+            })
+    if shots_needing_tail_save:
+        joined = "、".join(shots_needing_tail_save)
+        blockers.append({
+            "code": "TELA_CONTINUITY_UNSUPPORTED",
+            "provider": "tela",
+            "shots": list(shots_needing_tail_save),
+            "message": (
+                f"镜头 {joined} 需为后续镜头保存原始尾段潜变量。"
+                "当前 Tela v0.5.23 HTTP 接口不支持原始尾段交接，请为本批选择 ComfyUI。"
+            ),
+        })
+    if shots_needing_continuity:
+        joined = "、".join(shots_needing_continuity)
+        blockers.append({
+            "code": "TELA_CONTINUITY_UNSUPPORTED",
+            "provider": "tela",
+            "shots": list(shots_needing_continuity),
+            "message": (
+                f"镜头 {joined} 依赖跨镜接续（读前镜尾段或同场切接续参考）。"
+                "当前 Tela 仅开放真正独立的 Ref2VA 镜头，请为本批选择 ComfyUI。"
+            ),
+        })
+    if shots_non_ref2va:
+        joined = "、".join(shots_non_ref2va)
+        blockers.append({
+            "code": "TELA_MODE_UNSUPPORTED",
+            "provider": "tela",
+            "shots": list(shots_non_ref2va),
+            "message": (
+                f"镜头 {joined} 使用非 Ref2VA 模式（I2VA/L2VA/FL2VA），"
+                "当前 Tela 仅开放独立 Ref2VA，请选择 ComfyUI。"
+            ),
+        })
+    if strategy.model_variant_id != INT8_VARIANT_ID:
+        blockers.append({
+            "code": "TELA_VARIANT_UNSUPPORTED",
+            "provider": "tela",
+            "variant_id": strategy.model_variant_id,
+            "message": f"Tela 首期仅复用 {INT8_VARIANT_ID} 基线权重，不支持 {strategy.model_variant_id}。",
+        })
+    if strategy.accelerator_id != "native20":
+        blockers.append({
+            "code": "TELA_ACCELERATOR_UNSUPPORTED",
+            "provider": "tela",
+            "accelerator_id": strategy.accelerator_id,
+            "message": (
+                f"Tela 当前仅开放基础配方 native20（20 步 Euler），不支持 {strategy.accelerator_id}。"
+                "请切换至 native20，或改选 ComfyUI 执行 PDD8。"
+            ),
+        })
+    if strategy.second_pass.enabled:
+        blockers.append({
+            "code": "TELA_SECOND_PASS_UNSUPPORTED",
+            "provider": "tela",
+            "message": "Tela 当前不支持二次采样精修（标准二采 / LMS），请关闭二采或改选 ComfyUI。",
+        })
+    if strategy.upscale.enabled:
+        blockers.append({
+            "code": "TELA_IN_PRODUCTION_UPSCALE_UNSUPPORTED",
+            "provider": "tela",
+            "message": "Tela 不支持制片期单镜超分；如需 Tela 超分，请关闭制片期超分并在验收后高清化面板选用 Tela。",
+        })
+    if strategy.style_loras:
+        blockers.append({
+            "code": "TELA_LORA_UNSUPPORTED",
+            "provider": "tela",
+            "message": "Tela 首期基础配方暂未开放风格 LoRA，请清除风格 LoRA 或改选 ComfyUI。",
+        })
+    if shots_with_motion_loras:
+        joined = "、".join(shots_with_motion_loras)
+        blockers.append({
+            "code": "TELA_LORA_UNSUPPORTED",
+            "provider": "tela",
+            "shots": list(shots_with_motion_loras),
+            "message": f"镜头 {joined} 配置了动作 LoRA，Tela 首期基础配方暂未开放动作 LoRA，请改选 ComfyUI。",
+        })
+    return blockers
+
+
 def strategy_options(db, settings=None) -> dict:
     """The full option matrix the director UI renders."""
     sp_blockers = _optional_capability_blockers(db, settings, "second_pass")
@@ -705,6 +872,7 @@ def strategy_options(db, settings=None) -> dict:
     return {
         "model_variants": model_variant_options(),
         "accelerators": accelerator_options(db, settings),
+        "render_backends": render_backends_options(db, settings),
         "fl2va": fl2va_options(db, settings),
         "second_pass": {
             "supported": not sp_blockers,

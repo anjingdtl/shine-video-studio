@@ -638,6 +638,44 @@ def relayvsr_machine_readiness(db, settings=None, *,
             "blockers": blockers}
 
 
+def post_upscale_backends_readiness(db, settings=None, *, installation=_RELAYVSR_INSTALLATION_UNSET) -> dict[str, Any]:
+    """Per-backend readiness for post-delivery RelayVSR X2 (ComfyUI vs optional Tela).
+
+    Never conflates the two backends: ComfyUI readiness requires ComfyUI nodes +
+    weights, while Tela readiness requires a bound Tela binary + reused weights.
+    """
+    from shine.tela.binding import tela_machine_readiness
+
+    if installation is _RELAYVSR_INSTALLATION_UNSET:
+        installation = resolve_installation(db, settings)["selected"]
+    comfy = relayvsr_machine_readiness(db, settings, installation=installation)
+    tela = tela_machine_readiness(db, settings, installation=installation)
+    tela_up = (tela.get("capabilities") or {}).get("post_upscale") or {}
+    return {
+        "default_backend": "comfyui",
+        "available": bool(comfy.get("available")) or bool(tela_up.get("available")),
+        "backends": {
+            "comfyui": {
+                "backend": "comfyui",
+                "label": "ComfyUI（默认）",
+                "available": bool(comfy.get("available")),
+                "status": comfy.get("status") or "BLOCKED",
+                "blockers": list(comfy.get("blockers") or []),
+            },
+            "tela": {
+                "backend": "tela",
+                "label": "Tela（本地原生推理）",
+                "bound": bool(tela.get("bound")),
+                "available": bool(tela_up.get("available")),
+                "status": tela_up.get("status") or "UNBOUND",
+                "version": (tela.get("binary") or {}).get("version"),
+                "blockers": list(tela_up.get("blockers") or []),
+            },
+        },
+        "tela": tela,
+    }
+
+
 def _find_model_file_in_family(models_root: Path, family: str, expected_name: str, declared: dict) -> Path | None:
     """Locate one safetensors file inside a ComfyUI model family directory (case-insensitive leaf)."""
     from shine.comfyops.existing_installation import model_family_directories
@@ -1644,8 +1682,10 @@ def summary(db, settings, *, project_id: str | None = None,
         if isinstance(adv, dict) and adv.get("code")
     })
     from shine.production_mode import machine_verdict
+    from shine.tela.binding import tela_machine_readiness
 
     verdict = machine_verdict(db, settings, report=report or None)
+    tela_readiness = tela_machine_readiness(db, settings, installation=selected)
     return {
         "snapshot_version": SNAPSHOT_VERSION,
         "computed_at": utcnow().isoformat(),
@@ -1654,6 +1694,7 @@ def summary(db, settings, *, project_id: str | None = None,
         "installation": installation,
         "capabilities": capabilities,
         "optional_capabilities": optional_capabilities_overview(db, settings),
+        "tela": tela_readiness,
         "progress": progress,
         "primary_capability": primary["key"],
         "action_required": action_required,

@@ -423,6 +423,7 @@ def build_package(
     created_by: str = "user",
     settings=None,
     strategy: dict[str, Any] | None = None,
+    provider: str = "comfyui",
 ) -> DirectorPackageVersion:
     """Snapshot the current confirmed project state into a new package revision.
 
@@ -492,6 +493,15 @@ def build_package(
         problems = validate_episode_coverage(plan_payload, coverage_scope)
     if problems:
         raise HTTPException(409, {"code": "DIRECTOR_EPISODE_PLAN_STALE", "problems": problems})
+
+    provider_norm = (provider or "comfyui").strip().lower()
+    if provider_norm not in {"comfyui", "tela"}:
+        raise HTTPException(422, {"code": "INVALID_RENDER_PROVIDER", "message": f"不支持的执行后端：{provider}"})
+    if provider_norm == "tela" and strategy is None:
+        raise HTTPException(409, {
+            "code": "STRATEGY_BLOCKED",
+            "message": "Tela 后端仅支持动态生产策略（native20 独立 Ref2VA），不支持静态 ComfyUI 工作流方案。",
+        })
 
     profile = None
     strategy_contract = None
@@ -639,10 +649,33 @@ def build_package(
     # unavailable Ref2VA LMS) refuse here by name without silent substitution.
     if strategy_contract is not None:
         from shine.comfyops.loras import StyleLoraError, evaluate_style_lora_selection
-        from shine.strategy import GenerationStrategy, StyleLoraConfig, strategy_blockers
+        from shine.strategy import (
+            GenerationStrategy,
+            StyleLoraConfig,
+            render_backend_blockers,
+            strategy_blockers,
+        )
+
+        # Track which shots are followed by a continuity shot so Tela blocks both
+        # shot 1 (tail-latent producer) and shot 2+ (continuity consumer) by name.
+        continued_predecessor_ids: set[str] = set()
+        if provider_norm == "tela":
+            for episode in episodes:
+                ep_shots = episode["shots"]
+                for idx_s, s_entry in enumerate(ep_shots):
+                    s_mode = str(s_entry.get("continuity_mode") or "cut")
+                    if s_mode != "cut":
+                        s_row = by_id.get(s_entry["shot_id"])
+                        if s_row is not None:
+                            s_spec = ShotSpec.model_validate(s_row.spec)
+                            if s_spec.continuity.previous_shot_id:
+                                continued_predecessor_ids.add(s_spec.continuity.previous_shot_id)
+                            elif idx_s > 0:
+                                continued_predecessor_ids.add(ep_shots[idx_s - 1]["shot_id"])
 
         normalized_base_loras: list[StyleLoraConfig] | None = None
         checked_shas: set[str] = set()
+        tela_blockers: list[dict[str, Any]] = []
         for episode in episodes:
             for shot_entry in episode["shots"]:
                 gen = shot_entry.get("generation") or {}
@@ -653,6 +686,25 @@ def build_package(
                 if raw_eff is None:
                     continue
                 eff_strategy = GenerationStrategy.model_validate(raw_eff)
+                if provider_norm == "tela":
+                    shot_mode_val = str(gen.get("mode") or eff_strategy.generation_mode or "Ref2VA")
+                    cont_mode = str(shot_entry.get("continuity_mode") or "cut")
+                    motion_list = ((gen.get("motion_lora_resolution") or {}).get("motion_loras") or [])
+                    shot_label = str(shot_entry.get("name") or shot_entry.get("shot_id") or "")
+                    shot_tela_blockers = render_backend_blockers(
+                        "tela",
+                        eff_strategy,
+                        db,
+                        settings,
+                        shots_needing_continuity=[shot_label] if cont_mode != "cut" else None,
+                        shots_needing_tail_save=(
+                            [shot_label] if shot_entry.get("shot_id") in continued_predecessor_ids else None
+                        ),
+                        shots_non_ref2va=[shot_label] if shot_mode_val != "Ref2VA" else None,
+                        shots_with_motion_loras=[shot_label] if motion_list else None,
+                    )
+                    tela_blockers.extend(shot_tela_blockers)
+                    continue
                 if eff_strategy.style_loras:
                     try:
                         resolved_loras = evaluate_style_lora_selection(
@@ -687,6 +739,12 @@ def build_package(
                             "shot_id": shot_entry.get("shot_id"),
                             "generation_mode": eff_strategy.generation_mode,
                         })
+        if provider_norm == "tela" and tela_blockers:
+            raise HTTPException(409, {
+                "code": "STRATEGY_BLOCKED",
+                "message": tela_blockers[0]["message"],
+                "blockers": tela_blockers,
+            })
         if normalized_base_loras is not None:
             strategy_contract = strategy_contract.model_copy(update={"style_loras": normalized_base_loras})
 
@@ -698,6 +756,7 @@ def build_package(
             "mode": strategy_contract.generation_mode,
             "generation_mode": effective_binding_mode,
             "output": output or {},
+            **({"provider": provider_norm} if provider_norm != "comfyui" else {}),
         }
     else:
         binding = {
@@ -1196,6 +1255,31 @@ def _compiled_shot_blockers(
                     "message": f"镜头「{shot.name}」的人工提示词暂时不生效，已改用编译器版本",
                 })
             if shot_effective_strategy is not None:
+                pkg_provider = str(binding.get("provider") or "comfyui")
+                if pkg_provider == "tela":
+                    from shine.strategy import render_backend_blockers
+
+                    shot_mode_str = compiled_mode.value
+                    motion_list = ((frozen_gen or {}).get("motion_lora_resolution") or {}).get("motion_loras", [])
+                    shot_label = shot.name or shot.id
+                    tela_gates = render_backend_blockers(
+                        "tela",
+                        shot_effective_strategy,
+                        db,
+                        None,
+                        shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
+                        shots_needing_tail_save=None,
+                        shots_non_ref2va=[shot_label] if shot_mode_str != "Ref2VA" else None,
+                        shots_with_motion_loras=[shot_label] if motion_list else None,
+                    )
+                    for tb in tela_gates:
+                        problems.append(_blocker(
+                            tb["code"],
+                            tb["message"],
+                            shot_id=shot.id,
+                            generation_mode=shot_mode_str,
+                        ))
+                    continue
                 # Per-shot dynamic compilation check: compile using the shot's
                 # actual frozen mode & effective strategy through unified compile_h3_graph.
                 from shine.foundation.h3 import (
@@ -1359,6 +1443,7 @@ def _execution_fingerprint(
         "profile_mode": binding.get("mode"),
         "generation_mode": binding.get("generation_mode"),
         "strategy_sha256": binding.get("strategy_sha256"),
+        **({"provider": binding["provider"]} if binding.get("provider") else {}),
         "output": binding.get("output") or {},
         "style": (manifest.get("style") or {}).get("sha256"),
         "director_style": (manifest.get("style") or {}).get("director_style"),
@@ -1484,10 +1569,20 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
             if strategy_contract.strategy_sha256() != binding.get("strategy_sha256"):
                 blockers.append(_blocker("STRATEGY_CHANGED", "冻结的生产策略已被改动，请重新生成导演包"))
             if not package_has_frozen_shot_generations(package):
-                strategy_gates = strategy_blockers(strategy_contract, db)
+                pkg_provider = str(binding.get("provider") or "comfyui")
+                if pkg_provider == "tela":
+                    from shine.strategy import render_backend_blockers
+
+                    strategy_gates = render_backend_blockers("tela", strategy_contract, db, None)
+                else:
+                    strategy_gates = strategy_blockers(strategy_contract, db)
                 if strategy_gates:
                     first = strategy_gates[0]
-                    blockers.append(_blocker(first["code"], "所选生产策略在本机不可用", blockers=strategy_gates))
+                    blockers.append(_blocker(
+                        first["code"],
+                        first.get("message") or "所选生产策略在本机不可用",
+                        blockers=strategy_gates,
+                    ))
     elif profile_row is None:
         blockers.append(_blocker("WORKFLOW_PROFILE_MISSING", "生成方案已不存在"))
     else:

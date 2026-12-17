@@ -342,6 +342,8 @@ export const auditEventLabels: Record<string, string> = {
   LOCAL_INSTALL_QUEUED: '本机安装已排队', LOCAL_INSTALL_FAILED: '本机安装失败',
   EXISTING_COMFY_INSTALLATION_ADOPTED: '收编已有 ComfyUI',
   EXISTING_COMFY_INSTALLATION_VERIFIED: '核验已有 ComfyUI',
+  TELA_RUNTIME_BOUND: '绑定可选 Tela 推理后端', TELA_RUNTIME_UNBOUND: '解除 Tela 推理后端绑定',
+  TELA_SUBMIT_INTENT: '记录 Tela 提交意图', TELA_SUBMITTED: '已提交至本地 Tela 服务',
   PACKAGE_REGISTERED_FROM_CATALOG: '按目录登记资源包', PREPRODUCTION_BLOCKED: '前期制作被拦下',
 };
 

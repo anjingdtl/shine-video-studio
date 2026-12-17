@@ -1,5 +1,26 @@
 # Upstream source and license audit
 
+## 2026-12-17 Tela (`sfumato-ai/tela`) v0.5.23 可选推理后端审计
+
+- **Repository**: <https://github.com/sfumato-ai/tela>
+- **Pinned release & commit**: tag `v0.5.23` (`2026-12-16T15:08:31Z`), commit `b834b2b1669332f6de59e2d8d4bc588e9e4aaf6c`.
+- **Inspected release archive (Windows x64 CUDA 13.4)**:
+  - `tela-windows-x86_64-cu134.zip` (480,180,803 bytes), SHA-256 `7b345092fd3275c417b1a3fb90b2b7b94cc9ca97d015395399b573aedf60bc0a` (matches upstream `SHA256SUMS.txt` and GitHub Release digest).
+  - Unpacked `bin/tela.exe` SHA-256 `de655646f8d664f0b0ccfdbffcadc7fa3e480c412a0893065a11b4cd2dc87702`, `sfumato tela 0.5.23 (abi v5)`.
+- **License**: **Business Source License 1.1 (BUSL-1.1)**, Licensor `ScrapeGraphAI Inc. (d/b/a Sfumato AI)`, Change Date `2030-12-07` → `Apache-2.0`. Additional Use Grant permits personal/non-commercial use, academic/non-profit non-commercial research, or individual/entity production use with consolidated Total Finances strictly under USD \$1,000,000; excludes white-label/managed hosting for entities ≥ USD \$1,000,000 and standalone hosted model inference APIs competing with Licensor. Third-party model weights remain governed by their own licenses.
+- **Reuse decision**: **External locally-bound process only; zero upstream source files or binaries bundled into Shine**. Shine keeps ComfyUI as the default video execution backend and invokes a user-bound external `tela.exe serve` strictly over loopback HTTP (`127.0.0.1`, Bearer `TELA_API_KEY`, `TELA_OFFLINE=1`).
+- **Inspected source files (read-only at commit `b834b2b1669332f6de59e2d8d4bc588e9e4aaf6c`)**:
+  - `LICENSE`, `docs/cli.md`
+  - `native/apps/tela/serve/routes.cpp`, `native/apps/tela/serve/jobs.cpp`
+  - `native/src/engine/options.cpp` (L422-464), `native/src/models/h3/options.cpp` (L641-703), `native/src/models/relayvsr/options.cpp` (L238-361)
+  - `native/src/models/h3/pipeline/encode.cpp` (L356-417), `native/src/models/h3/pipeline/inpaint.cpp` (L29-90), `native/include/tela/engine.h` (L55-130)
+- **Observed interfaces & verified upstream boundaries**:
+  - HTTP API (`/health`, `/readyz`, `/v1/models`, `POST /v1/videos` → `202`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}`, `POST /free`).
+  - Standalone RelayVSR X2 over HTTP: `validate_http_upscaler_and_prompt` (`routes.cpp` L330-346) enters `standalone_up` when `model` is omitted and `upscaler` is passed (bare model ID policy, e.g. `relayvsr:x2:detail=1:interval=15:seed=0`, `requires_prompt=false`).
+  - Startup-only (`HttpPolicy::deny`) flags: `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--quant`, `--device`, `--vram-budget`, `--ram-budget`, `--spill-dir`, `--models`.
+  - Default preset risk: unpacked `presets/default.txt` forces `checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`, `lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1`, `knots=...`, `spark=on`; explicit `--checkpoint` + `--lora none` + `--steps 20` + `--spark off` is required to prevent silent recipe drift.
+  - **Raw latent tail continuity gap (H5 / M3 §8.2)**: `tela_outputs` (`engine.h` L85-86) exposes raw host `latent` only in C API memory; `tela serve` `GET /v1/videos/{id}/content` (`routes.cpp` L1134-1157) only serves `variant=video` (`video/mp4`) with no raw latent tail export endpoint. `--extend` (`encode.cpp` L356-417) reads frames from the start of a clip and re-encodes through Video VAE (pixel round-trip). `--canvas` (`inpaint.cpp` L29-90) requires a full-duration `[24, T, H, W]` latent matching the entire output frame count rather than a 12-row tail bridge. Therefore, cross-shot `latent_hold` continuity and MV continuity chains remain on ComfyUI until upstream provides native raw tail-latent export and lossless head-lock injection.
+
 ## 2026-11-14 H3 资源自整备增量
 
 审计基线 `23467957ab7e6c6b9dee10cf0d1b6db011e7dcc1`，实施分支已合入 main `10585e3d752a4496acb8222107c9a004f62752bf`。本轮复用仓库已有 `existing_installation`、`ControlledDownloader`、变体 manifest 和固定工作流，未复制第三方代码、引入新下载源或 CUDA wheel。候选资源沿用 manifest 中 `Comfy-Org/MiniMax-H3` 固定 revision `54472221d27c695fca9621b0c3ed52f06c4af707` 及其已登记的许可证链接；本轮未重新核实上游当前许可证或 SageAttention wheel。RelayVSR 权重 SHA 仍缺失，不开放自动下载或声称真机通过。详细状态见 [阶段报告](H3_RESOURCE_V2_PROGRESS_20261114.md)。

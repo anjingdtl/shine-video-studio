@@ -913,6 +913,23 @@ export type M4ProductionState = {
   runs: M4ProductionRun[];
   slot_limits?: { image: number; audio: number; video: number; total?: number };
   options: {
+    render_backends?: Array<{
+      provider: 'comfyui' | 'tela';
+      label: string;
+      default?: boolean;
+      bound?: boolean;
+      available: boolean;
+      status: string;
+      version?: string | null;
+      supported_modes?: string[];
+      supported_accelerators?: string[];
+      supports_continuity?: boolean;
+      supports_second_pass?: boolean;
+      supports_upscale_in_production?: boolean;
+      supports_loras?: boolean;
+      blockers?: Array<{ code?: string; detail?: string; message?: string }>;
+      limitations?: string[];
+    }>;
     fl2va?: StrategyOptions['fl2va'];
     variants: Array<{ variant_id: string; label: string; verified: boolean; lora_supported?: boolean; accelerators: string[] }>;
     accelerators: Array<{

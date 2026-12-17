@@ -101,6 +101,8 @@ export type OptionalCapabilityStatus = {
   impact?: string;
 };
 
+import type { TelaReadiness } from './SetupTelaCard';
+
 export type SetupSummary = {
   snapshot_version: number;
   computed_at: string;
@@ -114,6 +116,7 @@ export type SetupSummary = {
   capabilities: Record<CapabilityKey, SetupCapability>;
   optional_capabilities?: Record<string, OptionalCapabilityStatus>;
   optional_advisories?: string[];
+  tela?: TelaReadiness | null;
   progress: Array<{ id: string; label: string; state: 'DONE' | 'ACTIVE' | 'PENDING' }>;
   primary_capability: CapabilityKey;
   action_required: (SetupNextStep & { options?: InstallationCandidate[] }) | null;

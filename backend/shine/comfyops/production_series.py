@@ -368,7 +368,9 @@ def create_series(
         raise HTTPException(422, "PRODUCTION_SERIES_REQUIRES_SHOTS")
     if len({shot.id for shot in shots}) != len(shots):
         raise HTTPException(422, "PRODUCTION_SERIES_REQUIRES_DISTINCT_SHOTS")
-    if body.provider != RenderProvider.COMFYUI:
+    from shine.schemas import is_real_render_provider
+
+    if not is_real_render_provider(body.provider):
         raise HTTPException(422, "PRODUCTION_SERIES_REQUIRES_COMFYUI")
     if body.generation_mode is not None:
         # Same decision point the request builder uses, asked earlier: a series
@@ -444,7 +446,15 @@ def create_series(
                 eff_sha = eff.strategy_sha256()
                 if eff_sha not in checked_shas:
                     checked_shas.add(eff_sha)
-                    blockers = strategy_blockers(eff, db, settings)
+                    if body.provider == RenderProvider.TELA:
+                        from shine.strategy import render_backend_blockers
+
+                        blockers = render_backend_blockers(
+                            "tela", eff, db, settings,
+                            shots_non_ref2va=[shot_row.id] if eff.generation_mode != "Ref2VA" else None,
+                        )
+                    else:
+                        blockers = strategy_blockers(eff, db, settings)
                     if blockers:
                         raise HTTPException(409, detail={
                             "code": "STRATEGY_BLOCKED",
@@ -620,7 +630,13 @@ def _series_run_is_active(db, series: ProductionSeries) -> bool:
     return owner in ("QUEUED", "RUNNING")
 
 
-def claim_series(session_factory, worker_id: str, *, lease_seconds: int = SERIES_LEASE_SECONDS):
+def claim_series(
+    session_factory,
+    worker_id: str,
+    *,
+    lease_seconds: int = SERIES_LEASE_SECONDS,
+    providers: tuple[str, ...] | None = None,
+):
     """Atomically take ownership of one claimable series.
 
     The claim is a conditional UPDATE, so exactly one Worker can win.  A
@@ -641,10 +657,13 @@ def claim_series(session_factory, worker_id: str, *, lease_seconds: int = SERIES
         ),
     )
     # A cheap read first: an idle worker must never take the SQLite writer.
+    from shine.schemas import REAL_RENDER_PROVIDERS
+
+    allowed_providers = sorted(providers) if providers is not None else sorted(REAL_RENDER_PROVIDERS)
     with session_factory() as db:
         rows = db.scalars(
             select(ProductionSeries)
-            .where(ProductionSeries.provider == "comfyui",
+            .where(ProductionSeries.provider.in_(allowed_providers),
                    ProductionSeries.status.in_(["QUEUED", "RUNNING"]))
             .order_by(ProductionSeries.created_at, ProductionSeries.id)
         ).all()
@@ -1295,12 +1314,13 @@ def run_production_series(
     transfer, so the exclusive GPU lease is never released between two shots
     of the same run.
     """
-    from shine.worker import _run_managed_loop
+    from shine.worker import _run_managed_loop, _run_managed_tela_loop
 
     with session_factory.begin() as db:
         series = db.get(ProductionSeries, series_id)
         if series is None or series.worker_id != worker_id:
             return {"status": "NOT_OWNED", "shots": []}
+        series_provider = str(series.provider or "comfyui")
         items = _items(db, series.id)
         if not items:
             return {"status": "EMPTY", "shots": []}
@@ -1375,18 +1395,34 @@ def run_production_series(
     try:
         heartbeat = SeriesHeartbeat(session_factory, series_id, worker_id)
         with heartbeat:
-            shots = _run_managed_loop(
-                session_factory, worker_id,
-                settings=settings, recipe=recipe, review_configs=review_configs, max_shots=max_shots,
-                comfy_service=comfy_service, comfy_client=comfy_client,
-                semantic_reviewer=semantic_reviewer, asr_reviewer=asr_reviewer,
-                first_job_id=current_job_id,
-                next_job_id=resolve_next,
-                on_shot_complete=lambda job_id, coordinator_: _after_shot(
-                    session_factory, series_id, worker_id, job_id,
-                ),
-                series_id=series_id,
-            )
+            if series_provider == "tela":
+                from shine.tela.client import TelaClient
+
+                shots = _run_managed_tela_loop(
+                    session_factory, worker_id,
+                    settings=settings, max_shots=max_shots,
+                    tela_client=comfy_client if isinstance(comfy_client, TelaClient) else None,
+                    semantic_reviewer=semantic_reviewer, asr_reviewer=asr_reviewer,
+                    first_job_id=current_job_id,
+                    next_job_id=resolve_next,
+                    on_shot_complete=lambda job_id, coordinator_: _after_shot(
+                        session_factory, series_id, worker_id, job_id,
+                    ),
+                    series_id=series_id,
+                )
+            else:
+                shots = _run_managed_loop(
+                    session_factory, worker_id,
+                    settings=settings, recipe=recipe, review_configs=review_configs, max_shots=max_shots,
+                    comfy_service=comfy_service, comfy_client=comfy_client,
+                    semantic_reviewer=semantic_reviewer, asr_reviewer=asr_reviewer,
+                    first_job_id=current_job_id,
+                    next_job_id=resolve_next,
+                    on_shot_complete=lambda job_id, coordinator_: _after_shot(
+                        session_factory, series_id, worker_id, job_id,
+                    ),
+                    series_id=series_id,
+                )
         if heartbeat.error:
             # The ownership proof was lost while the run was going on.  The
             # shots that were produced stay, but this worker must not decide

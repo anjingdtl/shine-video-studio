@@ -570,6 +570,7 @@ def get_production_state(
         "options": {
             "variants": verified_variants_catalog(),
             "accelerators": accelerators_out,
+            "render_backends": opts.get("render_backends") or [],
             "fl2va": opts.get("fl2va"),
             "second_pass": opts.get("second_pass"),
             "upscale": opts.get("upscale") or [],
@@ -985,6 +986,13 @@ def _build_snapshot_payload(
     platform_db: Session | None = None,
     settings: Any | None = None,
 ) -> tuple[M4StoryboardRevision, dict[str, Any], list[dict[str, Any]], str]:
+    provider = str(provider or "comfyui").strip().lower()
+    if provider not in {"comfyui", "tela", "mock"}:
+        raise HTTPException(
+            422,
+            {"code": "RENDER_PROVIDER_UNSUPPORTED", "message": f"不支持的执行后端：{provider}（可选 comfyui/tela）。"},
+        )
+
     confirmed = m4_db.scalar(
         select(M4StoryboardRevision)
         .where(M4StoryboardRevision.project_id == project.id, M4StoryboardRevision.status == "CONFIRMED")
@@ -1039,6 +1047,15 @@ def _build_snapshot_payload(
     resolved_loras_by_variant: dict[str, tuple[StyleLoraSpec, ...]] = {}
     projected_strategies_for_gate: dict[str, tuple[str, dict[str, Any], tuple[StyleLoraSpec, ...]]] = {}
     resolved_loras: tuple[StyleLoraSpec, ...] = ()
+    tela_readiness: dict[str, Any] | None = None
+    if provider == "tela" and platform_db is not None:
+        from shine.foundation.h3 import tela_machine_readiness
+
+        tela_readiness = tela_machine_readiness(platform_db, settings)
+    tela_shots_needing_continuity: list[str] = []
+    tela_shots_needing_tail_save: list[str] = []
+    tela_shots_non_ref2va: list[str] = []
+    tela_shots_with_motion_loras: list[str] = []
 
     items: list[dict[str, Any]] = []
     for idx, sh in enumerate(selected_shots):
@@ -1169,7 +1186,7 @@ def _build_snapshot_payload(
             has_next_first_frame_source=(next_first_job is not None),
             next_shot_code=(next_sh_obj.shot_code if next_sh_obj is not None else None),
         )
-        if mode_res.blocked_code and provider == "comfyui":
+        if mode_res.blocked_code and provider in {"comfyui", "tela"}:
             status = 409 if mode_res.blocked_code == "STRATEGY_BLOCKED" else 422
             raise HTTPException(
                 status,
@@ -1270,11 +1287,28 @@ def _build_snapshot_payload(
         # A real Ref2VA take writes its own rows only when the next shot continues from it, so a
         # shot nobody continues from renders the graph it always rendered.
         hold_frames = TAIL_LATENT_FRAMES if mode_res.holds_tail_latent else 0
-        continued_from = next_sh_obj is not None and next_sh_obj.continuity_mode == "last_frame"
+        continued_from = next_sh_obj is not None and next_sh_obj.continuity_mode in {"last_frame", "latent_hold"}
+        needs_tail_save = not is_fl2va_shot and bool(continued_from)
+        needs_continuity_input = bool(
+            hold_frames > 0
+            or has_continuity_source
+            or mode_res.uses_continuity_first_frame
+            or mode_res.uses_continuity_last_frame
+            or (sh.continuity_mode and sh.continuity_mode != "cut")
+        )
+        if is_fl2va_shot:
+            tela_shots_non_ref2va.append(sh.shot_code)
+        if needs_tail_save:
+            tela_shots_needing_tail_save.append(sh.shot_code)
+        if needs_continuity_input:
+            tela_shots_needing_continuity.append(sh.shot_code)
+        if motion_loras:
+            tela_shots_with_motion_loras.append(sh.shot_code)
+
         extra_last_frame = 0
         guide_slot = None
         tail_inputs: dict[str, Any] = {
-            "tail_latent": provider == "comfyui" and not is_fl2va_shot and bool(continued_from),
+            "tail_latent": provider == "comfyui" and needs_tail_save,
             **(
                 {
                     "hold_latent_frames": hold_frames,
@@ -1296,25 +1330,58 @@ def _build_snapshot_payload(
         video_soundtracks = (
             () if is_fl2va_shot else tuple(user_video_slots)
         )
-        try:
-            compiled = compile_m4_h3_workflow(
-                generation_mode=shot_mode,
-                variant_id=eff_variant_id,
-                accelerator_id=eff_accelerator_id,
-                second_pass=eff_sp_spec,
-                aspect_ratio=sh.aspect_ratio,
-                resolution_scale=resolution_scale,
-                image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
-                audio_count=0 if is_fl2va_shot else aud_count,
-                video_count=0 if is_fl2va_shot else vid_count,
-                video_soundtracks=video_soundtracks,
-                first_frame_guide_slot=guide_slot,
-                style_loras=shot_resolved_loras,
-                motion_loras=motion_loras,
-                **tail_inputs,
-            )
-        except M4GraphCompileError as exc:
-            raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
+        width, height = frame_size(sh.aspect_ratio, resolution_scale)
+        if provider == "tela":
+            from shine.foundation.h3 import align_h3_frame_count
+
+            tela_binary = (tela_readiness or {}).get("binary") or {}
+            tela_h3_w = ((tela_readiness or {}).get("reused_weights") or {}).get("h3") or {}
+            recipe_sha = _canonical_sha({
+                "compiler": "shine.tela.ref2va.v1",
+                "backend": "tela",
+                "mode": shot_mode,
+                "variant_id": eff_variant_id,
+                "accelerator_id": eff_accelerator_id,
+                "tela_version": tela_binary.get("version") or "unknown",
+                "tela_binary_sha256": tela_binary.get("binary_sha256") or "",
+                "dit_sha256": (tela_h3_w.get("dit") or {}).get("expected_sha256") or "",
+                "text_sha256": (tela_h3_w.get("text_encoder") or {}).get("expected_sha256") or "",
+                "video_vae_sha256": (tela_h3_w.get("video_vae") or {}).get("expected_sha256") or "",
+                "audio_vae_sha256": (tela_h3_w.get("audio_vae") or {}).get("expected_sha256") or "",
+                "width": width,
+                "height": height,
+                "frames": align_h3_frame_count(float(sh.target_seconds)),
+                "sampler": "euler",
+                "steps": 20,
+                "cfg": 1.0,
+                "shift": "12/3",
+                "audio": "generate",
+                "image_count": img_count,
+                "audio_count": aud_count,
+                "video_count": vid_count,
+                "video_soundtracks": list(video_soundtracks),
+            })
+        else:
+            try:
+                compiled = compile_m4_h3_workflow(
+                    generation_mode=shot_mode,
+                    variant_id=eff_variant_id,
+                    accelerator_id=eff_accelerator_id,
+                    second_pass=eff_sp_spec,
+                    aspect_ratio=sh.aspect_ratio,
+                    resolution_scale=resolution_scale,
+                    image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
+                    audio_count=0 if is_fl2va_shot else aud_count,
+                    video_count=0 if is_fl2va_shot else vid_count,
+                    video_soundtracks=video_soundtracks,
+                    first_frame_guide_slot=guide_slot,
+                    style_loras=shot_resolved_loras,
+                    motion_loras=motion_loras,
+                    **tail_inputs,
+                )
+            except M4GraphCompileError as exc:
+                raise HTTPException(422, {"code": exc.code, "message": exc.message, "shot_code": sh.shot_code}) from exc
+            recipe_sha = compiled.recipe_sha256
 
         if platform_db is not None and provider == "comfyui" and not is_fl2va_shot:
             from shine.foundation.environment import h3_shot_reference_blockers
@@ -1337,7 +1404,6 @@ def _build_snapshot_payload(
                     },
                 )
 
-        width, height = frame_size(sh.aspect_ratio, resolution_scale)
         effective_prompt_text = apply_style_lora_triggers(latest_prompt.prompt_text, shot_resolved_loras)
         effective_prompt_text = apply_motion_lora_triggers(effective_prompt_text, motion_loras)
         effective_prompt_sha = hashlib.sha256(effective_prompt_text.encode("utf-8")).hexdigest()
@@ -1394,7 +1460,7 @@ def _build_snapshot_payload(
                 "reference_manifest": manifest,
                 "reference_manifest_sha256": latest_prompt.reference_manifest_sha256,
                 "prompt_reference_alignment": snap_alignment,
-                "recipe_sha256": compiled.recipe_sha256,
+                "recipe_sha256": recipe_sha,
                 "seed": int(seed) + idx,
                 "_in_batch_prev": in_batch_prev,
                 "_resolved_prev_job_id": resolved_prev_job_id,
@@ -1402,6 +1468,35 @@ def _build_snapshot_payload(
                 "_resolved_anchor_job_id": resolved_anchor_job_id,
             }
         )
+
+    if provider == "tela":
+        from shine.foundation.h3 import render_backend_blockers
+
+        tela_strategy = base_strategy.model_copy(
+            update={"style_loras": [spec.canonical_dict() for spec in resolved_loras]} if resolved_loras else {}
+        )
+        tela_blockers = render_backend_blockers(
+            "tela",
+            tela_strategy,
+            platform_db,
+            settings,
+            shots_needing_continuity=tela_shots_needing_continuity,
+            shots_needing_tail_save=tela_shots_needing_tail_save,
+            shots_non_ref2va=tela_shots_non_ref2va,
+            shots_with_motion_loras=tela_shots_with_motion_loras,
+        )
+        if tela_blockers:
+            raise HTTPException(
+                409,
+                {
+                    "code": "STRATEGY_BLOCKED",
+                    "provider": "tela",
+                    "message": str(
+                        tela_blockers[0].get("message") or "当前批次不满足 Tela 独立 Ref2VA 条件，请选择 ComfyUI。"
+                    ),
+                    "blockers": tela_blockers,
+                },
+            )
 
     if platform_db is not None and provider == "comfyui":
         from shine.foundation.environment import h3_strategy_blockers

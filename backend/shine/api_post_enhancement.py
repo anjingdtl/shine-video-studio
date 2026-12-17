@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from shine.api_common import DBSession
 from shine.api_operator import Operator
 from shine.comfyops import relayvsr
-from shine.comfyops.setup_summary import relayvsr_machine_readiness
+from shine.comfyops.setup_summary import post_upscale_backends_readiness, relayvsr_machine_readiness
 from shine.foundation.delivery_format import delivery_content_type_for_path, delivery_format_from_path
 from shine.media.artifacts import safe_asset_path
 from shine.media.delivery_acceptance import latest_acceptance
@@ -44,6 +44,7 @@ class PostRequest(BaseModel):
     expected_source_sha256: str
     target_profile: Literal["qhd_fit", "x2"] = "qhd_fit"
     engine: Literal["relayvsr"] = "relayvsr"
+    backend: Literal["comfyui", "tela"] = "comfyui"
     accept_mv: bool = False
 
 
@@ -156,7 +157,21 @@ def freeze(request, db, pid, body):
         "POST_PLAN_UNAVAILABLE",
         "历史封装格式不支持原声保留，请重新导出无损标准版。",
     )
-    plan = {"schema": "post-enhance-v1", "source": source, "segments": segments, "engine": body.engine}
+    backend = getattr(body, "backend", "comfyui") or "comfyui"
+    if backend == "tela":
+        from shine.tela.binding import tela_machine_readiness
+
+        tela_readiness = tela_machine_readiness(db, settings)
+        plan = {
+            "schema": "post-enhance-v2",
+            "source": source,
+            "segments": segments,
+            "engine": body.engine,
+            "backend": "tela",
+        }
+    else:
+        tela_readiness = None
+        plan = {"schema": "post-enhance-v1", "source": source, "segments": segments, "engine": body.engine}
     root = output_root_for_request(request, db)
     original = source_file(settings, root, plan)
     if mode == "mv":
@@ -165,7 +180,7 @@ def freeze(request, db, pid, body):
     require(video["frames"] == segments[-1][1])
     plan.update(
         video=video,
-        recipe=recipe_digest(video["fps"][0] / video["fps"][1]),
+        recipe=recipe_digest(video["fps"][0] / video["fps"][1], backend=backend, tela_readiness=tela_readiness),
         geometry=geometry(video["width"], video["height"], body.target_profile),
     )
     return plan
@@ -204,6 +219,8 @@ def projection(db, order):
         "source_delivery_id": order.source_delivery_id,
         "status": status,
         "engine": order.plan["engine"],
+        "backend": order.plan.get("backend", "comfyui"),
+        "schema": order.plan.get("schema", "post-enhance-v1"),
         "geometry": order.plan["geometry"],
         "source": {k: order.plan["source"].get(k) for k in ("sha256", "version", "acceptance_ref", "burned")},
         "video": order.plan["video"],
@@ -238,11 +255,26 @@ def create(project_id: str, body: PostRequest, request: Request, db: DBSession, 
     found = db.scalar(stmt)
     if found:
         return projection(db, found)
-    readiness = relayvsr_machine_readiness(db, request.app.state.settings)
-    if not readiness["available"]:
-        raise HTTPException(
-            409, {"code": "POST_ENGINE_UNAVAILABLE", "message": "请在基础配置中整备 RelayVSR；原版不受影响。"}
-        )
+    selected_backend = plan.get("backend", "comfyui")
+    if selected_backend == "tela":
+        backends_state = post_upscale_backends_readiness(db, request.app.state.settings)
+        tela_state = (backends_state.get("backends") or {}).get("tela") or {}
+        if not tela_state.get("available"):
+            blockers = list(tela_state.get("blockers") or [])
+            msg = (
+                str(blockers[0].get("detail"))
+                if blockers and isinstance(blockers[0], dict) and blockers[0].get("detail")
+                else "请在基础配置中绑定本机 Tela 并确认 RelayVSR 权重就绪；原版不受影响。"
+            )
+            raise HTTPException(
+                409, {"code": "POST_ENGINE_UNAVAILABLE", "backend": "tela", "message": msg, "blockers": blockers}
+            )
+    else:
+        readiness = relayvsr_machine_readiness(db, request.app.state.settings)
+        if not readiness["available"]:
+            raise HTTPException(
+                409, {"code": "POST_ENGINE_UNAVAILABLE", "message": "请在基础配置中整备 RelayVSR；原版不受影响。"}
+            )
     order = Order(
         project_id=project_id,
         owner_mode=plan["source"]["mode"],
@@ -283,9 +315,20 @@ def history(project_id: str, source_delivery_id: str, request: Request, db: DBSe
         .where(Order.project_id == project_id, Order.source_delivery_id == source_delivery_id)
         .order_by(Order.created_at.desc())
     ).all()
+    comfy_readiness = relayvsr_machine_readiness(db, request.app.state.settings)
+    backends_state = post_upscale_backends_readiness(db, request.app.state.settings)
+    backends = dict(backends_state["backends"])
+    backends["comfyui"] = {
+        **backends["comfyui"],
+        "available": bool(comfy_readiness.get("available")),
+        "status": comfy_readiness.get("status") or ("AVAILABLE" if comfy_readiness.get("available") else "BLOCKED"),
+        "blockers": list(comfy_readiness.get("blockers") or []),
+    }
     return {
         "orders": [projection(db, o) for o in orders],
-        "available": relayvsr_machine_readiness(db, request.app.state.settings)["available"],
+        "available": bool(backends["comfyui"]["available"] or backends["tela"]["available"]),
+        "default_backend": backends_state["default_backend"],
+        "backends": backends,
     }
 
 

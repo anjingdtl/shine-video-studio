@@ -68,7 +68,6 @@ from shine.schemas import (
     HardFailure,
     ProjectSettings,
     QualityPolicyUpdate,
-    RenderProvider,
     RepairPlan,
     ReplaceBindings,
     ShotContinuityBulkInput,
@@ -1454,7 +1453,9 @@ def create_app(
 
         locked(db)
         project = require_project(db, project_id)
-        if body.provider != RenderProvider.COMFYUI:
+        from shine.schemas import is_real_render_provider
+
+        if not is_real_render_provider(body.provider):
             raise HTTPException(422, "A production series needs a real H3 provider")
         shots = [require_shot(db, project_id, shot_id) for shot_id in body.shot_ids]
         return _create_production_series(

@@ -271,6 +271,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   const [selected, setSelected] = useState<string[]>([]);
   const [options, setOptions] = useState<StrategyOptions>(FALLBACK_OPTIONS);
   const [variantId, setVariantId] = useState(typeof stored?.variantId === 'string' ? stored.variantId : 'h3-ref2va-int8-convrot');
+  const [renderBackend, setRenderBackend] = useState<'comfyui' | 'tela'>(stored?.renderBackend === 'tela' ? 'tela' : 'comfyui');
   const [acceleratorId, setAcceleratorId] = useState(typeof stored?.acceleratorId === 'string' ? stored.acceleratorId : 'native20');
   // 画幅/分辨率在七阶段里只有这一个控制节点：产出 OutputSpec 宽高，
   // 随开拍冻结进导演包，派发读同一份 binding.output。
@@ -283,8 +284,14 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   const [upscale, setUpscale] = useState(typeof stored?.upscale === 'boolean' ? stored.upscale : false);
   const [styleLoras, setStyleLoras] = useState<StyleLoraConfig[]>(() => sanitizeStoredLoras(stored?.styleLoras));
   useEffect(() => {
-    rememberShootStrategy(projectId, { variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras });
-  }, [projectId, variantId, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras]);
+    rememberShootStrategy(projectId, { variantId, renderBackend, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras });
+  }, [projectId, variantId, renderBackend, acceleratorId, orientation, resolutionScale, secondPassMode, lmsStrengthChoice, upscale, styleLoras]);
+
+  const telaBackendOption = useMemo(
+    () => (options.render_backends ?? []).find((row) => row.provider === 'tela') ?? null,
+    [options.render_backends],
+  );
+  const telaBackendAvailable = Boolean(telaBackendOption?.available);
 
   const selectedVariantLoraSupported = useMemo(() => {
     const found = options.model_variants.find((row) => row.variant_id === variantId);
@@ -447,7 +454,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   };
 
   const submit = useCallback(async (confirmOnly: boolean) => {
-    if (submitting.current || !selected.length || !chosenVariantAvailable || running) return;
+    const canSubmitBackend = renderBackend === 'tela' ? telaBackendAvailable : chosenVariantAvailable;
+    if (submitting.current || !selected.length || !canSubmitBackend || running) return;
     submitting.current = true;
     setBusy(confirmOnly ? 'package' : 'start'); setProblem(''); setStyleGap(false);
     try {
@@ -467,6 +475,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         episode_ids: selected,
         strategy,
         output: { width: frame.width, height: frame.height, fps: 24 },
+        ...(renderBackend === 'tela' ? { provider: 'tela' as const } : {}),
         ...(confirmOnly ? { confirm_only: true } : {}),
       });
       if (confirmOnly) {
@@ -489,7 +498,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
       setBusy('');
     }
   }, [acceleratorId, chosenVariantAvailable, onMessage, onNavigate, onRefresh,
-    orientation, projectId, resolutionScale, secondPassMode, lmsStrength, selected, styleLoras, upscale, variantId, running]);
+    orientation, projectId, renderBackend, resolutionScale, secondPassMode, lmsStrength, selected, styleLoras, telaBackendAvailable, upscale, variantId, running]);
 
   const applyStyle = async () => {
     setBusy('style'); setProblem('');
@@ -555,7 +564,11 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   // 否则会出现「指向一个页面上根本不存在的按钮」的假指引。
   const startLabel = selected.length
     ? `确认拍摄方案并开始真实制作（${selected.length} 集）` : '先选择要拍的集';
-  const startBlockedReason = !chosenVariantAvailable ? chosenVariantReason
+  const backendReady = renderBackend === 'tela' ? telaBackendAvailable : chosenVariantAvailable;
+  const backendBlockedReason = renderBackend === 'tela'
+    ? (telaBackendOption?.blockers?.[0]?.message || '请先在基础配置绑定 Tela 并确认权重就绪')
+    : chosenVariantReason;
+  const startBlockedReason = !backendReady ? backendBlockedReason
     : demo ? '当前是演示模式：先启用真实制作'
       : !selected.length ? '至少选择一集'
         : running ? '这次拍摄正在视频生产里进行，完成或取消后再开拍' : undefined;
@@ -563,7 +576,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
     ? { label: startLabel,
         onClick: () => void submit(false),
         loading: busy === 'start',
-        disabled: busy !== '' || !selected.length || demo || !chosenVariantAvailable,
+        disabled: busy !== '' || !selected.length || demo || !backendReady,
         disabledReason: startBlockedReason,
         icon: <Clapperboard size={14} /> }
     : null;
@@ -641,6 +654,7 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
                 {PACKAGE_STATUS_TEXT[row.status] ?? row.status}{row.stale ? ' · 失效' : ''}</span>
               <span className="pvh-config">
                 {row.style ? `风格 v${row.style.version}` : '风格未冻结'}
+                {row.binding?.provider === 'tela' ? ' · Tela 原生' : ''}
                 {' · '}{row.binding ? row.binding.mode : '方案未绑定'}
                 {modeSummary ? `（${modeSummary}）` : ''}
                 {row.binding?.output?.width && row.binding?.output?.height
@@ -715,6 +729,38 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
               ? ` FL2VA 权重（${options.fl2va.variant_id} · ${options.fl2va.default_accelerator_id}，本机已就绪）。`
               : ' FL2VA 权重（本机未就绪时自动保持 Ref2VA）。'}
           </p>
+          <div className="strategy-row" role="radiogroup" aria-label="执行后端">
+            <span className="strategy-label">执行后端</span>
+            <button type="button" role="radio"
+              aria-checked={renderBackend === 'comfyui'}
+              className={`strategy-option${renderBackend === 'comfyui' ? ' active' : ''}`}
+              disabled={running || busy !== ''}
+              onClick={() => setRenderBackend('comfyui')}>
+              ComfyUI（默认 · 全功能）
+            </button>
+            <button type="button" role="radio"
+              aria-checked={renderBackend === 'tela'}
+              className={`strategy-option${renderBackend === 'tela' ? ' active' : ''}${telaBackendAvailable ? '' : ' not-ready'}`}
+              disabled={!telaBackendAvailable || running || busy !== ''}
+              title={telaBackendAvailable ? (telaBackendOption?.limitations?.[0] || '仅独立 Ref2VA（native20）') : (telaBackendOption?.blockers?.[0]?.message || '请先在基础配置绑定 Tela 并确认权重就绪')}
+              onClick={() => setRenderBackend('tela')}>
+              Tela 原生（仅独立 Ref2VA）
+              {!telaBackendAvailable && <em className="strategy-flag">未就绪</em>}
+            </button>
+          </div>
+          {renderBackend === 'tela' && (
+            <div className="notice" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12 }}>
+                Tela 仅支持全集均为独立 Ref2VA（native20、无续镜/尾帧接续、无 PDD8/二次精修/LoRA/产中超分）；含续镜的分集请使用 ComfyUI。
+              </span>
+              {(acceleratorId !== 'native20' || secondPassMode !== 'off' || upscale || styleLoras.length > 0) && (
+                <button type="button" className="btn-secondary" disabled={running || busy !== ''}
+                  onClick={() => { setVariantId('h3-ref2va-int8-convrot'); setAcceleratorId('native20'); setSecondPassMode('off'); setUpscale(false); setStyleLoras([]); }}>
+                  应用 Tela 基础配方（native20）
+                </button>
+              )}
+            </div>
+          )}
           <div className="strategy-row" role="radiogroup" aria-label="模型版本">
             <span className="strategy-label">模型版本</span>
             {options.model_variants.map((row) => {

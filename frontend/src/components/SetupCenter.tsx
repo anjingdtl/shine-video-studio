@@ -5,6 +5,7 @@ import type { VariantAvailability } from '../api';
 import { ResourceScanCard } from './ResourceScanCard';
 import { CAPABILITY_ORDER, SetupEnvironmentStatus, formatSetupError } from './SetupEnvironmentStatus';
 import type { CapabilityKey, SetupSummary } from './SetupEnvironmentStatus';
+import { SetupTelaCard } from './SetupTelaCard';
 
 /**
  * 「制作环境」的唯一入口：一次检测，统一卡片整备，一条后台自动链。
@@ -507,6 +508,8 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     </div>}
 
     {(needsScanExpanded || scanOpen) && <ResourceScanCard />}
+
+    <SetupTelaCard tela={summary?.tela} onChanged={() => setPrepEpoch((n) => n + 1)} />
   </section>;
 }
 

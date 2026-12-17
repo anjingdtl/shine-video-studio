@@ -34,7 +34,11 @@ def identity(obj) -> str:
     ).hexdigest()
 
 
-def recipe_digest(fps):
+def recipe_digest(fps, *, backend: str = "comfyui", tela_readiness: dict | None = None):
+    if backend == "tela":
+        from shine.tela.binding import tela_post_recipe_identity
+
+        return identity(tela_post_recipe_identity(tela_readiness or {}, fps=fps))
     return identity([relayvsr.relayvsr_graph_identity(fps=fps), relayvsr.relayvsr_weight_pins()])
 
 

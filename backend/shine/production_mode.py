@@ -81,8 +81,12 @@ def summarize_production_mode(db, settings, *, effective, runtime_error, worker_
     candidate = db.get(AppSetting, CANDIDATE_KEY)
     provider = effective.render_provider if effective is not None else "unavailable"
 
+    from shine.schemas import REAL_RENDER_PROVIDERS
+
     running_real = db.scalar(
-        select(func.count(Job.id)).where(Job.status.in_(REAL_RUNNING_STATUSES), Job.provider == "comfyui")
+        select(func.count(Job.id)).where(
+            Job.status.in_(REAL_RUNNING_STATUSES), Job.provider.in_(sorted(REAL_RENDER_PROVIDERS))
+        )
     ) or 0
     series_active = db.scalar(
         select(func.count(ProductionSeries.id)).where(ProductionSeries.status.in_(LIVE_SERIES_STATUSES))

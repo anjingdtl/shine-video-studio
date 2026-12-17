@@ -70,6 +70,7 @@ type M4ScheduleConfigSnapshot = {
   selectedShotIds: string[];
   variantId: string;
   acceleratorId: string;
+  provider?: 'comfyui' | 'tela';
   resolutionScale: number;
   seed: number;
   secondPassMode: SecondPassMode;
@@ -127,6 +128,7 @@ function readScheduleSnapshot(projectId: string): M4ScheduleConfigSnapshot | nul
         : [],
       variantId: typeof parsed.variantId === 'string' && parsed.variantId ? parsed.variantId : 'h3-ref2va-int8-convrot',
       acceleratorId: typeof parsed.acceleratorId === 'string' && parsed.acceleratorId ? parsed.acceleratorId : 'native20',
+      provider: parsed.provider === 'tela' ? 'tela' : 'comfyui',
       resolutionScale: typeof parsed.resolutionScale === 'number' && parsed.resolutionScale > 0 ? parsed.resolutionScale : 0.5,
       seed: typeof parsed.seed === 'number' && Number.isFinite(parsed.seed) ? parsed.seed : 77,
       secondPassMode: readSecondPassMode(parsed.secondPassMode, parsed.secondPassEnabled === true),
@@ -228,6 +230,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
   const [selectedShotIds, setSelectedShotIds] = useState<string[]>(initialSnapshotRef.current?.selectedShotIds ?? []);
   const [variantId, setVariantId] = useState(initialSnapshotRef.current?.variantId ?? 'h3-ref2va-int8-convrot');
   const [acceleratorId, setAcceleratorId] = useState(initialSnapshotRef.current?.acceleratorId ?? 'native20');
+  const [renderProvider, setRenderProvider] = useState<'comfyui' | 'tela'>(initialSnapshotRef.current?.provider ?? 'comfyui');
   const [resolutionScale, setResolutionScale] = useState(initialSnapshotRef.current?.resolutionScale ?? 0.5);
   const [seed, setSeed] = useState(initialSnapshotRef.current?.seed ?? 77);
   const [secondPassMode, setSecondPassMode] = useState<SecondPassMode>(initialSnapshotRef.current?.secondPassMode ?? 'off');
@@ -256,6 +259,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       selectedShotIds,
       variantId,
       acceleratorId,
+      provider: renderProvider,
       resolutionScale,
       seed,
       secondPassMode,
@@ -264,7 +268,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       upscaleEnabled,
       styleLoras,
     });
-  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, resolutionScale, seed, secondPassMode, secondPassScale, lmsStrengthChoice, upscaleEnabled, styleLoras]);
+  }, [projectId, scopeKind, selectedEpId, selectedShotIds, variantId, acceleratorId, renderProvider, resolutionScale, seed, secondPassMode, secondPassScale, lmsStrengthChoice, upscaleEnabled, styleLoras]);
 
   const markEdited = () => {
     hasPersistedOrEditedRef.current = true;
@@ -400,10 +404,10 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
         ? { enabled: true, engine: 'relayvsr', variant: 'x2', quality_preset: 'balanced' }
         : null,
       seed,
-      provider: 'comfyui',
+      provider: renderProvider,
       style_loras: styleLoras,
     }),
-    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, resolutionScale, secondPassMode, secondPassScale, lmsStrength, upscaleEnabled, seed, styleLoras],
+    [scopeKind, selectedEpId, validSelectedShotIds, variantId, acceleratorId, renderProvider, resolutionScale, secondPassMode, secondPassScale, lmsStrength, upscaleEnabled, seed, styleLoras],
   );
 
   const applyState = async (next: M4ProductionState) => {
@@ -1320,6 +1324,52 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                 ))}
               </select>
             </label>
+          )}
+          <label>
+            执行引擎：
+            <select
+              className="m4-input"
+              aria-label="出镜执行引擎"
+              value={activeRun?.provider === 'tela' ? 'tela' : (hasActiveRun ? 'comfyui' : renderProvider)}
+              disabled={hasActiveRun}
+              onChange={(e) => {
+                markEdited();
+                setRenderProvider(e.target.value === 'tela' ? 'tela' : 'comfyui');
+              }}
+            >
+              {(state?.options.render_backends?.length
+                ? state.options.render_backends
+                : [
+                    { provider: 'comfyui' as const, label: 'ComfyUI（默认）', available: true, status: 'AVAILABLE' },
+                    { provider: 'tela' as const, label: 'Tela 本地原生推理（独立 Ref2VA）', available: false, status: 'UNBOUND' },
+                  ]
+              ).map((b) => (
+                <option key={b.provider} value={b.provider} disabled={b.provider === 'tela' && !b.available}>
+                  {b.label}{b.version ? ` v${b.version}` : ''}{!b.available ? '（未就绪）' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!hasActiveRun && renderProvider === 'tela' && (
+            <div style={{ flexBasis: '100%', fontSize: '0.85em', opacity: 0.9 }}>
+              Tela 仅开放独立 Ref2VA（native20 · 20 步 Euler），不支持跨镜接续、PDD8、二采、制片期超分或 LoRA。
+              {(acceleratorId !== 'native20' || secondPassMode !== 'off' || upscaleEnabled || styleLoras.length > 0) && (
+                <button
+                  type="button"
+                  style={{ marginLeft: 8 }}
+                  onClick={() => {
+                    markEdited();
+                    setVariantId('h3-ref2va-int8-convrot');
+                    setAcceleratorId('native20');
+                    setSecondPassMode('off');
+                    setUpscaleEnabled(false);
+                    setStyleLoras([]);
+                  }}
+                >
+                  应用 Tela 基础配方（native20）
+                </button>
+              )}
+            </div>
           )}
           <label>
             Ref2VA 权重：

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from shine.comfyops.isolated_stage import WindowsJob
 
-_NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV)?Handoff-[a-f0-9]{32}")
+_NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV|Tela)?Handoff-[a-f0-9]{32}")
 # Win32 CREATE_SUSPENDED, which ``subprocess`` does not export: the process is created with
 # its main thread suspended and runs only after ``resume_process_threads``.
 CREATE_SUSPENDED = 0x00000004

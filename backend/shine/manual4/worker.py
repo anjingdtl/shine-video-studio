@@ -605,6 +605,8 @@ def _execute_single_job(
     comfy_client: Any = None,
     object_info: dict[str, Any] | None = None,
     video_stub: Any = None,
+    tela_instance: Any = None,
+    tela_client: Any = None,
     platform_factory: sessionmaker | None = None,
     settings: Any = None,
 ) -> str:
@@ -1286,7 +1288,7 @@ def _execute_single_job(
             default_pid = f"stub-{uuid4().hex[:12]}"
             prompt_id = str(stub_res.get("prompt_id") or default_pid) if isinstance(stub_res, dict) else default_pid
         else:
-            if comfy_client is None:
+            if run_info.get("provider") != "tela" and comfy_client is None:
                 raise H3ExecutionError("M4_COMFY_CLIENT_UNAVAILABLE", "ComfyUI 客户端不可用。")
             eff_refs = h3_refs
             eff_last_frame_ref: H3ReferenceInput | None = None
@@ -1359,15 +1361,56 @@ def _execute_single_job(
             render_timeout_s = float(
                 max(60, int(getattr(settings, "comfy_render_timeout_seconds", 3600) or 3600))
             )
-            receipt = ComfyH3Executor().execute(
-                comfy_client,
-                h3_req,
-                on_before_submit=_persist_submit_intent,
-                on_submitted=_persist_submitted,
-                object_info=object_info,
-                poll_timeout_s=render_timeout_s,
-                poll_interval_s=0.5,
-            )
+            if run_info.get("provider") == "tela":
+                import tempfile
+
+                from shine.foundation.h3 import run_tela_h3_ref2va
+
+                active_tela_client = tela_client or (tela_instance.client if tela_instance is not None else None)
+                if active_tela_client is None:
+                    raise H3ExecutionError("M4_TELA_CLIENT_UNAVAILABLE", "Tela 客户端不可用。")
+
+                def _tela_before_submit(evidence: dict[str, Any]) -> None:
+                    sha = str(evidence.get("prompt_graph_sha256") or evidence.get("intent_sha256") or "")
+                    _persist_submit_intent(sha)
+
+                def _tela_should_cancel() -> bool:
+                    with m4_factory() as cdb:
+                        cur = cdb.get(M4ProductionRun, run_info["id"])
+                        return bool(cur and cur.status in {"CANCEL_REQUESTED", "CANCELLED"})
+
+                tela_work = m4_root / "tela-work"
+                tela_work.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=tela_work, prefix=f"job-{job_id[:8]}-") as tdir:
+                    receipt = run_tela_h3_ref2va(
+                        active_tela_client,
+                        h3_req,
+                        work_dir=Path(tdir),
+                        instance_startup_id=str(getattr(tela_instance, "startup_id", "injected-tela")),
+                        config_sha256=str(
+                            getattr(tela_instance, "config_sha256", snap_item.get("recipe_sha256") or "")
+                        ),
+                        model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
+                        on_before_submit=_tela_before_submit,
+                        on_submitted=_persist_submitted,
+                        on_heartbeat=lambda: heartbeat_m4_worker(
+                            m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"]
+                        ),
+                        should_cancel=_tela_should_cancel,
+                        timeout_s=render_timeout_s,
+                    )
+            else:
+                if comfy_client is None:
+                    raise H3ExecutionError("M4_COMFY_CLIENT_UNAVAILABLE", "ComfyUI 客户端不可用。")
+                receipt = ComfyH3Executor().execute(
+                    comfy_client,
+                    h3_req,
+                    on_before_submit=_persist_submit_intent,
+                    on_submitted=_persist_submitted,
+                    object_info=object_info,
+                    poll_timeout_s=render_timeout_s,
+                    poll_interval_s=0.5,
+                )
             oom_fallback_triggered = bool(receipt.oom_fallback_triggered)
             low_vram_attention_used = receipt.low_vram_attention_used
             heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"])
@@ -1447,6 +1490,26 @@ def _execute_single_job(
                 a_row.updated_at = m4_utcnow()
         return "NEEDS_REVIEW"
     except Exception as exc:
+        from shine.foundation.h3 import TelaSubmissionUncertain
+
+        if isinstance(exc, TelaSubmissionUncertain):
+            code = "M4_TELA_SUBMISSION_OUTCOME_UNKNOWN"
+            detail = str(exc)[:400]
+            with m4_factory.begin() as db:
+                j_row = db.get(M4Job, job_id)
+                a_row = db.get(M4JobAttempt, attempt_id) if attempt_id else None
+                if j_row:
+                    j_row.status = "NEEDS_REVIEW"
+                    j_row.failure_code = code
+                    j_row.failure_detail = detail
+                    j_row.state_version += 1
+                    j_row.updated_at = m4_utcnow()
+                if a_row:
+                    a_row.status = "NEEDS_REVIEW"
+                    a_row.error_code = code
+                    a_row.error_detail = detail
+                    a_row.updated_at = m4_utcnow()
+            return "NEEDS_REVIEW"
         if isinstance(exc, H3ExecutionError) and exc.code == "M4_RUN_STOPPED":
             return "STOPPED"
         with m4_factory.begin() as db:
@@ -1571,6 +1634,7 @@ def execute_next_m4_run(
     *,
     worker_id: str,
     video_stub: Any = None,
+    tela_client: Any = None,
 ) -> str | None:
     """Claim and run one pending M4ProductionRun end-to-end. Returns run_id or None."""
     run_id = _claim_next_run(m4_factory, worker_id)
@@ -1628,40 +1692,80 @@ def execute_next_m4_run(
             def _on_hb() -> None:
                 heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_id)
 
-            with managed_m4_comfyui(
-                platform_factory,
-                m4_factory,
-                settings,
-                m4_root,
-                owner=f"m4-worker-{worker_id[:16]}-{run_id[:8]}-{uuid4().hex[:8]}",
-                on_lease_acquired=_on_lease,
-                on_heartbeat=_on_hb,
-            ) as (client, _spec):
-                object_info = client.object_info()
-                relay_enabled = bool(((run_info["config"] or {}).get("upscale") or {}).get("enabled"))
-                for index, jid in enumerate(queued_job_ids):
-                    with m4_factory() as db:
-                        job_obj = db.get(M4Job, jid)
-                        shot_id = job_obj.shot_id if job_obj else ""
-                    item = items_by_shot.get(shot_id)
-                    if item is None:
-                        continue
-                    outcome = _execute_single_job(
-                        m4_factory,
-                        m4_root,
-                        run_info,
-                        jid,
-                        item,
-                        worker_id=worker_id,
-                        comfy_client=client,
-                        object_info=object_info,
-                        platform_factory=platform_factory,
-                        settings=settings,
+            if run_info["provider"] == "tela":
+                from contextlib import nullcontext
+
+                from shine.foundation.h3 import managed_tela_server
+
+                tela_ctx = (
+                    nullcontext(None)
+                    if tela_client is not None
+                    else managed_tela_server(
+                        platform_factory,
+                        settings,
+                        purpose="tela_h3",
+                        owner=f"m4:tela-{worker_id[:16]}-{run_id[:8]}-{uuid4().hex[:8]}",
+                        on_lease_acquired=_on_lease,
+                        on_heartbeat=_on_hb,
                     )
-                    if outcome in {"STOPPED", "NEEDS_REVIEW"}:
-                        break
-                    if relay_enabled and index + 1 < len(queued_job_ids):
-                        client.free_models()
+                )
+                with tela_ctx as tela_inst:
+                    for jid in queued_job_ids:
+                        with m4_factory() as db:
+                            job_obj = db.get(M4Job, jid)
+                            shot_id = job_obj.shot_id if job_obj else ""
+                        item = items_by_shot.get(shot_id)
+                        if item is None:
+                            continue
+                        outcome = _execute_single_job(
+                            m4_factory,
+                            m4_root,
+                            run_info,
+                            jid,
+                            item,
+                            worker_id=worker_id,
+                            tela_instance=tela_inst,
+                            tela_client=tela_client,
+                            platform_factory=platform_factory,
+                            settings=settings,
+                        )
+                        if outcome in {"STOPPED", "NEEDS_REVIEW"}:
+                            break
+            else:
+                with managed_m4_comfyui(
+                    platform_factory,
+                    m4_factory,
+                    settings,
+                    m4_root,
+                    owner=f"m4-worker-{worker_id[:16]}-{run_id[:8]}-{uuid4().hex[:8]}",
+                    on_lease_acquired=_on_lease,
+                    on_heartbeat=_on_hb,
+                ) as (client, _spec):
+                    object_info = client.object_info()
+                    relay_enabled = bool(((run_info["config"] or {}).get("upscale") or {}).get("enabled"))
+                    for index, jid in enumerate(queued_job_ids):
+                        with m4_factory() as db:
+                            job_obj = db.get(M4Job, jid)
+                            shot_id = job_obj.shot_id if job_obj else ""
+                        item = items_by_shot.get(shot_id)
+                        if item is None:
+                            continue
+                        outcome = _execute_single_job(
+                            m4_factory,
+                            m4_root,
+                            run_info,
+                            jid,
+                            item,
+                            worker_id=worker_id,
+                            comfy_client=client,
+                            object_info=object_info,
+                            platform_factory=platform_factory,
+                            settings=settings,
+                        )
+                        if outcome in {"STOPPED", "NEEDS_REVIEW"}:
+                            break
+                        if relay_enabled and index + 1 < len(queued_job_ids):
+                            client.free_models()
     except Exception as exc:
         detail = getattr(exc, "detail", None)
         exc_code = getattr(exc, "code", None) or (

@@ -970,6 +970,16 @@ class MockScenario(StrEnum):
 class RenderProvider(StrEnum):
     MOCK = "mock"
     COMFYUI = "comfyui"
+    TELA = "tela"
+
+
+REAL_RENDER_PROVIDERS: frozenset[str] = frozenset({RenderProvider.COMFYUI.value, RenderProvider.TELA.value})
+
+
+def is_real_render_provider(provider: RenderProvider | str | None) -> bool:
+    if isinstance(provider, RenderProvider):
+        return provider.value in REAL_RENDER_PROVIDERS
+    return str(provider or "").strip().lower() in REAL_RENDER_PROVIDERS
 
 
 class GenerationMode(StrEnum):
@@ -1225,7 +1235,7 @@ class RenderRequest(APIModel):
     style_version_id: str
     style_hash: str
     model_checkpoint_id: str = Field(default="MiniMax-H3-Base", max_length=160)
-    provider: Literal["mock", "comfyui"] = "mock"
+    provider: Literal["mock", "comfyui", "tela"] = "mock"
     generation_mode: GenerationMode = GenerationMode.T2VA
     reference_manifest: list[ReferenceManifestItem] = Field(default_factory=list, max_length=12)
     shot_spec: ShotSpec

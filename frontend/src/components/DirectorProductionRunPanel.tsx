@@ -757,6 +757,7 @@ export function DirectorProductionRunPanel({ projectId, mode, packageId, demo, w
                   .filter(Boolean).join(' · ') : '未绑定'}</dd></div>
             <div><dt>画幅</dt><dd>{latestPackage.binding?.output?.width && latestPackage.binding?.output?.height
               ? `${latestPackage.binding.output.width}×${latestPackage.binding.output.height}` : '沿用生成方案'}</dd></div>
+            <div><dt>执行后端</dt><dd>{latestPackage.binding?.provider === 'tela' ? 'Tela 原生（独立 Ref2VA）' : 'ComfyUI（默认）'}</dd></div>
             <div><dt>自动返工</dt><dd>{String(latestPackage.policy?.max_repairs_per_shot ?? '—')} 次/镜（有界）</dd></div>
           </dl>
 

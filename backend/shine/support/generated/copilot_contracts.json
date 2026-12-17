@@ -2014,6 +2014,14 @@
           "output": {
             "type": "object"
           },
+          "provider": {
+            "default": "comfyui",
+            "enum": [
+              "comfyui",
+              "tela"
+            ],
+            "type": "string"
+          },
           "strategy": {
             "type": "object"
           },
@@ -2051,6 +2059,14 @@
                 }
               ]
             },
+            "provider": {
+              "default": "comfyui",
+              "enum": [
+                "comfyui",
+                "tela"
+              ],
+              "type": "string"
+            },
             "strategy": {
               "anyOf": [
                 {
@@ -2079,7 +2095,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "963be15b7c6a159ea290375de16bb22239381573d6ed55316893007d3b407618"
+        "schema_digest": "f17ca6a788b2d9878d75246874cf3331eead82026aeffef2224590e1663198a8"
       },
       "operation": "POST /api/v1/projects/{}/director/production/start",
       "parameters": [
@@ -6128,7 +6144,7 @@
     },
     {
       "action_id": "production_start",
-      "api_contract_digest": "a297546f66804d80a46b211321745d36c7195efdb3c13db16b92ed105cdd007d",
+      "api_contract_digest": "f0ff9de00bada88588ee80df22b79dd43eac9193b0e8247a36e54612df18b8da",
       "api_operations": [
         "POST /api/v1/projects/{}/director/production/start",
         "GET /api/v1/production-runs/{}"
@@ -9430,8 +9446,8 @@
     }
   ],
   "digests": {
-    "api_contract": "a037b8ed5bb1983545367f98fbb29e4e3ddffc6ee7633e0a9a0ad448cb5d8f14",
-    "api_schema": "81ac5a9feba759b18a1cf08b5aaa76d751281aa0538cadbb3d2dfa8a0b029dff",
+    "api_contract": "16bcff46a54d40791dcd88a2ea12338cd7125e6fbb112d2533f09b7b0a454a3b",
+    "api_schema": "102d774d772b27d9d53a6a045038bbf53d052c3264635967b93385c3af434f97",
     "contracts": "701c21666ac30bfdffe6ba12bf8197a10cfedae5255ba5b37136f12fe6f94968"
   },
   "discovered": [
@@ -9469,6 +9485,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "DELETE /api/v1/setup/search-directories/{}",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "DELETE /api/v1/setup/tela/bind",
       "status": "DISCOVERED"
     },
     {
@@ -10507,6 +10529,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "GET /api/v1/setup/summary",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "GET /api/v1/setup/tela",
       "status": "DISCOVERED"
     },
     {
@@ -12169,6 +12197,12 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/setup/services/validate",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/setup/tela/bind",
       "status": "DISCOVERED"
     },
     {

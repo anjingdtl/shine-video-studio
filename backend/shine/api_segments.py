@@ -86,7 +86,15 @@ def accepted_job(db, job, data_dir=None):
     the very same takes.  Shared by the assembly selection and the long-script
     section continuity state, so both read the same fact.
     """
-    if not job or job.status != "PASSED" or job.stale or job.provider != "comfyui" or not job.artifact_id:
+    from shine.schemas import is_real_render_provider
+
+    if (
+        not job
+        or job.status != "PASSED"
+        or job.stale
+        or not is_real_render_provider(job.provider)
+        or not job.artifact_id
+    ):
         return False
     artifact = db.get(MediaArtifact, job.artifact_id)
     latest = max(job.attempts, key=lambda a: a.attempt_no, default=None)
@@ -396,7 +404,14 @@ def regenerate(project_id: str, shot_id: str, body: SegmentAction, actor: Operat
     prior = db.scalar(select(AgentTaskRecord).where(AgentTaskRecord.request_identity == identity))
     if prior:
         return {**prior.trace, "replayed": True}
-    if not source or source.project_id != project_id or source.shot_id != shot_id or source.provider != "comfyui":
+    from shine.schemas import is_real_render_provider
+
+    if (
+        not source
+        or source.project_id != project_id
+        or source.shot_id != shot_id
+        or not is_real_render_provider(source.provider)
+    ):
         raise HTTPException(409, "GENERATION_SOURCE_INVALID")
     if not shot or shot.revision != body.expected_shot_revision:
         raise HTTPException(409, "SHOT_REVISION_REPLACED")

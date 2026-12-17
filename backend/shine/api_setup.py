@@ -2060,3 +2060,67 @@ def setup_prepare_cancel(actor: Operator, db: DBSession):
 
     value = cancel(db, actor=actor)
     return {"status": value.get("status") or "IDLE", "task_id": value.get("task_id")}
+
+
+class TelaBindRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=1000)
+
+
+@router.get("/tela")
+def setup_tela_status(settings: SettingsDep, db: DBSession):
+    """Read-only status of the optional external Tela inference backend."""
+    from shine.tela.binding import tela_machine_readiness
+
+    return tela_machine_readiness(db, settings)
+
+
+@router.post("/tela/bind")
+def setup_tela_bind(body: TelaBindRequest, actor: Operator, settings: SettingsDep, db: DBSession):
+    """Validate and bind a locally installed external Tela directory or executable."""
+    from shine.services import add_audit
+    from shine.tela.binding import bind_tela_installation, tela_machine_readiness
+
+    try:
+        facts = bind_tela_installation(db, body.path, actor=actor)
+    except ValueError as exc:
+        raw = str(exc)
+        code, _, msg = raw.partition(":")
+        raise HTTPException(
+            409,
+            {"code": code.strip() or "TELA_BIND_FAILED", "message": (msg or raw).strip()},
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            409,
+            {"code": "TELA_BIND_FAILED", "message": f"核验 Tela 程序失败：{str(exc)[:260]}"},
+        ) from exc
+    add_audit(
+        db,
+        actor,
+        "TELA_RUNTIME_BOUND",
+        "setup",
+        "tela",
+        {
+            "version": facts.get("version"),
+            "abi_version": facts.get("abi_version"),
+            "binary_sha256": facts.get("binary_sha256"),
+            "gpu_name": facts.get("gpu_name"),
+            "gpu_ok": facts.get("gpu_ok"),
+        },
+    )
+    db.commit()
+    return tela_machine_readiness(db, settings)
+
+
+@router.delete("/tela/bind")
+def setup_tela_unbind(actor: Operator, settings: SettingsDep, db: DBSession):
+    """Remove the optional external Tela binding without deleting any user files."""
+    from shine.services import add_audit
+    from shine.tela.binding import clear_tela_binding, tela_machine_readiness
+
+    removed = clear_tela_binding(db)
+    if removed:
+        add_audit(db, actor, "TELA_RUNTIME_UNBOUND", "setup", "tela", {})
+        db.commit()
+    return tela_machine_readiness(db, settings)

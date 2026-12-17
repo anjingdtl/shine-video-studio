@@ -412,8 +412,17 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
             _close_segment(session_factory, settings, asset_root, item, order, work, heartbeat)
             return item_id
         fps = order.plan["video"]["fps"]
+        order_backend = order.plan.get("backend", "comfyui")
+        if order_backend == "tela":
+            from shine.tela.binding import tela_machine_readiness
+
+            with session_factory() as ro_db:
+                tela_readiness = tela_machine_readiness(ro_db, settings)
+            expected_recipe = recipe_digest(fps[0] / fps[1], backend="tela", tela_readiness=tela_readiness)
+        else:
+            expected_recipe = recipe_digest(fps[0] / fps[1])
         require(
-            order.plan["recipe"] == recipe_digest(fps[0] / fps[1]),
+            order.plan["recipe"] == expected_recipe,
             "POST_RECIPE_CHANGED",
             "高清配方已升级，请从原版创建新任务。",
         )
@@ -450,90 +459,162 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
 
     started_managed_instance: str | None = None
     active_client = client
+    order_backend = order.plan.get("backend", "comfyui") if order else "comfyui"
     try:
-        if active_client is None:
-            from shine.comfy.client import ComfyUIClient
-            from shine.comfyops.managed_recipe import recipe_path
+        if order and order_backend == "tela":
+            from shine.tela.client import TelaClient
+            from shine.tela.executor import reconcile_tela_video_job, run_tela_relayvsr_x2
+            from shine.tela.managed_server import managed_tela_server
 
-            if recipe_path(settings).is_file():
-                from fastapi import HTTPException
+            def _is_cancelled() -> bool:
+                with session_factory() as check_db:
+                    cur = check_db.get(PostEnhancementOrder, order.id)
+                    return bool(cur and cur.cancelled_at)
 
-                from shine.comfyops.image_renderer import (
-                    ensure_image_renderer,
-                    load_image_recipe,
-                )
-
-                try:
-                    recipe = load_image_recipe(settings)
-                    instance_id = str((recipe.get("renderer") or {}).get("instance_id") or "")
-                    started = ensure_image_renderer(
-                        session_factory,
-                        settings,
-                        instance_id=instance_id,
+            if isinstance(active_client, TelaClient):
+                prior = item.payload.get("submission") or {}
+                if item.intent_sha256:
+                    rendered, evidence = reconcile_tela_video_job(
+                        active_client,
+                        video_id=item.prompt_id,
+                        expected_instance_startup_id=prior.get("instance_startup_id"),
+                        current_instance_startup_id=prior.get("instance_startup_id"),
+                        work_dir=work,
+                        on_heartbeat=heartbeat,
                     )
-                except HTTPException as exc:
-                    code = (
-                        exc.detail
-                        if isinstance(exc.detail, str)
-                        else str((exc.detail or {}).get("code", "RELAY_RENDERER_UNAVAILABLE"))
+                    submitted(evidence["tela_video_id"])
+                else:
+                    rendered, evidence = run_tela_relayvsr_x2(
+                        active_client,
+                        source_bytes,
+                        work_dir=work,
+                        idempotency_key=token,
+                        instance_startup_id="injected-tela-client",
+                        config_sha256=str(order.plan.get("recipe") or ""),
+                        detail=float(item.payload.get("detail", 1.0)),
+                        on_before_submit=intent,
+                        on_submitted=submitted,
+                        on_heartbeat=heartbeat,
+                        should_cancel=_is_cancelled,
                     )
-                    if code in {
-                        "IMAGE_RENDERER_INSTALLATION_BUSY_H3",
-                        "IMAGE_RENDERER_INSTALLATION_UNCERTAIN",
-                        "IMAGE_RENDERER_START_IN_PROGRESS",
-                        "IMAGE_RENDERER_GPU_LEASE_ACTIVE",
-                        "GPU_BUSY_RETRY_OR_QUEUE",
-                    }:
-                        _requeue_busy(code)
-                        return None
-                    with session_factory.begin() as fail_db:
-                        row = owned(fail_db)
-                        _fail_item(fail_db, row, code, needs_review=not bool(row.order_id))
-                        row.payload = {**row.payload, "message": "运行环境暂不可用，请检查基础配置后重试。"}
-                    return item_id
-                if started.get("adopted_live"):
-                    with session_factory.begin() as fail_db:
-                        _fail_item(fail_db, owned(fail_db), "RELAY_EXTERNAL_RENDERER_PROTECTED")
-                    return item_id
-                started_managed_instance = instance_id
-                active_client = ComfyUIClient(started["base_url"], max_retries=0, trust_env=False)
             else:
-                from shine.worker import _renderer_client
-
-                active_client = _renderer_client(settings, max_retries=0)
-
-        # The same submission/reconciliation implementation as synchronous M4.
-        if item.intent_sha256:
-            prior = item.payload.get("submission") or {}
-            pid, state, record = reconcile_submission(
-                active_client,
-                prompt_id=item.prompt_id,
-                prompt_graph_sha256=prior.get("prompt_graph_sha256"),
-                idempotency_key=prior.get("idempotency_key"),
-            )
-            if state == "failed":
-                raise RuntimeError("RELAY_RENDER_FAILED")
-            if state != "completed" or not record or not pid:
-                raise ComfySubmissionUncertain("请核对原请求，未重新提交。")
-            submitted(pid)
-            filename, subfolder, kind = extract_video_output(record)
-            rendered = active_client.view(filename, subfolder=subfolder, file_type=kind)
-            evidence = {**prior, "prompt_id": pid}
+                with managed_tela_server(
+                    session_factory,
+                    settings,
+                    purpose="tela_upscale",
+                    owner=f"relay-tela:{item_id[:12]}",
+                    acquire_lease=False,
+                    on_heartbeat=heartbeat,
+                ) as tela_inst:
+                    if item.intent_sha256:
+                        prior = item.payload.get("submission") or {}
+                        rendered, evidence = reconcile_tela_video_job(
+                            tela_inst.client,
+                            video_id=item.prompt_id,
+                            expected_instance_startup_id=prior.get("instance_startup_id"),
+                            current_instance_startup_id=tela_inst.startup_id,
+                            work_dir=work,
+                            on_heartbeat=heartbeat,
+                        )
+                        submitted(evidence["tela_video_id"])
+                    else:
+                        rendered, evidence = run_tela_relayvsr_x2(
+                            tela_inst.client,
+                            source_bytes,
+                            work_dir=work,
+                            idempotency_key=token,
+                            instance_startup_id=tela_inst.startup_id,
+                            config_sha256=tela_inst.config_sha256,
+                            detail=float(item.payload.get("detail", 1.0)),
+                            on_before_submit=intent,
+                            on_submitted=submitted,
+                            on_heartbeat=heartbeat,
+                            should_cancel=_is_cancelled,
+                        )
         else:
-            rendered, evidence = run_relayvsr_x2_upscale(
-                active_client,
-                source_bytes,
-                work_dir=work,
-                idempotency_key=token,
-                on_before_submit=intent,
-                on_submitted=submitted,
-                on_heartbeat=heartbeat,
-                ffmpeg_path=_resolve_ffmpeg(settings),
-                ffprobe_path=settings.ffprobe_path or "ffprobe",
-                release_h3=False,
-                video_only=bool(order),
-                detail_override=float(item.payload.get("detail", 1.0)),
-            )
+            if active_client is None:
+                from shine.comfy.client import ComfyUIClient
+                from shine.comfyops.managed_recipe import recipe_path
+
+                if recipe_path(settings).is_file():
+                    from fastapi import HTTPException
+
+                    from shine.comfyops.image_renderer import (
+                        ensure_image_renderer,
+                        load_image_recipe,
+                    )
+
+                    try:
+                        recipe = load_image_recipe(settings)
+                        instance_id = str((recipe.get("renderer") or {}).get("instance_id") or "")
+                        started = ensure_image_renderer(
+                            session_factory,
+                            settings,
+                            instance_id=instance_id,
+                        )
+                    except HTTPException as exc:
+                        code = (
+                            exc.detail
+                            if isinstance(exc.detail, str)
+                            else str((exc.detail or {}).get("code", "RELAY_RENDERER_UNAVAILABLE"))
+                        )
+                        if code in {
+                            "IMAGE_RENDERER_INSTALLATION_BUSY_H3",
+                            "IMAGE_RENDERER_INSTALLATION_UNCERTAIN",
+                            "IMAGE_RENDERER_START_IN_PROGRESS",
+                            "IMAGE_RENDERER_GPU_LEASE_ACTIVE",
+                            "GPU_BUSY_RETRY_OR_QUEUE",
+                        }:
+                            _requeue_busy(code)
+                            return None
+                        with session_factory.begin() as fail_db:
+                            row = owned(fail_db)
+                            _fail_item(fail_db, row, code, needs_review=not bool(row.order_id))
+                            row.payload = {**row.payload, "message": "运行环境暂不可用，请检查基础配置后重试。"}
+                        return item_id
+                    if started.get("adopted_live"):
+                        with session_factory.begin() as fail_db:
+                            _fail_item(fail_db, owned(fail_db), "RELAY_EXTERNAL_RENDERER_PROTECTED")
+                        return item_id
+                    started_managed_instance = instance_id
+                    active_client = ComfyUIClient(started["base_url"], max_retries=0, trust_env=False)
+                else:
+                    from shine.worker import _renderer_client
+
+                    active_client = _renderer_client(settings, max_retries=0)
+
+            # The same submission/reconciliation implementation as synchronous M4.
+            if item.intent_sha256:
+                prior = item.payload.get("submission") or {}
+                pid, state, record = reconcile_submission(
+                    active_client,
+                    prompt_id=item.prompt_id,
+                    prompt_graph_sha256=prior.get("prompt_graph_sha256"),
+                    idempotency_key=prior.get("idempotency_key"),
+                )
+                if state == "failed":
+                    raise RuntimeError("RELAY_RENDER_FAILED")
+                if state != "completed" or not record or not pid:
+                    raise ComfySubmissionUncertain("请核对原请求，未重新提交。")
+                submitted(pid)
+                filename, subfolder, kind = extract_video_output(record)
+                rendered = active_client.view(filename, subfolder=subfolder, file_type=kind)
+                evidence = {**prior, "prompt_id": pid}
+            else:
+                rendered, evidence = run_relayvsr_x2_upscale(
+                    active_client,
+                    source_bytes,
+                    work_dir=work,
+                    idempotency_key=token,
+                    on_before_submit=intent,
+                    on_submitted=submitted,
+                    on_heartbeat=heartbeat,
+                    ffmpeg_path=_resolve_ffmpeg(settings),
+                    ffprobe_path=settings.ffprobe_path or "ffprobe",
+                    release_h3=False,
+                    video_only=bool(order),
+                    detail_override=float(item.payload.get("detail", 1.0)),
+                )
     finally:
         if started_managed_instance:
             try:
@@ -633,6 +714,7 @@ def _run_claim(session_factory, settings, item, worker_id, client, root):
     from shine.foundation.h3 import H3ExecutionError
     from shine.media.post_media import PostError, product_dir
     from shine.services import add_audit
+    from shine.tela.client import TelaSubmissionUncertain
 
     try:
         parent = settings.data_dir
@@ -651,7 +733,7 @@ def _run_claim(session_factory, settings, item, worker_id, client, root):
         try:
             with session_factory.begin() as db:
                 row = _owned(db, item.id, item.lease_owner)
-                if isinstance(exc, ComfySubmissionUncertain):
+                if isinstance(exc, ComfySubmissionUncertain | TelaSubmissionUncertain):
                     _record_unknown(db, row, str(exc)[:200])
                     message = "请核对原任务；提交结果未知，不会重复发起。"
                 else:

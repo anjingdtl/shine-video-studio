@@ -2610,6 +2610,7 @@ def start_director_production(
     output: dict | None = None,
     confirm_only: bool = False,
     actor: str = "local-user",
+    provider: str = "comfyui",
 ) -> dict[str, Any]:
     """Freeze the chosen episodes and optionally start their production run.
 
@@ -2692,9 +2693,13 @@ def start_director_production(
         if workflow_profile_id:
             raise HTTPException(422, {"code": "STRATEGY_PROFILE_EXCLUSIVE",
                                       "message": "生产策略与静态生成方案不能同时指定。"})
+    provider_norm = (provider or "comfyui").strip().lower()
+    if provider_norm not in {"comfyui", "tela"}:
+        raise HTTPException(422, {"code": "INVALID_RENDER_PROVIDER", "message": f"不支持的执行后端：{provider}"})
     package = _package_for_selection(
         db, project_id, requested, strategy_sha=strategy_sha,
         workflow_profile_id=workflow_profile_id, output=output_payload,
+        provider=provider_norm,
     )
     if package is None and strategy is None and not workflow_profile_id:
         from shine.strategy import DEFAULT_STRATEGY
@@ -2702,6 +2707,7 @@ def start_director_production(
         strategy = DEFAULT_STRATEGY.model_dump(mode="json")
         package = _package_for_selection(
             db, project_id, requested, strategy_sha=DEFAULT_STRATEGY.strategy_sha256(), output=output_payload,
+            provider=provider_norm,
         )
     built = False
     if package is None:
@@ -2715,6 +2721,7 @@ def start_director_production(
                 policy=None,
                 created_by=actor,
                 settings=settings,
+                provider=provider_norm,
             )
         else:
             profile = db.get(WorkflowProfile, workflow_profile_id)
@@ -2983,7 +2990,8 @@ def revise_director_shot(
 
 
 def _package_for_selection(db, project_id: str, episode_ids: list[str], *, strategy_sha: str | None = None,
-                           workflow_profile_id: str | None = None, output: dict | None = None):
+                           workflow_profile_id: str | None = None, output: dict | None = None,
+                           provider: str = "comfyui"):
     """A confirmed, non-stale package whose scope - strategy - and frame match.
 
     A package only replays when it was frozen for the same production
@@ -3016,6 +3024,8 @@ def _package_for_selection(db, project_id: str, episode_ids: list[str], *, strat
         if covered != wanted:
             continue
         binding = (package.manifest or {}).get("binding") or {}
+        if str(binding.get("provider") or "comfyui") != provider:
+            continue
         if binding.get("strategy_sha256") != strategy_sha:
             continue
         if workflow_profile_id and binding.get("workflow_profile_id") != workflow_profile_id:

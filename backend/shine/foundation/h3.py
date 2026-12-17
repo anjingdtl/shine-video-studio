@@ -131,6 +131,8 @@ from shine.strategy import (  # the contract both lines reach via this facade
     StyleLoraConfig,
     UpscaleConfig,
     project_strategy_for_shot_mode,
+    render_backend_blockers,
+    render_backends_options,
 )
 
 MAX_IMAGE_SLOTS = IMAGE_REFERENCE_LIMIT
@@ -1500,4 +1502,19 @@ __all__ = [
     "unet_family_for_mode",
     "validate_style_lora_trigger_word",
     "verified_variants_catalog",
+    "managed_tela_server",
+    "render_backend_blockers",
+    "render_backends_options",
+    "run_tela_h3_ref2va",
+    "tela_machine_readiness",
+    "TelaSubmissionUncertain",
+    "validate_tela_h3_request",
 ]
+
+
+# Tela native backend facade exports (placed after H3ExecutionError / H3ExecutionRequest definitions
+# to avoid circular imports with shine.tela.executor).
+from shine.tela.binding import tela_machine_readiness  # noqa: E402,F401
+from shine.tela.client import TelaSubmissionUncertain  # noqa: E402,F401
+from shine.tela.executor import run_tela_h3_ref2va, validate_tela_h3_request  # noqa: E402,F401
+from shine.tela.managed_server import managed_tela_server  # noqa: E402,F401

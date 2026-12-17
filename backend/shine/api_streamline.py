@@ -542,6 +542,8 @@ class ShootBody(APIModel):
     #: ⑤ 唯一画幅/分辨率控制节点产出的 OutputSpec（宽高/fps/片段长度）。
     output: dict | None = None
     confirm_only: bool = False
+    #: 执行后端：默认 ComfyUI，可选本机原生 Tela（仅独立 Ref2VA native20）。
+    provider: Literal["comfyui", "tela"] = "comfyui"
 
 
 @router.post("/projects/{project_id}/director/production/start", status_code=201)
@@ -567,6 +569,7 @@ def start_director_production(project_id: str, body: ShootBody, request: Request
         output=body.output,
         confirm_only=body.confirm_only,
         actor=actor,
+        provider=body.provider,
     )
     db.commit()
     return result

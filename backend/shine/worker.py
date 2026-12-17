@@ -168,8 +168,19 @@ def heartbeat(
             if current_job_id and expected_state_version is not None and attempt_id:
                 from shine.comfyops.models import ResourceLease
 
-                resource = db.scalar(select(ResourceLease).where(ResourceLease.owner == "h3:" + current_job_id))
                 job, attempt, now = db.get(Job, current_job_id), db.get(JobAttempt, attempt_id), utcnow()
+                if job and job.provider == "tela":
+                    # Managed Tela holds its own exclusive ResourceLease under owner="tela-*"
+                    # via managed_tela_server (or injected client in unit tests); never fabricate
+                    # a duplicate "h3:<job_id>" lease here.
+                    resource = db.scalar(
+                        select(ResourceLease).where(
+                            ResourceLease.status == "ACTIVE",
+                            ResourceLease.owner.like("tela-%"),
+                        ).limit(1)
+                    )
+                else:
+                    resource = db.scalar(select(ResourceLease).where(ResourceLease.owner == "h3:" + current_job_id))
                 version_matches = bool(job and (job.state_version == expected_state_version or (
                     allow_ack_transition and job.state_version == expected_state_version + 1
                     and job.status == "RUNNING" and attempt and attempt.provider_job_id
@@ -179,6 +190,16 @@ def heartbeat(
                          and job.status in {"SUBMITTING", "RUNNING", "QC_PENDING"})
                 if not owned:
                     resource_ok = False
+                elif job.provider == "tela":
+                    if (not job.lease_expires_at or job.lease_expires_at <= now
+                            or not attempt.lease_expires_at or attempt.lease_expires_at <= now
+                            or job.stale or not _shot_is_current(db, job)):
+                        resource_ok = False
+                    else:
+                        if resource is not None and resource.expires_at > now:
+                            resource.heartbeat_at, resource.expires_at = now, now + timedelta(seconds=60)
+                        job.heartbeat_at = attempt.heartbeat_at = now
+                        job.lease_expires_at = attempt.lease_expires_at = now + timedelta(seconds=lease_seconds)
                 elif (not resource or resource.status != "ACTIVE" or resource.expires_at <= now
                       or not job.lease_expires_at or job.lease_expires_at <= now
                       or not attempt.lease_expires_at or attempt.lease_expires_at <= now
@@ -830,6 +851,23 @@ def run_one(
         if not candidate:
             return None
         selected_job_id, selected_provider = candidate.id, candidate.provider
+    if selected_provider == "tela":
+        from shine.tela.client import TelaClient
+
+        effective_settings = settings or Settings.from_env()
+        injected_tela = comfy_client if isinstance(comfy_client, TelaClient) else None
+        shots = _run_managed_tela_loop(
+            session_factory,
+            worker_id,
+            settings=effective_settings,
+            max_shots=1,
+            tela_client=injected_tela,
+            semantic_reviewer=semantic_reviewer,
+            asr_reviewer=asr_reviewer,
+            first_job_id=selected_job_id,
+            exclude_series_jobs=True,
+        )
+        return shots[0] if shots else None
     if selected_provider == "comfyui":
         effective_settings = settings or Settings.from_env()
         managed_recipe, managed_error = None, None
@@ -1659,6 +1697,84 @@ def run_managed_series(session_factory, worker_id, *, settings, recipe, review_c
     )
 
 
+def _run_managed_tela_loop(
+    session_factory,
+    worker_id,
+    *,
+    settings,
+    max_shots: int = 16,
+    tela_client=None,
+    semantic_reviewer=None,
+    asr_reviewer=None,
+    first_job_id: str | None = None,
+    next_job_id=None,
+    on_shot_complete=None,
+    series_id: str | None = None,
+    exclude_series_jobs: bool = False,
+) -> list[str]:
+    """Run one or more independent Ref2VA shots behind a single managed Tela server."""
+    from contextlib import nullcontext
+
+    from shine.tela.managed_server import managed_tela_server
+
+    def _find_first_tela_job() -> str | None:
+        if first_job_id:
+            return first_job_id
+        with session_factory() as db:
+            stmt = select(Job).where(
+                Job.status == "QUEUED",
+                Job.paused.is_(False),
+                Job.stale.is_(False),
+                Job.provider == "tela",
+            )
+            if exclude_series_jobs:
+                stmt = stmt.where(Job.id.not_in(_series_job_ids()))
+            row = db.scalar(stmt.order_by(Job.created_at, Job.id).limit(1))
+            return row.id if row is not None else None
+
+    target_job_id = _find_first_tela_job()
+    if not target_job_id:
+        return []
+
+    owner = f"tela-series:{series_id}" if series_id else f"tela-job:{target_job_id}"
+    ctx = (
+        nullcontext(None)
+        if tela_client is not None
+        else managed_tela_server(
+            session_factory,
+            settings,
+            purpose="tela_h3",
+            owner=owner,
+        )
+    )
+    shots: list[str] = []
+    with ctx as inst:
+        active_client = tela_client or (inst.client if inst is not None else None)
+        if active_client is None:
+            raise HTTPException(409, "TELA_CLIENT_UNAVAILABLE")
+        while target_job_id is not None and len(shots) < max_shots:
+            done_id = _run_one(
+                session_factory,
+                worker_id=worker_id,
+                settings=settings,
+                tela_client=active_client,
+                tela_instance=inst,
+                semantic_reviewer=semantic_reviewer,
+                asr_reviewer=asr_reviewer,
+                expected_job_id=target_job_id,
+            )
+            if not done_id:
+                break
+            shots.append(done_id)
+            if on_shot_complete is not None:
+                on_shot_complete(done_id, None)
+            if next_job_id is not None:
+                target_job_id = next_job_id(done_id)
+            else:
+                target_job_id = None
+    return shots
+
+
 def _run_one(
     session_factory,
     provider: MockH3Provider | None = None,
@@ -1667,6 +1783,8 @@ def _run_one(
     settings: Settings | None = None,
     comfy_service: ComfyUIRenderService | None = None,
     comfy_client=None,
+    tela_client=None,
+    tela_instance=None,
     semantic_reviewer=None,
     asr_reviewer=None,
     expected_job_id=None,
@@ -1824,6 +1942,19 @@ def _run_one(
 
     job_id, idempotency_key, attempt_id, expected_version, job_provider, scenario, project_id = claimed
     try:
+        if job_provider == "tela":
+            return _run_tela_job(
+                session_factory,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                expected_version=expected_version,
+                worker_id=worker_id,
+                settings=settings,
+                tela_client=tela_client,
+                tela_instance=tela_instance,
+                semantic_reviewer=semantic_reviewer,
+                asr_reviewer=asr_reviewer,
+            )
         if job_provider == "comfyui":
             from contextlib import nullcontext
 
@@ -1879,11 +2010,22 @@ def _run_one(
                          and job.lease_expires_at and job.lease_expires_at > utcnow()
                          and attempt.lease_expires_at > utcnow() and not job.stale and _shot_is_current(db, job))
                 if owned:
-                    if job.provider == "comfyui" and attempt.provider_job_id:
-                        job.failure_code = "COMFY_WORKER_EXCEPTION_WITH_EXTERNAL"
+                    from shine.schemas import is_real_render_provider
+
+                    real_provider = is_real_render_provider(job.provider)
+                    if real_provider and attempt.provider_job_id:
+                        job.failure_code = (
+                            "TELA_WORKER_EXCEPTION_WITH_EXTERNAL"
+                            if job.provider == "tela"
+                            else "COMFY_WORKER_EXCEPTION_WITH_EXTERNAL"
+                        )
                         attempt.reconciliation_state = "worker_exception_known_id"
-                    elif job.provider == "comfyui" and attempt.prompt_graph_sha256:
-                        job.failure_code = "COMFY_SUBMISSION_OUTCOME_UNKNOWN"
+                    elif real_provider and attempt.prompt_graph_sha256:
+                        job.failure_code = (
+                            "TELA_SUBMISSION_OUTCOME_UNKNOWN"
+                            if job.provider == "tela"
+                            else "COMFY_SUBMISSION_OUTCOME_UNKNOWN"
+                        )
                         attempt.status = "ACK_UNCERTAIN"
                         attempt.reconciliation_state = "submission_unknown"
                     else:
@@ -1891,7 +2033,7 @@ def _run_one(
                     job.lease_owner = None
                     job.lease_expires_at = None
                     try_transition(job, "NEEDS_REVIEW")
-                    if job.provider != "comfyui" or not (attempt.provider_job_id or attempt.prompt_graph_sha256):
+                    if not real_provider or not (attempt.provider_job_id or attempt.prompt_graph_sha256):
                         attempt.status = "FAILED"
                         attempt.failure_code = "WORKER_EXCEPTION"
                     add_audit(
@@ -2215,11 +2357,12 @@ def _finalize_comfy_attempt(
     expected_state_version: int | None,
     worker_id: str,
     settings: Settings,
-    service: ComfyUIRenderService,
+    service: ComfyUIRenderService | None,
     prompt_id: str,
     semantic_reviewer=None,
     asr_reviewer=None,
     managed_handoff=None,
+    prefetched_output: tuple[bytes, str] | None = None,
 ) -> str:
     """Download the external output, run every quality gate and decide the outcome.
 
@@ -2277,7 +2420,19 @@ def _finalize_comfy_attempt(
     tail_relative: str | None = None
     tail_sha256: str | None = None
     if artifact_path is None:
-        result = service.poll(prompt_id)
+        if prefetched_output is not None:
+            from types import SimpleNamespace
+
+            result = SimpleNamespace(
+                status="completed",
+                content=prefetched_output[0],
+                content_type=prefetched_output[1],
+                tail_latent_bytes=None,
+                error_code=None,
+            )
+        else:
+            assert service is not None
+            result = service.poll(prompt_id)
         if result.status != "completed" or result.content is None or not result.content_type:
             with session_factory.begin() as db:
                 guarded = _guard_claimed_job(
@@ -2710,6 +2865,257 @@ def _file_digest(path: Path) -> str:
 
     with path.open("rb") as media:
         return hashlib.file_digest(media, "sha256").hexdigest()
+
+
+def _run_tela_job(
+    session_factory,
+    *,
+    job_id: str,
+    attempt_id: str,
+    expected_version: int,
+    worker_id: str,
+    settings: Settings | None,
+    tela_client,
+    tela_instance=None,
+    semantic_reviewer=None,
+    asr_reviewer=None,
+) -> str:
+    """Execute one 7-stage independent Ref2VA job via managed local Tela and finalize through shared QC."""
+    import tempfile
+
+    from shine.comfy.workflow import graph_hash
+    from shine.foundation.h3 import H3ExecutionError, H3ExecutionRequest, H3ReferenceInput
+    from shine.media.artifacts import safe_asset_path
+    from shine.media.output_layout import output_root
+    from shine.strategy import GenerationStrategy
+    from shine.tela.client import TelaClientError, TelaSubmissionUncertain
+    from shine.tela.executor import run_tela_h3_ref2va, validate_tela_h3_request
+
+    settings = settings or Settings.from_env()
+    if tela_client is None:
+        raise HTTPException(409, "TELA_CLIENT_UNAVAILABLE")
+
+    with session_factory.begin() as db:
+        job = db.get(Job, job_id)
+        attempt = db.get(JobAttempt, attempt_id)
+        if not job or not attempt:
+            return job_id
+        _profile, request, manifest, assets, _policy, _language = _load_comfy_context(db, job)
+        root = output_root(db, settings)
+        ref_inputs: list[H3ReferenceInput] = []
+        for entry in manifest:
+            asset = assets.get(entry.asset_id)
+            if asset is None:
+                raise H3ExecutionError("TELA_REFERENCE_ASSET_MISSING", f"参考素材不存在：{entry.asset_id}")
+            ref_path = safe_asset_path(root, asset.storage_path)
+            ctype = (entry.content_type or asset.content_type or "").lower()
+            family = (
+                "audio"
+                if ctype.startswith("audio/") or entry.use_as.value == "audio"
+                else ("video" if ctype.startswith("video/") or entry.use_as.value == "video" else "image")
+            )
+            ref_inputs.append(
+                H3ReferenceInput(
+                    family=family,
+                    path=ref_path,
+                    filename=asset.filename or ref_path.name,
+                    content_type=asset.content_type or entry.content_type or "application/octet-stream",
+                    sha256=asset.sha256,
+                    role_label=entry.label or "",
+                    soundtrack=bool(getattr(entry, "soundtrack", False)),
+                )
+            )
+        strategy_obj = GenerationStrategy.model_validate(request.strategy) if request.strategy else None
+        prompt_text = str(request.compiled_prompt or "")
+        h3_req = H3ExecutionRequest(
+            prompt_text=prompt_text,
+            prompt_sha256=str(request.prompt_sha256 or ""),
+            duration_s=float(request.expected_duration_s),
+            width=int(request.output_width or 672),
+            height=int(request.output_height or 384),
+            seed=int(request.seed if request.seed is not None else 77),
+            references=ref_inputs,
+            generation_mode=request.generation_mode.value,
+            variant_id=strategy_obj.model_variant_id if strategy_obj is not None else "h3-ref2va-int8-convrot",
+            accelerator_id=strategy_obj.accelerator_id if strategy_obj is not None else "native20",
+            second_pass=strategy_obj.second_pass_spec() if strategy_obj is not None else None,
+            style_loras=strategy_obj.style_lora_specs() if strategy_obj is not None else (),
+            motion_loras=(),
+            tail_latent=False,
+            ffmpeg_path=settings.ffmpeg_path,
+        )
+        blockers = validate_tela_h3_request(h3_req)
+        if blockers:
+            job.failure_code = blockers[0]["code"]
+            job.lease_owner = None
+            job.lease_expires_at = None
+            attempt.status = "FAILED"
+            attempt.failure_code = blockers[0]["code"]
+            try_transition(job, "NEEDS_REVIEW")
+            return job_id
+
+    if not heartbeat(
+        session_factory,
+        worker_id,
+        current_job_id=job_id,
+        phase="submitting",
+        expected_state_version=expected_version,
+        attempt_id=attempt_id,
+        lease_seconds=settings.worker_lease_seconds,
+    ):
+        return job_id
+
+    intent_sha = graph_hash({
+        "job_id": job_id,
+        "attempt_id": attempt_id,
+        "prompt_sha256": h3_req.prompt_sha256,
+        "seed": h3_req.seed,
+        "width": h3_req.width,
+        "height": h3_req.height,
+        "duration_s": h3_req.duration_s,
+        "refs": [r.sha256 for r in h3_req.references],
+    })
+    with session_factory.begin() as db:
+        guarded = _guard_claimed_job(
+            db,
+            job_id=job_id,
+            expected_state_version=expected_version,
+            worker_id=worker_id,
+            attempt_id=attempt_id,
+            settings=settings,
+        )
+        if guarded is None:
+            return job_id
+        g_job, g_attempt = guarded
+        g_attempt.prompt_graph_sha256 = intent_sha
+        g_attempt.submit_intent_at = utcnow()
+        add_audit(
+            db,
+            "tela-worker",
+            "TELA_SUBMIT_INTENT",
+            "job",
+            g_job.id,
+            {"attempt_id": attempt_id, "intent_sha256": intent_sha},
+            project_id=g_job.project_id,
+        )
+
+    current_version = expected_version
+
+    def _on_submitted(video_id: str) -> None:
+        nonlocal current_version
+        with session_factory.begin() as db:
+            guarded = _guard_claimed_job(
+                db,
+                job_id=job_id,
+                expected_state_version=current_version,
+                worker_id=worker_id,
+                attempt_id=attempt_id,
+                allowed_status=("SUBMITTING",),
+                settings=settings,
+            )
+            if guarded is None:
+                return
+            g_job, g_attempt = guarded
+            g_job.provider_job_id = video_id
+            g_attempt.provider_job_id = video_id
+            g_attempt.submit_ack_at = utcnow()
+            try_transition(g_job, "RUNNING")
+            current_version = g_job.state_version
+            add_audit(
+                db,
+                "tela-worker",
+                "TELA_SUBMITTED",
+                "job",
+                g_job.id,
+                {"attempt_id": attempt_id, "video_id": video_id},
+                project_id=g_job.project_id,
+            )
+
+    def _hb() -> None:
+        heartbeat(
+            session_factory,
+            worker_id,
+            current_job_id=job_id,
+            phase="rendering",
+            expected_state_version=current_version,
+            attempt_id=attempt_id,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="shine-tela-d7-") as tmp:
+            tela_res = run_tela_h3_ref2va(
+                tela_client,
+                h3_req,
+                work_dir=Path(tmp),
+                instance_startup_id=getattr(tela_instance, "instance_startup_id", None) or "tela-injected",
+                config_sha256=getattr(tela_instance, "config_sha256", None) or intent_sha,
+                on_submitted=_on_submitted,
+                on_heartbeat=_hb,
+            )
+            if tela_res.status != "completed" or not tela_res.output_bytes:
+                raise H3ExecutionError(
+                    str(tela_res.error_code or "TELA_EXECUTION_FAILED"),
+                    str(tela_res.error or "Tela 未返回视频输出"),
+                )
+            mp4_bytes = tela_res.output_bytes
+            video_id = str(tela_res.prompt_id or "")
+    except TelaSubmissionUncertain:
+        with session_factory.begin() as db:
+            guarded = _guard_claimed_job(
+                db,
+                job_id=job_id,
+                expected_state_version=current_version,
+                worker_id=worker_id,
+                attempt_id=attempt_id,
+                allowed_status=("SUBMITTING", "RUNNING"),
+                settings=settings,
+            )
+            if guarded is not None:
+                g_job, g_attempt = guarded
+                g_job.failure_code = "TELA_SUBMISSION_OUTCOME_UNKNOWN"
+                g_job.lease_owner = None
+                g_job.lease_expires_at = None
+                g_attempt.status = "ACK_UNCERTAIN"
+                g_attempt.reconciliation_state = "submission_unknown"
+                g_attempt.failure_code = "TELA_SUBMISSION_OUTCOME_UNKNOWN"
+                try_transition(g_job, "NEEDS_REVIEW")
+        return job_id
+    except (H3ExecutionError, TelaClientError) as exc:
+        code = getattr(exc, "code", None) or "TELA_EXECUTION_FAILED"
+        with session_factory.begin() as db:
+            guarded = _guard_claimed_job(
+                db,
+                job_id=job_id,
+                expected_state_version=current_version,
+                worker_id=worker_id,
+                attempt_id=attempt_id,
+                allowed_status=("SUBMITTING", "RUNNING"),
+                settings=settings,
+            )
+            if guarded is not None:
+                g_job, g_attempt = guarded
+                g_job.failure_code = str(code)[:64]
+                g_job.lease_owner = None
+                g_job.lease_expires_at = None
+                g_attempt.status = "FAILED"
+                g_attempt.failure_code = str(code)[:64]
+                try_transition(g_job, "NEEDS_REVIEW")
+        return job_id
+
+    return _finalize_comfy_attempt(
+        session_factory,
+        job_id=job_id,
+        attempt_id=attempt_id,
+        expected_state_version=current_version,
+        worker_id=worker_id,
+        settings=settings,
+        service=None,
+        prompt_id=video_id,
+        semantic_reviewer=semantic_reviewer,
+        asr_reviewer=asr_reviewer,
+        prefetched_output=(mp4_bytes, "video/mp4"),
+    )
 
 
 def _run_comfy_job(
@@ -4571,17 +4977,19 @@ def run_configured_series_once(
     try:
         recipe = _managed_recipe(settings)
     except HTTPException:
-        return None
-    if recipe is None:
-        return None
-    try:
-        review_configs = _managed_review_specs(recipe, semantic_reviewer, asr_reviewer)
-    except HTTPException:
-        return None
+        recipe = None
+    review_configs = {}
+    if recipe is not None:
+        try:
+            review_configs = _managed_review_specs(recipe, semantic_reviewer, asr_reviewer)
+        except HTTPException:
+            recipe = None
     reconcile_series(session_factory, worker_id)
-    series = claim_series(session_factory, worker_id)
+    claim_providers = None if recipe is not None else ("tela",)
+    series = claim_series(session_factory, worker_id, providers=claim_providers)
     if series is not None:
-        logger.info("production_series_claimed series_id=%s worker_id=%s", series.id, worker_id)
+        logger.info("production_series_claimed series_id=%s provider=%s worker_id=%s",
+                    series.id, series.provider, worker_id)
         result = run_production_series(
             session_factory, worker_id, series.id,
             settings=settings, recipe=recipe, review_configs=review_configs,
@@ -4590,6 +4998,8 @@ def run_configured_series_once(
         )
         logger.info("production_series_finished series_id=%s result=%s", series.id, result.get("status"))
         return result.get("status")
+    if recipe is None:
+        return None
     # No series is waiting: the ordinary queue still owns real H3 work.  It is
     # driven behind the same managed renderer, and the renderer is released at
     # the end instead of being held forever after the first shot.
@@ -4979,11 +5389,22 @@ def _advance_production_runs(session_factory, worker_id: str, *, settings) -> Ru
 
     if settings.render_provider != "comfyui" or settings.offline_simulation:
         return RunAdvanceSummary()
+    has_comfy_recipe = False
     try:
-        if _managed_recipe(settings) is None:
-            return RunAdvanceSummary()
+        has_comfy_recipe = _managed_recipe(settings) is not None
     except HTTPException:
-        return RunAdvanceSummary()
+        has_comfy_recipe = False
+    if not has_comfy_recipe:
+        from shine.tela.binding import tela_machine_readiness
+
+        with session_factory() as db:
+            tela_ready = bool(
+                (tela_machine_readiness(db, settings).get("capabilities") or {})
+                .get("ref2va_independent", {})
+                .get("available")
+            )
+        if not tela_ready:
+            return RunAdvanceSummary()
 
     try:
         return advance_runs(session_factory, worker_id=worker_id, settings=settings, limit=1)

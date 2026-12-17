@@ -77,7 +77,7 @@ Before editing code, read in order:
 **Repository already exists:** `anjingdtl/shine-video-studio`, **public**, default branch `main`. Do not attempt to create another repository or overwrite existing work. Codex is used for development only; it must **not** become a runtime dependency.
 
 #### Product invariants
-- Local MiniMax-H3 through ComfyUI is the only official video-generation execution path. Mock adapters are for development/testing, never presented as real video.
+- Local MiniMax-H3 is the only official video-generation core: ComfyUI remains the default full-featured local execution path, while optional externally-bound local Tela (`sfumato-ai/tela`, BUSL-1.1, never bundled, loopback-only, read-only weight reuse) may be explicitly selected for verified post-enhancement RelayVSR X2 and standalone `native20` Ref2VA shots (cross-shot raw latent-tail continuity, PDD8, second_pass, LoRAs, FL2VA keyframes, and MV shooting remain on ComfyUI). Mock adapters are for development/testing, never presented as real video. (2026-12-17 user-authorized revision)
 - **No text-only T2VA; Ref2VA primary + controlled I2VA/L2VA/FL2VA (2026-12-11 user-authorized revision).** Every real render must be anchored by real reference media; pure text-only `T2VA` remains forbidden. `Ref2VA` is the primary production path, while controlled `I2VA` (single first frame), `L2VA` (single last frame, native to the FL2VA family), and `FL2VA` (first + last frame) are permitted for pure empty-environment plates, cut-shot next-first-frame anchoring (`L2VA` / `FL2VA`), and explicit user `FrameRole.FIRST`/`LAST` overrides; keyframe modes are never mixed with `Ref2VA` reference images. `shine/h3/mode_policy.py` is the single decision point (`resolve_shot_generation_mode` / `require_project_mode` / `is_keyframe_mode`), enforced by `make_render_request` (7-stage) and `manual4/production/service.py` (4-stage), and package readiness asks the same question. A shot without any usable reference is refused by name (`PROJECT_REQUIRES_REF2VA`), and a selected keyframe-mode shot on a machine missing FL2VA weights/nodes is refused by name (`STRATEGY_BLOCKED`), never silently downgraded.
 - Windows local-first Web UI: FastAPI + React/TypeScript + SQLite, with a separately restartable worker.
 - Independent Agent Runtime; configurable LLM/VLM API providers and capability detection.
@@ -126,7 +126,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 
 **产品与证据**
 
-- 真实视频只走本地 MiniMax-H3 / ComfyUI；mock 只用于开发测试，永不冒充真实视频。
+- 真实视频只走本地 MiniMax-H3：ComfyUI 始终为默认全功能执行路径，受管本地 Tela（仅环回、只读复用本机权重、不额外下载）作为可选执行后端，仅开放已实测验证的验收后 RelayVSR X2 高清化（三流水线）与四阶/七阶独立 `native20` Ref2VA 镜头；跨镜原始尾段潜变量接续、PDD8、二采、产中超分、LoRA、FL2VA 首尾帧与 MV 拍摄仍由 ComfyUI 执行，遇不兼容具名拒绝 `STRATEGY_BLOCKED` 绝不静默降级；mock 只用于开发测试，永不冒充真实视频。（2026-12-17 修订）
 - **禁用无参考 `T2VA`，主链 `Ref2VA` + 受控 `I2VA/L2VA/FL2VA`**（2026-12-11 用户授权修订）：`shine/h3/mode_policy.py` 是唯一裁决口（`resolve_shot_generation_mode` / `require_project_mode` / `is_keyframe_mode`），七阶 `make_render_request` 与四阶 `manual4/production/service.py` 共用同一套裁决与策略门禁；原生尾帧模式 `L2VA` 与 `I2VA`/`FL2VA` 共用同一套 FL2VA 权重与 `MiniMaxH3ImageToVideo` 节点，硬规则是首/尾帧模式绝不与全参考 `Ref2VA` 混用（不得拿参考图兜底当首帧）；没有可用参考的镜头具名拒绝（`PROJECT_REQUIRES_REF2VA`），用户显式选定 `I2VA`/`L2VA`/`FL2VA` 但本机缺件时报 `STRATEGY_BLOCKED`，绝不静默降级或替换方案。历史小节里「无参考时按 T2VA 编译」「仅允许 Ref2VA」或「L2VA 未接入所以禁止」的说法均以本条为准。
 - 只有用户动作能晋升主素材、冻结音色、应用风格或镜头建议、冻结 Style Bible、放弃未知结果。AI 可以生成 `CandidateAsset`，不得静默创建、替换、批准或改写主素材；候选的接受只能由用户评审。
 - 证据如实：技术交付不等于艺术验收，`pending_review` 不得改成 `accepted`；离线或替身渲染器的产物一律 `offline_only`，永不写成真机验证；用户反馈只能记 `reported_by_users`；拿不准就写「未验证」「未校准」「未运行」。
@@ -209,7 +209,8 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | 可选能力裁决 / 单镜渲染策略门禁 | `sealed_optional_capabilities` / `services.make_render_request` |
 | H3 提交与 ACK 对账 | `submit_prepared_prompt` / `ComfySubmission`（两条业务线共用） |
 | 全局资源租约 / 模型释放证明 | `ResourceScheduler.admit` / `ComfyUIClient.free_models()` |
-| 渲染器归属与停止 / 关闭动作 | `comfyops/renderer_release.py` / `POST /api/v1/setup/managed-processes/release` |
+| 渲染器归属与停止 / 关闭动作 | `comfyops/renderer_release.py`（含 `tela/managed_server.py::reconcile_tela_renderer`） / `POST /api/v1/setup/managed-processes/release` |
+| 可选本地 Tela 后端绑定、能力裁决与受管执行 | `tela/binding.py`（`AppSetting` 键 `setup-tela-binding`，`GET/POST/DELETE /api/v1/setup/tela*`）/ `strategy.py::render_backends_options()`、`render_backend_blockers()`（经 `foundation/h3.py` 供四阶复用）/ `tela/managed_server.py::managed_tela_server`（复用 `ResourceScheduler` 独占租约与 `Local\ShineTelaHandoff-*` 命名 Job Object，零第二套队列或第二套整备门禁）/ `tela/executor.py`（`run_tela_relayvsr_x2`、`run_tela_h3_ref2va`）（2026-12-17 登记） |
 | 死渲染器租约释放 | `reconcile_dead_renderer_leases` |
 | 出图渲染器启动 / 活体复用裁决 | `comfyops/image_renderer.py` / `adopted_live_renderer` |
 | 续接派生媒体 | `shine/media/continuity.py`（Worker 拥有，按 lineage 校验） |

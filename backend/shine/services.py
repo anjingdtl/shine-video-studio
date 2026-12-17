@@ -2088,7 +2088,9 @@ def make_render_request(
     base_strategy = None
     strategy_projection = None
     strategy_payload = body.strategy
-    if body.provider == RenderProvider.COMFYUI and not body.workflow_profile_id and strategy_payload is None:
+    from shine.schemas import is_real_render_provider
+
+    if is_real_render_provider(body.provider) and not body.workflow_profile_id and strategy_payload is None:
         from shine.strategy import DEFAULT_STRATEGY
 
         strategy_payload = DEFAULT_STRATEGY
@@ -2163,7 +2165,7 @@ def make_render_request(
 
         spec = request_shot_spec(spec)
     hold_latent: dict[str, Any] | None = None
-    real_take = body.provider == RenderProvider.COMFYUI and not offline
+    real_take = is_real_render_provider(body.provider) and not offline
     tail_inputs: dict[str, Any] = {}
     same_scene_intents = same_scene_cut_source_intents(db, project.id, spec)
     if real_take and spec.continuity.mode.value != "cut":
@@ -2394,7 +2396,7 @@ def make_render_request(
             })
         if mode_resolution.warning:
             mode_warning_lines.append(mode_resolution.warning)
-        if mode_resolution.blocked_code and body.provider == RenderProvider.COMFYUI:
+        if mode_resolution.blocked_code and is_real_render_provider(body.provider):
             status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
             raise HTTPException(status_code=status, detail={
                 "code": mode_resolution.blocked_code,
@@ -2457,7 +2459,26 @@ def make_render_request(
                 )
             # Editing/preview uses the mock request's typed compiler contract;
             # machine execution dependencies belong to real H3 admission.
-            blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
+            if body.provider == RenderProvider.TELA:
+                from shine.strategy import render_backend_blockers
+
+                shot_label = shot.name or shot.id
+                blockers = render_backend_blockers(
+                    "tela",
+                    strategy,
+                    db,
+                    settings,
+                    shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
+                    shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+                    shots_non_ref2va=[shot_label] if strategy.generation_mode != "Ref2VA" else None,
+                    shots_with_motion_loras=(
+                        [shot_label]
+                        if ((frozen_generation or {}).get("motion_lora_resolution") or {}).get("motion_loras")
+                        else None
+                    ),
+                )
+            else:
+                blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
             if blockers:
                 raise HTTPException(409, detail={
                     "code": "STRATEGY_BLOCKED",
@@ -2541,7 +2562,7 @@ def make_render_request(
         if (
             mode_resolution is not None
             and mode_resolution.blocked_code
-            and (body.provider == RenderProvider.COMFYUI or (strict_mode and mode_resolution.source == "explicit"))
+            and (is_real_render_provider(body.provider) or (strict_mode and mode_resolution.source == "explicit"))
         ):
             status = 409 if mode_resolution.blocked_code == "STRATEGY_BLOCKED" else 422
             raise HTTPException(status_code=status, detail={
@@ -2606,7 +2627,25 @@ def make_render_request(
                     excluded_features=strategy_projection.excluded_features,
                     warnings=strategy_projection.warnings,
                 )
-            blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
+            if body.provider == RenderProvider.TELA:
+                from shine.strategy import render_backend_blockers
+
+                shot_label = shot.name or shot.id
+                has_motion = has_specialized_motion_lora_intent(
+                    spec.camera, explicit_preset=spec.motion_lora_preset,
+                )
+                blockers = render_backend_blockers(
+                    "tela",
+                    strategy,
+                    db,
+                    settings,
+                    shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
+                    shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+                    shots_non_ref2va=[shot_label] if strategy.generation_mode != "Ref2VA" else None,
+                    shots_with_motion_loras=[shot_label] if has_motion else None,
+                )
+            else:
+                blockers = strategy_blockers(strategy, db, settings) if body.provider == RenderProvider.COMFYUI else []
             if blockers:
                 raise HTTPException(409, detail={
                     "code": "STRATEGY_BLOCKED",
@@ -2633,7 +2672,7 @@ def make_render_request(
             last_pic=last_pic,
             cont_pic=cont_pic,
             next_cont_pic=next_cont_pic,
-            allow_pending_continuity_last_frame=(body.provider != RenderProvider.COMFYUI or offline),
+            allow_pending_continuity_last_frame=(not is_real_render_provider(body.provider) or offline),
             next_first_frame_job_id=mode_inputs.get("next_first_frame_job_id"),
         )
 
@@ -2936,6 +2975,46 @@ def make_render_request(
                 "details": exc.details,
             }) from exc
         workflow_hash = compiled_strategy_graph.graph_sha256
+    elif body.provider == RenderProvider.TELA:
+        from shine.comfy.vram_guard import align_h3_frame_count
+        from shine.strategy import DEFAULT_STRATEGY, render_backend_blockers
+
+        shot_mode = compiled.mode.value
+        shot_label = shot.name or shot.id
+        tela_strat = (
+            strategy if strategy is not None else DEFAULT_STRATEGY.model_copy(update={"accelerator_id": "native20"})
+        )
+        tela_blockers = render_backend_blockers(
+            "tela",
+            tela_strat,
+            db,
+            settings,
+            shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
+            shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+            shots_non_ref2va=[shot_label] if shot_mode != "Ref2VA" else None,
+            shots_with_motion_loras=[shot_label] if motion_resolution.get("motion_loras") else None,
+        )
+        if tela_blockers:
+            raise HTTPException(409, detail={
+                "code": "STRATEGY_BLOCKED",
+                "message": tela_blockers[0]["message"],
+                "blockers": tela_blockers,
+                "generation_mode": shot_mode,
+                "shot_id": shot.id,
+            })
+        out_w = body.output.width if body.output else 672
+        out_h = body.output.height if body.output else 384
+        out_fps = body.output.fps if body.output else 24
+        workflow_hash = _digest({
+            "schema": "tela-h3-ref2va-v1",
+            "mode": shot_mode,
+            "variant": strategy.model_variant_id if strategy is not None else "h3-ref2va-int8-convrot",
+            "accelerator": strategy.accelerator_id if strategy is not None else "native20",
+            "width": out_w,
+            "height": out_h,
+            "fps": out_fps,
+            "frames": align_h3_frame_count(spec.duration_target_s),
+        })
 
     render_request = RenderRequest(
         model_checkpoint_id=(
@@ -3261,6 +3340,8 @@ def resolve_continuity_source(
 UNKNOWN_SUBMISSION_CODES = frozenset({
     "COMFY_SUBMISSION_OUTCOME_UNKNOWN",
     "COMFY_WORKER_EXCEPTION_WITH_EXTERNAL",
+    "TELA_SUBMISSION_OUTCOME_UNKNOWN",
+    "TELA_WORKER_EXCEPTION_WITH_EXTERNAL",
     "SUBMISSION_OUTCOME_UNKNOWN",
 })
 """A job whose external outcome is unknown owns its shot until reconciled."""
@@ -3413,7 +3494,9 @@ def create_render_job(
             return existing, {"warnings": [], "replayed": True}
     else:
         idempotency_key = uuid4().hex
-    if body.provider == RenderProvider.COMFYUI:
+    from shine.schemas import is_real_render_provider
+
+    if is_real_render_provider(body.provider):
         uncertain = db.scalars(
             select(Job).where(
                 Job.project_id == project.id,
@@ -3464,7 +3547,7 @@ def create_render_job(
                 "message": "这个镜头的拍摄归属已经不在本次连续制作里",
                 "shot_id": shot.id,
             })
-    if body.provider == RenderProvider.COMFYUI and not offline:
+    if is_real_render_provider(body.provider) and not offline:
         for binding in shot.bindings:
             if (binding.asset.provenance or {}).get("offline_only"):
                 raise HTTPException(409, "MOCK_ASSET_NOT_PRODUCTION")
@@ -3503,7 +3586,7 @@ def create_render_job(
         idempotency_key=idempotency_key, settings=settings,
         frozen_generation=frozen_generation,
     )
-    if body.provider == RenderProvider.COMFYUI:
+    if is_real_render_provider(body.provider):
         from shine.quality.input_assessment import assessment_for_request
 
         assessment = assessment_for_request(

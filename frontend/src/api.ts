@@ -1005,6 +1005,7 @@ export type DirectorPackage = {
     workflow_profile_id: string; mode: string; graph_sha256: string; checkpoint_id: string;
     generation_mode: string | null; output: Record<string, unknown>;
     strategy?: ProductionStrategy | null;
+    provider?: 'comfyui' | 'tela' | string;
   } | null;
   policy: Record<string, unknown> | null;
   episodes: Array<{
@@ -2429,6 +2430,16 @@ export type StrategyOptions = {
       available: boolean;
     }>;
   };
+  render_backends?: Array<{
+    provider: 'comfyui' | 'tela' | string;
+    label: string;
+    available: boolean;
+    default: boolean;
+    status?: string;
+    version?: string | null;
+    limitations?: string[];
+    blockers?: Array<{ code: string; message: string }>;
+  }>;
 };
 
 export const getStrategyOptions = (projectId: string) =>
@@ -2483,7 +2494,7 @@ export const startDirectorProduction = (
   projectId: string,
   body: { episode_ids: string[]; workflow_profile_id?: string | null; strategy?: ProductionStrategy | null;
     output?: { width: number; height: number; fps: 24; clip_seconds?: number | null } | null;
-    confirm_only?: boolean },
+    confirm_only?: boolean; provider?: 'comfyui' | 'tela' },
 ) => api<DirectorShootResult>(`/projects/${projectId}/director/production/start`, json('POST', body));
 
 /* ------------------------------------------------------------------------- *
