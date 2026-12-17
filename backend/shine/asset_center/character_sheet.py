@@ -4,6 +4,8 @@ Three Principles alignment (一套事实、一个裁决、一个执行者):
 - One Fact: produces two independent views (left head-and-shoulders front face
   portrait + right headless full-body human physique & costume reference) from
   the same source reference image, composed into one 16:9 ``composite_sheet``.
+  Both views wear the single outfit named by the note, so the head-and-shoulders
+  view never keeps the reference image's original clothing.
 - One Adjudicator: reuses the existing image capability/readiness and review
   gates without adding extra character-sheet pre-checks or LoRA requirements.
 - One Executor: supplies deterministic prompts, dimensions, and Pillow layout
@@ -170,10 +172,17 @@ def build_step_prompts(
     """Build deterministic positive/negative prompts for one character two-view step.
 
     Both views are independent base I2I edits from the same source reference image
-    and never inject T2I scene presets or multi-angle LoRA triggers.
+    and never inject T2I scene presets or multi-angle LoRA triggers.  When a note names
+    the costume, both views wear that one outfit so the sheet stays consistent.
     """
     del style_loras  # Character two-view sheet uses base Qwen I2I without multi-angle LoRA.
     cleaned_note = " ".join(str(note or "").split()).strip()
+    # One outfit for the whole sheet: neither view may fall back to the clothing the
+    # reference image happens to wear, otherwise the two views disagree on the costume.
+    outfit_lock = (
+        " this outfit must be identical in garment cut, primary colors, and materials in both views of the "
+        "same sheet, and the clothing worn in the reference image must not be reproduced"
+    )
     if step_key == "closeup_front":
         base_prompt = (
             "square 1:1 direct front view head-and-shoulders studio portrait facing straight toward the camera "
@@ -188,6 +197,12 @@ def build_step_prompts(
             "contours, neutral relaxed expression, clean solid neutral light gray seamless studio backdrop "
             "(#E8EAED), even soft studio lighting, single subject centered, no text"
         )
+        if cleaned_note:
+            base_prompt = (
+                f"{base_prompt}, wearing the one complete outfit for this character sheet: {cleaned_note};"
+                f"{outfit_lock}; the outfit's collar, neckline, and shoulder line must be clearly visible in "
+                "this head-and-shoulders frame"
+            )
         return base_prompt, CHARACTER_SHEET_CLOSEUP_NEGATIVE_PROMPT
 
     if step_key == "fullbody_headless":
@@ -210,7 +225,7 @@ def build_step_prompts(
         if cleaned_note:
             base_prompt = (
                 f"{base_prompt}, consistent character physique, body proportions, and complete outfit details: "
-                f"{cleaned_note}"
+                f"{cleaned_note};{outfit_lock}"
             )
         return base_prompt, CHARACTER_SHEET_FULLBODY_NEGATIVE_PROMPT
 
