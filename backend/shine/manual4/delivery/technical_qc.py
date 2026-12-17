@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from shine.manual4.materials.probe import MediaInfo, probe_file
+from shine.manual4.materials.probe import MediaInfo, count_video_frames, probe_file
 from shine.manual4.storage.files import sha256_bytes
 
 
@@ -21,6 +21,10 @@ class M4TechnicalExpectations:
     expected_fps: float = 24.0
     fps_tolerance: float = 1.0
     require_decodable: bool = True
+    #: 冻结画幅与帧数；None 时保留旧记录形态，只报测量值。
+    expected_width: int | None = None
+    expected_height: int | None = None
+    expected_frames: int | None = None
 
 
 def _check(name: str, status: str, detail: str = "", measured: Any = None) -> dict[str, Any]:
@@ -132,9 +136,35 @@ def run_m4_technical_qc(
 
     if info.width and info.height:
         dims = f"{info.width}x{info.height}"
-        checks.append(_check("resolution", "pass", dims, measured=dims))
+        if exp.expected_width and exp.expected_height:
+            wanted = f"{exp.expected_width}x{exp.expected_height}"
+            checks.append(
+                _check(
+                    "resolution",
+                    "pass" if dims == wanted else "fail",
+                    f"实测 {dims}，冻结请求要求 {wanted}",
+                    measured=dims,
+                )
+            )
+        else:
+            checks.append(_check("resolution", "pass", dims, measured=dims))
     else:
         checks.append(_check("resolution", "unavailable", "未能测得分辨率"))
+
+    if exp.expected_frames is not None:
+        frames = count_video_frames(path, ffprobe_path=ffprobe_path)
+        if frames is None:
+            checks.append(_check("frame_count", "unavailable", "未能测得实际解码帧数"))
+        else:
+            # 少帧不得通过；多出的帧不算缺陷。
+            checks.append(
+                _check(
+                    "frame_count",
+                    "pass" if frames >= exp.expected_frames else "fail",
+                    f"实测 {frames} 帧，冻结请求至少要求 {exp.expected_frames} 帧",
+                    measured=frames,
+                )
+            )
 
     if info.fps is None:
         checks.append(_check("frame_rate", "unavailable", "未能测得帧率"))

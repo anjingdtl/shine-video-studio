@@ -349,6 +349,7 @@ def create_series(
     offline: bool = False,
     defer_first: bool = False,
     frozen_generation_by_shot: Mapping[str, Mapping[str, Any]] | None = None,
+    frozen_tela_runtime: Mapping[str, Any] | None = None,
 ) -> tuple[ProductionSeries, Job | None]:
     """Create one production series and queue its first shot.
 
@@ -501,6 +502,21 @@ def create_series(
             "status": first.get("status"),
         })
 
+    # The series is the plan, so it freezes the Tela runtime its shots execute on:
+    # program, version, the weights it really loads and the effective recipe.  A
+    # retake keeps the runtime its source task froze, and a rebind only reaches
+    # series created after it.
+    series_tela_runtime: dict[str, Any] | None = None
+    if body.provider == RenderProvider.TELA:
+        if frozen_tela_runtime:
+            series_tela_runtime = {str(key): value for key, value in dict(frozen_tela_runtime).items()}
+        else:
+            from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+
+            readiness = tela_machine_readiness(db, settings)
+            if readiness.get("bound"):
+                series_tela_runtime = frozen_h3_runtime(readiness)
+
     # A chosen clip length is applied to the shots before anything is queued,
     # so the series never mixes a click on "6 秒" with a 4.3-second render.
     # Run inside a savepoint so a refusal from create_render_job never leaves
@@ -520,6 +536,7 @@ def create_series(
                 body.basic_review_resolution.model_dump(mode="json") if body.basic_review_resolution else None
             ),
             output_spec=body.output.model_dump(mode="json") if body.output else None,
+            frozen_tela_runtime=series_tela_runtime,
             mock_scenario=body.mock_scenario.value,
             max_semantic_retries=body.max_semantic_retries,
             auto_repair=body.auto_repair,
@@ -571,6 +588,7 @@ def create_series(
             db, project, first_shot, body, settings=settings, offline=offline, spec=first_spec,
             series_item_id=first_item.id,
             frozen_generation=first_frozen_generation,
+            frozen_tela_runtime=series_tela_runtime,
         )
         first_item.job_id = job.id
         first_item.status = "QUEUED"
@@ -1230,6 +1248,9 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
             continuity_artifact_ids=derivative_ids or None,
             series_item_id=item.id,
             frozen_generation=frozen_gen,
+            # The series froze the Tela runtime its shots execute on; a shot the
+            # Worker queues later runs on that runtime, not on the live binding.
+            frozen_tela_runtime=series.frozen_tela_runtime,
         )
         item.job_id = job.id
         item.status = "QUEUED"
@@ -1438,6 +1459,23 @@ def run_production_series(
         detail = getattr(exc, "detail", None)
         named = detail if isinstance(detail, str) else (detail or {}).get("code") if isinstance(detail, dict) else None
         reason = str(named or type(exc).__name__)[:120]
+        from shine.comfyops.scheduler import is_resource_busy_refusal
+
+        if is_resource_busy_refusal(exc):
+            # The GPU belongs to another line right now.  Nothing failed and no
+            # human decision is needed, so the series goes back to its own queue:
+            # claimable again, with its unfinished shot and its queued job untouched.
+            logger.info("production_series_waiting series_id=%s reason=%s", series_id, reason)
+            with session_factory.begin() as db:
+                series = _owned_series(db, series_id, worker_id)
+                if series is not None and series.status not in {"COMPLETED", "FAILED", "CANCELLED"}:
+                    series.status = "QUEUED"
+                    series.worker_id = None
+                    series.lease_expires_at = None
+                    series.heartbeat_at = None
+                    series.failure_code = None
+                    series.state_version += 1
+            return {"status": "QUEUED", "shots": shots, "reason": reason}
         logger.error("production_series_failed series_id=%s error_type=%s reason=%s",
                      series_id, type(exc).__name__, reason, exc_info=True)
         with session_factory.begin() as db:

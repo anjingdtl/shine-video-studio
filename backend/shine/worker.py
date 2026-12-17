@@ -851,10 +851,10 @@ def run_one(
         if not candidate:
             return None
         selected_job_id, selected_provider = candidate.id, candidate.provider
-    if selected_provider == "tela":
+    effective_settings = settings or Settings.from_env()
+    if selected_provider == "tela" and not effective_settings.offline_simulation:
         from shine.tela.client import TelaClient
 
-        effective_settings = settings or Settings.from_env()
         injected_tela = comfy_client if isinstance(comfy_client, TelaClient) else None
         shots = _run_managed_tela_loop(
             session_factory,
@@ -1717,6 +1717,10 @@ def _run_managed_tela_loop(
 
     from shine.tela.managed_server import managed_tela_server
 
+    if getattr(settings, "offline_simulation", False):
+        # Offline simulation and mock never start a real backend and never upload to it.
+        return []
+
     def _find_first_tela_job() -> str | None:
         if first_job_id:
             return first_job_id
@@ -1942,7 +1946,7 @@ def _run_one(
 
     job_id, idempotency_key, attempt_id, expected_version, job_provider, scenario, project_id = claimed
     try:
-        if job_provider == "tela":
+        if job_provider == "tela" and not (settings is not None and settings.offline_simulation):
             return _run_tela_job(
                 session_factory,
                 job_id=job_id,
@@ -2329,6 +2333,8 @@ def _collect_comfy_reviews(*, request, settings, artifact_path, digest, job_id, 
         artifact_path,
         expectations=TechnicalExpectations(
             duration_s=request.expected_duration_s, expect_audio=bool(request.shot_spec.dialogue),
+            expected_width=request.output_width, expected_height=request.output_height,
+            expected_frames=request.expected_frames,
         ),
         shot_spec=request.shot_spec,
     )
@@ -2953,6 +2959,22 @@ def _run_tela_job(
             attempt.failure_code = blockers[0]["code"]
             try_transition(job, "NEEDS_REVIEW")
             return job_id
+        from shine.tela.binding import h3_runtime_drift
+
+        frozen_runtime = getattr(request, "tela_runtime", None) or {}
+        live_identity = (getattr(tela_instance, "spec", None) or {}).get("model_identity") or {}
+        drift = h3_runtime_drift(frozen_runtime, live_identity) if tela_instance is not None else []
+        if drift:
+            # The plan froze one runtime; this instance is another.  The take is
+            # not submitted and the difference is named for a human.
+            job.failure_code = "TELA_RUNTIME_CHANGED"
+            job.lease_owner = None
+            job.lease_expires_at = None
+            attempt.failure_code = "TELA_RUNTIME_CHANGED"
+            add_audit(db, "tela-worker", "TELA_RUNTIME_CHANGED", "job", job.id,
+                      {"drift": drift}, project_id=job.project_id)
+            try_transition(job, "NEEDS_REVIEW")
+            return job_id
 
     if not heartbeat(
         session_factory,
@@ -3032,7 +3054,7 @@ def _run_tela_job(
             )
 
     def _hb() -> None:
-        heartbeat(
+        if not heartbeat(
             session_factory,
             worker_id,
             current_job_id=job_id,
@@ -3040,7 +3062,33 @@ def _run_tela_job(
             expected_state_version=current_version,
             attempt_id=attempt_id,
             lease_seconds=settings.worker_lease_seconds,
-        )
+        ):
+            raise H3ExecutionError("TELA_OWNERSHIP_LOST", "本次运行的归属在执行期间丢失，已停止提交与发布。")
+
+    from shine.tela.managed_server import assert_instance_ownership
+
+    try:
+        assert_instance_ownership(session_factory, tela_instance)
+    except HTTPException as exc:
+        code = str((exc.detail or {}).get("code") if isinstance(exc.detail, dict) else exc.detail)
+        with session_factory.begin() as db:
+            guarded = _guard_claimed_job(
+                db,
+                job_id=job_id,
+                expected_state_version=current_version,
+                worker_id=worker_id,
+                attempt_id=attempt_id,
+                allowed_status=("SUBMITTING", "RUNNING"),
+                settings=settings,
+            )
+            if guarded is not None:
+                g_job, g_attempt = guarded
+                g_job.failure_code = code[:64] or "TELA_INSTANCE_OWNERSHIP_LOST"
+                g_job.lease_owner = None
+                g_job.lease_expires_at = None
+                g_attempt.failure_code = g_job.failure_code
+                try_transition(g_job, "NEEDS_REVIEW")
+        return job_id
 
     try:
         with tempfile.TemporaryDirectory(prefix="shine-tela-d7-") as tmp:
@@ -3048,8 +3096,13 @@ def _run_tela_job(
                 tela_client,
                 h3_req,
                 work_dir=Path(tmp),
-                instance_startup_id=getattr(tela_instance, "instance_startup_id", None) or "tela-injected",
+                instance_startup_id=(
+                    getattr(tela_instance, "instance_startup_id", None)
+                    or getattr(tela_instance, "startup_id", None)
+                    or "tela-injected"
+                ),
                 config_sha256=getattr(tela_instance, "config_sha256", None) or intent_sha,
+                model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
                 on_submitted=_on_submitted,
                 on_heartbeat=_hb,
             )
@@ -3103,7 +3156,7 @@ def _run_tela_job(
                 try_transition(g_job, "NEEDS_REVIEW")
         return job_id
 
-    return _finalize_comfy_attempt(
+    outcome = _finalize_comfy_attempt(
         session_factory,
         job_id=job_id,
         attempt_id=attempt_id,
@@ -3116,6 +3169,32 @@ def _run_tela_job(
         asr_reviewer=asr_reviewer,
         prefetched_output=(mp4_bytes, "video/mp4"),
     )
+    _cleanup_tela_remote_after_publish(
+        session_factory, tela_client, job_id=job_id, attempt_id=attempt_id, video_id=video_id
+    )
+    return outcome
+
+
+def _cleanup_tela_remote_after_publish(
+    session_factory, tela_client, *, job_id: str, attempt_id: str, video_id: str
+) -> None:
+    """The remote copy may only go once the artifact, its SHA and the receipt are durable."""
+    from shine.tela.executor import cleanup_remote_video
+
+    if not video_id:
+        return
+    with session_factory() as db:
+        job = db.get(Job, job_id)
+        attempt = db.get(JobAttempt, attempt_id)
+        durable = bool(
+            job
+            and job.artifact_id
+            and attempt
+            and attempt.output_sha256
+            and attempt.provider_job_id == video_id
+        )
+    if durable:
+        cleanup_remote_video(tela_client, video_id)
 
 
 def _run_comfy_job(
@@ -4510,6 +4589,20 @@ def _recover_one_job(
                 "prompt_id": job.provider_job_id,
                 "service": ComfyUIRenderService(client, output_root(db, settings)),
             }
+        elif job.provider == "tela" and (
+            job.provider_job_id
+            or job.failure_code in {"TELA_SUBMISSION_OUTCOME_UNKNOWN", "TELA_WORKER_EXCEPTION_WITH_EXTERNAL"}
+            or (attempt is not None and attempt.prompt_graph_sha256)
+        ):
+            handled, finalize = _recover_tela_job(
+                db,
+                job,
+                attempt,
+                worker_id=worker_id,
+                settings=settings,
+            )
+            if handled and finalize is None:
+                return 1
         elif job.provider == "comfyui" and (
             job.provider_job_id
             or job.failure_code == "COMFY_SUBMISSION_OUTCOME_UNKNOWN"
@@ -4619,7 +4712,9 @@ def _persisted_render_artifact(
     * the attempt recorded the prompt graph hash of the submitted render,
     * the job, the attempt and the artifact agree on the external prompt id.
     """
-    if job is None or attempt is None or job.provider != "comfyui":
+    from shine.schemas import is_real_render_provider
+
+    if job is None or attempt is None or not is_real_render_provider(job.provider):
         return None
     prompt_id = job.provider_job_id
     if not prompt_id or not attempt.prompt_graph_sha256 or attempt.provider_job_id != prompt_id:
@@ -4651,6 +4746,7 @@ def _recover_from_persisted_artifact(
     worker_id: str,
     settings: Settings,
     comfy_client,
+    contact_renderer: bool = True,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Continue the quality gates from the bytes the lost worker already stored.
 
@@ -4747,13 +4843,18 @@ def _recover_from_persisted_artifact(
         },
         project_id=job.project_id,
     )
-    client = comfy_client or _renderer_client(settings)
+    # The stored bytes are authoritative: a backend that is not ComfyUI must
+    # never be contacted to continue the gates on them.
+    service = None
+    if contact_renderer:
+        client = comfy_client or _renderer_client(settings)
+        service = ComfyUIRenderService(client, output_root(db, settings))
     return True, {
         "job_id": job.id,
         "attempt_id": attempt.id,
         "expected_state_version": state_version,
         "prompt_id": job.provider_job_id,
-        "service": ComfyUIRenderService(client, output_root(db, settings)),
+        "service": service,
     }
 
 
@@ -4940,6 +5041,65 @@ def _recover_comfy_job(
         "job",
         job.id,
         {"resubmitted": False},
+        project_id=job.project_id,
+    )
+    return True, None
+
+
+def _recover_tela_job(
+    db: Session,
+    job: Job,
+    attempt: JobAttempt | None,
+    *,
+    worker_id: str,
+    settings: Settings,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Reconcile an acknowledged Tela submission by its frozen provider.
+
+    A real Tela take is only ever settled with real bytes and the real quality
+    gates.  When those bytes are already stored the gates continue on them; when
+    they are not, recovery cannot prove the original instance or task, so the
+    acknowledged submission stays UNKNOWN for a human.  It is never resubmitted
+    and never settled with a mock report.
+    """
+    persisted = _persisted_render_artifact(db, job, attempt)
+    if persisted is not None and attempt is not None:
+        return _recover_from_persisted_artifact(
+            db,
+            job,
+            attempt,
+            artifact=persisted,
+            worker_id=worker_id,
+            settings=settings,
+            comfy_client=None,
+            contact_renderer=False,
+        )
+    job.failure_code = "TELA_RECOVERY_RECONCILIATION_REQUIRED"
+    job.lease_owner = None
+    job.lease_expires_at = None
+    if job.status in set(ACTIVE_STATUSES):
+        transition(job, "NEEDS_REVIEW")
+    if attempt is not None:
+        attempt.status = "ACK_UNCERTAIN"
+        attempt.failure_code = job.failure_code
+        attempt.reconciliation_state = "submission_unknown"
+        attempt.reconciled_at = utcnow()
+    db.add(
+        ExternalJobReconciliation(
+            job_id=job.id,
+            provider_job_id=job.provider_job_id,
+            action="recover_tela_unproven",
+            result="unconfirmed",
+            evidence={"resubmitted": False},
+        )
+    )
+    add_audit(
+        db,
+        "orchestrator",
+        "TELA_RECONCILIATION_UNCERTAIN",
+        "job",
+        job.id,
+        {"resubmitted": False, "reason": job.failure_code},
         project_id=job.project_id,
     )
     return True, None

@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from shine.media.probe import MediaInfo, probe_file
+from shine.media.probe import MediaInfo, count_video_frames, probe_file
 from shine.schemas import ShotSpec, TechnicalCheck, TechnicalQCResult
 from shine.security import sha256_bytes
 
@@ -19,6 +19,11 @@ class TechnicalExpectations:
     expected_fps: float = 24.0
     fps_tolerance: float = 1.0
     require_decodable: bool = True
+    #: The frozen output size of this take; None keeps the legacy "measured only" fact.
+    expected_width: int | None = None
+    expected_height: int | None = None
+    #: The frozen frame count of this take; None keeps the legacy "not compared" fact.
+    expected_frames: int | None = None
 
 
 def _check(name: str, status: str, detail: str = "", measured=None) -> TechnicalCheck:
@@ -180,11 +185,39 @@ class TechnicalQC:
                     )
                 )
         if info.width and info.height:
-            checks.append(
-                _check("resolution", "pass", f"{info.width}x{info.height}", measured=f"{info.width}x{info.height}")
-            )
+            dims = f"{info.width}x{info.height}"
+            if expectations.expected_width and expectations.expected_height:
+                wanted = f"{expectations.expected_width}x{expectations.expected_height}"
+                checks.append(
+                    _check(
+                        "resolution",
+                        "pass" if dims == wanted else "fail",
+                        f"Measured {dims}, the frozen request requires {wanted}",
+                        measured=dims,
+                    )
+                )
+            else:
+                checks.append(_check("resolution", "pass", dims, measured=dims))
         else:
             checks.append(_check("resolution", "unavailable", "Resolution could not be measured"))
+        if expectations.expected_frames is not None:
+            frames = count_video_frames(path, ffprobe_path=self.ffprobe_path)
+            if frames is None:
+                checks.append(
+                    _check("frame_count", "unavailable", "The decoded frame count could not be measured")
+                )
+            else:
+                # A take that carries fewer frames than its frozen request asked the
+                # renderer for is short and must not pass; extra frames are not a defect.
+                checks.append(
+                    _check(
+                        "frame_count",
+                        "pass" if frames >= expectations.expected_frames else "fail",
+                        f"Measured {frames} frames, the frozen request requires at least "
+                        f"{expectations.expected_frames}",
+                        measured=frames,
+                    )
+                )
         if info.fps is None:
             checks.append(_check("frame_rate", "unavailable", "Frame rate could not be measured"))
         else:

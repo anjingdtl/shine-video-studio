@@ -30,6 +30,7 @@ from shine.tela.executor import (
     reconcile_tela_video_job,
     validate_tela_h3_request,
 )
+from shine.tela.managed_server import build_tela_serve_spec
 from tests.conftest import create_project, make_sparse_file
 from tests.test_delivery_acceptance import LOCAL, _decide
 from tests.test_post_enhancement import base as post_base
@@ -223,6 +224,69 @@ def test_tela_binding_reuses_sparse_weights_and_blocks_missing_primary_dit(api, 
         assert state2["capabilities"]["post_upscale"]["available"] is False
         codes = {b["code"] for b in state2["capabilities"]["post_upscale"]["blockers"]}
         assert "TELA_SERVE_PRIMARY_CHECKPOINT_MISSING" in codes
+
+    with factory.begin() as db:
+        assert clear_tela_binding(db) is True
+
+
+def test_relayvsr_alias_must_load_the_pinned_file(api, tmp_path: Path):
+    """The instance resolves the upscaler alias itself: prove which file it loads."""
+    _client, factory, settings = api
+    exe, comfy_root = _make_fake_tela_env(tmp_path)
+    installation = {"root": str(comfy_root), "is_mock": False}
+    with factory.begin() as db:
+        bind_tela_installation(db, exe, probe_result=_fake_probe(exe))
+
+    with factory() as db:
+        state = tela_machine_readiness(db, settings, installation=installation)
+    alias = state["relayvsr_alias"]
+    model_name = RELAYVSR_TELA_WEIGHT_SPECS[0]["filename"]
+    pinned = (comfy_root / "models" / "diffusion_models" / model_name).resolve()
+    assert alias["proven"] is True
+    assert alias["roles"]["relayvsr_model"]["status"] == "PINNED"
+    assert alias["roles"]["relayvsr_model"]["loaded_path"] == str(pinned)
+    assert state["capabilities"]["post_upscale"]["available"] is True
+
+    # The attempt identity states the file the alias really loads.
+    spec = build_tela_serve_spec(state, purpose="tela_upscale", port=18777, work_dir=tmp_path / "work")
+    assert spec["model_identity"]["relayvsr_alias_model"] == str(pinned)
+    assert spec["model_identity"]["relayvsr_alias_vae"] == alias["roles"]["relayvsr_vae"]["loaded_path"]
+
+    # A second same-named file in the served root: nobody can prove which one loads.
+    shadow = comfy_root / "models" / "unet" / model_name
+    shadow.parent.mkdir(parents=True, exist_ok=True)
+    make_sparse_file(shadow, int(RELAYVSR_TELA_WEIGHT_SPECS[0]["expected_size"]))
+    with factory() as db:
+        ambiguous = tela_machine_readiness(db, settings, installation=installation)
+    codes = {b["code"] for b in ambiguous["capabilities"]["post_upscale"]["blockers"]}
+    assert "TELA_RELAYVSR_ALIAS_AMBIGUOUS" in codes
+    assert ambiguous["capabilities"]["post_upscale"]["available"] is False
+    assert ambiguous["relayvsr_alias"]["proven"] is False
+
+    with factory.begin() as db:
+        assert clear_tela_binding(db) is True
+
+
+def test_relayvsr_alias_also_proves_the_instance_own_models_dir(api, tmp_path: Path):
+    """TELA_MODELS is served too: a stale file there must not shadow the pinned weight."""
+    _client, factory, settings = api
+    exe, comfy_root = _make_fake_tela_env(tmp_path)
+    installation = {"root": str(comfy_root), "is_mock": False}
+    with factory.begin() as db:
+        bind_tela_installation(db, exe, probe_result=_fake_probe(exe))
+
+    stale_dir = Path(settings.data_dir) / "tela-runtime" / "models" / "diffusion_models"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    make_sparse_file(
+        stale_dir / RELAYVSR_TELA_WEIGHT_SPECS[0]["filename"],
+        int(RELAYVSR_TELA_WEIGHT_SPECS[0]["expected_size"]),
+    )
+
+    with factory() as db:
+        state = tela_machine_readiness(db, settings, installation=installation)
+    codes = {b["code"] for b in state["capabilities"]["post_upscale"]["blockers"]}
+    assert "TELA_RELAYVSR_ALIAS_AMBIGUOUS" in codes
+    assert state["capabilities"]["post_upscale"]["available"] is False
 
     with factory.begin() as db:
         assert clear_tela_binding(db) is True
@@ -491,12 +555,34 @@ def test_tela_h3_validator_blocks_continuity_pdd8_and_text_only(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+def _multipart_field(body: bytes, name: str) -> str | None:
+    """Read one multipart form field out of an httpx request body."""
+    import re
+
+    pattern = rb'name="' + re.escape(name.encode("utf-8")) + rb'"\r?\n\r?\n(.*?)\r?\n'
+    match = re.search(pattern, body, re.S)
+    return match.group(1).decode("utf-8", "replace") if match else None
+
+
 def _make_mock_tela_h3_client(settings, *, fail_timeout: bool = False):
-    """Build an in-memory mock TelaClient returning a real valid MP4 (672x384, 124f, audio)."""
+    """Build an in-memory mock TelaClient that renders the size and frames it was asked for.
+
+    A real renderer honours the frozen request, so the fake does too: a hard-coded clip
+    would make technical QC compare against bytes no shot ever asked for.
+    """
     from tests.conftest import make_test_video_bytes
 
-    mp4_bytes = make_test_video_bytes(width=672, height=384, duration_s=5.1667, fps=24, with_audio=True)
+    rendered: dict[tuple[int, int, int], bytes] = {}
+    by_video: dict[str, bytes] = {}
     posts = {"count": 0}
+
+    def _clip(width: int, height: int, frames: int) -> bytes:
+        key = (width, height, frames)
+        if key not in rendered:
+            rendered[key] = make_test_video_bytes(
+                width=width, height=height, duration_s=frames / 24, fps=24, with_audio=True
+            )
+        return rendered[key]
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -504,12 +590,18 @@ def _make_mock_tela_h3_client(settings, *, fail_timeout: bool = False):
             posts["count"] += 1
             if fail_timeout:
                 raise httpx.ReadTimeout("timeout after submit", request=request)
-            return httpx.Response(202, json={"id": f"vid_mock_{posts['count']}", "status": "queued"})
+            video_id = f"vid_mock_{posts['count']}"
+            size = _multipart_field(request.content, "size") or "672x384"
+            raw_width, _, raw_height = size.partition("x")
+            frames = int(_multipart_field(request.content, "frames") or 124)
+            by_video[video_id] = _clip(int(raw_width), int(raw_height), frames)
+            return httpx.Response(202, json={"id": video_id, "status": "queued"})
         if request.method == "GET" and path.startswith("/v1/videos/") and path.endswith("/content"):
+            payload = by_video.get(path.split("/")[3]) or _clip(672, 384, 124)
             return httpx.Response(
                 200,
-                content=mp4_bytes,
-                headers={"content-type": "video/mp4", "content-length": str(len(mp4_bytes))},
+                content=payload,
+                headers={"content-type": "video/mp4", "content-length": str(len(payload))},
             )
         if request.method == "GET" and path.startswith("/v1/videos/"):
             vid = path.split("/")[-1]

@@ -559,7 +559,8 @@ def test_manual4_worker_persists_two_attempts_on_oom_fallback(tmp_path: Path):
             }
 
         oom_client = _ScriptedOOMComfyClient(["oom", "ok"])
-        oom_client.output_bytes = make_test_video_bytes(duration_s=5.0)
+        # The frozen request at scale 0.5 asks for 672x384: render what was asked.
+        oom_client.output_bytes = make_test_video_bytes(width=672, height=384, duration_s=5.0)
         worker_settings = replace(
             settings,
             ffprobe_path="missing-ffprobe",
@@ -702,7 +703,8 @@ def test_mainline_request_threshold_and_oom_fallback_loop(tmp_path: Path, monkey
     app, factory, settings = make_studio(tmp_path)
     server = _MainlineFakeComfyServer(["oom", "ok"]).start()
     try:
-        server.output_bytes = make_test_video_bytes(duration_s=5.0)
+        # The jobs below freeze 672x384: the fake renderer must honour the request.
+        server.output_bytes = make_test_video_bytes(width=672, height=384, duration_s=5.0)
         full_graph = compile_ref2va_workflow(
             image_count=1,
             accelerator_id=DEFAULT_STRATEGY.accelerator_id,
@@ -870,7 +872,8 @@ def test_worker_honors_a_request_frozen_before_the_gate(tmp_path: Path, monkeypa
     app, factory, settings = make_studio(tmp_path)
     server = _MainlineFakeComfyServer(["ok", "ok"]).start()
     try:
-        server.output_bytes = make_test_video_bytes(duration_s=5.0)
+        # The jobs below freeze 672x384: the fake renderer must honour the request.
+        server.output_bytes = make_test_video_bytes(width=672, height=384, duration_s=5.0)
         accelerator = DEFAULT_STRATEGY.accelerator_id
         full_graph = compile_ref2va_workflow(image_count=1, accelerator_id=accelerator, low_vram_attention=True).graph
         monkeypatch.setattr(ComfyUIClient, "object_info", lambda self: _compiled_object_info(full_graph))

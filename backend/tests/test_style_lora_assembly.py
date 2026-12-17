@@ -558,7 +558,8 @@ def _setup_mock_comfy_with_loras(server: FakeComfyServer, lora_names: list[str])
             style_loras=specs,
         ).graph
         server.extra_object_info.update(_object_info_from_graph(guided_graph, lora_names))
-    server.output_bytes = make_test_video_bytes(duration_s=5.0)
+    # The run below freezes 672x384 at scale 0.5: the fake renderer must honour it.
+    server.output_bytes = make_test_video_bytes(width=672, height=384, duration_s=5.0)
 
 
 def test_seven_stage_e2e_with_style_loras_and_in_use_delete_block(tmp_path, monkeypatch):

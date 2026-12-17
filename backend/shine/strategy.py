@@ -766,7 +766,10 @@ def render_backend_blockers(
     if norm != "tela":
         return []
     blockers: list[dict] = []
-    if db is not None:
+    # Offline simulation and mock never execute, so the machine's Tela state
+    # must not decide whether a simulated plan may be built.
+    offline = bool(settings is not None and getattr(settings, "offline_simulation", False))
+    if db is not None and not offline:
         from shine.tela.binding import tela_machine_readiness
 
         tela = tela_machine_readiness(db, settings)

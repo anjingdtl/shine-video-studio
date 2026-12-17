@@ -29,7 +29,7 @@ TELA_BINDING_SETTING_KEY = "setup-tela-binding"
 H3_TELA_WEIGHT_SPECS: tuple[dict[str, Any], ...] = (
     {
         "role": "dit",
-        "component_id": "h3-ref2va-int8-convrot",
+        "component_id": "minimax-h3-diffusion",
         "filename": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "families": ("diffusion_models", "unet"),
         "expected_size": 20970379616,
@@ -38,7 +38,7 @@ H3_TELA_WEIGHT_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "role": "text_encoder",
-        "component_id": "h3-qwen3vl-32b-nvfp4-awq",
+        "component_id": "minimax-h3-text-encoder",
         "filename": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         "families": ("text_encoders", "clip"),
         "expected_size": 15687142551,
@@ -47,7 +47,7 @@ H3_TELA_WEIGHT_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "role": "video_vae",
-        "component_id": "h3-video-vae-fp16",
+        "component_id": "minimax-h3-vae",
         "filename": "minimax_h3_video_vae_fp16.safetensors",
         "families": ("vae",),
         "expected_size": 5207808496,
@@ -56,7 +56,7 @@ H3_TELA_WEIGHT_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "role": "audio_vae",
-        "component_id": "h3-audio-vae-fp32",
+        "component_id": "minimax-h3-vae",
         "filename": "minimax_h3_audio_vae_fp32.safetensors",
         "families": ("vae",),
         "expected_size": 605254808,
@@ -340,7 +340,10 @@ def _inspect_weight_group(
             "expected_size": int(spec["expected_size"]),
             "size_matches": size_matches,
             "expected_sha256": spec["expected_sha256"],
-            "verified": bool(size_matches or receipt_verified),
+            # A matching name and size only proves a file of that size exists:
+            # only the base-config verification receipt may say "verified".
+            "verified": bool(receipt_verified),
+            "verification": "receipt" if receipt_verified else "unverified",
             "reused_read_only": True,
         }
         if not size_matches:
@@ -353,6 +356,152 @@ def _inspect_weight_group(
                 "actual_size": size,
             })
     return found, missing, missing_bytes
+
+
+def _verified_component_ids(db, settings, *, served_roots: list[str]) -> set[str]:
+    """Components whose pinned bytes are provably here *now*, per the base-config receipts.
+
+    This reuses the one file-verification adjudication of the base config: a
+    name plus a byte size never proves a SHA-256, and a receipt that no longer
+    reads the served location proves nothing either.
+    """
+    if db is None:
+        return set()
+    try:
+        from shine.comfyops.setup_summary import _catalog_for, _verified_components
+    except Exception:
+        return set()
+    verified: set[str] = set()
+    wanted = {
+        "h3": {str(spec["component_id"]) for spec in H3_TELA_WEIGHT_SPECS},
+        "relayvsr": {str(spec["component_id"]) for spec in RELAYVSR_TELA_WEIGHT_SPECS},
+    }
+    for capability, component_ids in wanted.items():
+        try:
+            catalog = _catalog_for(capability)
+            if not catalog:
+                continue
+            evidence = _verified_components(db, settings, catalog, component_ids, served_roots=served_roots)
+        except Exception:
+            continue
+        verified |= {str(item) for item in (evidence.get("in_place") or ())}
+    return verified
+
+
+def _real_path(path: Path) -> Path:
+    """The file a loader really opens: an alias name may point at another file."""
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _alias_targets(served_roots: list[tuple[Path, dict]], spec: dict[str, Any]) -> list[Path]:
+    """Every real file a loader could pick for this alias name under the served roots."""
+    leaf_lower = str(spec["filename"]).lower()
+    found: list[Path] = []
+    for models_root, declared in served_roots:
+        if not models_root.is_dir():
+            continue
+        for family in spec["families"]:
+            for directory in model_family_directories(models_root, family, declared):
+                if not directory.is_dir():
+                    continue
+                direct = directory / spec["filename"]
+                if direct.is_file():
+                    found.append(direct)
+                try:
+                    for candidate in directory.rglob("*.safetensors"):
+                        if candidate.is_file() and candidate.name.lower() == leaf_lower:
+                            found.append(candidate)
+                except OSError:
+                    continue
+    unique: dict[str, Path] = {}
+    for path in found:
+        real = _real_path(path)
+        unique.setdefault(os.path.normcase(str(real)), real)
+    return list(unique.values())
+
+
+def _relayvsr_alias_proof(
+    served_roots: list[tuple[Path, dict]], relay_weights: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Which file the ``relayvsr`` alias really loads for an instance served these roots.
+
+    The request names the upscaler by alias (``relayvsr:x2``); the instance resolves that
+    alias itself under the roots it is served.  Only one real file that is exactly the
+    pinned one proves what gets loaded: a second same-named file in the same root, or no
+    file at all, is a named stop instead of a silent guess.
+    """
+    roles: dict[str, dict[str, Any]] = {}
+    blockers: list[dict[str, Any]] = []
+    served = [str(models_root) for models_root, _declared in served_roots]
+    for spec in RELAYVSR_TELA_WEIGHT_SPECS:
+        role = str(spec["role"])
+        filename = str(spec["filename"])
+        row = relay_weights.get(role) or {}
+        pinned_raw = row.get("path")
+        if not pinned_raw:
+            roles[role] = {
+                "role": role,
+                "filename": filename,
+                "status": "MISSING",
+                "pinned_path": None,
+                "loaded_path": None,
+                "candidates": [],
+            }
+            continue
+        pinned = _real_path(Path(str(pinned_raw)))
+        candidates = _alias_targets(served_roots, spec)
+        names = [str(item) for item in candidates][:5]
+        if not candidates:
+            status = "UNRESOLVED"
+            loaded: str | None = None
+            blockers.append({
+                "code": "TELA_RELAYVSR_ALIAS_UNRESOLVED",
+                "role": role,
+                "filename": filename,
+                "served_roots": served,
+                "detail": f"实例可读的模型根里找不到 {filename}，别名不会加载已钉住的权重。",
+            })
+        elif len(candidates) == 1 and os.path.normcase(str(candidates[0])) == os.path.normcase(str(pinned)):
+            status = "PINNED"
+            loaded = str(candidates[0])
+        else:
+            status = "AMBIGUOUS" if len(candidates) > 1 else "MISMATCH"
+            loaded = None
+            blockers.append({
+                "code": (
+                    "TELA_RELAYVSR_ALIAS_AMBIGUOUS" if status == "AMBIGUOUS" else "TELA_RELAYVSR_ALIAS_MISMATCH"
+                ),
+                "role": role,
+                "filename": filename,
+                "served_roots": served,
+                "pinned_path": str(pinned),
+                "candidates": names,
+                "detail": (
+                    f"{filename} 在实例可读的模型根里解析到多个不同文件，无法证明别名加载的是已钉住的那一份。"
+                    if status == "AMBIGUOUS"
+                    else f"{filename} 在实例可读的模型根里解析到的不是已钉住的文件。"
+                ),
+            })
+        roles[role] = {
+            "role": role,
+            "filename": filename,
+            "status": status,
+            "pinned_path": str(pinned),
+            "loaded_path": loaded,
+            "candidates": names,
+        }
+    return {"served_roots": served, "roles": roles, "blockers": blockers, "proven": not blockers}
+
+
+def _served_runtime_models_root(settings) -> Path | None:
+    """The instance's own ``TELA_MODELS`` directory, which it is served as well."""
+    data_dir = getattr(settings, "data_dir", None) if settings is not None else None
+    if not data_dir:
+        return None
+    return Path(str(data_dir)) / "tela-runtime" / "models"
 
 
 def tela_machine_readiness(
@@ -376,17 +525,59 @@ def tela_machine_readiness(
         installation = resolve_installation(db, settings)["selected"]
 
     roots = _candidate_model_roots(db, settings, installation)
-    relay_weights, relay_missing, relay_missing_bytes = _inspect_weight_group(roots, RELAYVSR_TELA_WEIGHT_SPECS)
-    h3_weights, h3_missing, h3_missing_bytes = _inspect_weight_group(roots, H3_TELA_WEIGHT_SPECS)
+    verified_components = _verified_component_ids(
+        db, settings, served_roots=[str(models_root) for models_root, _declared in roots]
+    )
+    relay_weights, relay_missing, relay_missing_bytes = _inspect_weight_group(
+        roots, RELAYVSR_TELA_WEIGHT_SPECS, verified_components=verified_components
+    )
+    h3_weights, h3_missing, h3_missing_bytes = _inspect_weight_group(
+        roots, H3_TELA_WEIGHT_SPECS, verified_components=verified_components
+    )
 
-    # Derive primary COMFYUI_MODELS root for Tela read-only lookup.
-    comfy_models_root: str | None = None
+    # The instance reads one read-only models root and resolves the ``relayvsr`` alias
+    # itself, so serve the root where that alias provably loads the pinned files.
+    default_root: Path | None = None
     if isinstance(installation, dict) and not installation.get("is_mock") and installation.get("root"):
         candidate = Path(str(installation["root"])) / "models"
         if candidate.is_dir():
-            comfy_models_root = str(candidate)
-    if comfy_models_root is None and roots:
-        comfy_models_root = str(roots[0][0])
+            default_root = candidate
+    if default_root is None and roots:
+        default_root = roots[0][0]
+
+    runtime_models_root = _served_runtime_models_root(settings)
+    served: list[tuple[Path, dict]] = [(models_root, declared or {}) for models_root, declared in roots]
+    if default_root is not None and not any(
+        os.path.normcase(str(models_root)) == os.path.normcase(str(default_root))
+        for models_root, _declared in served
+    ):
+        served.insert(0, (default_root, {}))
+    proofs = [
+        (
+            models_root,
+            _relayvsr_alias_proof(
+                ([(runtime_models_root, {})] if runtime_models_root is not None else [])
+                + [(models_root, declared)],
+                relay_weights,
+            ),
+        )
+        for models_root, declared in served
+    ]
+    chosen = next(((models_root, proof) for models_root, proof in proofs if proof["proven"]), None)
+    if chosen is None:
+        chosen = next(
+            (
+                (models_root, proof)
+                for models_root, proof in proofs
+                if default_root is not None
+                and os.path.normcase(str(models_root)) == os.path.normcase(str(default_root))
+            ),
+            None,
+        )
+    if chosen is None:
+        chosen = proofs[0] if proofs else (None, _relayvsr_alias_proof([], relay_weights))
+    served_root, relayvsr_alias = chosen
+    comfy_models_root = str(served_root) if served_root is not None else None
 
     if not binding:
         return {
@@ -395,6 +586,7 @@ def tela_machine_readiness(
             "available": False,
             "binary": None,
             "comfy_models_root": comfy_models_root,
+            "relayvsr_alias": relayvsr_alias,
             "capabilities": {
                 "post_upscale": {
                     "available": False,
@@ -458,6 +650,7 @@ def tela_machine_readiness(
         })
 
     post_blockers = list(binary_blockers)
+    post_blockers.extend(relayvsr_alias["blockers"])
     if relay_missing:
         post_blockers.append({
             "code": "TELA_RELAYVSR_WEIGHTS_MISSING",
@@ -510,6 +703,7 @@ def tela_machine_readiness(
             "bound_at": binding.get("bound_at"),
         },
         "comfy_models_root": comfy_models_root,
+        "relayvsr_alias": relayvsr_alias,
         "capabilities": {
             "post_upscale": {
                 "available": post_ready,
@@ -550,6 +744,104 @@ def tela_machine_readiness(
         },
         "blockers": binary_blockers,
     }
+
+
+H3_RUNTIME_ROLES: tuple[str, ...] = tuple(str(spec["role"]) for spec in H3_TELA_WEIGHT_SPECS)
+"""The H3 weight roles a Tela plan freezes, in catalog order."""
+
+TELA_H3_EFFECTIVE_RECIPE: dict[str, Any] = {
+    "sampler": "euler",
+    "steps": 20,
+    "cfg": 1.0,
+    "shift": "12/3",
+    "audio": "generate",
+    "lora": "none",
+    "spark": "off",
+    "spectral": "off",
+    "step_cache": "off",
+    "ref_cache": "off",
+}
+
+
+def frozen_h3_runtime(readiness: dict[str, Any] | None) -> dict[str, Any]:
+    """The one frozen description of the H3 runtime a Tela plan must execute on.
+
+    Program, version, the weights it really loads and the effective recipe are
+    recorded once here.  A plan keeps this dict for its whole life, so a rebind
+    only reaches plans created after it.
+    """
+    binary = (readiness or {}).get("binary") or {}
+    weights = ((readiness or {}).get("reused_weights") or {}).get("h3") or {}
+    return {
+        "protocol": "tela-http-v1",
+        "purpose": "tela_h3",
+        "tela_version": binary.get("version") or "unknown",
+        "binary_sha256": binary.get("binary_sha256") or "",
+        "abi_version": binary.get("abi_version"),
+        "text_quant": binary.get("text_quant"),
+        "weights": {
+            role: {
+                "filename": info.get("filename"),
+                "expected_sha256": info.get("expected_sha256"),
+                "verified": bool(info.get("verified")),
+            }
+            for role, info in sorted(weights.items())
+        },
+        "recipe": dict(TELA_H3_EFFECTIVE_RECIPE),
+    }
+
+
+def h3_runtime_identity(runtime: dict[str, Any] | None) -> dict[str, Any]:
+    """Project a frozen plan runtime or a live serve spec onto comparable facts.
+
+    The plan freezes ``weights[role] = {filename, expected_sha256}``; the live
+    ``model_identity`` of ``tela serve`` states the same facts flat.  Both are
+    read here, so one comparison decides whether an instance is the frozen runtime.
+    """
+    data = dict(runtime or {})
+    weights: dict[str, dict[str, str]] = {}
+    nested = data.get("weights")
+    if isinstance(nested, dict):
+        for role, info in nested.items():
+            if isinstance(info, dict):
+                weights[str(role)] = {
+                    "filename": str(info.get("filename") or ""),
+                    "sha256": str(info.get("expected_sha256") or ""),
+                }
+    else:
+        for role in H3_RUNTIME_ROLES:
+            if role in data or f"{role}_sha256" in data:
+                weights[role] = {
+                    "filename": str(data.get(role) or ""),
+                    "sha256": str(data.get(f"{role}_sha256") or ""),
+                }
+    quant = data.get("quant") if isinstance(data.get("quant"), dict) else {}
+    return {
+        "purpose": str(data.get("purpose") or ""),
+        "tela_version": str(data.get("tela_version") or ""),
+        "binary_sha256": str(data.get("binary_sha256") or ""),
+        "text_quant": str(data.get("text_quant") or (quant or {}).get("text") or ""),
+        "weights": weights,
+    }
+
+
+def h3_runtime_drift(frozen: dict[str, Any] | None, live: dict[str, Any] | None) -> list[str]:
+    """Names of the runtime facts that differ; empty proves the same runtime.
+
+    A fact that only one side states is a difference too: the frozen runtime
+    cannot be proven by an instance that does not state it.
+    """
+    planned = h3_runtime_identity(frozen)
+    running = h3_runtime_identity(live)
+    drift = [
+        key
+        for key in ("purpose", "tela_version", "binary_sha256", "text_quant")
+        if planned[key] != running[key]
+    ]
+    for role in sorted(set(planned["weights"]) | set(running["weights"])):
+        if planned["weights"].get(role) != running["weights"].get(role):
+            drift.append(f"weights.{role}")
+    return drift
 
 
 def tela_post_recipe_identity(

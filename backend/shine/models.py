@@ -639,6 +639,12 @@ class ProductionSeries(Base):
     basic_review_resolution: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     output_spec: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     """The width/height/clip length this run renders at; None means the profile default."""
+    frozen_tela_runtime: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    """The Tela H3 runtime this series froze: program, version, weights and effective recipe.
+
+    Every job of the series executes on it, so a rebind only reaches series created
+    after it; a retake keeps the runtime its source task froze.  None for every
+    series that does not execute on Tela."""
     mock_scenario: Mapped[str] = mapped_column(String(24), default="success", nullable=False)
     shot_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

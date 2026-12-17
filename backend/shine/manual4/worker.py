@@ -58,6 +58,7 @@ from shine.foundation.h3 import (
     extract_video_output,
     format_comfy_history_error,
     low_vram_threshold_from_env,
+    nominal_frame_count,
     reconcile_submission,
     recover_relayvsr_x2_output,
     run_relayvsr_x2_upscale,
@@ -399,10 +400,15 @@ def reconcile_stalled_m4_runs(
                     )
                     out_name = safe_m4_filename(f"{Path(out_name).stem}-relayvsr-x2.mp4")
                 rel_out, out_sha, abs_out = store_m4_bytes(m4_root, proj_id, "renders", out_name, out_bytes)
+                hold_frames = int(snap_item.get("latent_hold_frames") or 0)
+                recovered_seconds = dur_s + hold_frames / 24.0
                 qc = evaluate_h3_technical_qc(
                     abs_out,
                     duration_s=dur_s,
                     expect_audio=any(ref.get("use_as") == "audio" for ref in references),
+                    expected_width=snap_item.get("width"),
+                    expected_height=snap_item.get("height"),
+                    expected_frames=nominal_frame_count(recovered_seconds),
                     ffprobe_path=ffprobe,
                     ffmpeg_path=ffmpeg,
                 )
@@ -1370,6 +1376,28 @@ def _execute_single_job(
                 if active_tela_client is None:
                     raise H3ExecutionError("M4_TELA_CLIENT_UNAVAILABLE", "Tela 客户端不可用。")
 
+                frozen_runtime = snap_item.get("tela_runtime") or {}
+                if frozen_runtime and tela_instance is not None:
+                    from shine.foundation.h3 import h3_runtime_drift
+
+                    live_identity = (getattr(tela_instance, "spec", None) or {}).get("model_identity") or {}
+                    drift = h3_runtime_drift(frozen_runtime, live_identity)
+                    if drift:
+                        # The batch froze one runtime and this instance is another:
+                        # the take is not submitted, and the difference is named.
+                        return _fail_job_precheck(
+                            m4_factory,
+                            job_id,
+                            expected_state_ver=expected_state_ver,
+                            status="NEEDS_REVIEW",
+                            code="M4_TELA_RUNTIME_CHANGED",
+                            detail=(
+                                "本批次冻结的 Tela 运行时与当前实例不一致（"
+                                + "、".join(drift)
+                                + "），拒绝改用新运行时提交。"
+                            ),
+                        )
+
                 def _tela_before_submit(evidence: dict[str, Any]) -> None:
                     sha = str(evidence.get("prompt_graph_sha256") or evidence.get("intent_sha256") or "")
                     _persist_submit_intent(sha)
@@ -1566,6 +1594,11 @@ def _execute_single_job(
             duration_s=render_seconds,
             duration_tolerance_s=1.0,
             expect_audio=expect_audio,
+            # The same frozen contract the seven-stage path checks: the plan's
+            # frame size and the frames the graph really asked the renderer for.
+            expected_width=width,
+            expected_height=height,
+            expected_frames=nominal_frame_count(render_seconds),
             ffprobe_path=(getattr(settings, "ffprobe_path", "ffprobe") if settings else None) or "ffprobe",
             ffmpeg_path=(getattr(settings, "ffmpeg_path", "ffmpeg") if settings else None) or "ffmpeg",
         )

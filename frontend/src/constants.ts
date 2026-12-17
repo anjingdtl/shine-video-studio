@@ -344,6 +344,8 @@ export const auditEventLabels: Record<string, string> = {
   EXISTING_COMFY_INSTALLATION_VERIFIED: '核验已有 ComfyUI',
   TELA_RUNTIME_BOUND: '绑定可选 Tela 推理后端', TELA_RUNTIME_UNBOUND: '解除 Tela 推理后端绑定',
   TELA_SUBMIT_INTENT: '记录 Tela 提交意图', TELA_SUBMITTED: '已提交至本地 Tela 服务',
+  TELA_RECONCILIATION_UNCERTAIN: 'Tela 实例对账结果不确定，保留待核对',
+  TELA_RUNTIME_CHANGED: 'Tela 运行时与冻结计划不一致，拒绝提交',
   PACKAGE_REGISTERED_FROM_CATALOG: '按目录登记资源包', PREPRODUCTION_BLOCKED: '前期制作被拦下',
 };
 

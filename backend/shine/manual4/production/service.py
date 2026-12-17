@@ -1048,10 +1048,15 @@ def _build_snapshot_payload(
     projected_strategies_for_gate: dict[str, tuple[str, dict[str, Any], tuple[StyleLoraSpec, ...]]] = {}
     resolved_loras: tuple[StyleLoraSpec, ...] = ()
     tela_readiness: dict[str, Any] | None = None
+    frozen_tela_runtime: dict[str, Any] | None = None
     if provider == "tela" and platform_db is not None:
-        from shine.foundation.h3 import tela_machine_readiness
+        from shine.foundation.h3 import frozen_h3_runtime, tela_machine_readiness
 
         tela_readiness = tela_machine_readiness(platform_db, settings)
+        # The batch is the plan: it freezes the program, version, weights and
+        # effective recipe its shots must execute on, so a rebind only reaches
+        # batches created after it.
+        frozen_tela_runtime = frozen_h3_runtime(tela_readiness)
     tela_shots_needing_continuity: list[str] = []
     tela_shots_needing_tail_save: list[str] = []
     tela_shots_non_ref2va: list[str] = []
@@ -1461,6 +1466,7 @@ def _build_snapshot_payload(
                 "reference_manifest_sha256": latest_prompt.reference_manifest_sha256,
                 "prompt_reference_alignment": snap_alignment,
                 "recipe_sha256": recipe_sha,
+                **({"tela_runtime": frozen_tela_runtime} if frozen_tela_runtime is not None else {}),
                 "seed": int(seed) + idx,
                 "_in_batch_prev": in_batch_prev,
                 "_resolved_prev_job_id": resolved_prev_job_id,

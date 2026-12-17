@@ -25,7 +25,7 @@ from shine.models import (
     utcnow,
 )
 from shine.production.models import ProductionRun, ProductionRunBatch, ProductionRunEpisode
-from shine.schemas import APIModel, CreateJob, RenderRequest
+from shine.schemas import APIModel, CreateJob, RenderProvider, RenderRequest
 from shine.services import add_audit, mark_stale_descendants, require_project
 
 router = APIRouter(prefix="/api/v1", tags=["generation segments"])
@@ -453,13 +453,20 @@ def regenerate(project_id: str, shot_id: str, body: SegmentAction, actor: Operat
     spec = RenderRequest.model_validate(source.request)
     output = {"width": spec.output_width, "height": spec.output_height, "fps": 24} if spec.output_width else None
     series, job = create_series(db, project, [shot], body=CreateJob(
-        shot_id=shot.id, provider="comfyui", workflow_profile_id=source.workflow_profile_id,
+        # The retake runs on the backend its source task really executed on:
+        # a Tela take is never silently re-shot on ComfyUI.
+        shot_id=shot.id, provider=RenderProvider(source.provider),
+        workflow_profile_id=source.workflow_profile_id,
         generation_mode=source.generation_mode, self_review_scope=spec.self_review_scope,
         basic_review_resolution=spec.basic_review_resolution, output=output,
         # Run-dispatched jobs carry a dynamic strategy instead of a static
         # profile; the retake must inherit the same execution identity.
         strategy=source.request.get("strategy"),
-    ), settings=resolve_runtime(db, request.app.state.settings), offline=request.app.state.settings.offline_simulation)
+    ), settings=resolve_runtime(db, request.app.state.settings),
+        offline=request.app.state.settings.offline_simulation,
+        # The source task froze the Tela runtime it ran on; the retake keeps it,
+        # so a rebind only reaches new plans.
+        frozen_tela_runtime=spec.tela_runtime if source.provider == RenderProvider.TELA.value else None)
     binding_keys = ("style_version_id", "style_hash", "rulepack_id", "rulepack_hash", "prompt_skill_hash",
                     "workflow_profile_hash", "model_checkpoint_id", "reference_manifest", "shot_spec", "motion_loras")
     retired = bool(shot and source.shot_revision < shot.revision)

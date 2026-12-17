@@ -125,7 +125,7 @@ def _make_scene_sheet_asset(asset_id: str = "scene-4v") -> SimpleNamespace:
     )
 
 
-def _make_test_mp4(path: Path, duration_s: float) -> str:
+def _make_test_mp4(path: Path, duration_s: float, *, width: int = 320, height: int = 180) -> str:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("ffmpeg not installed")
@@ -138,7 +138,7 @@ def _make_test_mp4(path: Path, duration_s: float) -> str:
         "-f",
         "lavfi",
         "-i",
-        f"color=c=blue:s=320x180:r=24:d={duration_s}",
+        f"color=c=blue:s={width}x{height}:r=24:d={duration_s}",
         "-f",
         "lavfi",
         "-i",
@@ -1202,7 +1202,8 @@ def test_manual4_same_scene_cut_end_to_end(tmp_path: Path):
         assert jobs_created[2]["previous_job_id"] == jobs_created[1]["id"]
 
         stub_mp4_path = tmp_path / "m4_stub_6s.mp4"
-        _make_test_mp4(stub_mp4_path, 6.0)
+        # The frozen request at scale 0.5 asks for 672x384: the stub must render what was asked.
+        _make_test_mp4(stub_mp4_path, 6.0, width=672, height=384)
         mp4_6s_bytes = stub_mp4_path.read_bytes()
         calls: list[dict] = []
 

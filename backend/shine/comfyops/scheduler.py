@@ -13,6 +13,21 @@ from shine.models import utcnow
 
 CURRENT_RESOURCE = ContextVar("shine_resource_lease", default=None)
 
+RESOURCE_BUSY_CODE = "GPU_BUSY_RETRY_OR_QUEUE"
+"""The one refusal that means "the GPU belongs to another line right now"."""
+
+
+def is_resource_busy_refusal(exc) -> bool:
+    """The single answer to "does this refusal mean the GPU is busy right now?".
+
+    A busy GPU is a waiting condition, never a failure: the work stays in its
+    own queue.  Every caller reads this one judgement instead of matching the
+    code again.
+    """
+    detail = getattr(exc, "detail", None)
+    code = detail.get("code") if isinstance(detail, dict) else detail
+    return str(code or "") == RESOURCE_BUSY_CODE
+
 
 class ResourceScheduler:
     WAITING_LEASE_TTL_SECONDS = 60
@@ -151,7 +166,7 @@ def resource_slot(factory, kind, budget_mb, *, release_models=None, wait_seconds
         # Synchronous API callers may retry a fresh intent; do not leave an orphaned waiting entry.
         with factory.begin() as db:
             scheduler.release(db, identity, owner)
-        raise HTTPException(409, "GPU_BUSY_RETRY_OR_QUEUE")
+        raise HTTPException(409, RESOURCE_BUSY_CODE)
     from threading import Event, Thread
 
     stopped = Event()

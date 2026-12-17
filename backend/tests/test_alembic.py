@@ -11,7 +11,7 @@ from alembic.config import Config
 
 pytestmark = pytest.mark.integration
 
-HEAD_REVISION = "f180f0010018"
+HEAD_REVISION = "f180f0010019"
 
 REPO = Path(__file__).resolve().parents[2]
 

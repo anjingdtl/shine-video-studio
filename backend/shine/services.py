@@ -2079,10 +2079,14 @@ def make_render_request(
     enforce_rulepack: bool = True,
     settings: Any = None,
     frozen_generation: Mapping[str, Any] | None = None,
+    frozen_tela_runtime: Mapping[str, Any] | None = None,
 ) -> tuple[RenderRequest, list[Asset], dict[str, Any]]:
     if not project.frozen_style_version_id:
         raise HTTPException(status_code=409, detail="Freeze the Style Bible before creating a render job")
     spec = spec or ShotSpec.model_validate(shot.spec)
+    tela_runtime: dict[str, Any] | None = None
+    frozen_output_width = body.output.width if body.output else None
+    frozen_output_height = body.output.height if body.output else None
     style = validate_shot_style(db, project.id, spec, require_current=True)
     strategy = None
     base_strategy = None
@@ -3005,6 +3009,16 @@ def make_render_request(
         out_w = body.output.width if body.output else 672
         out_h = body.output.height if body.output else 384
         out_fps = body.output.fps if body.output else 24
+        # A Tela take always freezes the size it will really request.
+        frozen_output_width, frozen_output_height = out_w, out_h
+        if frozen_tela_runtime:
+            # A retake keeps the runtime its source task froze; a rebind only
+            # reaches new plans.
+            tela_runtime = {str(key): value for key, value in dict(frozen_tela_runtime).items()}
+        else:
+            from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+
+            tela_runtime = frozen_h3_runtime(tela_machine_readiness(db, settings))
         workflow_hash = _digest({
             "schema": "tela-h3-ref2va-v1",
             "mode": shot_mode,
@@ -3014,7 +3028,16 @@ def make_render_request(
             "height": out_h,
             "fps": out_fps,
             "frames": align_h3_frame_count(spec.duration_target_s),
+            "runtime": tela_runtime,
         })
+
+    from shine.comfy.vram_guard import nominal_frame_count as _nominal_frames
+
+    # The least a take of this request may carry: the frames its frozen duration and
+    # frame rate imply.  A renderer that pads to the H3 grid carries more, never fewer.
+    expected_frames = _nominal_frames(
+        spec.duration_target_s, fps=float(body.output.fps if body.output else 24)
+    )
 
     render_request = RenderRequest(
         model_checkpoint_id=(
@@ -3052,8 +3075,10 @@ def make_render_request(
         manual_prompt_warnings=manual_warnings,
         workflow_profile_hash=workflow_hash,
         expected_duration_s=spec.duration_target_s,
-        output_width=body.output.width if body.output else None,
-        output_height=body.output.height if body.output else None,
+        expected_frames=expected_frames,
+        tela_runtime=tela_runtime,
+        output_width=frozen_output_width,
+        output_height=frozen_output_height,
         self_review_scope=body.self_review_scope,
         basic_review_resolution=body.basic_review_resolution,
         tail_latent=bool(tail_inputs.get("tail_latent")),
@@ -3460,6 +3485,7 @@ def create_render_job(
     continuity_artifact_ids: Mapping[str, str] | None = None,
     series_item_id: str | None = None,
     frozen_generation: Mapping[str, Any] | None = None,
+    frozen_tela_runtime: Mapping[str, Any] | None = None,
 ) -> tuple[Job, dict[str, Any]]:
     """Create one render job for a shot, with every production gate applied.
 
@@ -3585,6 +3611,7 @@ def create_render_job(
         offline=offline,
         idempotency_key=idempotency_key, settings=settings,
         frozen_generation=frozen_generation,
+        frozen_tela_runtime=frozen_tela_runtime,
     )
     if is_real_render_provider(body.provider):
         from shine.quality.input_assessment import assessment_for_request

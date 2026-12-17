@@ -458,6 +458,7 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
         raise
 
     started_managed_instance: str | None = None
+    tela_ctx = None
     active_client = client
     order_backend = order.plan.get("backend", "comfyui") if order else "comfyui"
     try:
@@ -498,39 +499,45 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
                         should_cancel=_is_cancelled,
                     )
             else:
-                with managed_tela_server(
+                tela_ctx = managed_tela_server(
                     session_factory,
                     settings,
                     purpose="tela_upscale",
                     owner=f"relay-tela:{item_id[:12]}",
                     acquire_lease=False,
                     on_heartbeat=heartbeat,
-                ) as tela_inst:
-                    if item.intent_sha256:
-                        prior = item.payload.get("submission") or {}
-                        rendered, evidence = reconcile_tela_video_job(
-                            tela_inst.client,
-                            video_id=item.prompt_id,
-                            expected_instance_startup_id=prior.get("instance_startup_id"),
-                            current_instance_startup_id=tela_inst.startup_id,
-                            work_dir=work,
-                            on_heartbeat=heartbeat,
-                        )
-                        submitted(evidence["tela_video_id"])
-                    else:
-                        rendered, evidence = run_tela_relayvsr_x2(
-                            tela_inst.client,
-                            source_bytes,
-                            work_dir=work,
-                            idempotency_key=token,
-                            instance_startup_id=tela_inst.startup_id,
-                            config_sha256=tela_inst.config_sha256,
-                            detail=float(item.payload.get("detail", 1.0)),
-                            on_before_submit=intent,
-                            on_submitted=submitted,
-                            on_heartbeat=heartbeat,
-                            should_cancel=_is_cancelled,
-                        )
+                )
+                # The instance stays alive through the publish below, so the remote
+                # copy can be deleted only after the local artifact is durable.
+                tela_inst = tela_ctx.__enter__()
+                from shine.tela.managed_server import assert_instance_ownership
+
+                assert_instance_ownership(session_factory, tela_inst)
+                if item.intent_sha256:
+                    prior = item.payload.get("submission") or {}
+                    rendered, evidence = reconcile_tela_video_job(
+                        tela_inst.client,
+                        video_id=item.prompt_id,
+                        expected_instance_startup_id=prior.get("instance_startup_id"),
+                        current_instance_startup_id=tela_inst.startup_id,
+                        work_dir=work,
+                        on_heartbeat=heartbeat,
+                    )
+                    submitted(evidence["tela_video_id"])
+                else:
+                    rendered, evidence = run_tela_relayvsr_x2(
+                        tela_inst.client,
+                        source_bytes,
+                        work_dir=work,
+                        idempotency_key=token,
+                        instance_startup_id=tela_inst.startup_id,
+                        config_sha256=tela_inst.config_sha256,
+                        detail=float(item.payload.get("detail", 1.0)),
+                        on_before_submit=intent,
+                        on_submitted=submitted,
+                        on_heartbeat=heartbeat,
+                        should_cancel=_is_cancelled,
+                    )
         else:
             if active_client is None:
                 from shine.comfy.client import ComfyUIClient
@@ -615,7 +622,85 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
                     video_only=bool(order),
                     detail_override=float(item.payload.get("detail", 1.0)),
                 )
+        if order:
+            video = order.plan["video"]
+            start, end = order.plan["segments"][item.ordinal]
+            raw = work / "upscaled.mp4"
+            raw.write_bytes(rendered)
+            actual = contract(raw, settings, video, end - start, video["width"] * 2, video["height"] * 2)
+            with session_factory.begin() as db:
+                target = owned(db)
+                raw.replace(segment_path(settings, order, item))
+                target.output_sha256 = sha256_bytes(rendered)
+                target.output_width = actual["width"]
+                target.output_height = actual["height"]
+                target.source_width = video["width"]
+                target.source_height = video["height"]
+                target.source_fps = video["fps"][0] / video["fps"][1]
+                target.source_duration_s = (end - start) / target.source_fps
+                target.payload = {**target.payload, "frames": end - start}
+            _close_segment(session_factory, settings, asset_root, item, order, work, heartbeat)
+        else:
+            storage_path, digest, size = store_artifact(
+                asset_root,
+                project_id,
+                item.job_id,
+                rendered,
+                "video/mp4",
+                filename=f"{item.shot_id or item.job_id}-relayvsr-x2.mp4",
+                subdir="shots",
+            )
+            with session_factory.begin() as db:
+                target = owned(db)
+                artifact_row = MediaArtifact(
+                    project_id=project_id,
+                    job_id=item.job_id,
+                    attempt_id=None,
+                    artifact_kind="video",
+                    storage_path=storage_path,
+                    sha256=digest,
+                    byte_size=size,
+                    content_type="video/mp4",
+                    is_mock=False,
+                    provenance={**evidence, "source_artifact_id": target.source_artifact_id},
+                )
+                db.add(artifact_row)
+                db.flush()
+                target.output_artifact_id = artifact_row.id
+                target.output_sha256 = digest
+                for field in (
+                    "source_width",
+                    "source_height",
+                    "source_duration_s",
+                    "source_fps",
+                    "output_width",
+                    "output_height",
+                ):
+                    setattr(target, field, evidence.get(field))
+                _complete(target)
+                add_audit(
+                    db,
+                    worker_id,
+                    "RELAY_STAGE_PASSED",
+                    "relay_upscale_item",
+                    item_id,
+                    {
+                        "artifact_id": artifact_row.id,
+                        "sha256": digest,
+                        "width": target.output_width,
+                        "height": target.output_height,
+                    },
+                    project_id=project_id,
+                )
+        # The remote copy goes only now: the local bytes, their SHA and the receipt
+        # are durable, and the instance that still holds the copy is alive.
+        _cleanup_tela_remote_after_publish(session_factory, active_client, item_id)
     finally:
+        if tela_ctx is not None:
+            try:
+                tela_ctx.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001 - stop failure stays in the startup record
+                pass
         if started_managed_instance:
             try:
                 from shine.comfyops.image_renderer import stop_image_renderer
@@ -634,77 +719,24 @@ def _execute_item(session_factory, settings, item, worker_id, client, asset_root
         except Exception:  # noqa: BLE001 - release failure is reconciliation work
             pass
 
-    if order:
-        video = order.plan["video"]
-        start, end = order.plan["segments"][item.ordinal]
-        raw = work / "upscaled.mp4"
-        raw.write_bytes(rendered)
-        actual = contract(raw, settings, video, end - start, video["width"] * 2, video["height"] * 2)
-        with session_factory.begin() as db:
-            target = owned(db)
-            raw.replace(segment_path(settings, order, item))
-            target.output_sha256 = sha256_bytes(rendered)
-            target.output_width = actual["width"]
-            target.output_height = actual["height"]
-            target.source_width = video["width"]
-            target.source_height = video["height"]
-            target.source_fps = video["fps"][0] / video["fps"][1]
-            target.source_duration_s = (end - start) / target.source_fps
-            target.payload = {**target.payload, "frames": end - start}
-        _close_segment(session_factory, settings, asset_root, item, order, work, heartbeat)
-    else:
-        storage_path, digest, size = store_artifact(
-            asset_root,
-            project_id,
-            item.job_id,
-            rendered,
-            "video/mp4",
-            filename=f"{item.shot_id or item.job_id}-relayvsr-x2.mp4",
-            subdir="shots",
-        )
-        with session_factory.begin() as db:
-            target = owned(db)
-            artifact_row = MediaArtifact(
-                project_id=project_id,
-                job_id=item.job_id,
-                attempt_id=None,
-                artifact_kind="video",
-                storage_path=storage_path,
-                sha256=digest,
-                byte_size=size,
-                content_type="video/mp4",
-                is_mock=False,
-                provenance={**evidence, "source_artifact_id": target.source_artifact_id},
-            )
-            db.add(artifact_row)
-            db.flush()
-            target.output_artifact_id = artifact_row.id
-            target.output_sha256 = digest
-            for field in (
-                "source_width",
-                "source_height",
-                "source_duration_s",
-                "source_fps",
-                "output_width",
-                "output_height",
-            ):
-                setattr(target, field, evidence.get(field))
-            _complete(target)
-            add_audit(
-                db,
-                worker_id,
-                "RELAY_STAGE_PASSED",
-                "relay_upscale_item",
-                item_id,
-                {
-                    "artifact_id": artifact_row.id,
-                    "sha256": digest,
-                    "width": target.output_width,
-                    "height": target.output_height,
-                },
-                project_id=project_id,
-            )
     return item_id
+
+
+def _cleanup_tela_remote_after_publish(session_factory, client, item_id: str) -> None:
+    """Delete the remote Tela copy only after the item's bytes, SHA and receipt are durable."""
+    from shine.tela.client import TelaClient
+
+    if not isinstance(client, TelaClient):
+        return
+    with session_factory() as db:
+        row = db.get(RelayUpscaleItem, item_id)
+        video_id = row.prompt_id if row is not None else None
+        durable = bool(row and row.output_sha256 and video_id)
+    if not durable or not video_id:
+        return
+    from shine.tela.executor import cleanup_remote_video
+
+    cleanup_remote_video(client, video_id)
 
 
 def _run_claim(session_factory, settings, item, worker_id, client, root):

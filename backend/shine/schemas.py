@@ -1270,6 +1270,10 @@ class RenderRequest(APIModel):
     #: (``artifact_id`` of its ``latent_tail`` derivative, ``source_job_id``, ``sha256``,
     #: ``frames``).  ``expected_duration_s`` and ``shot_spec`` already include the held head.
     hold_latent: dict | None = None
+    #: The frame count this take must really decode to (H3's 17k+5 grid).
+    expected_frames: int | None = None
+    #: The frozen Tela runtime identity: program, version, weights and effective parameters.
+    tela_runtime: dict | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_motion_loras(self, handler):
@@ -1285,6 +1289,10 @@ class RenderRequest(APIModel):
                 data.pop("mode_resolution", None)
             if not self.excluded_features:
                 data.pop("excluded_features", None)
+            if self.expected_frames is None:
+                data.pop("expected_frames", None)
+            if self.tela_runtime is None:
+                data.pop("tela_runtime", None)
         return data
 
     @field_validator("output_width", "output_height")

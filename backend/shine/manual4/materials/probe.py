@@ -29,6 +29,36 @@ class MediaInfo:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+def count_video_frames(path: Path, *, ffprobe_path: str = "ffprobe") -> int | None:
+    """How many frames the primary video stream really decodes to.
+
+    Container metadata may omit or misreport the frame count, so this counts the
+    decoded frames.  ``None`` means "could not be measured", never "zero".
+    """
+    executable = shutil.which(ffprobe_path) if ffprobe_path else None
+    if not executable:
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                executable, "-v", "error", "-select_streams", "v:0", "-count_frames",
+                "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    for line in completed.stdout.decode("utf-8", errors="replace").splitlines():
+        token = line.strip().strip(",")
+        if token.isdigit():
+            return int(token)
+    return None
+
+
 def _boxes(data: bytes, start: int, end: int):
     index = start
     while index + 8 <= end:

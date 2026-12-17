@@ -91,6 +91,15 @@ def align_h3_frame_count(duration_s: float, *, fps: float = 24.0) -> int:
     return raw + (H3_FRAME_GRID_OFFSET - (raw % H3_FRAME_GRID)) % H3_FRAME_GRID
 
 
+def nominal_frame_count(duration_s: float, *, fps: float = 24.0) -> int:
+    """The frames a frozen duration and frame rate imply: the least a take may carry.
+
+    A render may pad its window to the H3 grid, so a real take carries at least this
+    many frames; a take that carries fewer is short.
+    """
+    return max(1, round(float(duration_s) * fps))
+
+
 def video_latent_frames(frame_count: int) -> int:
     """Mirror ``comfy_extras.nodes_minimax_h3.video_latent_t`` (17k+5 -> 5k+2)."""
     if frame_count <= H3_FRAME_GRID_OFFSET:

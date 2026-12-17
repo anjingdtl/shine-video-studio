@@ -69,6 +69,48 @@ class ManagedTelaInstance:
     birth: str | None
     client: TelaClient
     spec: dict[str, Any]
+    #: The GPU lease this instance runs under (acquired here or borrowed by the caller).
+    lease_id: str | None = None
+    lease_owner: str | None = None
+
+    @property
+    def instance_startup_id(self) -> str:
+        """The instance generation every attempt must freeze and reconcile against."""
+        return self.startup_id
+
+
+def assert_instance_ownership(platform_factory, instance: ManagedTelaInstance | None) -> None:
+    """The lease is the proof that this instance may still submit and publish."""
+    if instance is None or not getattr(instance, "lease_id", None):
+        return
+    from shine.comfyops.models import ResourceLease
+
+    with platform_factory() as db:
+        lease = db.get(ResourceLease, instance.lease_id)
+    if (
+        lease is None
+        or lease.status != "ACTIVE"
+        or lease.expires_at <= utcnow()
+        or (instance.lease_owner and lease.owner != instance.lease_owner)
+    ):
+        raise HTTPException(
+            409,
+            {
+                "code": "TELA_INSTANCE_OWNERSHIP_LOST",
+                "message": "受管 Tela 实例的显卡租约已不属于本次运行，已停止新提交与发布。",
+            },
+        )
+
+
+def _settle_unstarted_lease(platform_factory, scheduler, lease_id, lease_owner, acquired_here: bool) -> None:
+    """A failure before any process starts must not leave an ACTIVE lease behind."""
+    if not acquired_here or not lease_id:
+        return
+    try:
+        with platform_factory.begin() as db:
+            scheduler.release(db, lease_id, lease_owner)
+    except Exception as exc:
+        logger.warning("tela_unstarted_lease_release_failed lease_id=%s err=%s", lease_id, exc)
 
 
 def _pick_free_loopback_port(preferred_start: int = TELA_PREFERRED_PORT_START) -> int:
@@ -202,6 +244,7 @@ def build_tela_serve_spec(
             "--checkpoint", str(Path(dit_info["path"]).resolve()),
             "--lora", "none",
         ])
+        alias_roles = (readiness.get("relayvsr_alias") or {}).get("roles") or {}
         model_identity.update({
             "serve_primary_checkpoint": dit_info["filename"],
             "serve_primary_checkpoint_sha256": dit_info["expected_sha256"],
@@ -210,6 +253,9 @@ def build_tela_serve_spec(
             "flash_vae": vae_info["filename"],
             "flash_vae_sha256": vae_info["expected_sha256"],
             "preload_codecs": "off",
+            # What the alias really loads, so every attempt states its own weight files.
+            "relayvsr_alias_model": (alias_roles.get("relayvsr_model") or {}).get("loaded_path") or "",
+            "relayvsr_alias_vae": (alias_roles.get("relayvsr_vae") or {}).get("loaded_path") or "",
         })
     elif purpose == "tela_h3":
         h3_w = (readiness.get("reused_weights") or {}).get("h3") or {}
@@ -299,31 +345,98 @@ def _store_instance_secret(settings, purpose: str, api_key: str) -> str:
     return store.store(profile_id, api_key)
 
 
-def _is_process_gone(record: dict[str, Any]) -> bool:
-    process = record.get("process") or {}
-    pid = process.get("pid")
-    birth = process.get("birth")
-    job_name = process.get("job_name")
-    port = record.get("port")
-    if isinstance(pid, int) and pid > 0 and isinstance(birth, str) and birth:
+def _instance_facts(state: dict[str, Any]) -> dict[str, Any]:
+    """What can be proven about the recorded process right now.
+
+    The same three proofs the ComfyUI renderer release uses (PID/birth identity,
+    the named Job Object and the loopback port), read through this module's own
+    names so every caller sees one answer.  An unreadable identity is
+    uncertainty, never death.
+    """
+    pid, birth = state.get("pid"), state.get("birth")
+    job_name = state.get("job_name")
+    port = state.get("port")
+    facts: dict[str, Any] = {
+        "pid": pid if isinstance(pid, int) else None,
+        "job_name": job_name if isinstance(job_name, str) else None,
+        "alive": False,
+        "identity_known": False,
+        "owned": False,
+        "group_members": None,
+        "port_busy": None,
+    }
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(birth, str) or not birth:
+        return facts
+    try:
+        identity = process_identity(pid)
+        facts["identity_known"] = True
+    except Exception:
+        identity = None
+    facts["alive"] = identity == birth
+    if isinstance(job_name, str) and job_name:
+        if facts["alive"]:
+            try:
+                facts["owned"] = bool(inspect_named_group(job_name, pid, birth))
+            except Exception:
+                facts["owned"] = False
         try:
-            if process_identity(pid) == birth:
-                return False
+            facts["group_members"] = named_group_active_processes(job_name)
         except Exception:
-            return False
-    if isinstance(job_name, str) and job_name and os.name == "nt":
+            facts["group_members"] = None
+    if isinstance(port, int) and port > 0:
         try:
-            if named_group_active_processes(job_name) > 0:
-                return False
+            facts["port_busy"] = bool(windows_port_listeners(port))
         except Exception:
-            return False
-    if isinstance(port, int) and port > 0 and os.name == "nt":
+            facts["port_busy"] = None
+    return facts
+
+
+def _instance_state(facts: dict[str, Any]) -> str:
+    if facts["alive"] and facts["owned"]:
+        return "RUNNING"
+    if facts["alive"]:
+        # It answers, but this installation cannot prove it owns it.
+        return "UNVERIFIED"
+    if facts["identity_known"] is True and facts["port_busy"] is False and facts["group_members"] == 0:
+        # A readable, different identity plus an empty owned group and a free
+        # port prove the recorded instance is gone.  Expiry and unreadable
+        # evidence never do.
+        return "GONE"
+    return "UNVERIFIED"
+
+
+def _mark_lease_pending(platform_factory, lease_id: str, lease_owner: str, startup_key: str) -> None:
+    """Keep the claim and the identity when the process cannot be proven gone."""
+    from shine.comfyops.models import ResourceLease
+
+    if lease_id:
         try:
-            if windows_port_listeners(port):
-                return False
+            with platform_factory.begin() as db:
+                lease = db.get(ResourceLease, lease_id)
+                if (
+                    lease is not None
+                    and lease.status in {"ACTIVE", "WAITING"}
+                    and (not lease_owner or lease.owner == lease_owner)
+                ):
+                    lease.status = "RECONCILE_REQUIRED"
+        except Exception as exc:
+            logger.warning("tela_reconcile_lease_pending_failed lease_id=%s err=%s", lease_id, exc)
+    if startup_key:
+        try:
+            with platform_factory.begin() as db:
+                row = db.get(AppSetting, startup_key)
+                if (
+                    row is not None
+                    and isinstance(row.value, dict)
+                    and row.value.get("stage") not in {"STOPPED", "RECONCILE_REQUIRED"}
+                ):
+                    row.value = {
+                        **row.value,
+                        "stage": "RECONCILE_REQUIRED",
+                        "reconcile_reason": "PROCESS_STATE_UNPROVEN",
+                    }
         except Exception:
-            return False
-    return True
+            pass
 
 
 def reconcile_tela_renderer(
@@ -344,40 +457,44 @@ def reconcile_tela_renderer(
     lease_id = str(state.get("lease_id") or "").strip()
     lease_owner = str(state.get("lease_owner") or "").strip()
     startup_key = str(state.get("startup_key") or "").strip()
-    pid = state.get("pid")
-    birth = state.get("birth")
 
     if os.name == "nt" and not job_name.startswith("Local\\ShineTelaHandoff-"):
         return {"reconciled": False, "state": "unverified"}
 
-    active = named_group_active_processes(job_name) if os.name == "nt" else 0
-    if active > 0 and not interrupt:
-        return {"reconciled": False, "state": "active", "active_processes": active}
-    if active > 0 and interrupt:
-        if os.name == "nt":
-            if not (isinstance(pid, int) and isinstance(birth, str) and inspect_named_group(job_name, pid, birth)):
-                # Group still has members even if root exited; job_name itself is owned prefix-verified.
-                pass
-            res = terminate_named_group(job_name, timeout=15)
-            active = int(res.get("active_processes", 1))
-    if active == 0:
-        if lease_id and lease_owner:
-            try:
-                with platform_factory.begin() as db:
-                    ResourceScheduler().release(db, lease_id, lease_owner, reconciled=True)
-            except Exception as exc:
-                logger.warning("tela_reconcile_lease_release_failed lease_id=%s err=%s", lease_id, exc)
-        if startup_key:
-            try:
-                with platform_factory.begin() as db:
-                    row = db.get(AppSetting, startup_key)
-                    if row and isinstance(row.value, dict):
-                        row.value = {**row.value, "stage": "STOPPED", "stopped_at": utcnow().isoformat()}
-            except Exception:
-                pass
-        _clear_runtime_state(data_dir)
-        return {"reconciled": True, "state": "stopped", "job_name": job_name}
-    return {"reconciled": False, "state": "still_active", "active_processes": active}
+    facts = _instance_facts(state)
+    if interrupt and facts["group_members"]:
+        # An explicit stop may only terminate the group this installation owns by name.
+        try:
+            terminate_named_group(job_name, timeout=15)
+        except Exception as exc:
+            logger.warning("tela_reconcile_terminate_failed job_name=%s err=%s", job_name, exc)
+        facts = _instance_facts(state)
+
+    verdict = _instance_state(facts)
+    if verdict == "RUNNING":
+        return {"reconciled": False, "state": "active", "active_processes": facts["group_members"] or 1}
+    if verdict != "GONE":
+        # Missing or contradictory evidence is not death: the identity and the
+        # lease stay for a human instead of releasing a live process' claim.
+        _mark_lease_pending(platform_factory, lease_id, lease_owner, startup_key)
+        return {"reconciled": False, "state": "unverified", "facts": facts}
+
+    if lease_id and lease_owner:
+        try:
+            with platform_factory.begin() as db:
+                ResourceScheduler().release(db, lease_id, lease_owner, reconciled=True)
+        except Exception as exc:
+            logger.warning("tela_reconcile_lease_release_failed lease_id=%s err=%s", lease_id, exc)
+    if startup_key:
+        try:
+            with platform_factory.begin() as db:
+                row = db.get(AppSetting, startup_key)
+                if row and isinstance(row.value, dict):
+                    row.value = {**row.value, "stage": "STOPPED", "stopped_at": utcnow().isoformat()}
+        except Exception:
+            pass
+    _clear_runtime_state(data_dir)
+    return {"reconciled": True, "state": "stopped", "job_name": job_name}
 
 
 @contextmanager
@@ -428,6 +545,20 @@ def managed_tela_server(
 
     lease_owner = owner if ":" in owner else f"tela:{owner}"
     lease_id: str | None = existing_lease_id
+    borrowed_owner: str | None = None
+    if not acquire_lease and lease_id is None:
+        # A caller that already holds the GPU lease (post-enhancement borrows the
+        # relay slot) binds this instance to it, so its submissions and publications
+        # can still prove they own the GPU.
+        from shine.comfyops.scheduler import CURRENT_RESOURCE
+
+        lease_id = CURRENT_RESOURCE.get()
+    if not acquire_lease and lease_id:
+        from shine.comfyops.models import ResourceLease
+
+        with platform_factory() as db:
+            row = db.get(ResourceLease, lease_id)
+        borrowed_owner = row.owner if row is not None else None
     scheduler = ResourceScheduler()
     if acquire_lease:
         with platform_factory.begin() as db:
@@ -442,35 +573,45 @@ def managed_tela_server(
         if on_lease_acquired is not None:
             on_lease_acquired(lease_id, lease_owner)
 
+    acquired_here = bool(acquire_lease)
+    startup_key = f"{TELA_STARTUP_KEY_PREFIX}{purpose}"
+
+    def _prelaunch(step):
+        """Nothing has started yet, so any failure here must settle the lease just taken."""
+        try:
+            return step()
+        except BaseException:
+            _settle_unstarted_lease(platform_factory, scheduler, lease_id, lease_owner, acquired_here)
+            raise
+
     startup_id = uuid.uuid4().hex
-    port = _pick_free_loopback_port()
+    port = _prelaunch(_pick_free_loopback_port)
     runtime_root = Path(settings.data_dir) / "tela-runtime"
     work_dir = runtime_root / "work" / startup_id[:12]
-    work_dir.mkdir(parents=True, exist_ok=True)
+    _prelaunch(lambda: work_dir.mkdir(parents=True, exist_ok=True))
     log_dir = runtime_root / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    _prelaunch(lambda: log_dir.mkdir(parents=True, exist_ok=True))
     log_path = log_dir / f"tela-{purpose}-{startup_id[:8]}.log"
 
-    spec = build_tela_serve_spec(
+    spec = _prelaunch(lambda: build_tela_serve_spec(
         readiness,
         purpose=purpose,
         port=port,
         work_dir=work_dir,
         vram_budget=vram_budget,
-    )
+    ))
     api_key = secrets.token_urlsafe(32)
-    secret_ref = _store_instance_secret(settings, purpose, api_key)
-    env = _clean_tela_env(
+    secret_ref = _prelaunch(lambda: _store_instance_secret(settings, purpose, api_key))
+    env = _prelaunch(lambda: _clean_tela_env(
         runtime_root,
         comfy_models_root=readiness.get("comfy_models_root"),
         api_key=api_key,
         ffmpeg_path=getattr(settings, "ffmpeg_path", None),
-    )
+    ))
 
     job_name = f"Local\\ShineTelaHandoff-{uuid.uuid4().hex}"
-    startup_key = f"{TELA_STARTUP_KEY_PREFIX}{purpose}"
     base_url = f"http://127.0.0.1:{port}"
-    client = TelaClient(base_url, api_key=api_key)
+    client = _prelaunch(lambda: TelaClient(base_url, api_key=api_key))
 
     stop_hb = threading.Event()
     hb_errors: list[str] = []
@@ -553,7 +694,7 @@ def managed_tela_server(
                 "birth": birth,
                 "port": port,
                 "lease_id": lease_id,
-                "lease_owner": lease_owner if acquire_lease else None,
+                "lease_owner": lease_owner if acquire_lease else borrowed_owner,
                 "config_sha256": spec["config_sha256"],
                 "recorded_at": utcnow().isoformat(),
             },
@@ -621,6 +762,8 @@ def managed_tela_server(
             birth=birth,
             client=client,
             spec=spec,
+            lease_id=lease_id,
+            lease_owner=lease_owner if acquired_here else borrowed_owner,
         )
     finally:
         stop_hb.set()

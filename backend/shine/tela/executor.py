@@ -81,6 +81,57 @@ def _strip_audio_for_silent_video_ref(source_path: Path, work_dir: Path, *, ffmp
     return out_path
 
 
+def _unknown_after_ack(video_id: str, exc: TelaClientError, *, not_found_reason: str) -> TelaSubmissionUncertain:
+    """A query/download that cannot be read after a 202 never proves "not executed"."""
+    missing = exc.status_code == 404 or exc.code in {"TELA_JOB_NOT_FOUND", "TELA_CONTENT_NOT_FOUND"}
+    return TelaSubmissionUncertain(
+        (
+            f"已受理的 Tela 任务 {video_id} 在原实例上查不到或已过期（{exc.code}），"
+            "无法证明未执行；原提交保留，禁止重投。"
+            if missing
+            else f"已受理的 Tela 任务 {video_id} 状态无法核实（{exc.code}）；原提交保留，禁止重投。"
+        ),
+        reason=not_found_reason if missing else "TELA_ACKED_OUTCOME_UNVERIFIED",
+        status_code=exc.status_code,
+    )
+
+
+def _persist_ack(on_submitted: Callable[[str], None] | None, video_id: str) -> None:
+    """The upstream id must land in the ledger; losing it turns the outcome unknown."""
+    if on_submitted is None:
+        return
+    try:
+        on_submitted(video_id)
+    except Exception as exc:
+        raise TelaSubmissionUncertain(
+            f"Tela 已受理任务 {video_id}，但回执写入失败；原提交保留，禁止重投。",
+            reason="TELA_ACK_PERSIST_FAILED",
+        ) from exc
+
+
+def _download_after_ack(
+    client: TelaClient, video_id: str, out_file: Path, *, not_found_reason: str
+) -> tuple[str, int]:
+    try:
+        _, out_sha, out_bytes = client.download_video(video_id, out_file)
+    except TelaClientError as exc:
+        raise _unknown_after_ack(video_id, exc, not_found_reason=not_found_reason) from exc
+    return out_sha, out_bytes
+
+
+def cleanup_remote_video(client: TelaClient, video_id: str) -> int | None:
+    """Delete the remote result **only after** the local artifact, its SHA and the receipt are durable.
+
+    A caller that cannot prove durability must not call this: the remote copy is
+    the last evidence of an acknowledged submission.
+    """
+    try:
+        status, _ = client.delete_video(video_id)
+    except Exception:
+        return None
+    return status
+
+
 def _poll_until_done(
     client: TelaClient,
     video_id: str,
@@ -89,6 +140,7 @@ def _poll_until_done(
     on_heartbeat: Callable[[], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     poll_interval_s: float = _POLL_INTERVAL_S,
+    not_found_reason: str = "TELA_ACKED_JOB_NOT_FOUND",
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     last_hb = time.monotonic()
@@ -99,9 +151,16 @@ def _poll_until_done(
             except Exception:
                 pass
             raise H3ExecutionError("TELA_JOB_CANCELLED", "任务已请求取消，已通知 Tela 停止执行。")
-        job = client.get_video(video_id)
+        try:
+            job = client.get_video(video_id)
+        except TelaClientError as exc:
+            # After a 202 the task is acknowledged: a 404/timeout/5xx on the
+            # query says nothing about whether it ran, so it stays UNKNOWN.
+            raise _unknown_after_ack(video_id, exc, not_found_reason=not_found_reason) from exc
         status = str(job.get("status") or "").lower()
         if status == "completed":
+            if on_heartbeat is not None:
+                _pulse_ownership(on_heartbeat)
             return job
         if status == "failed":
             err = job.get("error")
@@ -113,9 +172,20 @@ def _poll_until_done(
                 reason="TELA_POLL_TIMEOUT_UNKNOWN",
             )
         if on_heartbeat is not None and (time.monotonic() - last_hb) >= 10.0:
-            on_heartbeat()
+            _pulse_ownership(on_heartbeat)
             last_hb = time.monotonic()
         time.sleep(poll_interval_s)
+
+
+def _pulse_ownership(on_heartbeat: Callable[[], None]) -> None:
+    """Lost ownership stops the run without deleting the remote copy of the submission."""
+    try:
+        on_heartbeat()
+    except Exception as exc:
+        raise TelaSubmissionUncertain(
+            "受管实例所有权在执行期间丢失，已停止后续提交与发布；原提交保留待对账。",
+            reason="TELA_OWNERSHIP_LOST",
+        ) from exc
 
 
 def run_tela_relayvsr_x2(
@@ -168,8 +238,7 @@ def run_tela_relayvsr_x2(
         fields=[("upscaler", upscaler_spec)],
         files=[("videos", ("input.mp4", source_bytes, "video/mp4"))],
     )
-    if on_submitted is not None:
-        on_submitted(receipt.video_id)
+    _persist_ack(on_submitted, receipt.video_id)
 
     job = _poll_until_done(
         client,
@@ -180,16 +249,13 @@ def run_tela_relayvsr_x2(
         poll_interval_s=0.5,
     )
     out_file = work_dir / f"tela-x2-{receipt.video_id}.mp4"
-    _, out_sha, out_bytes_len = client.download_video(receipt.video_id, out_file)
+    out_sha, out_bytes_len = _download_after_ack(
+        client, receipt.video_id, out_file, not_found_reason="TELA_ACKED_CONTENT_NOT_FOUND"
+    )
     rendered = out_file.read_bytes()
 
-    # Best-effort cleanup of remote temp artifact after durable local read.
-    cleanup_status = None
-    try:
-        cleanup_status, _ = client.delete_video(receipt.video_id)
-    except Exception:
-        cleanup_status = -1
-
+    # The remote copy is deleted by the caller through cleanup_remote_video(),
+    # and only after the segment bytes, their SHA and the receipt are durable.
     final_evidence = {
         **evidence,
         "prompt_id": receipt.video_id,
@@ -197,7 +263,7 @@ def run_tela_relayvsr_x2(
         "output_sha256": out_sha,
         "output_bytes": out_bytes_len,
         "tela_perf": job.get("tela"),
-        "remote_cleanup_status": cleanup_status,
+        "remote_cleanup_pending": True,
     }
     return rendered, final_evidence
 
@@ -227,23 +293,18 @@ def reconcile_tela_video_job(
             "原受管 Tela 实例已切换，无法跨实例认领原任务，请人工核对。",
             reason="TELA_RECONCILE_INSTANCE_CHANGED",
         )
-    try:
-        job = _poll_until_done(client, video_id, timeout_s=timeout_s, on_heartbeat=on_heartbeat)
-    except TelaClientError as exc:
-        if exc.status_code == 404:
-            raise TelaSubmissionUncertain(
-                f"Tela 任务 {video_id} 已过期或不存在（404），无法证明未执行，请人工核对。",
-                reason="TELA_RECONCILE_404_EXPIRED",
-                status_code=404,
-            ) from exc
-        raise
+    job = _poll_until_done(
+        client,
+        video_id,
+        timeout_s=timeout_s,
+        on_heartbeat=on_heartbeat,
+        not_found_reason="TELA_RECONCILE_404_EXPIRED",
+    )
     out_file = work_dir / f"tela-reconciled-{video_id}.mp4"
-    _, out_sha, out_bytes_len = client.download_video(video_id, out_file)
+    out_sha, out_bytes_len = _download_after_ack(
+        client, video_id, out_file, not_found_reason="TELA_RECONCILE_404_EXPIRED"
+    )
     rendered = out_file.read_bytes()
-    try:
-        client.delete_video(video_id)
-    except Exception:
-        pass
     return rendered, {
         "backend": "tela",
         "tela_video_id": video_id,
@@ -252,6 +313,7 @@ def reconcile_tela_video_job(
         "output_bytes": out_bytes_len,
         "tela_perf": job.get("tela"),
         "reconciled": True,
+        "remote_cleanup_pending": True,
     }
 
 
@@ -375,6 +437,7 @@ def run_tela_h3_ref2va(
         "step_cache": "off",
         "ref_cache": "off",
         "config_sha256": config_sha256,
+        "runtime": model_identity or {},
         "references": ref_digests,
         "idempotency_key": request.idempotency_key,
     }
@@ -430,8 +493,7 @@ def run_tela_h3_ref2va(
             except Exception:
                 pass
 
-    if on_submitted is not None:
-        on_submitted(receipt.video_id)
+    _persist_ack(on_submitted, receipt.video_id)
 
     job = _poll_until_done(
         client,
@@ -441,12 +503,10 @@ def run_tela_h3_ref2va(
         should_cancel=should_cancel,
     )
     out_file = work_dir / f"tela-h3-{receipt.video_id}.mp4"
-    _, out_sha, _ = client.download_video(receipt.video_id, out_file)
+    out_sha, _ = _download_after_ack(
+        client, receipt.video_id, out_file, not_found_reason="TELA_ACKED_CONTENT_NOT_FOUND"
+    )
     output_bytes = out_file.read_bytes()
-    try:
-        client.delete_video(receipt.video_id)
-    except Exception:
-        pass
 
     return H3ExecutionReceipt(
         status="completed",

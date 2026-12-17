@@ -86,6 +86,7 @@ from shine.comfy.vram_guard import (
     format_comfy_history_error,
     is_cuda_oom_error,
     low_vram_threshold_from_env,
+    nominal_frame_count,
 )
 from shine.comfy.workflow import apply_parameters, graph_hash
 from shine.comfyops.loras import (
@@ -774,6 +775,9 @@ def evaluate_h3_technical_qc(
     duration_tolerance_s: float = 1.0,
     ffprobe_path: str = "ffprobe",
     ffmpeg_path: str = "ffmpeg",
+    expected_width: int | None = None,
+    expected_height: int | None = None,
+    expected_frames: int | None = None,
 ) -> dict[str, Any]:
     """Single deterministic TechnicalQC entrypoint for H3 renders."""
     qc = TechnicalQC(ffprobe_path=ffprobe_path, ffmpeg_path=ffmpeg_path)
@@ -784,6 +788,9 @@ def evaluate_h3_technical_qc(
             duration_tolerance_s=duration_tolerance_s,
             expect_audio=expect_audio,
             require_decodable=True,
+            expected_width=expected_width,
+            expected_height=expected_height,
+            expected_frames=expected_frames,
         ),
     )
     return result.model_dump(mode="json")
@@ -1454,6 +1461,9 @@ __all__ = [
     "TAIL_LATENT_CONTENT_TYPE",
     "TAIL_LATENT_FRAMES",
     "align_h3_frame_count",
+    "nominal_frame_count",
+    "frozen_h3_runtime",
+    "h3_runtime_drift",
     "allows_generation_mode",
     "apply_parameters",
     "apply_style_lora_triggers",
@@ -1514,7 +1524,11 @@ __all__ = [
 
 # Tela native backend facade exports (placed after H3ExecutionError / H3ExecutionRequest definitions
 # to avoid circular imports with shine.tela.executor).
-from shine.tela.binding import tela_machine_readiness  # noqa: E402,F401
+from shine.tela.binding import (  # noqa: E402,F401
+    frozen_h3_runtime,
+    h3_runtime_drift,
+    tela_machine_readiness,
+)
 from shine.tela.client import TelaSubmissionUncertain  # noqa: E402,F401
 from shine.tela.executor import run_tela_h3_ref2va, validate_tela_h3_request  # noqa: E402,F401
 from shine.tela.managed_server import managed_tela_server  # noqa: E402,F401
