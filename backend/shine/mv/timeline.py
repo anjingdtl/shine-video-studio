@@ -881,8 +881,10 @@ def count_decoded_video_frames(
         "json",
         str(video_path),
     ]
+    # Full-resolution 2x outputs (2688x1536, ~118 s / 2832 frames) take well over two
+    # minutes to decode in ffprobe -count_frames on CPU; keep real headroom for x2 delivery.
     proc = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, check=False
     )
     if proc.returncode != 0:
         raise MVTimelineError("MV_VIDEO_PROBE_FAILED", f"视频帧数核验失败：{proc.stderr.strip()[:240]}")
