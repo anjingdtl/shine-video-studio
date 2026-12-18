@@ -158,42 +158,87 @@ def install_mie_package(data_dir: Path, *, offline_archive: Path | None = None) 
     return installed_mie_package(data_dir)[0]
 
 
+def _tela_shared_library(executable: Path) -> Path | None:
+    """Locate the native Tela shared library alongside ``executable`` (Win32 DLL or Linux .so)."""
+    if not executable.name:
+        return None
+    if os.name == "nt":
+        return executable.with_name("tela.dll")
+    root = executable.parent.parent if executable.parent.name.lower() == "bin" else executable.parent
+    for folder in (root / "lib", executable.parent):
+        for name in ("libtela.so", "libh3.so"):
+            candidate = folder / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def mie_capability(data_dir: Path, binding: dict) -> dict:
     """Read-only projection; no launch/download on a GET."""
     if not binding:
         code, detail = "TELA_NOT_BOUND", "请先在基础配置绑定本机 Tela。"
     else:
         executable = Path(str(binding.get("executable_path") or ""))
-        library = executable.with_name("tela.dll") if executable.name else None
-        if (
-            binding.get("version") != MIE_TELA_BUILD
-            or binding.get("abi_version") != 5
-            or binding.get("binary_sha256") != MIE_TELA_CU134_EXE
-            or library is None
-        ):
-            code = "TELA_MIE_RUNTIME_UNSUPPORTED"
-            detail = "原生接续使用已验证的 Tela 0.5.23 Windows CUDA 13.4（ABI 5）。"
-        else:
-            try:
-                if verified_file_sha(executable) != MIE_TELA_CU134_EXE:
-                    raise ValueError("Tela executable drift")
-                if verified_file_sha(library) != MIE_TELA_CU134_DLL:
-                    raise ValueError("Tela DLL drift")
-            except (OSError, ValueError):
-                code, detail = "TELA_MIE_BINARY_MISMATCH", "Tela 程序和同目录 tela.dll 须与已验证发行包一致。"
+        library = _tela_shared_library(executable)
+        if os.name == "nt":
+            if (
+                binding.get("version") != MIE_TELA_BUILD
+                or binding.get("abi_version") != 5
+                or binding.get("binary_sha256") != MIE_TELA_CU134_EXE
+                or library is None
+            ):
+                code = "TELA_MIE_RUNTIME_UNSUPPORTED"
+                detail = "原生接续使用已验证的 Tela 0.5.23 Windows CUDA 13.4（ABI 5）。"
             else:
                 try:
-                    installed_mie_package(data_dir)
-                except (OSError, ValueError, zipfile.BadZipFile):
-                    code = "TELA_MIE_PACKAGE_REQUIRED"
-                    detail = "在基础配置点击「整备 Tela 接续」，安装校验过的 Mie-Tela。"
+                    if verified_file_sha(executable) != MIE_TELA_CU134_EXE:
+                        raise ValueError("Tela executable drift")
+                    if verified_file_sha(library) != MIE_TELA_CU134_DLL:
+                        raise ValueError("Tela DLL drift")
+                except (OSError, ValueError):
+                    code, detail = "TELA_MIE_BINARY_MISMATCH", "Tela 程序和同目录 tela.dll 须与已验证发行包一致。"
                 else:
-                    return {
-                        "available": True, "status": "READY", "blockers": [],
-                        "protocol": MIE_TELA_PROTOCOL, "plugin_version": MIE_VERSION,
-                        "plugin_commit": MIE_COMMIT, "archive_sha256": MIE_ZIP_SHA256,
-                        "library_sha256": MIE_TELA_CU134_DLL,
-                    }
+                    try:
+                        installed_mie_package(data_dir)
+                    except (OSError, ValueError, zipfile.BadZipFile):
+                        code = "TELA_MIE_PACKAGE_REQUIRED"
+                        detail = "在基础配置点击「整备 Tela 接续」，安装校验过的 Mie-Tela。"
+                    else:
+                        return {
+                            "available": True, "status": "READY", "blockers": [],
+                            "protocol": MIE_TELA_PROTOCOL, "plugin_version": MIE_VERSION,
+                            "plugin_commit": MIE_COMMIT, "archive_sha256": MIE_ZIP_SHA256,
+                            "library_sha256": MIE_TELA_CU134_DLL,
+                        }
+        else:
+            if (
+                binding.get("version") != MIE_TELA_BUILD
+                or binding.get("abi_version") != 5
+                or not binding.get("binary_sha256")
+                or library is None
+            ):
+                code = "TELA_MIE_RUNTIME_UNSUPPORTED"
+                detail = "原生接续使用已验证的 Tela 0.5.23（ABI 5）及同安装目录 libtela.so。"
+            else:
+                try:
+                    if verified_file_sha(executable) != binding.get("binary_sha256"):
+                        raise ValueError("Tela executable drift")
+                    lib_sha = verified_file_sha(library)
+                except (OSError, ValueError):
+                    code, detail = "TELA_MIE_BINARY_MISMATCH", "Tela 程序或 libtela.so 校验失败，请重新核验绑定。"
+                else:
+                    try:
+                        installed_mie_package(data_dir)
+                    except (OSError, ValueError, zipfile.BadZipFile):
+                        code = "TELA_MIE_PACKAGE_REQUIRED"
+                        detail = "请安装校验过的 Mie-Tela 社区适配器包。"
+                    else:
+                        return {
+                            "available": True, "status": "READY", "blockers": [],
+                            "protocol": MIE_TELA_PROTOCOL, "plugin_version": MIE_VERSION,
+                            "plugin_commit": MIE_COMMIT, "archive_sha256": MIE_ZIP_SHA256,
+                            "library_sha256": lib_sha,
+                        }
     return {"available": False, "status": "BLOCKED", "blockers": [{"code": code, "detail": detail}]}
 
 
@@ -225,7 +270,9 @@ def native_mie_launch_spec(db, settings, readiness, *, work_dir: Path, port: int
         raise ValueError("Mie-Tela host requires the four verified H3 components")
     nodes, files = installed_mie_package(Path(settings.data_dir))
     executable = Path(readiness["binary"]["executable_path"]).resolve(strict=True)
-    library = executable.with_name("tela.dll")
+    library = _tela_shared_library(executable)
+    if library is None:
+        raise ValueError("Mie-Tela native shared library is missing")
     live = frozen_h3_runtime(readiness, mie=True)
     if verified_file_sha(executable) != live["binary_sha256"] or verified_file_sha(library) != live["library_sha256"]:
         raise ValueError("Mie-Tela frozen program or DLL changed before launch")

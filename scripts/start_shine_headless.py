@@ -208,6 +208,38 @@ def _bootstrap_comfyui_runtime(
         engine.dispose()
 
 
+def _bootstrap_tela_runtime(data_dir: Path, tela_path: Path) -> dict[str, Any]:
+    """Bind external Tela binary and install pinned Mie-Tela adapter through Shine's single path."""
+    os.environ["SHINE_DATA_DIR"] = str(data_dir)
+    os.environ["SHINE_RUNTIME_ENV_PATH"] = str(data_dir / ".env")
+
+    from shine.config import Settings
+    from shine.db import make_engine, make_session_factory
+    from shine.tela.binding import bind_tela_installation, resolve_tela_executable
+    from shine.tela.mie_runtime import install_mie_package, mie_capability
+
+    exe = resolve_tela_executable(tela_path)
+    settings = Settings.from_env()
+    engine = make_engine(settings.database_url)
+    factory = make_session_factory(engine)
+    try:
+        with factory.begin() as db:
+            facts = bind_tela_installation(db, exe, actor="colab-agent")
+        mie_nodes = install_mie_package(data_dir)
+        cap = mie_capability(data_dir, facts)
+        return {
+            "executable_path": facts.get("executable_path"),
+            "version": facts.get("version"),
+            "abi_version": facts.get("abi_version"),
+            "gpu_ok": facts.get("gpu_ok"),
+            "mie_nodes": str(mie_nodes),
+            "mie_status": cap.get("status"),
+            "mie_blockers": cap.get("blockers") or [],
+        }
+    finally:
+        engine.dispose()
+
+
 def _wait_health(api_url: str, timeout_s: float = 45.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     last_err = ""
@@ -307,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--comfy-root", default="", help="Path to existing ComfyUI installation")
     parser.add_argument("--comfy-port", type=int, default=8188)
     parser.add_argument("--comfy-python", default="", help="Explicit Python executable for ComfyUI")
+    parser.add_argument("--tela-path", default="", help="Optional path to external Tela install dir or binary")
     parser.add_argument("--api-port", type=int, default=8000)
     parser.add_argument("--token", default="", help="Bearer API token (random 32B generated if omitted)")
     parser.add_argument("--tunnel", choices=["none", "cloudflared"], default="cloudflared")
@@ -373,6 +406,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"      ComfyUI runtime status: {comfy_bootstrap['status']}")
     else:
         print(f"[2/4] Provider is '{provider}' (GPU detected: {has_gpu}) — skipping ComfyUI GPU adoption.")
+
+    tela_bootstrap: dict[str, Any] | None = None
+    if args.tela_path:
+        tela_target = Path(args.tela_path).expanduser().resolve()
+        if tela_target.exists():
+            print(f"[2b/4] Binding Tela at {tela_target} & preparing pinned Mie-Tela v0.22.0 ...")
+            try:
+                tela_bootstrap = _bootstrap_tela_runtime(data_dir, tela_target)
+                print(
+                    f"       Tela v{tela_bootstrap.get('version')} (ABI {tela_bootstrap.get('abi_version')}, "
+                    f"gpu_ok={tela_bootstrap.get('gpu_ok')}, mie={tela_bootstrap.get('mie_status')})"
+                )
+            except Exception as exc:  # noqa: BLE001 - optional engine must not block ComfyUI startup
+                print(f"       [warn] Tela bootstrap skipped/failed: {exc}")
+                tela_bootstrap = {"status": "failed", "error": str(exc)}
 
     from shine.comfyops.installer import process_identity
 
@@ -445,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         "api_port": api_port,
         "comfy_root": str(comfy_root) if comfy_root else None,
         "comfy_port": args.comfy_port if provider == "comfyui" else None,
+        "tela": tela_bootstrap,
         "processes": processes,
         "logs_dir": str(logs_dir),
     }

@@ -131,3 +131,21 @@ def test_posix_port_listeners_rejects_missing_proc(monkeypatch: pytest.MonkeyPat
     if os.name == "nt":
         with pytest.raises(ValueError, match="COMFY_LISTENER_UNVERIFIED"):
             renderer_supervisor._posix_port_listeners(8188)
+
+
+def test_tela_shared_library_resolution_windows_vs_linux(tmp_path: Path) -> None:
+    from shine.tela import mie_runtime
+
+    bin_dir = tmp_path / "tela" / "bin"
+    lib_dir = tmp_path / "tela" / "lib"
+    bin_dir.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+    exe = bin_dir / ("tela.exe" if os.name == "nt" else "tela")
+    exe.write_bytes(b"fake-bin")
+    if os.name == "nt":
+        assert mie_runtime._tela_shared_library(exe) == bin_dir / "tela.dll"
+    else:
+        so = lib_dir / "libtela.so"
+        so.write_bytes(b"fake-so")
+        assert mie_runtime._tela_shared_library(exe) == so
+

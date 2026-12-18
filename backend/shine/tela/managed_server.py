@@ -117,12 +117,11 @@ def _settle_unstarted_lease(platform_factory, scheduler, lease_id, lease_owner, 
 
 def _pick_free_loopback_port(preferred_start: int = TELA_PREFERRED_PORT_START) -> int:
     for candidate in range(preferred_start, preferred_start + 64):
-        if os.name == "nt":
-            try:
-                if windows_port_listeners(candidate):
-                    continue
-            except Exception:
-                pass
+        try:
+            if windows_port_listeners(candidate):
+                continue
+        except Exception:
+            pass
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind(("127.0.0.1", candidate))
@@ -471,7 +470,7 @@ def reconcile_tela_renderer(
     lease_owner = str(state.get("lease_owner") or "").strip()
     startup_key = str(state.get("startup_key") or "").strip()
 
-    if os.name == "nt" and not job_name.startswith("Local\\ShineTelaHandoff-"):
+    if not job_name.startswith("Local\\ShineTelaHandoff-"):
         return {"reconciled": False, "state": "unverified"}
 
     facts = _instance_facts(state)
@@ -724,7 +723,7 @@ def managed_tela_server(
     _prelaunch(hb_thread.start)
 
     try:
-        if os.name == "nt":
+        if os.name in {"nt", "posix"}:
             group = OwnedProcessGroup.launch(
                 spec["argv"],
                 cwd=Path(spec["cwd"]),
@@ -795,7 +794,8 @@ def managed_tela_server(
                 else:
                     ready, _ = client.readyz()
                 if ready:
-                    if os.name == "nt":
+                    listener_pid = None
+                    if os.name in {"nt", "posix"}:
                         listener_pid = windows_loopback_listener_pid(port)
                         listener_birth = process_identity(listener_pid) if listener_pid else None
                         if not (
@@ -891,7 +891,7 @@ def managed_tela_server(
                 except Exception:
                     pass
 
-        if stopped_cleanly and os.name == "nt" and group is not None:
+        if stopped_cleanly and os.name in {"nt", "posix"} and group is not None:
             # A terminate receipt alone does not prove this recorded instance
             # and its loopback transport are both gone.
             stopped_cleanly = _await_windows_exit({
