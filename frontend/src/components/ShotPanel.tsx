@@ -225,7 +225,7 @@ export default function ShotPanel({ assets, shots, currentStyle, busy, preview, 
         <label>结束秒<input type="number" min={0} step={0.1} value={endS} onChange={(event) => setEndS(Number(event.target.value))} disabled={!currentStyle} /></label>
         <label>与上一镜的关系<select value={continuityMode} onChange={(event) => setContinuityMode(event.target.value as 'cut' | 'last_frame' | 'hard_frame_anchor')} disabled={!currentStyle}>
           <option value="cut">独立镜头（CUT）</option>
-          <option value="last_frame">软连续：引用上一镜末帧（last_frame）</option>
+          <option value="last_frame">钉住续写（保留上一镜原始尾段）</option>
           <option value="hard_frame_anchor">硬帧锚定（hard_frame_anchor，需已验证的工作流能力）</option>
         </select></label>
         {continuityMode !== 'cut' && <label>上一镜<select value={continuitySource} onChange={(event) => setContinuitySource(event.target.value)} disabled={!currentStyle}>

@@ -28,6 +28,7 @@ from shine.manual4.storyboard.parser import (
     extract_h3_reference_anchors,
     missing_family_hint_ambiguity,
     normalize_requested_asset,
+    set_imported_handoffs,
     unify_storyboard_entity_variants,
 )
 from shine.platform_projects import LLMError, complete_platform_llm_json
@@ -576,7 +577,6 @@ def extract_storyboard_from_prompts(
                 "requested_assets": requested_assets,
                 "source_span": source_span,
                 "aspect_ratio": "16:9",
-                "continuity_mode": "cut",
                 "source_prompt_text": prompt_text,
                 "source_prompt_parsed_seconds": target_seconds,
                 "source_prompt_duration_source": duration_source,
@@ -585,6 +585,7 @@ def extract_storyboard_from_prompts(
         )
 
     episodes = [episodes_map[no] for no in sorted(episodes_map)]
+    set_imported_handoffs(episodes)
     unified_descriptions = unify_storyboard_entity_variants(episodes)
     for dkey, dnote in llm_descriptions.items():
         unified_descriptions.setdefault(dkey, dnote)

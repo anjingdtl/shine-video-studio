@@ -481,15 +481,31 @@ def apply_seam_analysis_to_edl(
         curr_path = paths_by_artifact_id.get(curr_clip.get("artifact_id"))
         if prev_job is None or curr_job is None or prev_path is None or curr_path is None:
             continue
-        spec = ((curr_job.request or {}).get("shot_spec")) or {}
+        request = curr_job.request or {}
+        spec = request.get("shot_spec") or {}
         continuity = spec.get("continuity") or {}
         mode = str(continuity.get("mode") or "cut").lower()
         b_kind = str(continuity.get("boundary_kind") or "").strip().lower() or None
         planned_pre = float(continuity.get("pre_roll_s") or 0.0)
-        # Only a real take holds a tail; a mock or simulated clip has no such head.
-        held_frames = int(continuity.get("held_tail_frames") or 0) if (
-            str(getattr(curr_job, "provider", "comfyui") or "comfyui") == "comfyui"
-        ) else 0
+        # Historical native Comfy takes declared the duplicate head in the shot spec.
+        # Mie carries the same head but must name the actual preceding take and its
+        # original tail checksum. Neither mock nor old Tela HTTP has a native head.
+        provider = str(getattr(curr_job, "provider", "comfyui") or "comfyui")
+        declared_frames = int(continuity.get("held_tail_frames") or 0)
+        held_frames = declared_frames if provider == "comfyui" else 0
+        if provider == "tela":
+            from shine.tela.mie_graph import is_mie_tela_protocol
+
+            hold = request.get("hold_latent")
+            if (
+                is_mie_tela_protocol(request.get("tela_runtime"))
+                and isinstance(hold, dict)
+                and hold.get("frames") == declared_frames
+                and hold.get("source_job_id") == prev_clip.get("job_id")
+                and hold.get("sha256")
+                and hold.get("sha256") == getattr(prev_job, "tail_latent_sha256", None)
+            ):
+                held_frames = declared_frames
         held_seconds = round(held_frames / float(fps_map.get(curr_clip.get("artifact_id") or "") or 24.0), 3)
         dialogue = sorted(
             (line for line in (spec.get("dialogue") or []) if isinstance(line, dict)),

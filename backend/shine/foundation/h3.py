@@ -279,6 +279,8 @@ class H3ExecutionRequest:
     hold_latent: H3ReferenceInput | None = None
     #: The take writes its own final latent rows for whatever continues from it.
     tail_latent: bool = False
+    tela_runtime: dict[str, Any] | None = None
+    frozen_graph_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -809,7 +811,12 @@ class ComfyH3Executor:
         object_info: dict[str, Any] | None = None,
         poll_timeout_s: float = 900.0,
         poll_interval_s: float = 0.25,
+        should_cancel: Callable[[], bool] | None = None,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> H3ExecutionReceipt:
+        from shine.tela.mie_graph import MIE_TELA_PROTOCOL, compile_mie_ref2va_graph
+
+        mie = (request.tela_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
         actual_prompt_sha = hashlib.sha256(request.prompt_text.encode()).hexdigest()
         if actual_prompt_sha != request.prompt_sha256:
             raise H3ExecutionError(
@@ -924,23 +931,50 @@ class ComfyH3Executor:
             tail_latent=bool(request.tail_latent), hold_latent=holds_tail,
             duration_s=request.duration_s,
         )
-        compiled = compile_h3_graph(
-            generation_mode=mode,
-            image_count=len(images),
-            audio_count=len(audios),
-            video_count=len(videos),
-            video_soundtracks=video_soundtracks,
-            first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
-            variant_id=request.variant_id,
-            accelerator_id=request.accelerator_id,
-            second_pass=request.second_pass,
-            object_info=object_info,
-            low_vram_attention=decision.enabled,
-            low_vram_decision=decision,
-            style_loras=request.style_loras,
-            motion_loras=request.motion_loras,
-            **tail_inputs,
-        )
+        if mie:
+            if (
+                mode != "Ref2VA" or request.variant_id != INT8_VARIANT_ID
+                or request.accelerator_id != "native20" or request.second_pass is not None
+                or request.style_loras or request.motion_loras or video_soundtracks
+            ):
+                raise H3ExecutionError(
+                    "TELA_MIE_RECIPE_UNSUPPORTED",
+                    "Mie-Tela 当前使用 Ref2VA INT8 原生 20 步，不支持二采、额外 LoRA 或视频内音轨参考。",
+                )
+            try:
+                compiled = compile_mie_ref2va_graph(
+                    request.tela_runtime or {}, image_count=len(images),
+                    audio_count=len(audios), video_count=len(videos),
+                    render_frames=align_h3_frame_count(request.duration_s), hold_tail=holds_tail,
+                    save_tail=bool(request.tail_latent), frame_pin=request.first_frame_guide_slot,
+                    object_info=object_info,
+                )
+            except ComfyWorkflowError as exc:
+                raise H3ExecutionError(str(exc.details.get("code") or "TELA_MIE_GRAPH_INVALID"),
+                                       str(exc), exc.details) from exc
+        else:
+            compiled = compile_h3_graph(
+                generation_mode=mode,
+                image_count=len(images),
+                audio_count=len(audios),
+                video_count=len(videos),
+                video_soundtracks=video_soundtracks,
+                first_frame_guide_slot=None if is_fl2va else request.first_frame_guide_slot,
+                variant_id=request.variant_id,
+                accelerator_id=request.accelerator_id,
+                second_pass=request.second_pass,
+                object_info=object_info,
+                low_vram_attention=decision.enabled,
+                low_vram_decision=decision,
+                style_loras=request.style_loras,
+                motion_loras=request.motion_loras,
+                **tail_inputs,
+            )
+        if request.frozen_graph_sha256 and request.frozen_graph_sha256 != compiled.graph_sha256:
+            raise H3ExecutionError(
+                "WORKFLOW_IDENTITY_CHANGED", "实际逐镜执行图与冻结计划不一致。",
+                {"expected": request.frozen_graph_sha256, "actual": compiled.graph_sha256},
+            )
         if request.recipe_sha256 and compiled.recipe_sha256 != request.recipe_sha256:
             raise H3ExecutionError(
                 "WORKFLOW_IDENTITY_CHANGED", "逐镜执行图与冻结请求的配方哈希不一致。",
@@ -1037,10 +1071,14 @@ class ComfyH3Executor:
             except ComfyWorkflowError as exc:
                 raise H3ExecutionError("WORKFLOW_PARAMETER_ERROR", str(exc), details=exc.details) from exc
 
+            if should_cancel is not None and should_cancel():
+                return H3ExecutionReceipt("cancelled", None, prepared.prompt_graph_sha256,
+                                          model_identity=current_compiled.model_identity)
             if on_before_submit is not None:
                 on_before_submit(prepared.prompt_graph_sha256, prepared.prompt)
 
-            prepare_renderer_unet_family(client, mode)
+            if not mie:
+                prepare_renderer_unet_family(client, mode)
             final_graph_sha = prepared.prompt_graph_sha256
             try:
                 submission = submit_prepared_prompt(
@@ -1049,9 +1087,11 @@ class ComfyH3Executor:
                     idempotency_key=current_idempotency_key,
                     prompt_sha256=request.prompt_sha256,
                     extra_data=request.extra_data,
+                    **({"render_provider": "tela"} if mie else {}),
                 )
                 prompt_id = submission.prompt_id
-                record_renderer_unet_family(client, mode)
+                if not mie:
+                    record_renderer_unet_family(client, mode)
             except ComfySubmissionUncertain:
                 # The owned renderer is still alive. Recover its ACK before releasing it.
                 if not current_idempotency_key:
@@ -1073,16 +1113,30 @@ class ComfyH3Executor:
             deadline = time.monotonic() + max(1.0, poll_timeout_s)
             interval = max(0.05, poll_interval_s)
             retry_with_low_vram = False
+            cancelled = False
+            last_hb = time.monotonic()
             while True:
+                if on_heartbeat is not None and time.monotonic() - last_hb >= 5.0:
+                    on_heartbeat()
+                    last_hb = time.monotonic()
+                if not cancelled and should_cancel is not None and should_cancel():
+                    # Each managed Mie host belongs exclusively to this lease. Interrupt it
+                    # once; its outer owner must still prove process exit before giving up GPU.
+                    client.interrupt()
+                    cancelled = True
                 matched_id, state, rec = reconcile_submission(
                     client,
                     prompt_id=prompt_id,
                 )
+                if cancelled and state in {"failed", "completed", "completed_without_output"}:
+                    return H3ExecutionReceipt("cancelled", matched_id or prompt_id, final_graph_sha,
+                                              model_identity=current_compiled.model_identity)
                 if state == "failed":
                     error_info = extract_comfy_history_error(rec)
                     error_text = format_comfy_history_error(error_info, fallback="ComfyUI 执行失败。")
                     if (
-                        not fallback_triggered
+                        not mie
+                        and not fallback_triggered
                         and request.retry_on_oom_with_low_vram
                         and not current_decision.enabled
                         and is_cuda_oom_error(error_info, error_text)
@@ -1137,7 +1191,7 @@ class ComfyH3Executor:
                         error_code=comfy_history_error_code(error_info),
                         error=error_text,
                         error_details=error_info,
-                        low_vram_attention_used=current_decision.enabled,
+                        low_vram_attention_used=None if mie else current_decision.enabled,
                         oom_fallback_triggered=fallback_triggered,
                     )
                 if state == "completed" and rec is not None:
@@ -1151,18 +1205,18 @@ class ComfyH3Executor:
                         model_identity=current_compiled.model_identity,
                         error_code="COMFY_VIDEO_OUTPUT_MISSING",
                         error="ComfyUI 完成执行但未产生任何视频输出。",
-                        low_vram_attention_used=current_decision.enabled,
+                        low_vram_attention_used=None if mie else current_decision.enabled,
                         oom_fallback_triggered=fallback_triggered,
                     )
                 if time.monotonic() >= deadline:
                     return H3ExecutionReceipt(
-                        status="timeout",
+                        status="cancelled" if cancelled else "timeout",
                         prompt_id=prompt_id,
                         prompt_graph_sha256=final_graph_sha,
                         model_identity=current_compiled.model_identity,
                         error_code="COMFY_TIMEOUT",
                         error="ComfyUI 视频生成超时。",
-                        low_vram_attention_used=current_decision.enabled,
+                        low_vram_attention_used=None if mie else current_decision.enabled,
                         oom_fallback_triggered=fallback_triggered,
                     )
                 time.sleep(interval)
@@ -1194,7 +1248,7 @@ class ComfyH3Executor:
             output_bytes=out_bytes,
             output_sha256=out_sha,
             model_identity=current_compiled.model_identity,
-            low_vram_attention_used=current_decision.enabled,
+            low_vram_attention_used=None if mie else current_decision.enabled,
             oom_fallback_triggered=fallback_triggered,
             tail_latent_bytes=tail_bytes,
             tail_latent_sha256=tail_sha,
@@ -1517,6 +1571,11 @@ __all__ = [
     "render_backends_options",
     "run_tela_h3_ref2va",
     "tela_machine_readiness",
+    "preferred_frozen_h3_runtime",
+    "MIE_TELA_PROTOCOL",
+    "compile_mie_ref2va_graph",
+    "ComfyWorkflowError",
+    "assert_tela_instance_ownership",
     "TelaSubmissionUncertain",
     "validate_tela_h3_request",
 ]
@@ -1527,8 +1586,13 @@ __all__ = [
 from shine.tela.binding import (  # noqa: E402,F401
     frozen_h3_runtime,
     h3_runtime_drift,
+    preferred_frozen_h3_runtime,
     tela_machine_readiness,
 )
 from shine.tela.client import TelaSubmissionUncertain  # noqa: E402,F401
 from shine.tela.executor import run_tela_h3_ref2va, validate_tela_h3_request  # noqa: E402,F401
+from shine.tela.managed_server import (  # noqa: E402,F401
+    assert_instance_ownership as assert_tela_instance_ownership,
+)
 from shine.tela.managed_server import managed_tela_server  # noqa: E402,F401
+from shine.tela.mie_graph import MIE_TELA_PROTOCOL, compile_mie_ref2va_graph  # noqa: E402,F401

@@ -811,6 +811,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                     <th>镜号</th>
                     <th>秒数</th>
                     <th>画面摘要（人工原文）</th>
+                    <th>镜间衔接</th>
                     <th>素材需求（人物/场景/道具）</th>
                     <th style={{ width: 76 }}>操作</th>
                   </tr>
@@ -818,7 +819,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                 <tbody>
                   {ep.shots.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="m4-footer-note">
+                      <td colSpan={6} className="m4-footer-note">
                         当前分集暂无镜头，请点击「+ 新增镜头」补充或点击「删除本集」。
                       </td>
                     </tr>
@@ -829,6 +830,7 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                       sh.source_prompt_parsed_seconds != null &&
                       sh.target_seconds != null &&
                       Math.abs(Number(sh.target_seconds) - Number(sh.source_prompt_parsed_seconds)) > 2.0 + 1e-6;
+                    const opening = !ep.shots.some((other) => other.shot_no < sh.shot_no);
                     const promptExpanded = Boolean(expandedPrompts[sh.shot_code]);
                     return (
                     <tr key={shIdx}>
@@ -900,6 +902,17 @@ export function StoryboardStagePage({ overview, stage, onRefresh, onNextStage, o
                                 </pre>
                               )}
                             </div>
+                          )}
+                        </td>
+                        <td style={{ width: 130 }}>
+                          {opening ? <span>首镜 · 独立</span> : (
+                            <select className="m4-input" aria-label={`衔接 ${sh.shot_code}`}
+                              value={sh.continuity_mode || 'cut'} disabled={busy || draftStatus === 'CONFIRMED'}
+                              onChange={(e) => updateShot(epIdx, shIdx, { continuity_mode: e.target.value })}>
+                              <option value="cut">独立硬切</option>
+                              <option value="last_frame">钉住续写</option>
+                              {sh.continuity_mode === 'same_scene_cut' && <option value="same_scene_cut">同场切镜</option>}
+                            </select>
                           )}
                         </td>
                         <td style={{ width: 240 }}>

@@ -500,9 +500,14 @@ def build_package(
     if provider_norm == "tela" and strategy is None:
         raise HTTPException(409, {
             "code": "STRATEGY_BLOCKED",
-            "message": "Tela 后端仅支持动态生产策略（native20 独立 Ref2VA），不支持静态 ComfyUI 工作流方案。",
+            "message": "Tela 后端只接受动态 Ref2VA 配方，不执行 ComfyUI 静态工作流方案。",
         })
 
+    frozen_tela_runtime = None
+    if provider_norm == "tela" and settings is not None:
+        from shine.tela.binding import preferred_frozen_h3_runtime, tela_machine_readiness
+
+        frozen_tela_runtime = preferred_frozen_h3_runtime(tela_machine_readiness(db, settings))
     profile = None
     strategy_contract = None
     if strategy is not None:
@@ -656,8 +661,7 @@ def build_package(
             strategy_blockers,
         )
 
-        # Track which shots are followed by a continuity shot so Tela blocks both
-        # shot 1 (tail-latent producer) and shot 2+ (continuity consumer) by name.
+        # Name both producer and consumer if the selected engine lacks true raw-tail continuity.
         continued_predecessor_ids: set[str] = set()
         if provider_norm == "tela":
             for episode in episodes:
@@ -702,6 +706,7 @@ def build_package(
                         ),
                         shots_non_ref2va=[shot_label] if shot_mode_val != "Ref2VA" else None,
                         shots_with_motion_loras=[shot_label] if motion_list else None,
+                        frozen_tela_runtime=frozen_tela_runtime,
                     )
                     tela_blockers.extend(shot_tela_blockers)
                     continue
@@ -757,6 +762,7 @@ def build_package(
             "generation_mode": effective_binding_mode,
             "output": output or {},
             **({"provider": provider_norm} if provider_norm != "comfyui" else {}),
+            **({"tela_runtime": frozen_tela_runtime} if frozen_tela_runtime is not None else {}),
         }
     else:
         binding = {
@@ -1271,6 +1277,7 @@ def _compiled_shot_blockers(
                         shots_needing_tail_save=None,
                         shots_non_ref2va=[shot_label] if shot_mode_str != "Ref2VA" else None,
                         shots_with_motion_loras=[shot_label] if motion_list else None,
+                        frozen_tela_runtime=binding.get("tela_runtime"),
                     )
                     for tb in tela_gates:
                         problems.append(_blocker(
@@ -1573,7 +1580,9 @@ def package_readiness(db: Session, package: DirectorPackageVersion, *, asset_roo
                 if pkg_provider == "tela":
                     from shine.strategy import render_backend_blockers
 
-                    strategy_gates = render_backend_blockers("tela", strategy_contract, db, None)
+                    strategy_gates = render_backend_blockers(
+                        "tela", strategy_contract, db, None, frozen_tela_runtime=binding.get("tela_runtime"),
+                    )
                 else:
                     strategy_gates = strategy_blockers(strategy_contract, db)
                 if strategy_gates:

@@ -329,3 +329,28 @@ def test_the_seam_cuts_the_held_head_at_its_known_length(tmp_path):
     simulated = clips()
     apply_seam_analysis_to_edl(simulated, jobs_by_id={"job-1": first, "job-2": mock}, paths_by_artifact_id=paths)
     assert simulated[1]["in_s"] < HOLD and "held_tail_s" not in simulated[1]
+
+    # The same raw head contract also applies to true Mie-Tela, including its
+    # subtitle origin. A protocol label alone cannot turn pixels into a held tail.
+    from shine.tela.mie_graph import MIE_TELA_PROTOCOL, TELA_HTTP_PROTOCOL
+
+    first.tail_latent_sha256 = "b" * 64
+    proof = {"source_job_id": "job-1", "sha256": first.tail_latent_sha256, "frames": TAIL_LATENT_FRAMES}
+    for protocol, hold, expected in [
+        (MIE_TELA_PROTOCOL, proof, True),
+        (TELA_HTTP_PROTOCOL, proof, False),
+        (MIE_TELA_PROTOCOL, {**proof, "sha256": "c" * 64}, False),
+    ]:
+        timeline = clips()
+        job = SimpleNamespace(
+            request={"shot_spec": spec, "tela_runtime": {"protocol": protocol}, "hold_latent": hold},
+            provider="tela", shot_id="shot-2",
+        )
+        report = apply_seam_analysis_to_edl(
+            timeline, jobs_by_id={"job-1": first, "job-2": job}, paths_by_artifact_id=paths,
+        )
+        if expected:
+            assert timeline[1]["in_s"] == timeline[1]["held_tail_s"] == HOLD
+            assert report[0]["trimmed_frames"] == TAIL_LATENT_FRAMES
+        else:
+            assert timeline[1]["in_s"] < HOLD and "held_tail_s" not in timeline[1]

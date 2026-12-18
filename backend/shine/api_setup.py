@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import inspect
 import threading
+import zipfile
 from collections import Counter
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -2110,6 +2112,30 @@ def setup_tela_bind(body: TelaBindRequest, actor: Operator, settings: SettingsDe
         },
     )
     db.commit()
+    return tela_machine_readiness(db, settings)
+
+
+@router.post("/tela/prepare-continuity")
+def setup_tela_prepare_continuity(actor: Operator, settings: SettingsDep, db: DBSession):
+    """Install one pinned optional local extension; never rewrite the engine binding."""
+    from shine.services import add_audit
+    from shine.tela.binding import read_tela_binding, tela_machine_readiness
+    from shine.tela.mie_runtime import MIE_COMMIT, install_mie_package, mie_capability
+
+    before = mie_capability(Path(settings.data_dir), read_tela_binding(db) or {})
+    blockers = before.get("blockers") or []
+    if blockers and blockers[0].get("code") != "TELA_MIE_PACKAGE_REQUIRED":
+        raise HTTPException(409, {"code": blockers[0]["code"], "message": blockers[0]["detail"]})
+    if not before.get("available"):
+        try:
+            install_mie_package(Path(settings.data_dir))
+        except (ValueError, OSError, zipfile.BadZipFile) as exc:
+            raise HTTPException(409, {
+                "code": "TELA_MIE_INSTALL_FAILED",
+                "message": f"Mie-Tela 整备未完成，请检查网络、权限及安装包：{str(exc)[:160]}",
+            }) from exc
+        add_audit(db, actor, "TELA_MIE_PACKAGE_PREPARED", "setup", "tela", {"plugin_commit": MIE_COMMIT})
+        db.commit()
     return tela_machine_readiness(db, settings)
 
 

@@ -15,10 +15,11 @@ import hashlib
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from shine.comfy.vram_guard import H3_FRAME_GRID, H3_FRAME_GRID_OFFSET
+from shine.comfy.vram_guard import H3_FRAME_GRID, H3_FRAME_GRID_OFFSET, video_latent_frames
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,42 @@ TAIL_LATENT_CONTENT_TYPE = "application/octet-stream"
 #: overlapping context windows (``graph_compiler.ContextWindowSpec``).  The rule reads nothing
 #: but the render's frame count, so every line reaches the same verdict for the same take.
 H3_HARD_MAX_FRAMES = 260
+
+
+PINNED_CONTINUATION_WORKFLOW = "shine.h3.pinned-continuation.v1"
+
+
+@dataclass(frozen=True)
+class PinnedContinuationWindow:
+    """Canonical video contract used by both engine adapters and every production line."""
+
+    frames: int
+    total_frames: int
+    retained_rows: int
+    total_rows: int
+    keep_mask: int = 0
+    sample_mask: int = 1
+
+    @classmethod
+    def resolve(cls, *, held_frames: int, window_frames: int, has_first_frame_guide: bool = False):
+        if has_first_frame_guide:
+            raise ValueError("cannot combine a first-frame image guide and original video tail")
+        retained = video_latent_frames(held_frames)
+        total = video_latent_frames(window_frames)
+        if (held_frames - H3_FRAME_GRID_OFFSET) % H3_FRAME_GRID or not 0 < retained < total:
+            raise ValueError("invalid H3 pinned-tail window")
+        return cls(held_frames, window_frames, retained, total)
+
+    def evidence(self, *, audio_policy: str) -> dict[str, Any]:
+        return {
+            "workflow_family": PINNED_CONTINUATION_WORKFLOW,
+            "held_video_frames": self.frames,
+            "retained_video_rows": self.retained_rows,
+            "total_video_rows": self.total_rows,
+            "retained_video_mask": self.keep_mask,
+            "new_video_mask": self.sample_mask,
+            "audio_policy": audio_policy,
+        }
 
 
 def tail_latent_rows(path: Path) -> int | None:
@@ -196,6 +233,8 @@ def needs_context_window(render_frames: int) -> bool:
 
 __all__ = [
     "H3_HARD_MAX_FRAMES",
+    "PINNED_CONTINUATION_WORKFLOW",
+    "PinnedContinuationWindow",
     "align_frames",
     "LATENT_TRANSFER",
     "TAIL_LATENT_CONTENT_TYPE",

@@ -2430,16 +2430,7 @@ export type StrategyOptions = {
       available: boolean;
     }>;
   };
-  render_backends?: Array<{
-    provider: 'comfyui' | 'tela' | string;
-    label: string;
-    available: boolean;
-    default: boolean;
-    status?: string;
-    version?: string | null;
-    limitations?: string[];
-    blockers?: Array<{ code: string; message: string }>;
-  }>;
+  render_backends?: import('./shared/RenderEnginePicker').RenderEngineOption[];
 };
 
 export const getStrategyOptions = (projectId: string) =>

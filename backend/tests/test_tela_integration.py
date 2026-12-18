@@ -5,7 +5,9 @@ real GPU inference is verified separately on Windows RTX 5080 and never claimed 
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -883,3 +885,262 @@ def test_m3_director7_tela_package_continuity_gate_and_series_execution(api, tmp
         assert cont_exc.value.status_code == 409
         blockers = cont_exc.value.detail["blockers"]
         assert any(b["code"] == "TELA_CONTINUITY_UNSUPPORTED" for b in blockers)
+
+
+def _stub_managed_tela_preflight(monkeypatch, module, tmp_path):
+    """An isolated lifecycle proof; never launches a process or touches a real port."""
+    from shine.foundation import runtime
+
+    monkeypatch.setattr(runtime, "retire_idle_director7_image_renderer", lambda *_: None)
+    monkeypatch.setattr(module, "tela_machine_readiness", lambda *_: {
+        "capabilities": {
+            "ref2va_independent": {"available": True},
+            "post_upscale": {"available": True},
+        },
+    })
+    monkeypatch.setattr(module, "_pick_free_loopback_port", lambda: 30428)
+    monkeypatch.setattr(module, "build_tela_serve_spec", lambda *_, **__: {
+        "argv": [], "cwd": str(tmp_path), "pinned_files": [],
+        "config_sha256": "test-runtime", "model_identity": {},
+    })
+    monkeypatch.setattr(module, "_store_instance_secret", lambda *_: "test-secret-ref")
+    monkeypatch.setattr(module, "_clean_tela_env", lambda *_, **__: {})
+
+    class Client:
+        def __init__(self, *_, **__):
+            pass
+
+        def readyz(self):
+            return True, {}
+
+        def free_vram(self):
+            pass
+
+    monkeypatch.setattr(module, "TelaClient", Client)
+
+
+def test_tela_initial_audit_failure_releases_lease_before_heartbeat(api, monkeypatch, tmp_path):
+    from shine.comfyops.models import ResourceLease
+    from shine.tela import managed_server as module
+
+    _, factory, settings = api
+    _stub_managed_tela_preflight(monkeypatch, module, tmp_path)
+    started = []
+
+    def lost_write(*_):
+        raise RuntimeError("isolated startup-record write failure")
+
+    real_thread = module.threading.Thread
+
+    def instrument_thread(**kwargs):
+        real = real_thread(**kwargs)
+        return SimpleNamespace(start=lambda: started.append(real))
+
+    monkeypatch.setattr(module, "_upsert_startup_record", lost_write)
+    monkeypatch.setattr(module, "threading", SimpleNamespace(
+        Event=module.threading.Event, Thread=instrument_thread,
+    ))
+    with pytest.raises(RuntimeError, match="startup-record write failure"):
+        with module.managed_tela_server(factory, settings, purpose="tela_h3", owner="baseline-proof"):
+            pytest.fail("No renderer can launch without the existing startup audit record")
+    assert not started
+    with factory() as db:
+        leases = db.scalars(select(ResourceLease)).all()
+    assert len(leases) == 1 and leases[0].status == "RELEASED"
+
+
+def test_resumed_tela_series_obtains_a_new_shared_lease_without_reusing_a_released_row(api, monkeypatch):
+    from contextlib import contextmanager
+
+    from fastapi import HTTPException
+
+    from shine import worker
+    from shine.comfyops.models import ResourceLease
+    from shine.comfyops.scheduler import RESOURCE_BUSY_CODE, ResourceScheduler
+    from shine.tela import managed_server as module
+
+    _, factory, settings = api
+    scheduler = ResourceScheduler()
+    series = "synthetic-resume-series"
+    old_scope = f"tela-series:{series}"
+
+    def enqueue(owner):
+        with factory.begin() as db:
+            return scheduler.enqueue(db, owner, 8192).id
+
+    def admit(lease_id):
+        with factory() as db:
+            return scheduler.admit(db, lease_id)
+
+    def release(lease_id, owner):
+        with factory.begin() as db:
+            scheduler.release(db, lease_id, owner)
+
+    old_id = enqueue(old_scope)
+    assert admit(old_id)
+    release(old_id, old_scope)
+
+    owners = []
+
+    @contextmanager
+    def managed(*_, owner, **__):
+        lease_id = enqueue(owner)
+        owners.append((owner, lease_id))
+        if not admit(lease_id):
+            release(lease_id, owner)
+            raise HTTPException(409, RESOURCE_BUSY_CODE)
+        try:
+            yield SimpleNamespace(client=object())
+        finally:
+            release(lease_id, owner)
+
+    monkeypatch.setattr(module, "managed_tela_server", managed)
+    monkeypatch.setattr(worker, "_run_one", lambda *_, expected_job_id, **__: expected_job_id)
+
+    def run():
+        return worker._run_managed_tela_loop(
+            factory, "fixture", settings=settings, first_job_id="next-unsubmitted-shot", series_id=series,
+        )
+
+    busy_owner = "dynamic-other-pipeline"
+    busy_id = enqueue(busy_owner)
+    assert admit(busy_id)
+    with pytest.raises(HTTPException) as refused:
+        run()
+    assert refused.value.detail == RESOURCE_BUSY_CODE
+    release(busy_id, busy_owner)
+
+    assert run() == ["next-unsubmitted-shot"]
+    assert owners[0][0] != owners[1][0] != old_scope
+    assert all(owner.startswith(old_scope + ":") for owner, _ in owners)
+    with factory() as db:
+        assert db.get(ResourceLease, old_id).status == "RELEASED"
+        assert all(db.get(ResourceLease, lease_id).status == "RELEASED" for _, lease_id in owners)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owned Job Object and listener path")
+@pytest.mark.parametrize("borrowed,port_result", [
+    (False, "busy"),
+    (False, "unreadable"),
+    (True, "busy"),
+    (False, "free"),
+    (True, "free"),
+])
+def test_tela_exit_requires_shared_stop_proof_for_owned_and_borrowed_lease(
+    api, monkeypatch, tmp_path, borrowed, port_result,
+):
+    from shine.comfyops.models import ResourceLease
+    from shine.comfyops.scheduler import ResourceScheduler
+    from shine.models import AppSetting
+    from shine.tela import managed_server as module
+
+    _, factory, settings = api
+    _stub_managed_tela_preflight(monkeypatch, module, tmp_path)
+    ended = False
+    pid = 76543
+
+    class Group:
+        def __init__(self):
+            self.pid = pid
+
+        def exit_code_if_stopped(self):
+            return None
+
+        def terminate(self, **_):
+            nonlocal ended
+            ended = True
+            return {"active_processes": 0}
+
+    def listeners(_port):
+        if port_result == "unreadable":
+            raise ValueError("isolated listener proof unavailable")
+        return [("127.0.0.1", 12345)] if port_result == "busy" else []
+
+    monkeypatch.setattr(module, "OwnedProcessGroup", SimpleNamespace(launch=lambda *_, **__: Group()))
+    monkeypatch.setattr(module, "windows_loopback_listener_pid", lambda _: pid)
+    monkeypatch.setattr(module, "inspect_named_group", lambda *_, **__: not ended)
+    monkeypatch.setattr(module, "process_identity", lambda _: None if ended else "test-renderer-birth")
+    monkeypatch.setattr(module, "named_group_active_processes", lambda _: 0 if ended else 1)
+    monkeypatch.setattr(module, "windows_port_listeners", listeners)
+    original = module._await_windows_exit
+    monkeypatch.setattr(module, "_await_windows_exit", lambda state: original(state, timeout_s=0))
+
+    options = {}
+    scheduler = ResourceScheduler()
+    owner = "relay-fixture"
+    if borrowed:
+        with factory.begin() as db:
+            lease_id = scheduler.enqueue(db, owner, 16384, True, 10).id
+        with factory() as db:
+            assert scheduler.admit(db, lease_id)
+        options.update(acquire_lease=False, existing_lease_id=lease_id)
+
+    purpose = "tela_upscale" if borrowed else "tela_h3"
+    with module.managed_tela_server(factory, settings, purpose=purpose, owner="owned-fixture", **options) as instance:
+        assert instance.pid == pid and instance.lease_id
+        assert module._runtime_state_path(settings.data_dir).is_file()
+    assert ended
+    unproven = port_result != "free"
+    with factory() as db:
+        marker = db.get(AppSetting, module.TELA_STARTUP_KEY_PREFIX + purpose).value
+        lease = db.get(ResourceLease, instance.lease_id)
+    assert marker["stage"] == ("RECONCILE_REQUIRED" if unproven else "STOPPED")
+    assert ("stopped_at" in marker) is not unproven
+    assert module._runtime_state_path(settings.data_dir).exists() is unproven
+    if unproven:
+        assert lease.status == "RECONCILE_REQUIRED"
+    else:
+        assert lease.status == ("ACTIVE" if borrowed else "RELEASED")
+
+
+@pytest.mark.parametrize("status,expected", [
+    (200, "已接收取消请求"), (404, "未确认 Tela 收到"), (None, "未确认 Tela 收到"),
+])
+def test_tela_cancel_receipt_does_not_claim_gpu_is_free(status, expected):
+    from shine.foundation.h3 import H3ExecutionError
+    from shine.tela.executor import _poll_until_done
+
+    class Client:
+        def delete_video(self, ident):
+            assert ident == "test-owned-video"
+            if status is None:
+                raise TimeoutError("isolated cancellation timeout")
+            return status, {"deleted": status == 200}
+
+    with pytest.raises(H3ExecutionError, match=expected) as exc:
+        _poll_until_done(Client(), "test-owned-video", should_cancel=lambda: True)
+    assert exc.value.code == "TELA_JOB_CANCELLED"
+    assert "受管实例退出" in str(exc.value)
+
+
+def test_tela_reconcile_keeps_identity_if_settling_lease_fails(api, monkeypatch):
+    from shine.comfyops.models import ResourceLease
+    from shine.comfyops.scheduler import ResourceScheduler
+    from shine.tela import managed_server as module
+
+    _, factory, settings = api
+    scheduler = ResourceScheduler()
+    owner = "tela:test-late-store"
+    with factory.begin() as db:
+        lease_id = scheduler.enqueue(db, owner, 16384, True, 10).id
+    with factory() as db:
+        assert scheduler.admit(db, lease_id)
+    record = {
+        "job_name": "Local\\ShineTelaHandoff-" + "7" * 32,
+        "pid": 76543, "birth": "test-renderer-birth", "port": 30428,
+        "lease_id": lease_id, "lease_owner": owner,
+    }
+    module._write_runtime_state(settings.data_dir, record)
+    monkeypatch.setattr(module, "_instance_facts", lambda *_: {
+        "alive": False, "owned": False, "identity_known": True, "port_busy": False, "group_members": 0,
+    })
+
+    def fail_release(*_, **__):
+        raise RuntimeError("isolated lease write failure")
+
+    monkeypatch.setattr(ResourceScheduler, "release", fail_release)
+    result = module.reconcile_tela_renderer(factory, settings.data_dir)
+    assert result["state"] == "unverified" and not result["reconciled"]
+    assert module._runtime_state_path(settings.data_dir).is_file()
+    with factory() as db:
+        assert db.get(ResourceLease, lease_id).status == "RECONCILE_REQUIRED"

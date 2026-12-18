@@ -1220,16 +1220,19 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                         : shot.duration_target_s}
                   </td>
                   <td>
-                    <button type="button" className="btn-text" disabled={busy !== '' || (!!confirmedVersion && !table?.stale)}
+                    <button type="button" className="btn-text"
+                      disabled={busy !== '' || (!!confirmedVersion && !table?.stale) ||
+                        (shot.position === 1 && shot.continuity_mode === 'cut')}
                       title={
                         shot.continuity_mode === 'last_frame' && shot.continuity_boundary_kind === 'internal_cut'
                           ? `继承上镜尾帧并在镜内约 ${shot.pre_roll_s ?? 0.5}s 硬切，后期自动剪除预卷；点击改为切开（显式断开）`
                           : '接拍使用钉住续写，保留上一镜尾段；切开为独立镜头。'
                       }
                       onClick={() => void toggleContinuity(shot)}>
-                      {shot.continuity_mode === 'last_frame'
-                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切' : '接拍（钉住续写）')
-                        : '切开'}
+                      {shot.continuity_mode === 'last_frame' || shot.continuity_mode === 'hard_frame_anchor'
+                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切（钉住续写）' : '接拍（钉住续写）')
+                        : shot.continuity_mode === 'same_scene_cut'
+                          ? '同场切镜（参考）' : shot.position === 1 ? '首镜 · 独立' : '切开'}
                     </button>
                   </td>
                   <td>

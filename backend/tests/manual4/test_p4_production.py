@@ -795,6 +795,109 @@ def test_p4_episode_scope_does_not_block_on_other_episode_readiness(tmp_path):
         assert prog["created_at"].endswith("Z") and prog["updated_at"].endswith("Z")
 
 
+@pytest.mark.parametrize("provider", ["comfyui", "tela"])
+def test_p4_progress_does_not_promise_a_cancelled_take_or_misname_the_engine(tmp_path, provider):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        first = shots[0]["id"]
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/shots/{first}/prompt/freeze",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"prompt_text": "detailed_description:\nA person waits in the hallway."},
+        )
+        assert response.is_success
+        response = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"scope_kind": "shot", "scope_target_ids": [first], "provider": "mock"},
+        )
+        assert response.status_code == 201
+        with app.state.m4_session_factory.begin() as db:
+            run = db.scalar(select(M4ProductionRun).where(M4ProductionRun.project_id == pid))
+            run.provider = provider
+            run.status = "RUNNING"
+            job = db.scalar(select(M4Job).where(M4Job.run_id == run.id))
+            job.provider = provider
+            job.status = "SUBMITTING"
+        progress = client.get(f"/api/v1/manual4/projects/{pid}/overview").json()["production_progress"]
+        assert progress["provider"] == provider
+        assert progress["phase"] == "SUBMITTING"
+        assert progress["phase_label"] == "正在向渲染器提交参考与提示词"
+        with app.state.m4_session_factory.begin() as db:
+            run = db.scalar(select(M4ProductionRun).where(M4ProductionRun.project_id == pid))
+            run.status = "CANCEL_REQUESTED"
+        progress = client.get(f"/api/v1/manual4/projects/{pid}/overview").json()["production_progress"]
+        assert progress["phase"] == "CANCEL_REQUESTED"
+        assert progress["is_working"] is True
+        assert progress["phase_label"] == "正在取消并等待渲染器安全收尾，已生成的成片会保留"
+
+
+@pytest.mark.parametrize("safe_exit", [True, False])
+def test_owned_tela_cancel_settles_only_after_verified_renderer_exit(tmp_path, monkeypatch, safe_exit):
+    from shine.manual4 import worker as runtime
+
+    app, data_dir = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        project_id, shots = _prepare_two_shots_materials_ready(client)
+        for shot in shots:
+            r = client.post(
+                f"/api/v1/manual4/projects/{project_id}/shots/{shot['id']}/prompt/freeze",
+                headers=LOCAL_ACTION_HEADERS, json={"prompt_text": "A person waits in the hallway."},
+            )
+            assert r.status_code == 200
+        r = client.post(
+            f"/api/v1/manual4/projects/{project_id}/production/runs",
+            headers=LOCAL_ACTION_HEADERS, json={"scope_kind": "project", "provider": "mock"},
+        )
+        assert r.status_code == 201
+
+        factory = app.state.m4_session_factory
+        with factory.begin() as db:
+            planned = db.scalar(select(M4ProductionRun).where(M4ProductionRun.project_id == project_id))
+            planned.provider = "tela"
+            run_id = planned.id
+
+        calls = []
+        executing = []
+
+        @contextmanager
+        def owned_renderer(*args, **kwargs):
+            yield object()
+            with factory() as db:
+                assert db.get(M4Job, executing[0]).status == "RUNNING"
+            calls.append("release")
+            if not safe_exit:
+                raise RuntimeError("owned renderer exit not proven")
+
+        def acknowledged_cancel(_factory, _root, info, job_id, *_args, **_kwargs):
+            calls.append("ack")
+            executing.append(job_id)
+            with factory.begin() as db:
+                db.get(M4ProductionRun, info["id"]).status = "CANCEL_REQUESTED"
+                db.get(M4Job, job_id).status = "RUNNING"
+                db.add(M4JobAttempt(job_id=job_id, attempt_no=1, status="RUNNING"))
+            return "CANCEL_ACK"
+
+        monkeypatch.setattr("shine.foundation.h3.managed_tela_server", owned_renderer)
+        monkeypatch.setattr(runtime, "_execute_single_job", acknowledged_cancel)
+
+        assert execute_next_m4_run(
+            app.state.session_factory, factory, SimpleNamespace(render_provider="comfyui"),
+            data_dir / "manual4", worker_id="m4-cancel-contract",
+        ) == run_id
+        assert calls == ["ack", "release"]
+        with factory() as db:
+            expected = "CANCELLED" if safe_exit else "NEEDS_REVIEW"
+            assert db.get(M4ProductionRun, run_id).status == expected
+            active_take = db.get(M4Job, executing[0])
+            assert active_take.status == expected and not active_take.output_storage_path
+            attempt = db.scalar(select(M4JobAttempt).where(M4JobAttempt.job_id == active_take.id))
+            assert attempt.status == expected
+            later = db.scalar(select(M4Job).where(M4Job.run_id == run_id, M4Job.id != active_take.id))
+            assert later.status == "CANCELLED"
+
+
 def test_p4_job_elapsed_seconds_and_open_folder(tmp_path, monkeypatch):
     app, _ = _setup_m4_client(tmp_path)
     with TestClient(app) as client:
@@ -1208,6 +1311,53 @@ def test_p4_last_frame_continuity_injects_picture_slot_alignment_and_syncs_story
     assert captured_graphs[0]["41"]["inputs"]["image"] == "shine/c_prev.png"
     assert "at 0.00 seconds into the target video, <Picture 2>" in submitted_prompt
     assert "<Picture 2> ([Shot 1] first_frame frame): fully_preserved" in submitted_prompt
+
+
+
+def test_p4_opening_frame_binding_freezes_only_on_independent_ref2va(tmp_path):
+    from shine.manual4.storage.models import M4ExecutionSnapshot
+
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        pid, shots = _prepare_two_shots_materials_ready(client)
+        stage = client.get(f"/api/v1/manual4/projects/{pid}/production/state").json()
+        current = [shot for episode in stage["episodes"] for shot in episode["shots"]]
+        assert [shot["id"] for shot in current] == [shot["id"] for shot in shots]
+        for idx, shot in enumerate(current):
+            role_id = next(ref["asset_version_id"] for ref in shot["reference_manifest"] if ref["use_as"] == "image")
+            options = client.put(
+                f"/api/v1/manual4/projects/{pid}/shots/{shot['id']}/render-options",
+                headers=LOCAL_ACTION_HEADERS,
+                json={
+                    "continuity_mode": "last_frame" if idx else "cut",
+                    "generation_mode_override": "Ref2VA",
+                    "frame_roles": {role_id: "first_frame"},
+                },
+            )
+            assert options.status_code == 200, options.text
+            frozen = client.post(
+                f"/api/v1/manual4/projects/{pid}/shots/{shot['id']}/prompt/freeze",
+                headers=LOCAL_ACTION_HEADERS,
+                json={"prompt_text": "[Subject Definitions]\\n<Subject 1>=林晚\\n[Detailed Description]\\nLook ahead."},
+            )
+            assert frozen.status_code == 200, frozen.text
+        created = client.post(
+            f"/api/v1/manual4/projects/{pid}/production/runs",
+            headers=LOCAL_ACTION_HEADERS,
+            json={"scope_kind": "project", "provider": "mock"},
+        )
+        assert created.status_code in {200, 201}, created.text
+        with app.state.m4_session_factory() as db:
+            row = db.get(M4ProductionRun, created.json()["run"]["id"])
+            assert row is not None
+            snap = db.get(M4ExecutionSnapshot, row.execution_snapshot_id)
+            assert snap is not None
+            first, continuation = snap.items_json
+            assert first["first_frame_guide_slot"] == 1
+            assert first["frame_roles"]
+            assert "first_frame_guide_slot" not in continuation
+            assert continuation["frame_roles"]
+            assert continuation["latent_hold_frames"] == 39
 
 
 def test_p4_batch_freeze_prompts_survives_concurrent_worker_heartbeat(tmp_path):

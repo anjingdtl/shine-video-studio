@@ -97,6 +97,61 @@ def test_p2_clear_storyboard_import_manual_edit_and_atomic_freeze_without_llm(tm
         assert ov["readiness"]["next_stage"] == "materials"
 
 
+def test_storyboard_confirmed_boundary_round_trips_to_production_and_reparse(tmp_path):
+    app, _ = _setup_m4_client(tmp_path)
+    with TestClient(app) as client:
+        project = client.post(
+            "/api/v1/platform/manual4-projects", headers=LOCAL_ACTION_HEADERS,
+            json={"title": "同场接拍测试", "max_shot_seconds": 15.0},
+        )
+        assert project.status_code == 201
+        pid = project.json()["id"]
+        base = f"/api/v1/manual4/projects/{pid}"
+        text = (
+            "第1集：排练（目标总时长：15s）\n"
+            "第1镜（5s）：林清扶着蓝杯。\n人物：林清\n"
+            "第2镜（5s）：接续上一镜，林清轻轻放下蓝杯。\n人物：林清\n"
+            "第3镜（5s）：独立切开，新机位望向门口。\n镜间衔接：hard_cut\n场景：练习室\n"
+        )
+
+        def import_plan(source):
+            response = client.post(
+                base + "/storyboard/import", headers=LOCAL_ACTION_HEADERS,
+                data={"text": source, "filename": "plan.txt"},
+            )
+            assert response.status_code == 201
+            return response.json()["draft"]
+
+        def draft_modes(row):
+            return [shot["continuity_mode"] for shot in row["payload"]["episodes"][0]["shots"]]
+
+        def confirm(row):
+            response = client.post(
+                base + "/storyboard/confirm", headers=LOCAL_ACTION_HEADERS,
+                json={"expected_revision": row["revision"]},
+            )
+            assert response.status_code == 200
+
+        drafted = import_plan(text)
+        assert draft_modes(drafted) == ["cut", "last_frame", "cut"]
+        confirm(drafted)
+        shots = client.get(base + "/production/state").json()["episodes"][0]["shots"]
+        assert [shot["continuity_mode"] for shot in shots] == ["cut", "last_frame", "cut"]
+        # Existing final-editor authoring path; a repeated upload is not a new decision.
+        edit = client.put(
+            base + f"/shots/{shots[1]['id']}/render-options",
+            headers=LOCAL_ACTION_HEADERS, json={"continuity_mode": "cut"},
+        )
+        assert edit.status_code == 200
+        reparsed = import_plan(text)
+        assert draft_modes(reparsed) == ["cut", "cut", "cut"]
+        confirm(reparsed)
+        landed = client.get(base + "/production/state").json()["episodes"][0]["shots"]
+        assert [shot["continuity_mode"] for shot in landed] == ["cut", "cut", "cut"]
+        new_document = import_plan(text.replace("轻轻放下蓝杯", "轻轻握紧蓝杯"))
+        assert draft_modes(new_document) == ["cut", "last_frame", "cut"]
+
+
 @pytest.mark.parametrize("upload", [False, True], ids=["paste", "markdown-file"])
 def test_p2_rich_markdown_import_preserves_shots_and_explicit_durations(tmp_path, upload):
     app, _ = _setup_m4_client(tmp_path)

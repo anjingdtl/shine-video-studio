@@ -234,18 +234,29 @@ class OwnedProcessGroup:
         self._relaunch_attempted = False
 
     @classmethod
-    def launch(cls, argv, *, cwd, env=None, pinned_files=(), job_name=None, _expected_pins=None):
+    def launch(
+        cls, argv, *, cwd, env=None, pinned_files=(), job_name=None, expected_digests=None, _expected_pins=None,
+    ):
         if os.name != "nt":
             raise RuntimeError("OWNED_PROCESS_GROUP_REQUIRES_WINDOWS")
         if not argv or not Path(argv[0]).is_absolute() or not Path(cwd).is_dir():
             raise ValueError("OWNED_PROCESS_LAUNCH_INVALID")
         pins = {}
+        required_digests = {str(Path(name).resolve(strict=True)): digest
+                            for name, digest in (expected_digests or {}).items()}
         for source in pinned_files:
             path = Path(source).resolve(strict=True)
             if not path.is_file():
                 raise ValueError("OWNED_PROCESS_SOURCE_INVALID")
-            with path.open("rb") as stream:
-                pins[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if str(path) in required_digests:
+                # An already pinned model may be tens of GB. Read it once,
+                # after taking the very same handle that prevents replacement.
+                pins[str(path)] = required_digests[str(path)]
+            else:
+                with path.open("rb") as stream:
+                    pins[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if not required_digests.keys() <= pins.keys():
+            raise ValueError("OWNED_PROCESS_EXPECTED_SOURCE_NOT_PINNED")
         if pins and str(Path(argv[0]).resolve(strict=True)) not in pins:
             raise ValueError("OWNED_PROCESS_EXECUTABLE_NOT_PINNED")
         if _expected_pins is not None and pins != _expected_pins:

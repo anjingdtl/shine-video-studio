@@ -76,7 +76,7 @@ def load_continuity_reference(
     if role_slot is not None and lineage.get("role_slot") != role_slot:
         raise ValueError("CONTINUITY_DERIVATIVE_INVALID")
     if artifact.job_id == source_job_id:
-        if lineage.get("source") != _source_identity(db, project_id, source_job_id):
+        if lineage.get("source") != _source_identity(db, project_id, source_job_id, mode=mode):
             raise ValueError("CONTINUITY_DERIVATIVE_INVALID")
     elif mode == "same_scene_cut" and role_slot is None and lineage.get("role_slot") == "scene_anchor":
         # Pinned worker/preproduction loaders pass continuity.previous_job_id for every
@@ -716,18 +716,30 @@ def _read_tail_latent(path: Path, expected_sha256: str, source_sha256: str) -> C
     )
 
 
-def _source_identity(db, project_id: str, job_id: str) -> dict:
+def _source_identity(db, project_id: str, job_id: str, *, mode: str | None = None) -> dict:
     """Read the complete source identity; a stale or mock render is never eligible."""
     from shine.models import Job, JobAttempt, MediaArtifact, Shot
+    from shine.tela.mie_graph import MIE_TELA_PROTOCOL, is_mie_tela_protocol
 
     job = db.get(Job, job_id)
+    request = job.request if job is not None and isinstance(job.request, dict) else {}
+    runtime = request.get("tela_runtime")
+    # Only the frozen Mie native-tail route writes a verified Tela continuation source.
+    # Standalone Tela HTTP and pixel derivatives retain their previous capability boundary.
+    mie_tail = (
+        mode == LATENT_TAIL_MODE
+        and job is not None
+        and job.provider == "tela"
+        and request.get("tail_latent") is True
+        and is_mie_tela_protocol(runtime)
+    )
     shot = db.get(Shot, job.shot_id) if job else None
     artifact = db.get(MediaArtifact, job.artifact_id) if job and job.artifact_id else None
     attempt = db.get(JobAttempt, artifact.attempt_id) if artifact and artifact.attempt_id else None
     if (
         job is None
         or job.project_id != project_id
-        or job.provider != "comfyui"
+        or (job.provider != "comfyui" and not mie_tail)
         or job.status != "PASSED"
         or job.stale
         or shot is None
@@ -752,6 +764,11 @@ def _source_identity(db, project_id: str, job_id: str) -> dict:
         "attempt_id": attempt.id,
         "sha256": artifact.sha256,
         "storage_path": artifact.storage_path,
+        **({
+            "provider": job.provider,
+            "renderer_protocol": MIE_TELA_PROTOCOL,
+            "tail_sha256": job.tail_latent_sha256,
+        } if mie_tail else {}),
     }
 
 
@@ -791,7 +808,7 @@ def prepare_continuity_artifact(
         else (role_slot.strip().lower() if role_slot else None)
     )
     with session_factory() as db:
-        identity = _source_identity(db, project_id, job_id)
+        identity = _source_identity(db, project_id, job_id, mode=mode)
         ensure_storage_writable(db)
         root = output_root(db, settings)
         job = db.get(Job, job_id)
@@ -866,7 +883,7 @@ def prepare_continuity_artifact(
     )
     with session_factory.begin() as db:
         db.execute(text("BEGIN IMMEDIATE"))
-        if _source_identity(db, project_id, job_id) != identity:
+        if _source_identity(db, project_id, job_id, mode=mode) != identity:
             raise ValueError("CONTINUITY_SOURCE_CHANGED")
         existing = db.scalars(
             select(MediaArtifact).where(

@@ -414,7 +414,10 @@ def run_mv_production_once(
             return None
         return run
 
-    def _run_with_client(client) -> None:
+    def _run_with_client(client, *, tela_instance=None) -> None:
+        from shine.tela.binding import h3_runtime_drift
+        from shine.tela.managed_server import assert_instance_ownership
+
         driver = MVNativeDriver()
         while True:
             with session_factory() as db:
@@ -486,9 +489,13 @@ def run_mv_production_once(
                     if job.continuity_mode == "internal_cut" and job.trim_start_frame > 0
                     else 0.0
                 )
-                frozen_loras = (job.production_facts_json or {}).get("frozen_loras") or {}
+                frozen = job.production_facts_json or {}
+                frozen_loras = frozen.get("frozen_loras") or {}
                 frozen_motion = frozen_loras.get("motion_lora_resolution") or {}
                 spec = MVSegmentRenderSpec(
+                    tela_runtime=frozen.get("tela_runtime"),
+                    tela_recipe_sha256=frozen.get("tela_recipe_sha256"),
+
                     style_loras=tuple(StyleLoraSpec(**item) for item in frozen_loras.get("style_loras", ())),
                     motion_loras=tuple(MotionLoraSpec(**item) for item in frozen_motion.get("motion_loras", ())),
                     prompt_text=job.prompt_text,
@@ -622,8 +629,26 @@ def run_mv_production_once(
                         a.updated_at = now_x
                 return status
 
+            def _still_owns_mie() -> None:
+                assert_instance_ownership(session_factory, tela_instance)
+                if heartbeat_fn is not None:
+                    heartbeat_fn()
+
+            def _mie_cancelled() -> bool:
+                with session_factory() as db:
+                    current = db.get(MVProductionRun, run_id)
+                    return bool(current and current.status in {"CANCEL_REQUESTED", "CANCELLED"})
+
             try:
                 execution_options = {}
+                if spec.tela_runtime or tela_instance is not None:
+                    live = (getattr(tela_instance, "spec", None) or {}).get("model_identity")
+                    drift = h3_runtime_drift(spec.tela_runtime, live)
+                    if not tela_instance or drift:
+                        raise H3ExecutionError("TELA_MIE_RUNTIME_DRIFT", "本段冻结的 Tela 与实际受管实例不同。",
+                                               {"drift": drift})
+                    _still_owns_mie()
+                    execution_options["should_cancel"] = _mie_cancelled
                 if spec.style_loras or spec.motion_loras:
                     # File identity and live visibility only. Never re-run the preset selector here.
                     info = client.object_info()
@@ -644,7 +669,7 @@ def run_mv_production_once(
                     trimmed_output_path=trimmed_out,
                     on_before_submit=_on_before_submit,
                     on_submitted=_on_submitted,
-                    on_heartbeat=heartbeat_fn,
+                    on_heartbeat=_still_owns_mie if tela_instance is not None else heartbeat_fn,
                     poll_timeout_s=window_plan.poll_timeout_s,
                     **execution_options,
                 )
@@ -666,6 +691,11 @@ def run_mv_production_once(
                     break
                 continue
 
+            if receipt.status == "cancelled":
+                _finish("CANCELLED", "RUN_CANCELLED", "已请求停止本段；受管渲染器释放后结算。")
+                break
+            if tela_instance is not None:
+                _still_owns_mie()
             now_f = utcnow()
             job_status = ""
             try:
@@ -749,38 +779,38 @@ def run_mv_production_once(
 
     try:
         with session_factory() as db:
-            has_work = (
-                db.scalar(
-                    select(MVRenderJob.id)
-                    .where(MVRenderJob.run_id == run_id, MVRenderJob.status == "QUEUED")
-                    .limit(1)
-                )
-                is not None
+            next_job = db.scalar(
+                select(MVRenderJob)
+                .where(MVRenderJob.run_id == run_id, MVRenderJob.status == "QUEUED")
+                .order_by(MVRenderJob.ordinal).limit(1)
             )
+            tela_runtime = (next_job.production_facts_json or {}).get("tela_runtime") if next_job else None
         # A resumed run whose jobs all finished settles below without booting a renderer.
-        if has_work:
-            if comfy_client is not None:
+        if next_job is not None:
+            def _on_lease(lease_id: str, owner: str) -> None:
+                with session_factory.begin() as db:
+                    r = db.get(MVProductionRun, run_id)
+                    if r is not None:
+                        r.lease_id = lease_id
+                        r.lease_owner = owner
+                        r.updated_at = utcnow()
+
+            # A new acquisition attempt needs a unique owner, as in the other lines.
+            lease_owner = f"mv:{run_id}:{uuid4().hex[:8]}"
+            if tela_runtime is not None:
+                from shine.tela.managed_server import managed_tela_server
+
+                with managed_tela_server(
+                    session_factory, settings, purpose="tela_h3", owner=lease_owner,
+                    on_lease_acquired=_on_lease, on_heartbeat=heartbeat_fn, frozen_runtime=tela_runtime,
+                ) as instance:
+                    _run_with_client(instance.client, tela_instance=instance)
+            elif comfy_client is not None:
                 _run_with_client(comfy_client)
             else:
-
-                def _on_lease(lease_id: str, owner: str) -> None:
-                    with session_factory.begin() as db:
-                        r = db.get(MVProductionRun, run_id)
-                        if r is not None:
-                            r.lease_id = lease_id
-                            r.lease_owner = owner
-                            r.updated_at = utcnow()
-
-                # One lease owner per acquisition attempt, as on the four-stage line: the
-                # scheduler keeps a released row per owner, so a run that was once refused
-                # the GPU must ask again under a new owner once the GPU is free.
                 with managed_mv_comfyui(
-                    session_factory,
-                    settings,
-                    settings.data_dir / "mv" / "_runtime",
-                    owner=f"mv:{run_id}:{uuid4().hex[:8]}",
-                    on_lease_acquired=_on_lease,
-                    on_heartbeat=heartbeat_fn,
+                    session_factory, settings, settings.data_dir / "mv" / "_runtime",
+                    owner=lease_owner, on_lease_acquired=_on_lease, on_heartbeat=heartbeat_fn,
                 ) as (managed_client, _spec, _lease_id):
                     _run_with_client(managed_client)
     except HTTPException as exc:

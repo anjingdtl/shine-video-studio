@@ -128,6 +128,10 @@ def _normalize_draft_payload(payload: dict[str, Any], *, from_import: bool = Fal
                     sh.get("source_prompt_verbatim_verified", True)
                 )
             shots.append(shot_entry)
+        if shots:
+            # The first physical shot has no predecessor, even if the UI list
+            # was reordered. This normalizes new drafts, not frozen history.
+            min(shots, key=lambda row: int(row["shot_no"]))["continuity_mode"] = "cut"
         episodes.append(
             {
                 "episode_no": ep_no,
@@ -630,6 +634,34 @@ def import_storyboard_source(
                                 note for note in assisted["ambiguities"] if note.get("episode_code") in filled
                             )
 
+    # Re-parsing identical bytes cannot silently undo a boundary the person
+    # already confirmed. A different document is a new editorial decision.
+    prior = db.scalar(
+        select(M4StoryboardRevision)
+        .where(
+            M4StoryboardRevision.project_id == project.id,
+            M4StoryboardRevision.source_sha256 == digest,
+            M4StoryboardRevision.status.in_(["CONFIRMED", "DRAFT"]),
+        )
+        .order_by(M4StoryboardRevision.revision.desc()).limit(1)
+    )
+    if prior is not None and prior.payload.get("import_mode", "storyboard") == import_mode:
+        if prior.status == "CONFIRMED":
+            known_modes = {
+                shot.shot_code: shot.continuity_mode
+                for shot in db.scalars(select(M4Shot).where(M4Shot.storyboard_revision_id == prior.id))
+            }
+        else:
+            known_modes = {
+                sh["shot_code"]: sh["continuity_mode"]
+                for ep in prior.payload.get("episodes") or [] for sh in ep.get("shots") or []
+                if sh.get("shot_code") and sh.get("continuity_mode") in {"cut", "last_frame", "same_scene_cut"}
+            }
+        for ep in extracted["episodes"]:
+            for sh in ep["shots"]:
+                if sh["shot_code"] in known_modes:
+                    sh["continuity_mode"] = known_modes[sh["shot_code"]]
+
     # Model latency must never hold the SQLite writer or leave a half-imported draft.
     doc = M4SourceDocument(
         id=doc_id,
@@ -856,6 +888,11 @@ def confirm_storyboard_plan(
             )
             if old_sh is not None:
                 duration_changed = abs(float(old_sh.target_seconds) - float(sh["target_seconds"])) > 1e-6
+                story_changed = (
+                    old_sh.summary != sh["summary"]
+                    or old_sh.dialogue != sh["dialogue"]
+                    or old_sh.requested_assets != sh["requested_assets"]
+                )
                 options_changed = (
                     old_sh.aspect_ratio != sh["aspect_ratio"]
                     or old_sh.continuity_mode != sh["continuity_mode"]
@@ -874,7 +911,11 @@ def confirm_storyboard_plan(
                     invalidation_reason = (
                         "M4_DURATION_CHANGED"
                         if duration_changed
-                        else ("M4_SHOT_OPTIONS_CHANGED" if options_changed else "M4_STORYBOARD_SHOT_CHANGED")
+                        else (
+                            "M4_SHOT_OPTIONS_CHANGED"
+                            if options_changed and not story_changed
+                            else "M4_STORYBOARD_SHOT_CHANGED"
+                        )
                     )
                     for pr in db.scalars(
                         select(M4ManualPromptRevision).where(

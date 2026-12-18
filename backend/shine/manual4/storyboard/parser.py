@@ -1342,6 +1342,46 @@ def _apply_shot_field(shot: dict[str, Any], key: str | None, value: str) -> bool
     return False
 
 
+_IMPORTED_HARD_CUT = re.compile(
+    r"(?im)^\s*(?:(?:镜间(?:关系|衔接)?|continuity)\s*[:：]\s*)?"
+    r"(?:物理切镜|独立镜头|硬切(?:到|至|\b)|cut\b|hard cut\b)"
+)
+_IMPORTED_TAKE_CONTINUATION = re.compile(
+    r"(?i)^\s*(?:(?:镜间(?:关系|衔接)?|continuity|detailed_description)\s*[:：]\s*)?(?:本镜\s*)?(?:明确\s*)?"
+    r"(?:钉住续写|(?:接续|承接|接拍|接)\s*(?:上一镜|前一镜|前镜)|"
+    r"延续上一镜|continues? (?:directly )?from (?:the )?(?:previous|preceding) shot|same continuous take)"
+)
+
+
+def set_imported_handoffs(episodes: list[dict[str, Any]]) -> None:
+    """Set the existing boundary field on newly parsed physical shots only.
+
+    An explicit edit/cut wins and there is no predecessor on an episode's first
+    shot. Timeline-internal cuts and ordinary dialogue must not flip the
+    physical boundary, and the source prompt itself stays verbatim.
+    """
+    for episode in episodes:
+        ordered = sorted(episode["shots"], key=lambda shot: int(shot.get("shot_no") or 0))
+        for index, shot in enumerate(ordered):
+            if not index:
+                shot["continuity_mode"] = "cut"
+                continue
+            explicit = shot.get("continuity_mode")
+            if explicit in {"cut", "last_frame", "same_scene_cut"}:
+                continue
+            original = "\n".join(str(shot.get(key) or "") for key in ("summary", "source_prompt_text"))
+            shot["continuity_mode"] = (
+                "last_frame"
+                if not _IMPORTED_HARD_CUT.search(original)
+                and any(
+                    _IMPORTED_TAKE_CONTINUATION.search(line)
+                    for line in original.splitlines()
+                    if not _QUOTE_LINE_RE.match(line.strip())
+                )
+                else "cut"
+            )
+
+
 def extract_storyboard_from_text(
     text: str,
     *,
@@ -1527,7 +1567,6 @@ def extract_storyboard_from_text(
                 "excerpt": line[:240],
             },
             "aspect_ratio": "16:9",
-            "continuity_mode": "cut",
         }
         episode["shots"].append(shot)
         return shot
@@ -1620,6 +1659,7 @@ def extract_storyboard_from_text(
 
     _finalize_shot(current_shot)
     episodes = [episodes_map[no] for no in sorted(episode_order)]
+    set_imported_handoffs(episodes)
     unified_descriptions = unify_storyboard_entity_variants(episodes)
     preamble_text_all = "\n".join(trim_trailing_md_rules(preamble_lines)).strip()
     if preamble_text_all:

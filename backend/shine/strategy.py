@@ -705,6 +705,9 @@ def render_backends_options(db=None, settings=None) -> list[dict]:
         tela_state = tela_machine_readiness(db, settings)
     tela_ref = ((tela_state or {}).get("capabilities") or {}).get("ref2va_independent") or {}
     tela_avail = bool(tela_ref.get("available"))
+    caps = (tela_state or {}).get("capabilities") or {}
+    continuation = caps.get("continuity") or {}
+    mv = caps.get("mv") or {}
     return [
         {
             "provider": "comfyui",
@@ -722,7 +725,7 @@ def render_backends_options(db=None, settings=None) -> list[dict]:
         },
         {
             "provider": "tela",
-            "label": "Tela 本地原生推理（独立 Ref2VA）",
+            "label": "Tela（原生推理）",
             "default": False,
             "bound": bool((tela_state or {}).get("bound")),
             "available": tela_avail,
@@ -730,17 +733,16 @@ def render_backends_options(db=None, settings=None) -> list[dict]:
             "version": ((tela_state or {}).get("binary") or {}).get("version"),
             "supported_modes": ["Ref2VA"],
             "supported_accelerators": ["native20"],
-            "supports_continuity": False,
+            "supports_continuity": bool(continuation.get("available")),
+            "supports_mv": bool(mv.get("available")),
+            "continuity_blockers": list(continuation.get("blockers") or []),
             "supports_second_pass": False,
             "supports_upscale_in_production": False,
             "supports_loras": False,
             "blockers": list(tela_ref.get("blockers") or []),
             "limitations": [
-                "当前开放独立单采 Ref2VA（native20 · 20 步 Euler）。",
-                (
-                    "跨镜原始潜变量接续（读前镜或为后镜保存尾段）、PDD8、二采、制片期超分、"
-                    "LoRA 与首尾帧仍由 ComfyUI 执行。"
-                ),
+                "Ref2VA INT8 · 原生 20 步 Euler；接拍使用已整备的 Mie-Tela 原始尾段。",
+                "PDD8、二采、制片期超分、LoRA 与 I2VA/L2VA/FL2VA 请用 ComfyUI。",
             ],
         },
     ]
@@ -753,9 +755,11 @@ def render_backend_blockers(
     settings=None,
     *,
     shots_needing_continuity: list[str] | None = None,
+    shots_needing_frame_guide: list[str] | None = None,
     shots_needing_tail_save: list[str] | None = None,
     shots_non_ref2va: list[str] | None = None,
     shots_with_motion_loras: list[str] | None = None,
+    frozen_tela_runtime: dict | None = None,
 ) -> list[dict]:
     """Single adjudication point for execution-backend compatibility across 4-stage & 7-stage.
 
@@ -769,11 +773,20 @@ def render_backend_blockers(
     # Offline simulation and mock never execute, so the machine's Tela state
     # must not decide whether a simulated plan may be built.
     offline = bool(settings is not None and getattr(settings, "offline_simulation", False))
+    continuation: dict = {}
     if db is not None and not offline:
         from shine.tela.binding import tela_machine_readiness
+        from shine.tela.mie_graph import MIE_TELA_PROTOCOL
 
         tela = tela_machine_readiness(db, settings)
-        ref_cap = (tela.get("capabilities") or {}).get("ref2va_independent") or {}
+        caps = tela.get("capabilities") or {}
+        continuation = caps.get("continuity") or {}
+        frozen_mie = (frozen_tela_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
+        # A structural package read with no machine settings checks its own
+        # pinned protocol. Dispatch and the owned host prove live capability.
+        if settings is None and frozen_mie:
+            continuation = {"available": True}
+        ref_cap = (continuation if frozen_mie else caps.get("ref2va_independent")) or {}
         if not ref_cap.get("available"):
             causes = list(ref_cap.get("blockers") or tela.get("blockers") or [])
             msg = (
@@ -787,28 +800,26 @@ def render_backend_blockers(
                 "message": msg,
                 "causes": causes,
             })
-    if shots_needing_tail_save:
-        joined = "、".join(shots_needing_tail_save)
-        blockers.append({
-            "code": "TELA_CONTINUITY_UNSUPPORTED",
-            "provider": "tela",
-            "shots": list(shots_needing_tail_save),
-            "message": (
-                f"镜头 {joined} 需为后续镜头保存原始尾段潜变量。"
-                "当前 Tela v0.5.23 HTTP 接口不支持原始尾段交接，请为本批选择 ComfyUI。"
-            ),
-        })
-    if shots_needing_continuity:
-        joined = "、".join(shots_needing_continuity)
-        blockers.append({
-            "code": "TELA_CONTINUITY_UNSUPPORTED",
-            "provider": "tela",
-            "shots": list(shots_needing_continuity),
-            "message": (
-                f"镜头 {joined} 依赖跨镜接续（读前镜尾段或同场切接续参考）。"
-                "当前 Tela 仅开放真正独立的 Ref2VA 镜头，请为本批选择 ComfyUI。"
-            ),
-        })
+    old_http = bool(frozen_tela_runtime and frozen_tela_runtime.get("protocol") == "tela-http-v1")
+    if not continuation.get("available") or old_http:
+        for affected, purpose in (
+            (shots_needing_tail_save, "保存供后续接拍的原始尾段"),
+            (shots_needing_continuity, "从已确认镜头接拍"),
+            (shots_needing_frame_guide, "应用手动绑定的实际首帧"),
+        ):
+            if not affected:
+                continue
+            causes = continuation.get("blockers") or []
+            detail = (
+                "此冻结任务仍使用早期独立 Tela HTTP；重新排片才可使用 Mie-Tela。"
+                if old_http else
+                (causes[0].get("detail") if causes else "本机未整备 Mie-Tela 接续。")
+            )
+            blockers.append({
+                "code": "TELA_CONTINUITY_UNSUPPORTED", "provider": "tela",
+                "shots": list(affected), "message": f"镜头 {'、'.join(affected)} 需要{purpose}。{detail}",
+                "causes": causes,
+            })
     if shots_non_ref2va:
         joined = "、".join(shots_non_ref2va)
         blockers.append({
@@ -817,7 +828,7 @@ def render_backend_blockers(
             "shots": list(shots_non_ref2va),
             "message": (
                 f"镜头 {joined} 使用非 Ref2VA 模式（I2VA/L2VA/FL2VA），"
-                "当前 Tela 仅开放独立 Ref2VA，请选择 ComfyUI。"
+                "当前 Tela 采用 Ref2VA，请选择 ComfyUI 执行关键帧模式。"
             ),
         })
     if strategy.model_variant_id != INT8_VARIANT_ID:

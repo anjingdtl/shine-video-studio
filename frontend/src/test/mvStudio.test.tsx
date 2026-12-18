@@ -809,6 +809,14 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     return screen.findByTestId('mv-studio-app');
   }
 
+  it('separates progress of a new engine take from already adopted segments and retained delivery', async () => {
+    const ov = withRun('RUNNING', ['RUNNING', 'QUEUED']);
+    ov.summary = { ...ov.summary, completed_segments: 2, segments_count: 2, deliveries_count: 1, all_done: true };
+    await renderProducing(ov);
+    expect(screen.getByRole('heading', { name: /本次批次已完成 0 \/ 2 段/ })).toBeTruthy();
+    expect(screen.getByText('已有成片（本次另计）')).toBeTruthy();
+  });
+
   it('offers no resume for a batch parked on an unknown submission, and abandons it only on a second explicit click', async () => {
     const controlSpy = vi.spyOn(mvApi, 'controlRun').mockResolvedValue({
       run_id: 'run-1',
@@ -833,7 +841,7 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     await waitFor(() => expect(controlSpy).toHaveBeenCalledWith('mv-p1', 'run-1', 'cancel'));
   });
 
-  it('disables a pause or a cancel that is already waiting for the current segment to finish', async () => {
+  it('disables repeated controls and does not promise that cancellation waits for a delivered segment', async () => {
     await renderProducing(withRun('PAUSE_REQUESTED', ['RUNNING']));
     const pause = screen.getByTestId('mv-run-pause') as HTMLButtonElement;
     expect(pause.disabled).toBe(true);
@@ -844,7 +852,8 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     await renderProducing(withRun('CANCEL_REQUESTED', ['RUNNING']));
     const cancel = screen.getByTestId('mv-run-cancel') as HTMLButtonElement;
     expect(cancel.disabled).toBe(true);
-    expect(cancel.textContent).toContain('本段结束后取消');
+    expect(cancel.textContent).toContain('正在停止批次');
+    expect(cancel.textContent).not.toContain('本段结束后取消');
     expect((screen.getByTestId('mv-run-pause') as HTMLButtonElement).disabled).toBe(true);
   });
 

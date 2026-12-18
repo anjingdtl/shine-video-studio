@@ -288,6 +288,8 @@ export type MVSeamAnalysis = {
 };
 
 export type MVRenderJob = {
+  render_provider?: "comfyui" | "tela";
+  render_protocol?: string;
   frozen_loras?: MVFrozenLoras | null;
   id: string;
   run_id: string;
@@ -676,7 +678,7 @@ export const mvApi = {
 
   startRun: (
     projectId: string,
-    payload: { scope_kind: 'all' | 'segments'; segment_keys?: string[]; seed_override?: number | null; idempotency_key?: string },
+    payload: { scope_kind: 'all' | 'segments'; segment_keys?: string[]; seed_override?: number | null; idempotency_key?: string; provider?: 'tela' },
   ) =>
     api<{ run_id: string; status: string; job_ids: string[]; overview: MVOverview }>(
       `/mv/projects/${projectId}/runs`,

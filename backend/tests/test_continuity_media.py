@@ -94,6 +94,56 @@ def test_source_invalidated_during_extraction_is_not_recorded(api, monkeypatch):
         ).all()
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg required")
+def test_verified_mie_native_tail_reuses_the_same_continuity_derivative(api):
+    from shine.comfy.latent_tail import TAIL_LATENT_FRAMES, TAIL_LATENT_ROWS
+    from shine.media.continuity import LATENT_TAIL_MODE
+    from shine.tela.mie_graph import MIE_TELA_PROTOCOL, TELA_HTTP_PROTOCOL
+    from tests.mv_closeout_support import latent_tail_bytes
+
+    client, factory, settings = api
+    studio = _studio(client, shots=1)
+    project_id = studio["project"]
+    source_id = _seed_passed_job(factory, settings, project_id, studio["shots"][0]["id"], studio["style"]["id"])
+    tail = latent_tail_bytes()
+    digest = hashlib.sha256(tail).hexdigest()
+    rel = f"continuity-tails/{source_id}/tail.latent"
+    path = settings.data_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(tail)
+    with factory.begin() as db:
+        job = db.get(Job, source_id)
+        job.provider = "tela"
+        job.request = {**job.request, "tela_runtime": {"protocol": TELA_HTTP_PROTOCOL}, "tail_latent": True}
+        job.tail_latent_path = rel
+        job.tail_latent_sha256 = digest
+
+    with pytest.raises(ValueError, match="CONTINUITY_SOURCE_NOT_VERIFIED"):
+        prepare_continuity_artifact(factory, settings, project_id, source_id, LATENT_TAIL_MODE)
+
+    with factory.begin() as db:
+        job = db.get(Job, source_id)
+        job.request = {**job.request, "tela_runtime": {"protocol": MIE_TELA_PROTOCOL}}
+    with pytest.raises(ValueError, match="CONTINUITY_SOURCE_NOT_VERIFIED"):
+        prepare_continuity_artifact(factory, settings, project_id, source_id, "last_frame")
+
+    artifact_id = prepare_continuity_artifact(factory, settings, project_id, source_id, LATENT_TAIL_MODE)
+    assert prepare_continuity_artifact(factory, settings, project_id, source_id, LATENT_TAIL_MODE) == artifact_id
+    with factory.begin() as db:
+        ref = load_continuity_reference(db, project_id, artifact_id, source_id, LATENT_TAIL_MODE)
+        assert ref.sha256 == digest
+        assert (settings.data_dir / ref.storage_path).read_bytes() == tail
+        assert ref.provenance["source"]["renderer_protocol"] == MIE_TELA_PROTOCOL
+        assert ref.provenance["frames"] == TAIL_LATENT_FRAMES
+        assert ref.provenance["rows"] == TAIL_LATENT_ROWS
+        db.get(Job, source_id).tail_latent_sha256 = "0" * 64
+    with factory() as db:
+        with pytest.raises(ValueError, match="CONTINUITY_DERIVATIVE_INVALID"):
+            load_continuity_reference(db, project_id, artifact_id, source_id, LATENT_TAIL_MODE)
+    with pytest.raises(ValueError, match="CONTINUITY_SOURCE_TAIL_INVALID"):
+        prepare_continuity_artifact(factory, settings, project_id, source_id, LATENT_TAIL_MODE)
+
+
 class _RecordingClient:
     """Stands in for the renderer's upload endpoint and remembers what it was given."""
 

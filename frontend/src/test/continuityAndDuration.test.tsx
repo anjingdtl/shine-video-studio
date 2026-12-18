@@ -29,7 +29,10 @@ function shotRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function stubAppliedEpisode(confirmHandler?: (body: unknown) => ReturnType<typeof jsonResponse>) {
+function stubAppliedEpisode(
+  confirmHandler?: (body: unknown) => ReturnType<typeof jsonResponse>,
+  shots = [shotRow()],
+) {
   stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/state$/,
     respond: () => jsonResponse({
       task_id: 'run-1', status: 'SUCCEEDED', state_version: 3,
@@ -38,8 +41,8 @@ function stubAppliedEpisode(confirmHandler?: (body: unknown) => ReturnType<typeo
           material_notices: [], section_order: 1, section_title: '第1场' }] }],
     }) });
   stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/episodes\/ep-01\/shots$/,
-    respond: () => jsonResponse({ episode_id: 'ep-01', shots: [shotRow()],
-      total_editorial_seconds: 5, shot_count: 1 }) });
+    respond: () => jsonResponse({ episode_id: 'ep-01', shots,
+      total_editorial_seconds: 5 * shots.length, shot_count: shots.length }) });
   stub.add({ method: 'GET', pattern: /projects\/p1\/episode-plans$/,
     respond: () => jsonResponse([]) });
   stub.add({ method: 'PATCH', pattern: /projects\/p1\/director\/storyboard\/shots\/s1$/,
@@ -52,8 +55,12 @@ function stubAppliedEpisode(confirmHandler?: (body: unknown) => ReturnType<typeo
 
 describe('衔接确认入口', () => {
   it('衔接列可点击切换，把 continuity_mode 送到既有修订接口', async () => {
-    stubAppliedEpisode();
+    stubAppliedEpisode(undefined, [
+      shotRow({ shot_id: 's0', name: '镜头 1' }),
+      shotRow({ position: 2, name: '镜头 2' }),
+    ]);
     render(<EpisodeStoryboardPanel projectId={PROJECT} />);
+    expect(await screen.findByRole('button', { name: '首镜 · 独立' })).toBeDisabled();
     const toggle = await screen.findByRole('button', { name: '切开' });
     await userEvent.setup().click(toggle);
     await waitFor(() => expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)).toHaveLength(1));
@@ -88,7 +95,7 @@ describe('衔接确认入口', () => {
     stub.add({ method: 'PATCH', pattern: /projects\/p1\/director\/storyboard\/shots\/s1$/,
       respond: () => jsonResponse({ shot_id: 's1', revision: 2, changed: true }) });
     render(<EpisodeStoryboardPanel projectId={PROJECT} />);
-    const toggle = await screen.findByRole('button', { name: '镜内切' });
+    const toggle = await screen.findByRole('button', { name: '镜内切（钉住续写）' });
     expect(screen.getByText('(+0.5)')).toBeInTheDocument();
     await userEvent.setup().click(toggle);
     await waitFor(() => expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)).toHaveLength(1));

@@ -386,6 +386,9 @@ def test_incomplete_scan_excluded_by_preview_is_also_excluded_at_execution(api, 
     from shine import api_setup
     from shine.comfyops import resource_discovery, setup_preparation
 
+    # The fixture's truncated inventory is the only evidence for this "not found yet" case.
+    monkeypatch.setattr(api_setup, "_discovered_roots", lambda *_: [])
+
     client, factory, settings = api
     with factory.begin() as db:
         state = resource_discovery.read_state(db)

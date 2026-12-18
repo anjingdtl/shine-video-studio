@@ -1,3 +1,4 @@
+import { RenderEnginePicker } from '../../shared/RenderEnginePicker';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 import {
@@ -754,20 +755,22 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     shotsToUpdate: Array<{ id: string; continuity_mode: string }>,
     mode: 'last_frame' | 'cut',
   ) => {
-    const targets = shotsToUpdate.filter((s) => s.continuity_mode !== mode);
+    const targets = shotsToUpdate
+      .map((shot, index) => ({ ...shot, next: index === 0 ? 'cut' : mode }))
+      .filter((shot) => shot.continuity_mode !== shot.next);
     if (targets.length === 0) return;
     setBusyKey(`batch-continuity:${mode}`);
     try {
       let latestState: M4ProductionState | null = null;
       for (const sh of targets) {
-        const res = await updateM4ShotOptions(projectId, sh.id, { continuity_mode: mode });
+        const res = await updateM4ShotOptions(projectId, sh.id, { continuity_mode: sh.next });
         latestState = res.state;
       }
       if (latestState) {
         await applyState(latestState);
       }
       onMessage?.(
-        `已将该集 ${targets.length} 镜统一设为「${mode === 'last_frame' ? '尾帧延续' : 'CUT 硬切'}」。`,
+        `已将该集 ${targets.length} 镜统一设为「${mode === 'last_frame' ? '钉住续写' : 'CUT 硬切'}」。`,
         'success',
       );
     } catch (err) {
@@ -1325,52 +1328,23 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               </select>
             </label>
           )}
-          <label>
-            执行引擎：
-            <select
-              className="m4-input"
-              aria-label="出镜执行引擎"
-              value={activeRun?.provider === 'tela' ? 'tela' : (hasActiveRun ? 'comfyui' : renderProvider)}
-              disabled={hasActiveRun}
-              onChange={(e) => {
+          <RenderEnginePicker
+            options={state?.options.render_backends}
+            value={activeRun?.provider === 'tela' ? 'tela' : (hasActiveRun ? 'comfyui' : renderProvider)}
+            locked={hasActiveRun} disabled={hasActiveRun}
+            onChange={(engine) => { markEdited(); setRenderProvider(engine); }}
+            preset={(variantId !== 'h3-ref2va-int8-convrot' || acceleratorId !== 'native20' ||
+              secondPassMode !== 'off' || upscaleEnabled || styleLoras.length > 0) && (
+              <button type="button" onClick={() => {
                 markEdited();
-                setRenderProvider(e.target.value === 'tela' ? 'tela' : 'comfyui');
-              }}
-            >
-              {(state?.options.render_backends?.length
-                ? state.options.render_backends
-                : [
-                    { provider: 'comfyui' as const, label: 'ComfyUI（默认）', available: true, status: 'AVAILABLE' },
-                    { provider: 'tela' as const, label: 'Tela 本地原生推理（独立 Ref2VA）', available: false, status: 'UNBOUND' },
-                  ]
-              ).map((b) => (
-                <option key={b.provider} value={b.provider} disabled={b.provider === 'tela' && !b.available}>
-                  {b.label}{b.version ? ` v${b.version}` : ''}{!b.available ? '（未就绪）' : ''}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!hasActiveRun && renderProvider === 'tela' && (
-            <div style={{ flexBasis: '100%', fontSize: '0.85em', opacity: 0.9 }}>
-              Tela 仅开放独立 Ref2VA（native20 · 20 步 Euler），不支持跨镜接续、PDD8、二采、制片期超分或 LoRA。
-              {(acceleratorId !== 'native20' || secondPassMode !== 'off' || upscaleEnabled || styleLoras.length > 0) && (
-                <button
-                  type="button"
-                  style={{ marginLeft: 8 }}
-                  onClick={() => {
-                    markEdited();
-                    setVariantId('h3-ref2va-int8-convrot');
-                    setAcceleratorId('native20');
-                    setSecondPassMode('off');
-                    setUpscaleEnabled(false);
-                    setStyleLoras([]);
-                  }}
-                >
-                  应用 Tela 基础配方（native20）
-                </button>
-              )}
-            </div>
-          )}
+                setVariantId('h3-ref2va-int8-convrot');
+                setAcceleratorId('native20');
+                setSecondPassMode('off');
+                setUpscaleEnabled(false);
+                setStyleLoras([]);
+              }}>使用 Tela 基础配方</button>
+            )}
+          />
           <label>
             Ref2VA 权重：
             <select className="m4-input" aria-label="Ref2VA 权重" value={activeRun?.config?.variant_id ?? variantId}
@@ -2086,18 +2060,19 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={busyKey !== null || ep.shots.every((s) => s.continuity_mode === 'last_frame')}
+                  disabled={busyKey !== null || hasActiveRun || ep.shots.length < 2 ||
+                    ep.shots.every((s, index) => s.continuity_mode === (index === 0 ? 'cut' : 'last_frame'))}
                   onClick={(e) => {
                     e.preventDefault();
                     void handleBatchContinuity(ep.shots, 'last_frame');
                   }}
                 >
-                  整集尾帧延续
+                  整集钉住续写
                 </button>
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={busyKey !== null || ep.shots.every((s) => s.continuity_mode === 'cut')}
+                  disabled={busyKey !== null || hasActiveRun || ep.shots.every((s) => s.continuity_mode === 'cut')}
                   onClick={(e) => {
                     e.preventDefault();
                     void handleBatchContinuity(ep.shots, 'cut');
@@ -2108,7 +2083,7 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
               </span>
             </summary>
 
-            {ep.shots.map((sh) => {
+            {ep.shots.map((sh, shotIndex) => {
               const lj = sh.latest_job;
               const frozenExecution = (activeRun?.jobs.find((job) => job.shot_id === sh.id) ?? lj)?.execution;
               const displayedMode = hasActiveRun ? frozenExecution?.generation_mode : sh.resolved_generation_mode;
@@ -2195,12 +2170,14 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       <select
                         className="m4-input"
                         style={{ width: 130 }}
-                        disabled={busyKey !== null}
-                        value={sh.continuity_mode}
+                        aria-label={`${sh.shot_code} 镜间衔接`}
+                        disabled={busyKey !== null || hasActiveRun || shotIndex === 0}
+                        value={shotIndex === 0 ? 'cut' : sh.continuity_mode}
                         onChange={(e) => void handleOptionChange(sh.id, { continuity_mode: e.target.value })}
                       >
-                        <option value="cut">CUT 硬切</option>
-                        <option value="last_frame">尾帧延续</option>
+                        <option value="cut">{shotIndex === 0 ? '首镜 · 独立' : 'CUT 硬切'}</option>
+                        <option value="last_frame">钉住续写</option>
+                        {sh.continuity_mode === 'same_scene_cut' && <option value="same_scene_cut">同场切镜</option>}
                       </select>
                     </label>
                     {sh.next_first_frame_source?.has_next_shot && (
@@ -2287,6 +2264,14 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       {sh.mode_resolution.reason}
                     </div>
                   )}
+                  {!hasActiveRun && displayedMode === 'Ref2VA' &&
+                    Object.values(sh.frame_roles || {}).includes('first_frame') && (
+                      <div className="m4-footer-note" style={{ marginTop: 4 }}>
+                        {sh.mode_resolution?.holds_tail_latent
+                          ? '本镜以钉住续写接拍；已标记的首帧图只作为普通参考。'
+                          : '已绑定此镜的起始画面，不使用上一镜尾帧。'}
+                      </div>
+                    )}
                   {!hasActiveRun && displayedMode === 'FL2VA' && !sh.mode_resolution?.blocked_code && (
                     <div className="m4-footer-note" style={{ marginTop: 4 }}>
                       FL2VA 帧源：首帧 = {sh.mode_resolution?.uses_continuity_first_frame ? '上一镜尾帧' : '绑定首帧图'}
@@ -2408,6 +2393,9 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                     };
                                     const val = e.target.value;
                                     if (val === 'first_frame' || val === 'last_frame') {
+                                      for (const other of Object.keys(nextRoles)) {
+                                        if (nextRoles[other] === val) delete nextRoles[other];
+                                      }
                                       nextRoles[m.asset_version_id] = val;
                                     } else {
                                       delete nextRoles[m.asset_version_id];

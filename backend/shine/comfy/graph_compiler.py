@@ -28,12 +28,12 @@ from shine.comfy.latent_tail import (
     LATENT_TRANSFER,
     TAIL_LATENT_FRAMES,
     TAIL_LATENT_ROWS,
+    PinnedContinuationWindow,
 )
 from shine.comfy.vram_guard import (
     H3_FRAME_GRID,
     H3_FRAME_GRID_OFFSET,
     LowVramAttentionDecision,
-    video_latent_frames,
 )
 from shine.comfy.workflow import (
     graph_hash,
@@ -982,8 +982,8 @@ def _resolve_latent_hold(
     render_frames: int | None,
     *,
     first_frame_guide_slot: int | None,
-) -> tuple[int, int] | None:
-    """Check a held tail against its render window: ``(held rows, total rows)``, or ``None``."""
+) -> PinnedContinuationWindow | None:
+    """Adapt the shared pinned-video contract to native ComfyUI errors."""
     if not hold_latent_frames:
         return None
     hold = int(hold_latent_frames)
@@ -993,9 +993,9 @@ def _resolve_latent_hold(
             "钉住续写需要渲染窗口帧数，且不能再同时使用首帧引导槽位。",
             {"hold_latent_frames": hold, "render_frames": render_frames},
         )
-    hold_latents = video_latent_frames(hold)
-    total_latents = video_latent_frames(int(render_frames))
-    if (hold - H3_FRAME_GRID_OFFSET) % H3_FRAME_GRID or not 0 < hold_latents < total_latents:
+    try:
+        return PinnedContinuationWindow.resolve(held_frames=hold, window_frames=int(render_frames))
+    except ValueError as exc:
         raise GraphCompileError(
             "LATENT_HOLD_INVALID",
             (
@@ -1003,8 +1003,7 @@ def _resolve_latent_hold(
                 f"并且短于渲染窗口的 {render_frames} 帧。"
             ),
             {"hold_latent_frames": hold, "render_frames": int(render_frames)},
-        )
-    return hold_latents, total_latents
+        ) from exc
 
 
 def _tail_save_nodes(ids: dict[str, str], sampler_ref: list[Any], prefix: str) -> dict[str, Any]:
@@ -1038,8 +1037,7 @@ def _latent_hold_nodes(
     ids: dict[str, str],
     *,
     empty_av_ref: list[Any],
-    hold_latents: int,
-    total_latents: int,
+    overlap: PinnedContinuationWindow,
     hold_name: str,
     audio_ref: list[Any],
 ) -> tuple[dict[str, Any], str]:
@@ -1062,11 +1060,14 @@ def _latent_hold_nodes(
         # The mask carries one value per latent frame and the sampler resizes it onto the
         # token grid.
         ids["keep"]: {
-            "class_type": "EmptyImage", "inputs": {"width": 1, "height": 1, "batch_size": hold_latents, "color": 0},
+            "class_type": "EmptyImage", "inputs": {
+                "width": 1, "height": 1, "batch_size": overlap.retained_rows, "color": overlap.keep_mask * 0xFFFFFF,
+            },
         },
         ids["regen"]: {
             "class_type": "EmptyImage", "inputs": {
-                "width": 1, "height": 1, "batch_size": total_latents - hold_latents, "color": 0xFFFFFF,
+                "width": 1, "height": 1, "batch_size": overlap.total_rows - overlap.retained_rows,
+                "color": overlap.sample_mask * 0xFFFFFF,
             },
         },
         ids["batch"]: {
@@ -1373,8 +1374,7 @@ def compile_ref2va_workflow(
         hold_nodes, concat_id = _latent_hold_nodes(
             ids,
             empty_av_ref=["31", 1],
-            hold_latents=hold[0],
-            total_latents=hold[1],
+            overlap=hold,
             hold_name=TAIL_HOLD_LATENT_NAME,
             # Nothing locks the audio: the take's own empty audio stream stays and is sampled.
             audio_ref=[ids["hold_separate"], 1],
@@ -1608,7 +1608,10 @@ def compile_ref2va_workflow(
         "continuity_modes": continuity_modes,
         **({"first_frame_guide_slot": guide_slot} if guide_slot is not None else {}),
         **({"tail_latent_rows": TAIL_LATENT_ROWS} if saves_tail else {}),
-        **({"latent_hold": dict(recipe_payload["latent_hold"])} if hold is not None else {}),
+        **({
+            "latent_hold": dict(recipe_payload["latent_hold"]),
+            "pinned_continuation": hold.evidence(audio_policy="generate"),
+        } if hold is not None else {}),
         **({"context_windows": window.canonical_dict()} if window is not None else {}),
         "reference_slots": sorted(k for k in parameter_map if k.startswith("reference_")),
         **({"video_soundtracks": list(soundtrack_slots)} if soundtrack_slots else {}),
@@ -2273,10 +2276,9 @@ def compile_mv_ref2va_workflow(
         )
     window = validate_context_window_spec(context_window)
     window = validate_context_window_spec(context_window)
-    resolved_hold = _resolve_latent_hold(
+    pinned_window = _resolve_latent_hold(
         hold_latent_frames, render_frames, first_frame_guide_slot=first_frame_guide_slot,
     )
-    hold_latents, total_latents = resolved_hold if resolved_hold is not None else (None, None)
     if accelerator_id not in ACCELERATORS:
         raise GraphCompileError(
             "ACCELERATOR_UNKNOWN",
@@ -2486,7 +2488,7 @@ def compile_mv_ref2va_workflow(
     parameter_map["tail_latent_prefix"] = "68.inputs.filename_prefix"
 
     hold: dict[str, int] | None = None
-    if hold_latents is not None and total_latents:
+    if pinned_window is not None:
         # The upstream's real tail latents take the head of this take's video latent and carry
         # noise mask 0 (keep); everything after them carries 1 and is regenerated from noise.
         # Node 31's latent is joint video+audio (a nested tensor, in which no frame can be
@@ -2500,8 +2502,7 @@ def compile_mv_ref2va_workflow(
         hold_nodes, concat_id = _latent_hold_nodes(
             MV_TAIL_NODE_IDS,
             empty_av_ref=["31", 1],
-            hold_latents=hold_latents,
-            total_latents=total_latents,
+            overlap=pinned_window,
             hold_name=MV_HOLD_LATENT_NAME,
             audio_ref=audio_ref,
         )
@@ -2606,6 +2607,9 @@ def compile_mv_ref2va_workflow(
         "low_vram_attention": effective_low_vram,
         **({"context_windows": window.canonical_dict()} if window is not None else {}),
         **({"latent_hold": dict(hold)} if hold is not None else {}),
+        **({"pinned_continuation": pinned_window.evidence(
+            audio_policy="locked_pcm" if lock_mode == "latent_mask" else "generate",
+        )} if pinned_window is not None else {}),
     }
     return CompiledWorkflow(
         graph=graph,

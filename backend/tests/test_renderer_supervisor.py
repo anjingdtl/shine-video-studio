@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import socket
 import sys
 import time
 
@@ -37,8 +36,10 @@ class Handler(BaseHTTPRequestHandler):
                                       'pid':int(os.environ.get('FAKE_PID',os.getpid())),
                                       'adapter_sha256':os.environ['BARRIER_HASH']})
         return self.respond(401,{})
-server = HTTPServer(('127.0.0.1',int(os.environ['PORT'])),Handler)
 marker = pathlib.Path(sys.argv[1])
+# The first listener chooses its port atomically in the child. A restart
+# reuses that port because production restores the original binding.
+server = HTTPServer(('127.0.0.1', int(marker.read_text()) if marker.exists() else 0), Handler)
 temporary = marker.with_suffix('.tmp')
 temporary.write_text(str(server.server_port))
 temporary.replace(marker)
@@ -53,10 +54,7 @@ def server(tmp_path, request):
     script, marker = tmp_path / "server.py", tmp_path / "port.txt"
     script.write_text(SERVER, encoding="utf-8")
     token, digest = "t" * 40, "a" * 64
-    with socket.socket() as reserving:
-        reserving.bind(("127.0.0.1", 0))
-        port = reserving.getsockname()[1]
-    env = dict(os.environ, TOKEN=token, BARRIER_HASH=digest, PORT=str(port))
+    env = dict(os.environ, TOKEN=token, BARRIER_HASH=digest)
     if getattr(request, "param", False):
         env["SHINE_COMFY_START_DRAINED"] = "1"
     from uuid import uuid4
@@ -68,14 +66,15 @@ def server(tmp_path, request):
         deadline = time.monotonic() + 10
         while not marker.is_file() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert marker.is_file()
+        assert marker.is_file(), "Renderer test process did not publish a listening port within 10 seconds"
+        port = int(marker.read_text())
         if getattr(request, "param", False):
             import httpx
 
             response = httpx.post(f"http://127.0.0.1:{port}/shine-handoff/resume",
                                   headers={"Authorization": "Bearer " + token}, trust_env=False)
             assert response.status_code == 200
-        yield group, f"http://127.0.0.1:{int(marker.read_text())}", token, digest, tmp_path
+        yield group, f"http://127.0.0.1:{port}", token, digest, tmp_path
     finally:
         group.close()
 

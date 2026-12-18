@@ -1,3 +1,6 @@
+import { api } from '../api';
+import type { TelaReadiness } from '../components/SetupTelaCard';
+import { RenderEnginePicker, renderEngineLabel, type RenderEngine, type RenderEngineOption } from '../shared/RenderEnginePicker';
 import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -45,10 +48,17 @@ const LOCK_LABELS: Record<MVAudioLockMode, string> = {
 };
 
 const CONT_LABELS: Record<MVContinuityMode, string> = {
-  latent_hold: '钉住续写（默认 · 上镜尾段原样保留，只续写后面的画面 · 连拍多段人物不变形）',
+  latent_hold: '钉住续写（默认 · 保留上镜原始尾段，只续写后面的画面）',
   video_context: '视频上下文接续（备选 · 换机位/重新构图，保持人物与场景连续）',
   internal_cut: '镜内切接续（备选 · 承接上镜尾帧 + 0.5s 镜内硬切）',
   independent: '独立物理切镜（显式断开重置）',
+};
+
+const SHORT_CONT_LABELS: Record<MVContinuityMode, string> = {
+  latent_hold: '钉住续写',
+  video_context: '视频上下文接续',
+  internal_cut: '镜内切接续',
+  independent: '独立切镜',
 };
 
 const PRIMARY_MV_PROFILES: MVDeliveryProfile[] = ['lossless_mkv', 'prores_mov'];
@@ -88,6 +98,14 @@ function fmtBytes(n: number | null | undefined): string {
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function rememberedMvEngine(projectId: string): RenderEngine {
+  try {
+    return localStorage.getItem('shine:mv-engine:' + projectId) === 'tela' ? 'tela' : 'comfyui';
+  } catch {
+    return 'comfyui';
+  }
 }
 
 type Props = {
@@ -216,6 +234,33 @@ export function MVStudioApp({
   // Delivery controls
   const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('lossless_mkv');
   const [retakeSeed, setRetakeSeed] = useState<string>('');
+  const [renderEngine, setRenderEngine] = useState<RenderEngine>(() => rememberedMvEngine(projectId));
+  const [renderEngineOptions, setRenderEngineOptions] = useState<RenderEngineOption[]>([]);
+  useEffect(() => {
+    setRenderEngine(rememberedMvEngine(projectId));
+    setRenderEngineOptions([]);
+  }, [projectId]);
+  useEffect(() => {
+    if (stage !== 'produce') return;
+    let mounted = true;
+    // Setup owns the machine readiness. Do not ask the other pipeline's
+    // project endpoint: a native MV deliberately has no Director7 settings.
+    void api<TelaReadiness>('/setup/tela').then((res) => {
+      if (mounted) setRenderEngineOptions([{
+        provider: 'tela', label: 'Tela', available: Boolean(res.capabilities?.ref2va_independent?.available),
+        supports_continuity: res.capabilities?.continuity?.available,
+        supports_mv: res.capabilities?.mv?.available,
+        continuity_blockers: res.capabilities?.continuity?.blockers,
+        version: res.binary?.version,
+      }]);
+    }).catch(() => { if (mounted) setRenderEngineOptions([]); });
+    return () => { mounted = false; };
+  }, [projectId, stage]);
+  const mvTelaReady = Boolean(renderEngineOptions.find((option) => option.provider === 'tela')?.supports_mv);
+  function changeEngine(engine: RenderEngine) {
+    setRenderEngine(engine);
+    try { localStorage.setItem('shine:mv-engine:' + projectId, engine); } catch { /* optional preference */ }
+  }
 
   // Master-clock synced preview (shared with lyrics/cluster audition)
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -709,6 +754,7 @@ export function MVStudioApp({
         scope_kind: scope,
         segment_keys: keys,
         seed_override: Number.isFinite(parsedSeed) ? parsedSeed : null,
+        ...(renderEngine === 'tela' ? { provider: 'tela' as const } : {}),
       });
       syncLocalFromOverview(res.overview, false);
       reportInfo(scope === 'all' ? '已启动全曲 MV 生产批次，后台唯一 Worker 将逐段渲染。' : `已启动局部重拍（${keys?.join(', ')}）。`);
@@ -796,7 +842,7 @@ export function MVStudioApp({
           <h1>{overview.project.title}</h1>
           <span className="mv-badge">Shine MV Studio V1.0</span>
           {activeRun && <span className="mv-badge warn">生产中 · {activeRun.status}</span>}
-          {overview.summary.all_done && <span className="mv-badge ok"><Check size={12} />已交付</span>}
+          {overview.summary.all_done && <span className="mv-badge ok"><Check size={12} />{activeRun ? '已有成片（本次另计）' : '已交付'}</span>}
         </div>
         <div className="mv-row">
           <button type="button" className="btn-secondary" onClick={() => void loadOverview(false)} disabled={busy}>
@@ -1499,9 +1545,13 @@ export function MVStudioApp({
         <div className="mv-card">
           <div className="mv-row" style={{ justifyContent: 'space-between' }}>
             <div>
-              <h2>MV 独立制片（已完成 {overview.summary.completed_segments} / {overview.summary.segments_count} 段）</h2>
+              <h2>
+                {activeRun
+                  ? <>MV 独立制片（本次批次已完成 {activeRun.jobs.filter((job) => job.status === 'PASSED').length} / {activeRun.jobs.length} 段）</>
+                  : <>MV 独立制片（当前已采用 {overview.summary.completed_segments} / {overview.summary.segments_count} 段）</>}
+              </h2>
               <small style={{ opacity: 0.75 }}>
-                共用本机唯一 GPU 租约与受管 ComfyUI；请先在「② 排片」保存时间轴并绑定素材后开拍。
+                两套引擎共用本机唯一 GPU 排队；母带与音乐区间不会切换。请先在「② 排片」保存时间轴并绑定素材。
               </small>
               {(overview.summary.superseded_segments ?? 0) > 0 && (
                 <div className="mv-advisory warn" data-testid="mv-summary-superseded">
@@ -1516,7 +1566,7 @@ export function MVStudioApp({
               {reviewRun && (
                 <div className="mv-advisory err" data-testid="mv-run-needs-review">
                   该批次有 {reviewRun.jobs.filter((job) => job.status === 'NEEDS_REVIEW').length} 个任务已提交但结果未核对，
-                  系统不会自动重投，也不能直接恢复。请先在 ComfyUI 核对；如确认不再等待，可放弃这些未知结果并结束批次，再重拍相关片段。
+                  系统不会自动重投，也不能直接恢复。请先核对该批次的渲染记录；如确认不再等待，可放弃这些未知结果并结束批次，再重拍相关片段。
                   <button
                     type="button"
                     className="btn-secondary"
@@ -1534,10 +1584,15 @@ export function MVStudioApp({
               )}
             </div>
             <div className="mv-row">
+              <RenderEnginePicker
+                mv options={renderEngineOptions}
+                value={activeRun ? activeRun.jobs[0]?.render_provider ?? 'comfyui' : renderEngine}
+                locked={Boolean(activeRun)} disabled={busy || Boolean(activeRun)} onChange={changeEngine}
+              />
               <button
                 type="button"
                 className="btn-primary"
-                disabled={busy || Boolean(activeRun) || !timeline}
+                disabled={busy || Boolean(activeRun) || !timeline || (renderEngine === 'tela' && !mvTelaReady)}
                 onClick={() => void handleStartRun('all')}
               >
                 <Video size={14} /> 全曲一键开拍
@@ -1561,7 +1616,7 @@ export function MVStudioApp({
                     disabled={busy || activeRun.status === 'CANCEL_REQUESTED'}
                     onClick={() => void handleControlRun(activeRun.id, 'cancel')}
                   >
-                    {activeRun.status === 'CANCEL_REQUESTED' ? '本段结束后取消…' : '取消批次'}
+                    {activeRun.status === 'CANCEL_REQUESTED' ? '正在停止批次…' : '取消批次'}
                   </button>
                 </>
               )}
@@ -1613,7 +1668,7 @@ export function MVStudioApp({
                       </td>
                       <td>
                         <div>{seg.performance_mode}</div>
-                        <small style={{ opacity: 0.75 }}>{seg.audio_lock_mode} · {seg.continuity_mode}</small>
+                        <small style={{ opacity: 0.75 }}>{seg.audio_lock_mode === 'latent_mask' ? '母带锁定' : LOCK_LABELS[seg.audio_lock_mode]} · {SHORT_CONT_LABELS[seg.continuity_mode]}</small>
                         {seg.performance_projection?.has_adopted_contract && (
                           <div className="mv-advisory info" style={{ marginTop: 4 }}>
                             {seg.performance_projection.summary_text}
@@ -1634,6 +1689,7 @@ export function MVStudioApp({
                             <MVLoraReceipt frozen={latest.frozen_loras} />
                             {latest.elapsed_seconds != null && <span style={{ marginLeft: 6, fontSize: '0.78rem' }}>{latest.elapsed_seconds.toFixed(1)}s</span>}
                             {latest.provider_job_id && <div style={{ fontSize: '0.72rem', opacity: 0.65 }}>prompt: {latest.provider_job_id.slice(0, 10)}…</div>}
+                            <small>{renderEngineLabel(latest.render_provider ?? 'comfyui', latest.render_protocol)}</small>
                             {latest.failure_detail && <div style={{ color: '#f87171', fontSize: '0.78rem' }}>{latest.failure_code}: {latest.failure_detail}</div>}
                             {seg.selection && !isCurrent(seg.selection) && (
                               <div
@@ -1672,7 +1728,7 @@ export function MVStudioApp({
                           <button
                             type="button"
                             className="btn-secondary"
-                            disabled={busy || Boolean(activeRun)}
+                            disabled={busy || Boolean(activeRun) || (renderEngine === 'tela' && !mvTelaReady)}
                             onClick={() => void handleStartRun('segments', [seg.segment_key])}
                           >
                             重拍此段

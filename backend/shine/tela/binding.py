@@ -679,6 +679,23 @@ def tela_machine_readiness(
     gpu_cc = binding.get("gpu_cc")
     text_quant = "nvfp4a8" if isinstance(gpu_cc, int) and gpu_cc >= 120 else "int8"
 
+    from shine.tela.mie_runtime import mie_capability
+
+    data_dir = getattr(settings, "data_dir", None)
+    mie = (
+        mie_capability(Path(data_dir), binding) if data_dir is not None else {
+            "available": False, "status": "UNVERIFIED",
+            "blockers": [{"code": "TELA_MIE_SETTINGS_UNKNOWN", "detail": "尚未提供这一运行实例的本机环境。"}],
+        }
+    )
+    if h3_blockers:
+        mie = {**mie, "available": False, "status": "BLOCKED",
+               "blockers": [*h3_blockers, *(mie.get("blockers") or [])]}
+    elif mie.get("available") and not (installation and installation.get("root") and not installation.get("is_mock")):
+        mie = {**mie, "available": False, "status": "BLOCKED", "blockers": [{
+            "code": "TELA_MIE_COMFY_HOST_REQUIRED", "detail": "Mie-Tela 需要已绑定且本机可运行的 ComfyUI 图宿主。",
+        }]}
+
     post_ready = not post_blockers
     h3_ready = not h3_blockers
     overall_available = post_ready or h3_ready
@@ -717,22 +734,8 @@ def tela_machine_readiness(
                 "blockers": h3_blockers,
                 "missing_bytes": h3_missing_bytes,
             },
-            "continuity": {
-                "available": False,
-                "status": "UNSUPPORTED",
-                "blockers": [{
-                    "code": "TELA_CONTINUITY_UNSUPPORTED",
-                    "detail": "Tela v0.5.23 HTTP 接口不支持原始尾段潜变量导出与按位回填，跨镜接续仍由 ComfyUI 执行。",
-                }],
-            },
-            "mv": {
-                "available": False,
-                "status": "UNSUPPORTED",
-                "blockers": [{
-                    "code": "TELA_MV_UNSUPPORTED",
-                    "detail": "MV 出镜需原始潜变量接续与驱动锁音证据，当前仅开放 ComfyUI；验收后高清化可选 Tela。",
-                }],
-            },
+            "continuity": dict(mie),
+            "mv": dict(mie),
         },
         "reused_weights": {
             "relayvsr": relay_weights,
@@ -763,7 +766,7 @@ TELA_H3_EFFECTIVE_RECIPE: dict[str, Any] = {
 }
 
 
-def frozen_h3_runtime(readiness: dict[str, Any] | None) -> dict[str, Any]:
+def frozen_h3_runtime(readiness: dict[str, Any] | None, *, mie: bool = False) -> dict[str, Any]:
     """The one frozen description of the H3 runtime a Tela plan must execute on.
 
     Program, version, the weights it really loads and the effective recipe are
@@ -772,7 +775,7 @@ def frozen_h3_runtime(readiness: dict[str, Any] | None) -> dict[str, Any]:
     """
     binary = (readiness or {}).get("binary") or {}
     weights = ((readiness or {}).get("reused_weights") or {}).get("h3") or {}
-    return {
+    runtime = {
         "protocol": "tela-http-v1",
         "purpose": "tela_h3",
         "tela_version": binary.get("version") or "unknown",
@@ -789,6 +792,29 @@ def frozen_h3_runtime(readiness: dict[str, Any] | None) -> dict[str, Any]:
         },
         "recipe": dict(TELA_H3_EFFECTIVE_RECIPE),
     }
+    if mie:
+        from shine.tela.mie_graph import MIE_TELA_PROTOCOL
+        from shine.tela.mie_runtime import MIE_RECIPE
+
+        capability = ((readiness or {}).get("capabilities") or {}).get("continuity") or {}
+        runtime.update(
+            protocol=MIE_TELA_PROTOCOL,
+            plugin_commit=capability.get("plugin_commit"),
+            archive_sha256=capability.get("archive_sha256"),
+            library_sha256=capability.get("library_sha256"),
+            recipe=dict(MIE_RECIPE),
+        )
+    return runtime
+
+
+def preferred_frozen_h3_runtime(readiness: dict[str, Any] | None) -> dict[str, Any]:
+    """New Tela plans share one native graph transport when available.
+
+    Existing HTTP snapshots do not pass here: their exact original protocol is
+    retained. An unprepared machine still has its existing independent option.
+    """
+    caps = (readiness or {}).get("capabilities") or {}
+    return frozen_h3_runtime(readiness, mie=bool((caps.get("continuity") or {}).get("available")))
 
 
 def h3_runtime_identity(runtime: dict[str, Any] | None) -> dict[str, Any]:
@@ -838,6 +864,12 @@ def h3_runtime_drift(frozen: dict[str, Any] | None, live: dict[str, Any] | None)
         for key in ("purpose", "tela_version", "binary_sha256", "text_quant")
         if planned[key] != running[key]
     ]
+    from shine.tela.mie_graph import MIE_TELA_PROTOCOL
+
+    if any((data or {}).get("protocol") == MIE_TELA_PROTOCOL for data in (frozen, live)):
+        for key in ("protocol", "plugin_commit", "archive_sha256", "library_sha256", "recipe"):
+            if (frozen or {}).get(key) != (live or {}).get(key):
+                drift.append(key)
     for role in sorted(set(planned["weights"]) | set(running["weights"])):
         if planned["weights"].get(role) != running["weights"].get(role):
             drift.append(f"weights.{role}")

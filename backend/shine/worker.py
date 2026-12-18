@@ -1740,7 +1740,15 @@ def _run_managed_tela_loop(
     if not target_job_id:
         return []
 
-    owner = f"tela-series:{series_id}" if series_id else f"tela-job:{target_job_id}"
+    # ResourceScheduler keeps released leases as immutable receipts. A newly
+    # admitted managed renderer needs its own owner identity, even when it is
+    # resuming the same series/job. The shared arbiter still fences any old
+    # ACTIVE or unreconciled owner; a released row is never recycled.
+    owner_scope = f"tela-series:{series_id}" if series_id else f"tela-job:{target_job_id}"
+    owner = f"{owner_scope}:{uuid4().hex[:12]}"
+    with session_factory() as db:
+        target = db.get(Job, target_job_id)
+        frozen_runtime = (target.request or {}).get("tela_runtime") if target is not None else None
     ctx = (
         nullcontext(None)
         if tela_client is not None
@@ -1749,6 +1757,7 @@ def _run_managed_tela_loop(
             settings,
             purpose="tela_h3",
             owner=owner,
+            **({"frozen_runtime": frozen_runtime} if frozen_runtime else {}),
         )
     )
     shots: list[str] = []
@@ -2369,6 +2378,7 @@ def _finalize_comfy_attempt(
     asr_reviewer=None,
     managed_handoff=None,
     prefetched_output: tuple[bytes, str] | None = None,
+    prefetched_tail: bytes | None = None,
 ) -> str:
     """Download the external output, run every quality gate and decide the outcome.
 
@@ -2433,7 +2443,7 @@ def _finalize_comfy_attempt(
                 status="completed",
                 content=prefetched_output[0],
                 content_type=prefetched_output[1],
-                tail_latent_bytes=None,
+                tail_latent_bytes=prefetched_tail,
                 error_code=None,
             )
         else:
@@ -2886,16 +2896,25 @@ def _run_tela_job(
     semantic_reviewer=None,
     asr_reviewer=None,
 ) -> str:
-    """Execute one 7-stage independent Ref2VA job via managed local Tela and finalize through shared QC."""
+    """Execute one 7-stage Ref2VA job on its frozen local Tela transport and shared QC."""
     import tempfile
 
+    from shine.comfy.client import ComfyError, ComfySubmissionUncertain
     from shine.comfy.workflow import graph_hash
-    from shine.foundation.h3 import H3ExecutionError, H3ExecutionRequest, H3ReferenceInput
+    from shine.foundation.h3 import (
+        ComfyH3Executor,
+        H3ExecutionError,
+        H3ExecutionRequest,
+        H3ReferenceInput,
+        continuity_first_frame_guide_slot,
+    )
     from shine.media.artifacts import safe_asset_path
     from shine.media.output_layout import output_root
+    from shine.models import ProductionSeries, ProductionSeriesItem
     from shine.strategy import GenerationStrategy
     from shine.tela.client import TelaClientError, TelaSubmissionUncertain
     from shine.tela.executor import run_tela_h3_ref2va, validate_tela_h3_request
+    from shine.tela.mie_graph import MIE_TELA_PROTOCOL
 
     settings = settings or Settings.from_env()
     if tela_client is None:
@@ -2908,6 +2927,8 @@ def _run_tela_job(
             return job_id
         _profile, request, manifest, assets, _policy, _language = _load_comfy_context(db, job)
         root = output_root(db, settings)
+        frozen_runtime = getattr(request, "tela_runtime", None) or {}
+        mie = frozen_runtime.get("protocol") == MIE_TELA_PROTOCOL
         ref_inputs: list[H3ReferenceInput] = []
         for entry in manifest:
             asset = assets.get(entry.asset_id)
@@ -2928,11 +2949,19 @@ def _run_tela_job(
                     content_type=asset.content_type or entry.content_type or "application/octet-stream",
                     sha256=asset.sha256,
                     role_label=entry.label or "",
+                    duration_s=entry.duration_s if mie else None,
                     soundtrack=bool(getattr(entry, "soundtrack", False)),
                 )
             )
         strategy_obj = GenerationStrategy.model_validate(request.strategy) if request.strategy else None
         prompt_text = str(request.compiled_prompt or "")
+        held_ref = None
+        if mie and request.hold_latent:
+            held = assets[str(request.hold_latent["artifact_id"])]
+            held_ref = H3ReferenceInput(
+                family="latent", path=safe_asset_path(root, held.storage_path),
+                filename=held.filename, content_type=held.content_type, sha256=held.sha256,
+            )
         h3_req = H3ExecutionRequest(
             prompt_text=prompt_text,
             prompt_sha256=str(request.prompt_sha256 or ""),
@@ -2947,10 +2976,20 @@ def _run_tela_job(
             second_pass=strategy_obj.second_pass_spec() if strategy_obj is not None else None,
             style_loras=strategy_obj.style_lora_specs() if strategy_obj is not None else (),
             motion_loras=(),
-            tail_latent=False,
+            tail_latent=bool(request.tail_latent) if mie else False,
+            hold_latent=held_ref,
+            tela_runtime=frozen_runtime if mie else None,
+            frozen_graph_sha256=request.workflow_profile_hash if mie else None,
+            first_frame_guide_slot=(
+                continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
+                if mie and held_ref is None else None
+            ),
+            dialogue=[line.model_dump(mode="json") for line in request.shot_spec.dialogue] if mie else [],
+            reference_manifest=[entry.model_dump(mode="json") for entry in manifest] if mie else [],
+            idempotency_key=request.idempotency_key,
             ffmpeg_path=settings.ffmpeg_path,
         )
-        blockers = validate_tela_h3_request(h3_req)
+        blockers = [] if mie else validate_tela_h3_request(h3_req)
         if blockers:
             job.failure_code = blockers[0]["code"]
             job.lease_owner = None
@@ -2961,9 +3000,10 @@ def _run_tela_job(
             return job_id
         from shine.tela.binding import h3_runtime_drift
 
-        frozen_runtime = getattr(request, "tela_runtime", None) or {}
         live_identity = (getattr(tela_instance, "spec", None) or {}).get("model_identity") or {}
         drift = h3_runtime_drift(frozen_runtime, live_identity) if tela_instance is not None else []
+        if mie and tela_instance is None:
+            drift = ["owned_runtime"]
         if drift:
             # The plan froze one runtime; this instance is another.  The take is
             # not submitted and the difference is named for a human.
@@ -2997,29 +3037,33 @@ def _run_tela_job(
         "duration_s": h3_req.duration_s,
         "refs": [r.sha256 for r in h3_req.references],
     })
-    with session_factory.begin() as db:
-        guarded = _guard_claimed_job(
-            db,
-            job_id=job_id,
-            expected_state_version=expected_version,
-            worker_id=worker_id,
-            attempt_id=attempt_id,
-            settings=settings,
-        )
-        if guarded is None:
-            return job_id
-        g_job, g_attempt = guarded
-        g_attempt.prompt_graph_sha256 = intent_sha
-        g_attempt.submit_intent_at = utcnow()
-        add_audit(
-            db,
-            "tela-worker",
-            "TELA_SUBMIT_INTENT",
-            "job",
-            g_job.id,
-            {"attempt_id": attempt_id, "intent_sha256": intent_sha},
-            project_id=g_job.project_id,
-        )
+    def _record_intent(actual_sha: str, _graph: dict[str, Any] | None = None) -> None:
+        with session_factory.begin() as db:
+            guarded = _guard_claimed_job(
+                db,
+                job_id=job_id,
+                expected_state_version=expected_version,
+                worker_id=worker_id,
+                attempt_id=attempt_id,
+                settings=settings,
+            )
+            if guarded is None:
+                raise H3ExecutionError("TELA_OWNERSHIP_LOST", "任务已不允许提交。")
+            g_job, g_attempt = guarded
+            g_attempt.prompt_graph_sha256 = actual_sha
+            g_attempt.submit_intent_at = utcnow()
+            add_audit(
+                db,
+                "tela-worker",
+                "TELA_SUBMIT_INTENT",
+                "job",
+                g_job.id,
+                {"attempt_id": attempt_id, "intent_sha256": actual_sha},
+                project_id=g_job.project_id,
+            )
+
+    if not mie:
+        _record_intent(intent_sha)
 
     current_version = expected_version
 
@@ -3054,6 +3098,8 @@ def _run_tela_job(
             )
 
     def _hb() -> None:
+        if mie:
+            assert_instance_ownership(session_factory, tela_instance)
         if not heartbeat(
             session_factory,
             worker_id,
@@ -3090,30 +3136,52 @@ def _run_tela_job(
                 try_transition(g_job, "NEEDS_REVIEW")
         return job_id
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="shine-tela-d7-") as tmp:
-            tela_res = run_tela_h3_ref2va(
-                tela_client,
-                h3_req,
-                work_dir=Path(tmp),
-                instance_startup_id=(
-                    getattr(tela_instance, "instance_startup_id", None)
-                    or getattr(tela_instance, "startup_id", None)
-                    or "tela-injected"
-                ),
-                config_sha256=getattr(tela_instance, "config_sha256", None) or intent_sha,
-                model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
-                on_submitted=_on_submitted,
-                on_heartbeat=_hb,
+    last_cancel_check = 0.0
+
+    def _should_cancel() -> bool:
+        nonlocal last_cancel_check
+        if time.monotonic() - last_cancel_check < 1.0:
+            return False
+        last_cancel_check = time.monotonic()
+        with session_factory() as db:
+            state = db.scalar(
+                select(ProductionSeries.status)
+                .join(ProductionSeriesItem, ProductionSeriesItem.series_id == ProductionSeries.id)
+                .where(ProductionSeriesItem.job_id == job_id)
             )
-            if tela_res.status != "completed" or not tela_res.output_bytes:
-                raise H3ExecutionError(
-                    str(tela_res.error_code or "TELA_EXECUTION_FAILED"),
-                    str(tela_res.error or "Tela 未返回视频输出"),
+            return state in {"CANCEL_REQUESTED", "CANCELLED"}
+
+    try:
+        if mie:
+            tela_res = ComfyH3Executor().execute(
+                tela_client, h3_req, on_before_submit=_record_intent, on_submitted=_on_submitted,
+                should_cancel=_should_cancel, on_heartbeat=_hb,
+                poll_timeout_s=settings.comfy_render_timeout_seconds, poll_interval_s=0.5,
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="shine-tela-d7-") as tmp:
+                tela_res = run_tela_h3_ref2va(
+                    tela_client, h3_req, work_dir=Path(tmp),
+                    instance_startup_id=(
+                        getattr(tela_instance, "instance_startup_id", None)
+                        or getattr(tela_instance, "startup_id", None)
+                        or "tela-injected"
+                    ),
+                    config_sha256=getattr(tela_instance, "config_sha256", None) or intent_sha,
+                    model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
+                    on_submitted=_on_submitted, on_heartbeat=_hb,
                 )
-            mp4_bytes = tela_res.output_bytes
-            video_id = str(tela_res.prompt_id or "")
-    except TelaSubmissionUncertain:
+        if tela_res.status != "completed" or not tela_res.output_bytes:
+            code = "RUN_CANCELLED" if tela_res.status == "cancelled" else "TELA_EXECUTION_FAILED"
+            raise H3ExecutionError(
+                str(tela_res.error_code or code),
+                str(tela_res.error or "Tela 未返回视频输出"),
+            )
+        mp4_bytes = tela_res.output_bytes
+        video_id = str(tela_res.prompt_id or "")
+        if mie:
+            _hb()
+    except (TelaSubmissionUncertain, ComfySubmissionUncertain):
         with session_factory.begin() as db:
             guarded = _guard_claimed_job(
                 db,
@@ -3134,7 +3202,7 @@ def _run_tela_job(
                 g_attempt.failure_code = "TELA_SUBMISSION_OUTCOME_UNKNOWN"
                 try_transition(g_job, "NEEDS_REVIEW")
         return job_id
-    except (H3ExecutionError, TelaClientError) as exc:
+    except (H3ExecutionError, TelaClientError, ComfyError) as exc:
         code = getattr(exc, "code", None) or "TELA_EXECUTION_FAILED"
         with session_factory.begin() as db:
             guarded = _guard_claimed_job(
@@ -3168,10 +3236,12 @@ def _run_tela_job(
         semantic_reviewer=semantic_reviewer,
         asr_reviewer=asr_reviewer,
         prefetched_output=(mp4_bytes, "video/mp4"),
+        prefetched_tail=tela_res.tail_latent_bytes if mie else None,
     )
-    _cleanup_tela_remote_after_publish(
-        session_factory, tela_client, job_id=job_id, attempt_id=attempt_id, video_id=video_id
-    )
+    if not mie:
+        _cleanup_tela_remote_after_publish(
+            session_factory, tela_client, job_id=job_id, attempt_id=attempt_id, video_id=video_id
+        )
     return outcome
 
 

@@ -231,6 +231,7 @@ def _mv_run_request_sha(
     segment_keys: list[str],
     seed_override: int | None,
     lora_plan: dict[str, Any] | None = None,
+    provider: str = "comfyui",
 ) -> str:
     """Canonical identity of one production request (never its random batch id)."""
     return _canonical_sha(
@@ -242,6 +243,7 @@ def _mv_run_request_sha(
             "segment_keys": sorted(segment_keys),
             "seed_override": seed_override,
             **({"lora_plan": lora_plan} if lora_plan else {}),
+            **({"provider": provider} if provider != "comfyui" else {}),
         }
     )
 
@@ -2472,6 +2474,7 @@ def start_mv_production_run(
     segment_keys: list[str] | None = None,
     seed_override: int | None = None,
     idempotency_key: str | None = None,
+    provider: str = "comfyui",
 ) -> dict[str, Any]:
     """Freeze timeline & per-segment render requests, slice driving audio, and queue one MVProductionRun.
 
@@ -2542,7 +2545,7 @@ def start_mv_production_run(
         return _mv_run_request_sha(
             project_id=project_id, timeline_revision_id=tl.id, master_sha256=master.sha256,
             scope_kind=scope_kind, segment_keys=[s.segment_key for s in target_segs],
-            seed_override=seed_override, lora_plan=plan,
+            seed_override=seed_override, lora_plan=plan, provider=provider,
         )
 
     if client_key:
@@ -2570,7 +2573,7 @@ def start_mv_production_run(
                         "message": (
                             "历史请求缺少身份摘要，请先核对原批次，不要重复发起。"
                             if not existing_run.request_sha256
-                            else "该幂等键已经用于另一次生产请求（时间轴、母带、范围、片段、种子或 LoRA 不同），"
+                            else "该幂等键已经用于另一次生产请求（引擎、时间轴、母带、范围、片段、种子或 LoRA 不同），"
                             "不会复用旧批次；请换一个幂等键后重新发起。"
                         ),
                         "run_id": existing_run.id,
@@ -2598,6 +2601,36 @@ def start_mv_production_run(
             },
         )
 
+    if provider not in {"comfyui", "tela"}:
+        raise HTTPException(422, {"code": "MV_RENDER_PROVIDER_INVALID", "message": "未知出镜引擎。"})
+    frozen_tela_runtime = None
+    if provider == "tela":
+        from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+
+        readiness = tela_machine_readiness(db, settings)
+        mv_cap = (readiness.get("capabilities") or {}).get("mv") or {}
+        if not mv_cap.get("available"):
+            blockers = mv_cap.get("blockers") or []
+            raise HTTPException(409, {
+                "code": "TELA_MV_NOT_READY",
+                "message": (blockers[0].get("detail") if blockers else "请在基础配置先整备 Mie-Tela。"),
+                "blockers": blockers,
+            })
+        if mv_proj.variant_id != "h3-ref2va-int8-convrot" or tl.fps_num != 24 * tl.fps_den:
+            raise HTTPException(409, {
+                "code": "TELA_MV_RECIPE_UNSUPPORTED", "message": "Tela MV 需要 Ref2VA INT8 与 24 fps。",
+            })
+        for seg in target_segs:
+            if (
+                seg.audio_lock_mode != "latent_mask"
+                or (seg.continuity_mode != "independent" and seg.continuity_mode != "latent_hold")
+                or _effective_lora_selection(mv_proj, seg)
+            ):
+                raise HTTPException(409, {
+                    "code": "TELA_MV_RECIPE_UNSUPPORTED", "segment_key": seg.segment_key,
+                    "message": "Tela MV 仅支持锁定母带、独立切镜和钉住续写；额外 LoRA 请用 ComfyUI。",
+                })
+        frozen_tela_runtime = frozen_h3_runtime(readiness, mie=True)
     frozen_loras = _freeze_mv_loras(db, settings, mv_proj, target_segs)
     request_sha = request_identity(frozen_loras)
 
@@ -2689,6 +2722,7 @@ def start_mv_production_run(
             run=run,
             seed_override=seed_override,
             now=now,
+            frozen_tela_runtime=frozen_tela_runtime,
         )
     except Exception:
         # Nothing half-frozen survives a refusal: the batch row rolls back with the caller's
@@ -2706,7 +2740,10 @@ def start_mv_production_run(
         "MV_PRODUCTION_RUN_CREATED",
         "mv_production_run",
         run.id,
-        {"scope_kind": scope_kind, "job_count": len(created_jobs), "timeline_revision_no": tl.revision_no},
+        {
+            "scope_kind": scope_kind, "job_count": len(created_jobs), "timeline_revision_no": tl.revision_no,
+            **({"provider": provider} if provider != "comfyui" else {}),
+        },
         project_id=project_id,
     )
     db.flush()
@@ -2744,6 +2781,7 @@ def _freeze_run_jobs(
     run: MVProductionRun,
     seed_override: int | None,
     now,
+    frozen_tela_runtime: dict[str, Any] | None = None,
 ) -> list[MVRenderJob]:
     """Freeze one queued job per target segment, slicing each driving WAV from the verified master."""
     project_id = mv_proj.project_id
@@ -2912,6 +2950,24 @@ def _freeze_run_jobs(
         )
         job_idem = f"mv-job:{run.id}:{seg.segment_key}:{uuid4().hex[:8]}"
         job_facts = _segment_production_facts(mv_proj, seg, tl=tl)
+        if frozen_tela_runtime:
+            from shine.comfy.client import ComfyWorkflowError
+            from shine.comfy.latent_tail import TAIL_LATENT_FRAMES
+            from shine.tela.mie_graph import compile_mie_ref2va_graph
+
+            try:
+                graph = compile_mie_ref2va_graph(
+                    frozen_tela_runtime, image_count=sum(ref["family"] == "image" for ref in resolved_refs),
+                    video_count=sum(ref["family"] == "video" for ref in resolved_refs),
+                    render_frames=window_plan.render_frames, hold_tail=seg.continuity_mode == "latent_hold",
+                    save_tail=window_plan.render_frames >= TAIL_LATENT_FRAMES, fixed_audio=True,
+                )
+            except ComfyWorkflowError as exc:
+                raise HTTPException(409, {
+                    "code": exc.details.get("code"), "message": str(exc), "segment_key": seg.segment_key,
+                }) from exc
+            job_facts["tela_runtime"] = frozen_tela_runtime
+            job_facts["tela_recipe_sha256"] = graph.recipe_sha256
         if loras:
             job_facts["frozen_loras"] = loras
         if sliced is not None:
@@ -2945,7 +3001,7 @@ def _freeze_run_jobs(
             continuity_mode=seg.continuity_mode,
             continuity_source_job_id=continuity_source_job_id,
             variant_id=mv_proj.variant_id,
-            accelerator_id=mv_proj.accelerator_id,
+            accelerator_id="native20" if frozen_tela_runtime else mv_proj.accelerator_id,
             seed=effective_seed,
             prompt_text=compiled.prompt,
             prompt_sha256=compiled.prompt_sha256,
@@ -3545,6 +3601,13 @@ def _serialize_job(
         "variant_id": job.variant_id,
         "accelerator_id": job.accelerator_id,
         "frozen_loras": (job.production_facts_json or {}).get("frozen_loras"),
+        **(
+            {
+                "render_provider": "tela",
+                "render_protocol": (job.production_facts_json or {})["tela_runtime"]["protocol"],
+            }
+            if isinstance((job.production_facts_json or {}).get("tela_runtime"), dict) else {}
+        ),
         "seed": job.seed,
         "prompt_text": job.prompt_text,
         "prompt_sha256": job.prompt_sha256,

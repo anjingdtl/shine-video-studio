@@ -542,7 +542,7 @@ class ShootBody(APIModel):
     #: ⑤ 唯一画幅/分辨率控制节点产出的 OutputSpec（宽高/fps/片段长度）。
     output: dict | None = None
     confirm_only: bool = False
-    #: 执行后端：默认 ComfyUI，可选本机原生 Tela（仅独立 Ref2VA native20）。
+    #: 默认 ComfyUI；显式选择 Tela 时冻结本机支持的 Ref2VA 原生协议。
     provider: Literal["comfyui", "tela"] = "comfyui"
 
 

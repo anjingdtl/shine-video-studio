@@ -511,11 +511,11 @@ def create_series(
         if frozen_tela_runtime:
             series_tela_runtime = {str(key): value for key, value in dict(frozen_tela_runtime).items()}
         else:
-            from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+            from shine.tela.binding import preferred_frozen_h3_runtime, tela_machine_readiness
 
             readiness = tela_machine_readiness(db, settings)
             if readiness.get("bound"):
-                series_tela_runtime = frozen_h3_runtime(readiness)
+                series_tela_runtime = preferred_frozen_h3_runtime(readiness)
 
     # A chosen clip length is applied to the shots before anything is queued,
     # so the series never mixes a click on "6 秒" with a 4.3-second render.

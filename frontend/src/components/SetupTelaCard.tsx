@@ -91,6 +91,23 @@ export function SetupTelaCard({ tela, onChanged }: Props) {
     }
   }
 
+  async function prepareContinuity() {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api<TelaReadiness>('/setup/tela/prepare-continuity', { method: 'POST' });
+      setNotice(res.capabilities?.continuity?.available
+        ? '已整备 Mie-Tela 原始尾段接续与 MV 母带驱动，不改变默认引擎。'
+        : res.capabilities?.continuity?.blockers?.[0]?.detail || '已安装，尚需检查 H3 图宿主。');
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const bound = Boolean(tela?.bound);
   const caps = tela?.capabilities;
   const reusedRelay = Object.values(tela?.reused_weights?.relayvsr ?? {});
@@ -120,7 +137,7 @@ export function SetupTelaCard({ tela, onChanged }: Props) {
       </div>
 
       <p style={{ margin: '6px 0 8px', fontSize: '0.9em', opacity: 0.85 }}>
-        ComfyUI 始终为默认执行路径。绑定已解压的外部 Tela 目录后，可只读复用本机已有权重（不重复下载），在「验收后高清化」和「独立 Ref2VA 拍摄」按需选用。
+        ComfyUI 是默认出镜引擎。绑定已解压的 Tela 后可复用本机权重；需要接拍或 MV，再整备可选的 Mie-Tela。
       </p>
 
       <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -160,7 +177,16 @@ export function SetupTelaCard({ tela, onChanged }: Props) {
                 ? `（${caps.ref2va_independent.blockers[0].detail}）` : ''}
             </li>
             <li>
-              <b>跨镜潜变量接续 & MV 出镜</b>：暂不开放（保持 ComfyUI 原执行链）
+              <b>钉住续写与 MV</b>：{caps?.continuity?.available ? '已就绪 · Mie-Tela' : '待整备'}
+              {!caps?.continuity?.available && caps?.continuity?.blockers?.[0]?.detail && (
+                <span> · {caps.continuity.blockers[0].detail}</span>
+              )}
+              {caps?.continuity?.blockers?.[0]?.code === 'TELA_MIE_PACKAGE_REQUIRED' && (
+                <button type="button" className="btn-secondary" disabled={busy} style={{ marginLeft: 8 }}
+                  onClick={() => void prepareContinuity()}>
+                  整备 Tela 接续
+                </button>
+              )}
             </li>
           </ul>
         </div>

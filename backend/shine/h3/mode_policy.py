@@ -186,7 +186,12 @@ def resolve_shot_generation_mode(
                 mode=GenerationMode.REF2VA,
                 source="explicit",
                 reason_code="USER_SELECTED_REF2VA",
-                reason="用户手动指定 Ref2VA 多参考模式。",
+                reason=(
+                    "用户手动指定 Ref2VA；镜间接拍仍钉住上一镜原始尾段。"
+                    if norm_continuity in HELD_TAIL_MODES and has_continuity_source
+                    else "用户手动指定 Ref2VA 多参考模式。"
+                ),
+                holds_tail_latent=norm_continuity in HELD_TAIL_MODES and has_continuity_source,
             )
         # The previous shot's final frame is never a first-frame picture: a shot that continues
         # it holds its latents in Ref2VA.  An explicit I2VA/FL2VA override on such a shot would

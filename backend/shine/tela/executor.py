@@ -147,10 +147,16 @@ def _poll_until_done(
     while True:
         if should_cancel is not None and should_cancel():
             try:
-                client.delete_video(video_id)
+                code, receipt = client.delete_video(video_id)
+                accepted = code == 200 and receipt.get("deleted") is True
             except Exception:
-                pass
-            raise H3ExecutionError("TELA_JOB_CANCELLED", "任务已请求取消，已通知 Tela 停止执行。")
+                accepted = False
+            message = (
+                "Tela 已接收取消请求；受管实例退出后再交还资源。"
+                if accepted else
+                "未确认 Tela 收到取消请求；由受管实例退出核对资源，不继续发布。"
+            )
+            raise H3ExecutionError("TELA_JOB_CANCELLED", message)
         try:
             job = client.get_video(video_id)
         except TelaClientError as exc:

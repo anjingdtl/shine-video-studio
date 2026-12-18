@@ -222,6 +222,20 @@ def _m4_visible_characters(shot: M4Shot, manifest: list[dict[str, Any]]) -> list
     return names
 
 
+def _explicit_ref2va_first_frame_slot(
+    manifest: list[dict[str, Any]], frame_roles: dict[str, str], *, mode: str, holds_tail: bool,
+) -> int | None:
+    """Resolve a user-bound opening image in the worker's frozen image upload order."""
+    if mode != "Ref2VA" or holds_tail:
+        return None
+    images = (m for m in manifest if m.get("use_as") == "image" and not m.get("is_continuity_slot"))
+    return next(
+        (slot for slot, item in enumerate(images, 1)
+         if frame_roles.get(str(item.get("asset_version_id"))) == "first_frame"),
+        None,
+    )
+
+
 def _resolve_m4_shot_mode(
     shot: M4Shot,
     manifest: list[dict[str, Any]],
@@ -1050,14 +1064,18 @@ def _build_snapshot_payload(
     tela_readiness: dict[str, Any] | None = None
     frozen_tela_runtime: dict[str, Any] | None = None
     if provider == "tela" and platform_db is not None:
-        from shine.foundation.h3 import frozen_h3_runtime, tela_machine_readiness
+        from shine.foundation.h3 import preferred_frozen_h3_runtime, tela_machine_readiness
 
         tela_readiness = tela_machine_readiness(platform_db, settings)
         # The batch is the plan: it freezes the program, version, weights and
         # effective recipe its shots must execute on, so a rebind only reaches
         # batches created after it.
-        frozen_tela_runtime = frozen_h3_runtime(tela_readiness)
+        frozen_tela_runtime = preferred_frozen_h3_runtime(tela_readiness)
+    from shine.foundation.h3 import MIE_TELA_PROTOCOL
+
+    mie = (frozen_tela_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
     tela_shots_needing_continuity: list[str] = []
+    tela_shots_needing_frame_guide: list[str] = []
     tela_shots_needing_tail_save: list[str] = []
     tela_shots_non_ref2va: list[str] = []
     tela_shots_with_motion_loras: list[str] = []
@@ -1310,10 +1328,13 @@ def _build_snapshot_payload(
         if motion_loras:
             tela_shots_with_motion_loras.append(sh.shot_code)
 
-        extra_last_frame = 0
-        guide_slot = None
+        guide_slot = _explicit_ref2va_first_frame_slot(
+            manifest, frame_roles, mode=shot_mode, holds_tail=bool(hold_frames),
+        )
+        if guide_slot is not None:
+            tela_shots_needing_frame_guide.append(sh.shot_code)
         tail_inputs: dict[str, Any] = {
-            "tail_latent": provider == "comfyui" and needs_tail_save,
+            "tail_latent": (provider == "comfyui" or mie) and needs_tail_save,
             **(
                 {
                     "hold_latent_frames": hold_frames,
@@ -1336,7 +1357,28 @@ def _build_snapshot_payload(
             () if is_fl2va_shot else tuple(user_video_slots)
         )
         width, height = frame_size(sh.aspect_ratio, resolution_scale)
-        if provider == "tela":
+        if mie and not is_fl2va_shot:
+            from shine.foundation.h3 import ComfyWorkflowError, align_h3_frame_count, compile_mie_ref2va_graph
+
+            if video_soundtracks:
+                raise HTTPException(409, {
+                    "code": "TELA_MIE_VIDEO_SOUNDTRACK_UNSUPPORTED",
+                    "message": "Tela 不使用参考视频的内嵌音轨；请另绑声音参考或选 ComfyUI。",
+                    "shot_code": sh.shot_code,
+                })
+            try:
+                compiled = compile_mie_ref2va_graph(
+                    frozen_tela_runtime or {},
+                    image_count=img_count, audio_count=aud_count, video_count=vid_count,
+                    render_frames=(tail_inputs.get("render_frames") or align_h3_frame_count(float(sh.target_seconds))),
+                    save_tail=bool(tail_inputs["tail_latent"]), hold_tail=bool(hold_frames), frame_pin=guide_slot,
+                )
+            except ComfyWorkflowError as exc:
+                raise HTTPException(409, {
+                    "code": exc.details.get("code"), "message": str(exc), "shot_code": sh.shot_code,
+                }) from exc
+            recipe_sha = compiled.recipe_sha256
+        elif provider == "tela":
             from shine.foundation.h3 import align_h3_frame_count
 
             tela_binary = (tela_readiness or {}).get("binary") or {}
@@ -1375,7 +1417,7 @@ def _build_snapshot_payload(
                     second_pass=eff_sp_spec,
                     aspect_ratio=sh.aspect_ratio,
                     resolution_scale=resolution_scale,
-                    image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else (img_count + extra_last_frame),
+                    image_count=(2 if shot_mode == "FL2VA" else 1) if is_fl2va_shot else img_count,
                     audio_count=0 if is_fl2va_shot else aud_count,
                     video_count=0 if is_fl2va_shot else vid_count,
                     video_soundtracks=video_soundtracks,
@@ -1416,7 +1458,7 @@ def _build_snapshot_payload(
             latest_prompt.prompt_text,
             manifest,
             mode=shot_mode,
-            continuity_guide_slot=guide_slot,
+            continuity_guide_slot=None,
         )
         items.append(
             {
@@ -1441,6 +1483,7 @@ def _build_snapshot_payload(
                 "excluded_features": [dict(x) for x in projection.excluded_features],
                 "strategy_warnings": list(projection.warnings),
                 "frame_roles": frame_roles,
+                **({"first_frame_guide_slot": guide_slot} if guide_slot is not None else {}),
                 "tail_continuity_mode": tail_cm,
                 "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
                 "uses_continuity_last_frame": bool(mode_res.uses_continuity_last_frame),
@@ -1487,9 +1530,11 @@ def _build_snapshot_payload(
             platform_db,
             settings,
             shots_needing_continuity=tela_shots_needing_continuity,
+            shots_needing_frame_guide=tela_shots_needing_frame_guide,
             shots_needing_tail_save=tela_shots_needing_tail_save,
             shots_non_ref2va=tela_shots_non_ref2va,
             shots_with_motion_loras=tela_shots_with_motion_loras,
+            frozen_tela_runtime=frozen_tela_runtime,
         )
         if tela_blockers:
             raise HTTPException(

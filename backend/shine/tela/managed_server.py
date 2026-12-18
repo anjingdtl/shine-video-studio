@@ -32,6 +32,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from shine.comfy.client import ComfyUIClient
 from shine.comfyops.installer import process_identity
 from shine.comfyops.owned_process import (
     OwnedProcessGroup,
@@ -46,8 +47,9 @@ from shine.comfyops.renderer_supervisor import (
 from shine.comfyops.scheduler import ResourceScheduler
 from shine.llm.secrets import SecretStore
 from shine.models import AppSetting, utcnow
-from shine.tela.binding import file_sha256, tela_machine_readiness
+from shine.tela.binding import file_sha256, h3_runtime_drift, tela_machine_readiness
 from shine.tela.client import TelaClient
+from shine.tela.mie_graph import MIE_TELA_PROTOCOL
 
 logger = logging.getLogger("shine.tela.managed")
 
@@ -67,7 +69,7 @@ class ManagedTelaInstance:
     job_name: str
     pid: int | None
     birth: str | None
-    client: TelaClient
+    client: TelaClient | ComfyUIClient
     spec: dict[str, Any]
     #: The GPU lease this instance runs under (acquired here or borrowed by the caller).
     lease_id: str | None = None
@@ -405,6 +407,17 @@ def _instance_state(facts: dict[str, Any]) -> str:
     return "UNVERIFIED"
 
 
+def _await_windows_exit(state: dict[str, Any], *, timeout_s: float = 5.0) -> bool:
+    """Use exactly the same proof as recovery, including a readable, free port."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if _instance_state(_instance_facts(state)) == "GONE":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def _mark_lease_pending(platform_factory, lease_id: str, lease_owner: str, startup_key: str) -> None:
     """Keep the claim and the identity when the process cannot be proven gone."""
     from shine.comfyops.models import ResourceLease
@@ -485,6 +498,8 @@ def reconcile_tela_renderer(
                 ResourceScheduler().release(db, lease_id, lease_owner, reconciled=True)
         except Exception as exc:
             logger.warning("tela_reconcile_lease_release_failed lease_id=%s err=%s", lease_id, exc)
+            _mark_lease_pending(platform_factory, lease_id, lease_owner, startup_key)
+            return {"reconciled": False, "state": "unverified", "facts": facts}
     if startup_key:
         try:
             with platform_factory.begin() as db:
@@ -511,11 +526,13 @@ def managed_tela_server(
     startup_timeout_s: float = 240.0,
     on_lease_acquired: Callable[[str, str], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
+    frozen_runtime: dict[str, Any] | None = None,
 ):
     """Start one managed loopback ``tela serve`` instance, keep alive across calls, then stop cleanly."""
     with platform_factory() as db:
         readiness = tela_machine_readiness(db, settings)
-    cap_key = "post_upscale" if purpose == "tela_upscale" else "ref2va_independent"
+    mie = (frozen_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
+    cap_key = "continuity" if mie else ("post_upscale" if purpose == "tela_upscale" else "ref2va_independent")
     cap = (readiness.get("capabilities") or {}).get(cap_key) or {}
     if not cap.get("available"):
         blockers = cap.get("blockers") or readiness.get("blockers") or []
@@ -530,6 +547,22 @@ def managed_tela_server(
             else "Tela 运行环境未就绪。"
         )
         raise HTTPException(409, {"code": code, "message": detail, "blockers": blockers})
+
+    mie_paths = {}
+    if mie:
+        from shine.tela.binding import frozen_h3_runtime
+        from shine.tela.mie_runtime import resolve_mie_weights
+
+        drift = h3_runtime_drift(frozen_runtime, frozen_h3_runtime(readiness, mie=True))
+        if purpose != "tela_h3" or drift:
+            raise HTTPException(409, {
+                "code": "TELA_MIE_RUNTIME_DRIFT", "message": "已冻结的 Mie-Tela 与本机环境不同，请重新排片。",
+                "drift": drift,
+            })
+        try:
+            mie_paths = resolve_mie_weights(readiness)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, {"code": "TELA_MIE_WEIGHTS_DRIFT", "message": str(exc)}) from exc
 
     # Retire any idle Director7 ComfyUI image renderer before acquiring GPU.
     try:
@@ -570,8 +603,6 @@ def managed_tela_server(
             with platform_factory.begin() as db:
                 scheduler.release(db, lease_id, lease_owner)
             raise HTTPException(409, "GPU_BUSY_RETRY_OR_QUEUE")
-        if on_lease_acquired is not None:
-            on_lease_acquired(lease_id, lease_owner)
 
     acquired_here = bool(acquire_lease)
     startup_key = f"{TELA_STARTUP_KEY_PREFIX}{purpose}"
@@ -584,6 +615,9 @@ def managed_tela_server(
             _settle_unstarted_lease(platform_factory, scheduler, lease_id, lease_owner, acquired_here)
             raise
 
+    if acquired_here and lease_id is not None and on_lease_acquired is not None:
+        _prelaunch(lambda: on_lease_acquired(lease_id, lease_owner))
+
     startup_id = uuid.uuid4().hex
     port = _prelaunch(_pick_free_loopback_port)
     runtime_root = Path(settings.data_dir) / "tela-runtime"
@@ -593,25 +627,58 @@ def managed_tela_server(
     _prelaunch(lambda: log_dir.mkdir(parents=True, exist_ok=True))
     log_path = log_dir / f"tela-{purpose}-{startup_id[:8]}.log"
 
-    spec = _prelaunch(lambda: build_tela_serve_spec(
-        readiness,
-        purpose=purpose,
-        port=port,
-        work_dir=work_dir,
-        vram_budget=vram_budget,
-    ))
     api_key = secrets.token_urlsafe(32)
+
+    def _launch_spec():
+        if mie:
+            from shine.tela.mie_runtime import native_mie_launch_spec
+
+            with platform_factory() as db:
+                return native_mie_launch_spec(
+                    db, settings, readiness, work_dir=work_dir, port=port, paths=mie_paths, token=api_key,
+                )
+        return build_tela_serve_spec(
+            readiness, purpose=purpose, port=port, work_dir=work_dir, vram_budget=vram_budget,
+        )
+
+    spec = _prelaunch(_launch_spec)
+    if mie:
+        log_path = Path(spec["log_file"])
     secret_ref = _prelaunch(lambda: _store_instance_secret(settings, purpose, api_key))
-    env = _prelaunch(lambda: _clean_tela_env(
-        runtime_root,
+    clean = _prelaunch(lambda: _clean_tela_env(
+        work_dir if mie else runtime_root,
         comfy_models_root=readiness.get("comfy_models_root"),
         api_key=api_key,
         ffmpeg_path=getattr(settings, "ffmpeg_path", None),
     ))
+    env = dict(clean)
+    if mie:
+        # The offline controls belong to the selected native route; inheriting
+        # the host's launch paths must not re-enable proxies or remote tokens.
+        keep = {
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN", "CIVITAI_TOKEN", "TELA_LISTEN",
+            "TELA_CORS_ORIGIN", "TELA_ALLOW_LOCAL_PATHS", "TELA_WORK_DIR",
+            "TELA_CUDA_DYLIB", "TELA_REMOTE_URL", "TELA_RUNTIME_BIN", "TELA_RUNTIME_TAG",
+        }
+        env = {
+            **{key: value for key, value in spec["env_base"].items() if key.upper() not in keep
+               and not key.upper().startswith("TELA_")},
+            **{key: value for key, value in clean.items() if key.upper() in
+               {"NO_PROXY", "TELA_OFFLINE", "TELA_CACHE", "TELA_SPILL_DIR", "TELA_MODELS", "TELA_FFMPEG"}},
+            **{key: value for key, value in spec["env_base"].items() if key in {"TELA_EXECUTABLE", "TELA_HOME"}},
+        }
 
     job_name = f"Local\\ShineTelaHandoff-{uuid.uuid4().hex}"
     base_url = f"http://127.0.0.1:{port}"
-    client = _prelaunch(lambda: TelaClient(base_url, api_key=api_key))
+    if mie:
+        from shine.manual4.comfy.client import M4ComfyClient
+
+        handoff = _prelaunch(lambda: M4ComfyClient(base_url, timeout_s=30.0))
+        client = _prelaunch(lambda: ComfyUIClient(base_url, timeout_s=60.0, trust_env=False))
+    else:
+        handoff = None
+        client = _prelaunch(lambda: TelaClient(base_url, api_key=api_key))
 
     stop_hb = threading.Event()
     hb_errors: list[str] = []
@@ -630,7 +697,6 @@ def managed_tela_server(
                 stop_hb.set()
 
     hb_thread = threading.Thread(target=_pulse, name="shine-tela-lease-heartbeat", daemon=True)
-    hb_thread.start()
 
     group: OwnedProcessGroup | None = None
     proc: subprocess.Popen[bytes] | None = None
@@ -638,12 +704,14 @@ def managed_tela_server(
     pid: int | None = None
     birth: str | None = None
     stopped_cleanly = False
+    ready_proven = False
 
     record_base: dict[str, Any] = {
         "startup_id": startup_id,
         "service_id": f"tela-{purpose}",
         "purpose": purpose,
         "engine": "tela",
+        **({"protocol": MIE_TELA_PROTOCOL} if mie else {}),
         "stage": "INTENT",
         "port": port,
         "lease_id": lease_id,
@@ -652,7 +720,8 @@ def managed_tela_server(
         "log_file": str(log_path),
         "recorded_at": utcnow().isoformat(),
     }
-    _upsert_startup_record(platform_factory, startup_key, record_base)
+    _prelaunch(lambda: _upsert_startup_record(platform_factory, startup_key, record_base))
+    _prelaunch(hb_thread.start)
 
     try:
         if os.name == "nt":
@@ -662,6 +731,7 @@ def managed_tela_server(
                 env=env,
                 pinned_files=spec["pinned_files"],
                 job_name=job_name,
+                **({"expected_digests": spec["expected_digests"]} if mie else {}),
             )
             pid = int(group.pid)
             birth = process_identity(pid)
@@ -719,7 +789,11 @@ def managed_tela_server(
                     },
                 )
             try:
-                ready, _ = client.readyz()
+                if handoff is not None:
+                    handoff.system_stats(timeout_s=3.0)
+                    ready = True
+                else:
+                    ready, _ = client.readyz()
                 if ready:
                     if os.name == "nt":
                         listener_pid = windows_loopback_listener_pid(port)
@@ -736,6 +810,21 @@ def managed_tela_server(
                                     "message": f"端口 {port} 上的监听进程无法证明属于本次受管 Tela 实例。",
                                 },
                             )
+                    if handoff is not None:
+                        required = {
+                            "MieTelaH3Models", "MieTelaRef2VAReferences", "MieTelaSegmentSamplerV1",
+                            "MieTelaPrepareContinuation", "LatentCut", "SaveLatent",
+                        }
+                        if not required.issubset(client.object_info()):
+                            raise HTTPException(409, {
+                                "code": "TELA_MIE_HOST_INCOMPATIBLE",
+                                "message": "已验证的 Mie-Tela 接续节点未在本机 H3 图宿主加载，请检查启动日志。",
+                            })
+                        resumed = handoff.handoff_resume(api_key)
+                        if resumed.get("pid") != listener_pid:
+                            raise HTTPException(409, {
+                                "code": "TELA_LISTENER_OWNERSHIP_UNVERIFIED", "message": "Mie-Tela 图宿主身份不一致。",
+                            })
                     break
             except HTTPException:
                 raise
@@ -750,6 +839,7 @@ def managed_tela_server(
 
         running_record = {**launched_record, "stage": "RUNNING"}
         _upsert_startup_record(platform_factory, startup_key, running_record)
+        ready_proven = True
 
         yield ManagedTelaInstance(
             startup_id=startup_id,
@@ -768,10 +858,15 @@ def managed_tela_server(
     finally:
         stop_hb.set()
         hb_thread.join(timeout=2)
-        try:
-            client.free_vram()
-        except Exception:
-            pass
+        if ready_proven:
+            try:
+                if handoff is not None:
+                    handoff.handoff_drain(api_key)
+                    client.free_models()
+                else:
+                    client.free_vram()
+            except Exception:
+                pass
         try:
             if group is not None:
                 ev = group.terminate(timeout=15)
@@ -796,55 +891,40 @@ def managed_tela_server(
                 except Exception:
                     pass
 
-        if stopped_cleanly and os.name == "nt":
-            # Verify loopback port is released too.
-            port_deadline = time.monotonic() + 5.0
-            while time.monotonic() < port_deadline:
-                try:
-                    if not windows_port_listeners(port):
-                        break
-                except Exception:
-                    break
-                time.sleep(0.1)
+        if stopped_cleanly and os.name == "nt" and group is not None:
+            # A terminate receipt alone does not prove this recorded instance
+            # and its loopback transport are both gone.
+            stopped_cleanly = _await_windows_exit({
+                "pid": pid, "birth": birth, "job_name": job_name, "port": port,
+            })
 
-        final_stage = "STOPPED" if stopped_cleanly else "RECONCILE_REQUIRED"
+        effective_owner = lease_owner if acquired_here else borrowed_owner
+        needs_reconcile = not stopped_cleanly or bool(hb_errors)
+        if not needs_reconcile and acquired_here and lease_id:
+            try:
+                with platform_factory.begin() as db:
+                    scheduler.release(db, lease_id, lease_owner)
+            except Exception as exc:
+                logger.warning("tela_lease_release_failed lease_id=%s err=%s", lease_id, exc)
+                needs_reconcile = True
+        if needs_reconcile:
+            # A borrowed RelayVSR lease must not be released by its outer
+            # owner while there is no proof our child renderer is gone.
+            _mark_lease_pending(platform_factory, lease_id or "", effective_owner or "", startup_key)
+        else:
+            _clear_runtime_state(Path(settings.data_dir))
+
         try:
             _upsert_startup_record(
                 platform_factory,
                 startup_key,
                 {
                     **record_base,
-                    "stage": final_stage,
+                    "stage": "RECONCILE_REQUIRED" if needs_reconcile else "STOPPED",
                     "process": {"pid": pid, "birth": birth, "job_name": job_name},
-                    "stopped_at": utcnow().isoformat(),
+                    **({"reconcile_reason": "PROCESS_OR_LEASE_STATE_UNPROVEN"} if needs_reconcile
+                       else {"stopped_at": utcnow().isoformat()}),
                 },
             )
         except Exception:
             pass
-
-        if stopped_cleanly:
-            _clear_runtime_state(Path(settings.data_dir))
-            if acquire_lease and lease_id:
-                try:
-                    with platform_factory.begin() as db:
-                        if hb_errors:
-                            lease = db.get(
-                                __import__("shine.comfyops.models", fromlist=["ResourceLease"]).ResourceLease,
-                                lease_id,
-                            )
-                            if lease is not None:
-                                lease.status = "RECONCILE_REQUIRED"
-                        else:
-                            scheduler.release(db, lease_id, lease_owner)
-                except Exception as exc:
-                    logger.warning("tela_lease_release_failed lease_id=%s err=%s", lease_id, exc)
-        elif acquire_lease and lease_id:
-            try:
-                from shine.comfyops.models import ResourceLease
-
-                with platform_factory.begin() as db:
-                    lease = db.get(ResourceLease, lease_id)
-                    if lease is not None and lease.status == "ACTIVE":
-                        lease.status = "RECONCILE_REQUIRED"
-            except Exception:
-                pass

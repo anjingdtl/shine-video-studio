@@ -133,6 +133,7 @@ def submit_prepared_prompt(
     idempotency_key: str,
     prompt_sha256: str,
     extra_data: dict[str, Any] | None = None,
+    render_provider: str = RenderProvider.COMFYUI.value,
 ) -> ComfySubmission:
     """Submit exactly once after the caller has committed the graph intent."""
     metadata = dict(extra_data or {})
@@ -141,7 +142,7 @@ def submit_prepared_prompt(
         "idempotency_key": idempotency_key,
         "prompt_sha256": prompt_sha256,
         "prompt_graph_sha256": prepared.prompt_graph_sha256,
-        "provider": RenderProvider.COMFYUI.value,
+        "provider": render_provider,
     }
     body = client.queue_prompt(prepared.prompt, extra_data=metadata)
     return ComfySubmission(

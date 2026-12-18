@@ -682,6 +682,68 @@ def test_resume_requeues_only_series_incomplete_job_without_attempt(api):
         assert event.payload["external_submission"] == "NOT_SENT_PROVEN"
 
 
+@pytest.mark.parametrize("tamper_hidden_binding", [False, True])
+def test_resume_uses_saved_master_identity_not_the_pruned_h3_projection(api, tamper_hidden_binding):
+    from shine.models import Shot
+    from shine.schemas import ShotBindingInput
+    from shine.services import manifest_from_shot_bindings, set_shot_bindings
+
+    client, factory, settings = api
+    studio = _studio(client, shots=1)
+    prop = upload_asset(
+        client, studio["project"], content=PNG + b"-background",
+        filename="窗台摆件.png", role="prop", entity_id="窗台摆件",
+    )
+    approve_lock(client, prop["id"])
+    shot_id = studio["shots"][0]["id"]
+    with factory.begin() as db:
+        shot = db.get(Shot, shot_id)
+        shot.spec = {**shot.spec, "camera": {**shot.spec["camera"], "focus_subject": "the performer"}}
+        set_shot_bindings(
+            db, db.get(Project, studio["project"]), shot,
+            [ShotBindingInput(asset_id=studio["subject"]["id"], use_as="subject", role="CHAR_A", ordinal=0),
+             ShotBindingInput(asset_id=prop["id"], use_as="picture", role="窗台摆件", ordinal=1)],
+            actor="worker:material", mark_explicit=False,
+        )
+    with factory() as db:
+        shot = db.get(Shot, shot_id)
+        assert {binding.asset_id for binding in shot.bindings} == {studio["subject"]["id"], prop["id"]}
+        assert {item.asset_id for item in manifest_from_shot_bindings(db, shot)} == {studio["subject"]["id"]}
+
+    _, package = _plan_and_package(client, studio, target_seconds=60)
+    _confirm_package(client, package["id"])
+    response = client.post(
+        f"/api/v1/projects/{studio['project']}/production-runs",
+        json={"package_id": package["id"]}, headers=LOCAL,
+    )
+    assert response.status_code == 201, response.text
+    run_id = response.json()["id"]
+    _advance(factory, settings, run_id)
+    with factory.begin() as db:
+        batch = db.scalar(select(ProductionRunBatch).where(ProductionRunBatch.run_id == run_id))
+        series = db.get(ProductionSeries, batch.series_id)
+        item = db.scalar(select(ProductionSeriesItem).where(ProductionSeriesItem.series_id == series.id))
+        assert not db.get(Job, item.job_id).attempts
+        series.status = "NEEDS_REVIEW"
+        series.failure_code = "SERIES_INCOMPLETE"
+        series.finalization_state = "RELEASED"
+        series.worker_id = None
+        series.lease_expires_at = None
+        series.lease_id = None
+        batch.status = "BLOCKED"
+        batch.failure_code = "SERIES_INCOMPLETE"
+        episode = db.get(ProductionRunEpisode, batch.episode_row_id)
+        episode.status = "BLOCKED"
+        episode.blocker_code = "SERIES_INCOMPLETE"
+        db.get(ProductionRun, run_id).status = "NEEDS_REVIEW"
+        if tamper_hidden_binding:
+            shot = db.get(Shot, shot_id)
+            db.delete(next(binding for binding in shot.bindings if binding.asset_id == prop["id"]))
+
+    expected = "NEEDS_REVIEW" if tamper_hidden_binding else "RUNNING"
+    assert runner.resume_run(factory, run_id, actor="local-user") == expected
+
+
 def test_resume_supersedes_changed_queued_request_without_attempt(api):
     client, factory, settings = api
     studio, package, run = _start_subject_picture_mapping_run(api)

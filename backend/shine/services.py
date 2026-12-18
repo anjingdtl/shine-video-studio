@@ -2997,6 +2997,7 @@ def make_render_request(
             shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
             shots_non_ref2va=[shot_label] if shot_mode != "Ref2VA" else None,
             shots_with_motion_loras=[shot_label] if motion_resolution.get("motion_loras") else None,
+            frozen_tela_runtime=frozen_tela_runtime,
         )
         if tela_blockers:
             raise HTTPException(409, detail={
@@ -3016,20 +3017,50 @@ def make_render_request(
             # reaches new plans.
             tela_runtime = {str(key): value for key, value in dict(frozen_tela_runtime).items()}
         else:
-            from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+            from shine.tela.binding import preferred_frozen_h3_runtime, tela_machine_readiness
 
-            tela_runtime = frozen_h3_runtime(tela_machine_readiness(db, settings))
-        workflow_hash = _digest({
-            "schema": "tela-h3-ref2va-v1",
-            "mode": shot_mode,
-            "variant": strategy.model_variant_id if strategy is not None else "h3-ref2va-int8-convrot",
-            "accelerator": strategy.accelerator_id if strategy is not None else "native20",
-            "width": out_w,
-            "height": out_h,
-            "fps": out_fps,
-            "frames": align_h3_frame_count(spec.duration_target_s),
-            "runtime": tela_runtime,
-        })
+            tela_runtime = preferred_frozen_h3_runtime(tela_machine_readiness(db, settings))
+        from shine.tela.mie_graph import MIE_TELA_PROTOCOL, compile_mie_ref2va_graph
+
+        if tela_runtime.get("protocol") == MIE_TELA_PROTOCOL:
+            from shine.comfy.client import ComfyWorkflowError
+            from shine.foundation.h3 import (
+                continuity_first_frame_guide_slot,
+                render_reference_counts,
+                request_tail_inputs,
+            )
+
+            tail_inputs = request_tail_inputs(
+                tail_latent=real_take and _shot_is_continued_from(db, project.id, shot),
+                hold_latent=hold_latent is not None, duration_s=spec.duration_target_s,
+            )
+            try:
+                compiled_strategy_graph = compile_mie_ref2va_graph(
+                    tela_runtime, **render_reference_counts(manifest),
+                    render_frames=align_h3_frame_count(spec.duration_target_s),
+                    hold_tail=hold_latent is not None, save_tail=bool(tail_inputs.get("tail_latent")),
+                    frame_pin=(None if hold_latent else
+                               continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)),
+                    fps=float(out_fps),
+                )
+            except ComfyWorkflowError as exc:
+                raise HTTPException(409, {"code": exc.details.get("code"), "message": str(exc)}) from exc
+            if any(row.use_as.value == "video" and row.soundtrack for row in manifest):
+                raise HTTPException(409, {"code": "TELA_MIE_VIDEO_SOUNDTRACK_UNSUPPORTED",
+                                          "message": "Tela 不使用参考视频的内嵌音轨；请另绑声音参考或选 ComfyUI。"})
+            workflow_hash = compiled_strategy_graph.graph_sha256
+        else:
+            workflow_hash = _digest({
+                "schema": "tela-h3-ref2va-v1",
+                "mode": shot_mode,
+                "variant": strategy.model_variant_id if strategy is not None else "h3-ref2va-int8-convrot",
+                "accelerator": strategy.accelerator_id if strategy is not None else "native20",
+                "width": out_w,
+                "height": out_h,
+                "fps": out_fps,
+                "frames": align_h3_frame_count(spec.duration_target_s),
+                "runtime": tela_runtime,
+            })
 
     from shine.comfy.vram_guard import nominal_frame_count as _nominal_frames
 

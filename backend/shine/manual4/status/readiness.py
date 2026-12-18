@@ -743,7 +743,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
         phase_label = "已暂停，可随时恢复继续"
     elif run.status == "CANCEL_REQUESTED":
         phase = "CANCEL_REQUESTED"
-        phase_label = "正在等待当前镜落盘后安全取消"
+        phase_label = "正在取消并等待渲染器安全收尾，已生成的成片会保留"
     elif run.status == "NEEDS_REVIEW":
         phase = "NEEDS_REVIEW"
         phase_label = "存在未知结果镜头，等待人工对账"
@@ -755,7 +755,7 @@ def build_m4_run_progress(db: Session, project_id: str) -> dict[str, Any] | None
         phase_label = "批次存在失败镜头"
     elif in_progress is not None and in_progress.status == "SUBMITTING":
         phase = "SUBMITTING"
-        phase_label = "正在提交参考与提示词到 ComfyUI"
+        phase_label = "正在向渲染器提交参考与提示词"
     elif in_progress is not None and in_progress.status == "RUNNING":
         phase = "RENDERING"
         phase_label = "H3 正在渲染视频"

@@ -175,7 +175,7 @@ export const continuityLabels: Record<string, string> = {
   SOFT_REFERENCE_CONTINUITY: '软连续（参考上一镜）',
   HARD_FRAME_ANCHOR_CONTINUITY: '硬连续（锚定上一镜尾帧）',
   soft: '软连续（参考上一镜）', hard: '硬连续（锚定上一镜尾帧）',
-  last_frame: '软连续：参考上一镜末帧', cut: '独立镜头（不承接）',
+  last_frame: '钉住续写：保留上一镜原始尾段', cut: '独立镜头（不承接）',
   hard_frame_anchor: '硬连续：锚定上一镜末帧（能力待验证）',
   video_reference: '视频参考连续（传输未验收）',
 };
@@ -343,6 +343,7 @@ export const auditEventLabels: Record<string, string> = {
   EXISTING_COMFY_INSTALLATION_ADOPTED: '收编已有 ComfyUI',
   EXISTING_COMFY_INSTALLATION_VERIFIED: '核验已有 ComfyUI',
   TELA_RUNTIME_BOUND: '绑定可选 Tela 推理后端', TELA_RUNTIME_UNBOUND: '解除 Tela 推理后端绑定',
+  TELA_MIE_PACKAGE_PREPARED: '已整备和校验 Mie-Tela 钉住续写适配器',
   TELA_SUBMIT_INTENT: '记录 Tela 提交意图', TELA_SUBMITTED: '已提交至本地 Tela 服务',
   TELA_RECONCILIATION_UNCERTAIN: 'Tela 实例对账结果不确定，保留待核对',
   TELA_RUNTIME_CHANGED: 'Tela 运行时与冻结计划不一致，拒绝提交',

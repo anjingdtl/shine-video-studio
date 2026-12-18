@@ -210,13 +210,33 @@ def _attempt_idempotency_key(job_key: str, attempt_no: int) -> str:
     return f"{job_key}:attempt:{attempt_no}"
 
 
-def _settle_run(db, run: M4ProductionRun, jobs: list[M4Job], *, recovering: bool = False) -> None:
-    """Apply control requests at a shot boundary, keeping unsettled work reviewable."""
+def _settle_run(
+    db, run: M4ProductionRun, jobs: list[M4Job], *,
+    recovering: bool = False, confirmed_cancelled_job_id: str | None = None,
+) -> None:
+    """Settle one owned run after its renderer context exits; missing outcomes stay reviewable."""
     now = m4_utcnow()
     if run.status == "CANCEL_REQUESTED":
         cancel_queued_m4_jobs(jobs, now)
     for job in jobs:
         if job.status not in M4_IN_FLIGHT_JOB_STATUSES:
+            continue
+        if run.status == "CANCEL_REQUESTED" and job.id == confirmed_cancelled_job_id:
+            # The same live submission acknowledged cancellation (or never sent),
+            # and the managed renderer context has already proven safe exit.
+            job.status = "CANCELLED"
+            job.failure_code = None
+            job.failure_detail = None
+            job.state_version += 1
+            job.updated_at = now
+            for attempt in db.scalars(select(M4JobAttempt).where(
+                M4JobAttempt.job_id == job.id,
+                M4JobAttempt.status.in_(("SUBMITTING", "RUNNING")),
+            )):
+                attempt.status = "CANCELLED"
+                attempt.error_code = None
+                attempt.error_detail = None
+                attempt.updated_at = now
             continue
         job.status = "NEEDS_REVIEW"
         job.failure_code = job.failure_code or "M4_WORKER_CRASHED_IN_FLIGHT"
@@ -1114,8 +1134,9 @@ def _execute_single_job(
                     for item in raw_style_loras
                 )
 
-        # A shot that continues the previous one adds no picture slot: it holds that shot's tail.
-        guide_slot = None
+        # Opening-image anchors are explicit frozen slots, not inferred from older notes.
+        # A raw-tail continuation never has an opening-image slot.
+        guide_slot = snap_item.get("first_frame_guide_slot")
         total_vid_count = len(vid_items) + len(continuity_video_items)
         user_video_soundtracks = tuple(
             idx for idx, item in enumerate(vid_items) if item.get("soundtrack")
@@ -1124,7 +1145,7 @@ def _execute_single_job(
             stub_img_count = (
                 (2 if shot_generation_mode == "FL2VA" else 1)
                 if is_fl2va_shot
-                else (len(img_items) + len(continuity_image_items) + (1 if guide_slot is not None else 0))
+                else (len(img_items) + len(continuity_image_items))
             )
             stub_decision = decide_low_vram_attention(
                 width=width,
@@ -1331,7 +1352,12 @@ def _execute_single_job(
                     eff_refs = [chosen_first_ref]
                     if shot_generation_mode == "FL2VA" and eff_last_frame_ref is None:
                         raise H3ExecutionError("FL2VA_FRAME_SLOT_MISSING", "FL2VA 缺少尾帧图片。")
+            from shine.foundation.h3 import MIE_TELA_PROTOCOL
+
+            frozen_runtime = snap_item.get("tela_runtime") or {}
+            mie = frozen_runtime.get("protocol") == MIE_TELA_PROTOCOL
             h3_req = H3ExecutionRequest(
+                tela_runtime=frozen_runtime if mie else None,
                 generation_mode=shot_generation_mode,  # type: ignore[arg-type]
                 last_frame_reference=eff_last_frame_ref,
                 prompt_text=prompt_text,
@@ -1376,7 +1402,6 @@ def _execute_single_job(
                 if active_tela_client is None:
                     raise H3ExecutionError("M4_TELA_CLIENT_UNAVAILABLE", "Tela 客户端不可用。")
 
-                frozen_runtime = snap_item.get("tela_runtime") or {}
                 if frozen_runtime and tela_instance is not None:
                     from shine.foundation.h3 import h3_runtime_drift
 
@@ -1407,26 +1432,42 @@ def _execute_single_job(
                         cur = cdb.get(M4ProductionRun, run_info["id"])
                         return bool(cur and cur.status in {"CANCEL_REQUESTED", "CANCELLED"})
 
-                tela_work = m4_root / "tela-work"
-                tela_work.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=tela_work, prefix=f"job-{job_id[:8]}-") as tdir:
-                    receipt = run_tela_h3_ref2va(
-                        active_tela_client,
-                        h3_req,
-                        work_dir=Path(tdir),
-                        instance_startup_id=str(getattr(tela_instance, "startup_id", "injected-tela")),
-                        config_sha256=str(
-                            getattr(tela_instance, "config_sha256", snap_item.get("recipe_sha256") or "")
-                        ),
-                        model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
-                        on_before_submit=_tela_before_submit,
-                        on_submitted=_persist_submitted,
-                        on_heartbeat=lambda: heartbeat_m4_worker(
-                            m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"]
-                        ),
-                        should_cancel=_tela_should_cancel,
-                        timeout_s=render_timeout_s,
+                if mie:
+                    from shine.foundation.h3 import assert_tela_instance_ownership
+
+                    def _mie_heartbeat() -> None:
+                        assert_tela_instance_ownership(platform_factory, tela_instance)
+                        heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"])
+
+                    _mie_heartbeat()
+                    receipt = ComfyH3Executor().execute(
+                        active_tela_client, h3_req,
+                        on_before_submit=_persist_submit_intent, on_submitted=_persist_submitted,
+                        object_info=object_info, poll_timeout_s=render_timeout_s, poll_interval_s=0.5,
+                        should_cancel=_tela_should_cancel, on_heartbeat=_mie_heartbeat,
                     )
+                    _mie_heartbeat()
+                else:
+                    tela_work = m4_root / "tela-work"
+                    tela_work.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=tela_work, prefix=f"job-{job_id[:8]}-") as tdir:
+                        receipt = run_tela_h3_ref2va(
+                            active_tela_client,
+                            h3_req,
+                            work_dir=Path(tdir),
+                            instance_startup_id=str(getattr(tela_instance, "startup_id", "injected-tela")),
+                            config_sha256=str(
+                                getattr(tela_instance, "config_sha256", snap_item.get("recipe_sha256") or "")
+                            ),
+                            model_identity=(getattr(tela_instance, "spec", None) or {}).get("model_identity"),
+                            on_before_submit=_tela_before_submit,
+                            on_submitted=_persist_submitted,
+                            on_heartbeat=lambda: heartbeat_m4_worker(
+                                m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"]
+                            ),
+                            should_cancel=_tela_should_cancel,
+                            timeout_s=render_timeout_s,
+                        )
             else:
                 if comfy_client is None:
                     raise H3ExecutionError("M4_COMFY_CLIENT_UNAVAILABLE", "ComfyUI 客户端不可用。")
@@ -1442,6 +1483,8 @@ def _execute_single_job(
             oom_fallback_triggered = bool(receipt.oom_fallback_triggered)
             low_vram_attention_used = receipt.low_vram_attention_used
             heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_info["id"])
+            if receipt.status == "cancelled":
+                return "CANCEL_ACK"
             if receipt.status == "timeout":
                 pid_note = f"（prompt_id={receipt.prompt_id or prompt_id}）" if (receipt.prompt_id or prompt_id) else ""
                 base_msg = receipt.error or "ComfyUI 轮询超时，需要核对队列与历史。"
@@ -1652,6 +1695,7 @@ def _execute_single_job(
                     "is_mock": is_mock_run,
                     "oom_fallback_triggered": oom_fallback_triggered,
                     "low_vram_attention_used": low_vram_attention_used,
+                    **({"tela_runtime": snap_item["tela_runtime"]} if snap_item.get("tela_runtime") else {}),
                     **({"upscale": upscale_provenance} if upscale_provenance is not None else {}),
                 },
             )
@@ -1676,6 +1720,7 @@ def execute_next_m4_run(
 
     run_info, items_by_shot, queued_job_ids = _load_run_context(m4_factory, run_id)
     heartbeat_m4_worker(m4_factory, worker_id, status="RUNNING", current_run_id=run_id)
+    confirmed_cancelled_job_id: str | None = None
 
     try:
         if video_stub is not None or run_info["provider"] == "mock":
@@ -1730,6 +1775,10 @@ def execute_next_m4_run(
 
                 from shine.foundation.h3 import managed_tela_server
 
+                frozen_tela = next(
+                    (item.get("tela_runtime") for item in items_by_shot.values() if item.get("tela_runtime")),
+                    None,
+                )
                 tela_ctx = (
                     nullcontext(None)
                     if tela_client is not None
@@ -1740,8 +1789,10 @@ def execute_next_m4_run(
                         owner=f"m4:tela-{worker_id[:16]}-{run_id[:8]}-{uuid4().hex[:8]}",
                         on_lease_acquired=_on_lease,
                         on_heartbeat=_on_hb,
+                        **({"frozen_runtime": frozen_tela} if frozen_tela else {}),
                     )
                 )
+                cancel_receipt_job_id: str | None = None
                 with tela_ctx as tela_inst:
                     for jid in queued_job_ids:
                         with m4_factory() as db:
@@ -1762,8 +1813,14 @@ def execute_next_m4_run(
                             platform_factory=platform_factory,
                             settings=settings,
                         )
+                        if outcome == "CANCEL_ACK":
+                            cancel_receipt_job_id = jid
+                            break
                         if outcome in {"STOPPED", "NEEDS_REVIEW"}:
                             break
+                # If shutting down the owned renderer fails, control never
+                # reaches this assignment: keep the original unknown protection.
+                confirmed_cancelled_job_id = cancel_receipt_job_id
             else:
                 with managed_m4_comfyui(
                     platform_factory,
@@ -1823,7 +1880,9 @@ def execute_next_m4_run(
             r = db.get(M4ProductionRun, run_id)
             if r and r.worker_id == worker_id and r.status in M4_CLAIMED_RUN_STATUSES:
                 jobs = db.scalars(select(M4Job).where(M4Job.run_id == run_id)).all()
-                _settle_run(db, r, list(jobs))
+                _settle_run(
+                    db, r, list(jobs), confirmed_cancelled_job_id=confirmed_cancelled_job_id,
+                )
             if r and r.status == "FAILED":
                 now = m4_utcnow()
                 for qjob in db.scalars(select(M4Job).where(

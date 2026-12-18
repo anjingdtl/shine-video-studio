@@ -7,7 +7,6 @@ from __future__ import annotations
 import copy
 import json
 import threading
-import time
 
 import pytest
 from sqlalchemy import select
@@ -389,6 +388,9 @@ def test_non_continuous_scenes_run_concurrently_with_expected_exit_state_and_mem
     max_concurrent_drama = 0
     drama_contexts: dict[str, dict] = {}
     drama_call_count = 0
+    expected_parallel_sids = {"sec-02", "sec-03"}
+    ready_parallel_dramas = threading.Barrier(len(expected_parallel_sids))
+    rendezvoused_drama_sids: set[str] = set()
 
     def responder(messages, schema):
         nonlocal active_drama, max_concurrent_drama, drama_call_count
@@ -454,9 +456,16 @@ def test_non_continuous_scenes_run_concurrently_with_expected_exit_state_and_mem
                 active_drama += 1
                 if active_drama > max_concurrent_drama:
                     max_concurrent_drama = active_drama
-            time.sleep(0.08)
-            with lock:
-                active_drama -= 1
+            try:
+                if sid in expected_parallel_sids:
+                    # Both mocks must be in flight at once. A serial dispatcher still fails;
+                    # an arbitrary 80 ms sleep can miss overlap on a busy Windows host.
+                    ready_parallel_dramas.wait(timeout=8)
+                    with lock:
+                        rendezvoused_drama_sids.add(sid)
+            finally:
+                with lock:
+                    active_drama -= 1
             return {
                 "location": "钟表铺",
                 "time_of_day": "night",
@@ -490,6 +499,7 @@ def test_non_continuous_scenes_run_concurrently_with_expected_exit_state_and_mem
     state = client.get(f"/api/v1/projects/{project}/director/storyboard/state").json()
     assert state["status"] == "SUCCEEDED", json.dumps(state, ensure_ascii=False)
     # sec-02 & sec-03 ran concurrently in Wave 0 after sec-01 built SeriesArchitecture; sec-04 waited in Wave 1.
+    assert rendezvoused_drama_sids == expected_parallel_sids
     assert max_concurrent_drama >= 2
     assert drama_call_count == 4  # Zero duplicate calls: sec-02 & sec-03 reused from concurrent prefetch.
 

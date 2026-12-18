@@ -621,6 +621,13 @@ def _create_series_for_batch(
     policy = manifest.get("policy") or {}
     frozen_strategy = binding.get("strategy")
     pkg_provider = str(binding.get("provider") or "comfyui")
+    frozen_runtime = binding.get("tela_runtime")
+    if pkg_provider == "tela" and not frozen_runtime:
+        # Director packages made before native graph hosting explicitly used
+        # direct HTTP. Their future series must not enroll in Mie-Tela silently.
+        from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
+
+        frozen_runtime = frozen_h3_runtime(tela_machine_readiness(db, settings))
     profile = db.get(WorkflowProfile, binding.get("workflow_profile_id") or "")
     if profile is None and frozen_strategy is None:
         raise RunBlocked("WORKFLOW_PROFILE_MISSING")
@@ -674,6 +681,7 @@ def _create_series_for_batch(
                         if render_backend_blockers(
                             "tela", eff_contract, db, settings,
                             shots_non_ref2va=[shot_id] if eff_contract.generation_mode != "Ref2VA" else None,
+                            frozen_tela_runtime=frozen_runtime,
                         ):
                             raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH", shot_id) from None
                     elif strategy_blockers(eff_contract, db, settings):
@@ -684,6 +692,7 @@ def _create_series_for_batch(
             if render_backend_blockers(
                 "tela", strategy_contract, db, settings,
                 shots_non_ref2va=["package"] if strategy_contract.generation_mode != "Ref2VA" else None,
+                frozen_tela_runtime=frozen_runtime,
             ):
                 raise RunBlocked("STRATEGY_BLOCKED_AT_DISPATCH") from None
         elif strategy_blockers(strategy_contract, db, settings):
@@ -732,6 +741,7 @@ def _create_series_for_batch(
             db, project, in_order, body=body, settings=settings, offline=False,
             defer_first=defer_first,
             frozen_generation_by_shot=frozen_generation_by_shot or None,
+            frozen_tela_runtime=frozen_runtime,
         )
     except HTTPException as exc:
         from shine.h3.rulebook import summarize_rule_report
@@ -1699,9 +1709,12 @@ def _resume_safe_pre_submit_series(
         pinned_bindings = {
             str(row.get("asset_id")): row for row in (pinned_shot or {}).get("bindings", [])
         }
-        current_assets = {row.asset_id: db.get(Asset, row.asset_id) for row in manifest}
+        # The package freezes saved shot bindings, not the projected H3 slots.
+        # That projection omits off-screen people/props and may expand scene views.
+        # Identity compares the same saved masters; only slot checks use the projection.
+        current_assets = {row.asset_id: db.get(Asset, row.asset_id) for row in shot.bindings}
         if not pinned_bindings or set(pinned_bindings) != set(current_assets) or any(
-            asset is None or not asset.approved or not asset.locked
+            asset is None or asset.project_id != shot.project_id or not asset.approved or not asset.locked
             or asset.sha256 != pinned_bindings[asset_id].get("sha256")
             for asset_id, asset in current_assets.items()
         ):

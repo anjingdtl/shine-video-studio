@@ -1,3 +1,4 @@
+import { RenderEnginePicker } from '../shared/RenderEnginePicker';
 /**
  * V2 导演模式的按集状态卡与唯一开拍入口。
  *
@@ -412,6 +413,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   // overview.run.active 这一份裁决——它是后端 ACTIVE_RUN_STATUSES 的唯一投影；
   // 前端不再另抄一份状态清单，免得两处清单各自漂移。
   const running = Boolean(run && overview?.run?.active);
+  const runningPackage = running ? packages.find((row) => row.id === run?.package_id) : undefined;
+  const frozenRenderBackend = runningPackage?.binding?.provider === 'tela' ? 'tela' : 'comfyui';
 
   // 进度条只读两份既有事实：run 的 passed/total 与 job 台账正在渲染的任务；
   // 前端不自己累计进度，也不另设第二套判定（三原则）。
@@ -724,43 +727,21 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
         {/* 生产策略：模型版本 / 加速 / 二次精修 / 高清视频。参考素材和每一镜的工作流由系统自动安排。 */}
         <div className="strategy-picker">
           <p className="strategy-note">
-            所选模型、加速与二次精修作为 Ref2VA 镜头策略；纯空镜、安全尾帧续镜及首尾帧过渡镜头由分镜路由自动映射到
+            所选模型、加速与二次精修用于 Ref2VA；已确认的「钉住续写」继承上一镜原始尾段。需要独立首尾帧方案的镜头按实际分镜策略使用
             {options.fl2va?.available
               ? ` FL2VA 权重（${options.fl2va.variant_id} · ${options.fl2va.default_accelerator_id}，本机已就绪）。`
               : ' FL2VA 权重（本机未就绪时自动保持 Ref2VA）。'}
           </p>
-          <div className="strategy-row" role="radiogroup" aria-label="执行后端">
-            <span className="strategy-label">执行后端</span>
-            <button type="button" role="radio"
-              aria-checked={renderBackend === 'comfyui'}
-              className={`strategy-option${renderBackend === 'comfyui' ? ' active' : ''}`}
-              disabled={running || busy !== ''}
-              onClick={() => setRenderBackend('comfyui')}>
-              ComfyUI（默认 · 全功能）
-            </button>
-            <button type="button" role="radio"
-              aria-checked={renderBackend === 'tela'}
-              className={`strategy-option${renderBackend === 'tela' ? ' active' : ''}${telaBackendAvailable ? '' : ' not-ready'}`}
-              disabled={!telaBackendAvailable || running || busy !== ''}
-              title={telaBackendAvailable ? (telaBackendOption?.limitations?.[0] || '仅独立 Ref2VA（native20）') : (telaBackendOption?.blockers?.[0]?.message || '请先在基础配置绑定 Tela 并确认权重就绪')}
-              onClick={() => setRenderBackend('tela')}>
-              Tela 原生（仅独立 Ref2VA）
-              {!telaBackendAvailable && <em className="strategy-flag">未就绪</em>}
-            </button>
-          </div>
-          {renderBackend === 'tela' && (
-            <div className="notice" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12 }}>
-                Tela 仅支持全集均为独立 Ref2VA（native20、无续镜/尾帧接续、无 PDD8/二次精修/LoRA/产中超分）；含续镜的分集请使用 ComfyUI。
-              </span>
-              {(acceleratorId !== 'native20' || secondPassMode !== 'off' || upscale || styleLoras.length > 0) && (
-                <button type="button" className="btn-secondary" disabled={running || busy !== ''}
-                  onClick={() => { setVariantId('h3-ref2va-int8-convrot'); setAcceleratorId('native20'); setSecondPassMode('off'); setUpscale(false); setStyleLoras([]); }}>
-                  应用 Tela 基础配方（native20）
-                </button>
-              )}
-            </div>
-          )}
+          {running && !runningPackage ? <p className="strategy-note">当前批次已锁定，正在读取导演包的实际引擎。</p> : <RenderEnginePicker options={options.render_backends} value={running ? frozenRenderBackend : renderBackend}
+            locked={running} disabled={running || busy !== ''} onChange={setRenderBackend}
+            preset={(variantId !== 'h3-ref2va-int8-convrot' || acceleratorId !== 'native20' ||
+              secondPassMode !== 'off' || upscale || styleLoras.length > 0) && (
+              <button type="button" className="btn-secondary" disabled={running || busy !== ''}
+                onClick={() => { setVariantId('h3-ref2va-int8-convrot'); setAcceleratorId('native20'); setSecondPassMode('off'); setUpscale(false); setStyleLoras([]); }}>
+                使用 Tela 基础配方
+              </button>
+            )}
+          />}
           <div className="strategy-row" role="radiogroup" aria-label="模型版本">
             <span className="strategy-label">模型版本</span>
             {options.model_variants.map((row) => {

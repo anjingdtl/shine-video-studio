@@ -137,6 +137,8 @@ class MVSegmentRenderSpec:
     motion_loras: tuple[MotionLoraSpec, ...] = ()
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
+    tela_runtime: dict[str, Any] | None = None
+    tela_recipe_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -372,7 +374,11 @@ class MVNativeDriver:
         object_info: dict[str, Any] | None = None,
         poll_timeout_s: float = 1200.0,
         poll_interval_s: float = 1.0,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> MVSegmentRenderReceipt:
+        from shine.tela.mie_graph import MIE_TELA_PROTOCOL, compile_mie_ref2va_graph
+
+        mie = (spec.tela_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
         t0 = time.monotonic()
         actual_prompt_sha = hashlib.sha256(spec.prompt_text.encode("utf-8")).hexdigest()
         if actual_prompt_sha != spec.prompt_sha256:
@@ -444,22 +450,43 @@ class MVNativeDriver:
             threshold=spec.low_vram_attention_token_threshold,
             force_low_vram_attention=spec.force_low_vram_attention,
         )
-        compiled = compile_mv_ref2va_workflow(
-            image_count=len(images),
-            video_count=len(videos),
-            audio_lock_mode=lock_mode,
-            first_frame_guide_slot=spec.first_frame_guide_slot,
-            variant_id=spec.variant_id,
-            accelerator_id=spec.accelerator_id,
-            fps=fps_float,
-            object_info=object_info,
-            low_vram_attention=decision.enabled,
-            low_vram_decision=decision,
-            style_loras=spec.style_loras,
-            motion_loras=spec.motion_loras,
-            context_window=window_spec,
-            **hold_inputs,
-        )
+        if mie:
+            if (
+                lock_mode != "latent_mask" or spec.variant_id != INT8_VARIANT_ID or spec.accelerator_id != "native20"
+                or spec.motion_loras or spec.style_loras or window_spec is not None
+            ):
+                raise H3ExecutionError("TELA_MV_RECIPE_UNSUPPORTED", "冻结的 MV 配方不属于 Mie-Tela 锁音单窗。")
+            try:
+                compiled = compile_mie_ref2va_graph(
+                    spec.tela_runtime or {}, image_count=len(images), video_count=len(videos),
+                    render_frames=spec.window_plan.render_frames, fps=fps_float,
+                    fixed_audio=True, hold_tail=spec.hold_latent is not None,
+                    save_tail=spec.window_plan.render_frames >= MV_LATENT_HOLD_FRAMES,
+                    frame_pin=spec.first_frame_guide_slot,
+                    object_info=object_info,
+                )
+            except ComfyWorkflowError as exc:
+                raise H3ExecutionError(str(exc.details.get("code") or "TELA_MIE_GRAPH_INVALID"),
+                                       str(exc), exc.details) from exc
+            if spec.tela_recipe_sha256 != compiled.recipe_sha256:
+                raise H3ExecutionError("WORKFLOW_IDENTITY_CHANGED", "MV 的 Mie-Tela 实际配方与冻结计划不一致。")
+        else:
+            compiled = compile_mv_ref2va_workflow(
+                image_count=len(images),
+                video_count=len(videos),
+                audio_lock_mode=lock_mode,
+                first_frame_guide_slot=spec.first_frame_guide_slot,
+                variant_id=spec.variant_id,
+                accelerator_id=spec.accelerator_id,
+                fps=fps_float,
+                object_info=object_info,
+                low_vram_attention=decision.enabled,
+                low_vram_decision=decision,
+                style_loras=spec.style_loras,
+                motion_loras=spec.motion_loras,
+                context_window=window_spec,
+                **hold_inputs,
+            )
         validation = compiled.validated_against or {}
         if validation.get("missing_nodes") or validation.get("missing_inputs"):
             # The sequential inputs only exist from 0.48.0; an older renderer is short of the
@@ -490,9 +517,10 @@ class MVNativeDriver:
                 {"validation": validation},
             )
 
-        uploaded_refs: dict[str, str] = {
-            "tail_latent_prefix": f"{MV_TAIL_LATENT_PREFIX}/{_safe_name(spec.job_id or spec.idempotency_key)}",
-        }
+        uploaded_refs: dict[str, str] = {}
+        if "tail_latent_prefix" in compiled.parameter_map:
+            take = _safe_name(spec.job_id or spec.idempotency_key)
+            uploaded_refs["tail_latent_prefix"] = f"{MV_TAIL_LATENT_PREFIX}/{take}"
         img_idx = 0
         vid_idx = 0
         for ref, raw in loaded_refs:
@@ -561,10 +589,14 @@ class MVNativeDriver:
             except ComfyWorkflowError as exc:
                 raise H3ExecutionError("WORKFLOW_PARAMETER_ERROR", str(exc), details=exc.details) from exc
 
+            if should_cancel is not None and should_cancel():
+                return MVSegmentRenderReceipt("cancelled", None, prepared.prompt_graph_sha256,
+                                              current_compiled.recipe_sha256)
             if on_before_submit is not None:
                 on_before_submit(prepared.prompt_graph_sha256, current_compiled.recipe_sha256, prepared.prompt)
 
-            prepare_renderer_unet_family(client, "Ref2VA")
+            if not mie:
+                prepare_renderer_unet_family(client, "Ref2VA")
             final_graph_sha = prepared.prompt_graph_sha256
             try:
                 submission = submit_prepared_prompt(
@@ -573,6 +605,7 @@ class MVNativeDriver:
                     idempotency_key=current_idempotency_key,
                     prompt_sha256=spec.prompt_sha256,
                     extra_data=spec.extra_data,
+                    **({"render_provider": "tela"} if mie else {}),
                 )
             except ComfySubmissionUncertain:
                 # The ACK was lost, not necessarily the prompt.  The submit intent (graph hash
@@ -600,18 +633,23 @@ class MVNativeDriver:
                     error_code=getattr(exc, "code", "COMFY_SUBMIT_FAILED"),
                     error=str(exc),
                     elapsed_seconds=round(time.monotonic() - t0, 2),
-                    low_vram_attention_used=current_decision.enabled,
+                    low_vram_attention_used=None if mie else current_decision.enabled,
                     oom_fallback_triggered=fallback_triggered,
                 )
 
-            record_renderer_unet_family(client, "Ref2VA")
+            if not mie:
+                record_renderer_unet_family(client, "Ref2VA")
             prompt_id = submission.prompt_id
             if on_submitted is not None:
                 on_submitted(prompt_id)
 
             deadline = time.monotonic() + poll_timeout_s
             outcome = "running"
+            cancelled = False
             while time.monotonic() < deadline:
+                if not cancelled and should_cancel is not None and should_cancel():
+                    client.interrupt()
+                    cancelled = True
                 if on_heartbeat is not None:
                     on_heartbeat()
                 _, state, rec = reconcile_submission(
@@ -621,13 +659,16 @@ class MVNativeDriver:
                     idempotency_key=current_idempotency_key,
                 )
                 if state in {"completed", "completed_without_output", "failed"}:
+                    if cancelled:
+                        return MVSegmentRenderReceipt("cancelled", prompt_id, final_graph_sha,
+                                                      current_compiled.recipe_sha256)
                     outcome = state
                     history_rec = rec
                     break
                 time.sleep(poll_interval_s)
             else:
                 return MVSegmentRenderReceipt(
-                    status="timeout",
+                    status="cancelled" if cancelled else "timeout",
                     prompt_id=prompt_id,
                     prompt_graph_sha256=final_graph_sha,
                     workflow_recipe_sha256=current_compiled.recipe_sha256,
@@ -635,7 +676,7 @@ class MVNativeDriver:
                     error_code="COMFY_RENDER_TIMEOUT",
                     error=f"ComfyUI MV 渲染在 {int(poll_timeout_s)} 秒内未完成，需对账确认。",
                     elapsed_seconds=round(time.monotonic() - t0, 2),
-                    low_vram_attention_used=current_decision.enabled,
+                    low_vram_attention_used=None if mie else current_decision.enabled,
                     oom_fallback_triggered=fallback_triggered,
                 )
 
@@ -644,7 +685,8 @@ class MVNativeDriver:
                 err_code = comfy_history_error_code(err_info)
                 err_msg = format_comfy_history_error(err_info) or "ComfyUI MV 渲染失败。"
                 if (
-                    spec.retry_on_oom_with_low_vram
+                    not mie
+                    and spec.retry_on_oom_with_low_vram
                     and not current_decision.enabled
                     and not fallback_triggered
                     and is_cuda_oom_error(err_info)
@@ -688,7 +730,7 @@ class MVNativeDriver:
                     error=err_msg,
                     error_details=err_info,
                     elapsed_seconds=round(time.monotonic() - t0, 2),
-                    low_vram_attention_used=current_decision.enabled,
+                    low_vram_attention_used=None if mie else current_decision.enabled,
                     oom_fallback_triggered=fallback_triggered,
                 )
             break
@@ -703,7 +745,7 @@ class MVNativeDriver:
                 error_code="COMFY_VIDEO_OUTPUT_MISSING",
                 error="ComfyUI 返回完成但缺少历史输出记录。",
                 elapsed_seconds=round(time.monotonic() - t0, 2),
-                low_vram_attention_used=current_decision.enabled,
+                low_vram_attention_used=None if mie else current_decision.enabled,
                 oom_fallback_triggered=fallback_triggered,
             )
 
@@ -765,7 +807,7 @@ class MVNativeDriver:
             measured_duration_s=float(trimmed["duration_s"]),
             model_identity=dict(current_compiled.model_identity),
             elapsed_seconds=round(time.monotonic() - t0, 2),
-            low_vram_attention_used=current_decision.enabled,
+            low_vram_attention_used=None if mie else current_decision.enabled,
             oom_fallback_triggered=fallback_triggered,
             seam_analysis=seam_payload,
         )
