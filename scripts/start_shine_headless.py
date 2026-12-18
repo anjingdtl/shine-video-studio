@@ -381,8 +381,9 @@ def main(argv: list[str] | None = None) -> int:
         "SHINE_RENDER_PROVIDER": provider,
         "SHINE_COMFYUI_URL": f"http://127.0.0.1:{args.comfy_port}",
         "SHINE_ENABLE_LOCAL_EXECUTION": "1",
+        "SHINE_ALLOW_NON_LOOPBACK_API": "1",
         "SHINE_API_TOKEN_SHA256": token_sha,
-        "SHINE_OPERATOR_ID": "colab-agent",
+        "SHINE_OPERATOR_ID": "colab-operator",
         "SHINE_OPERATOR_TOKEN_SHA256": token_sha,
     })
     if args.comfy_python:
@@ -429,7 +430,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[3/4] Starting Shine API on {api_url} ...")
     api_proc = _spawn_logged(
-        [sys.executable, "-m", "uvicorn", "shine.main:app", "--host", "127.0.0.1", "--port", str(api_port)],
+        [
+            sys.executable, "-m", "uvicorn", "shine.main:app",
+            "--host", "127.0.0.1", "--port", str(api_port), "--no-proxy-headers",
+        ],
         cwd=REPO_ROOT,
         env=env,
         log_path=logs_dir / "api.log",

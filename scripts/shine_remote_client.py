@@ -52,6 +52,9 @@ class ShineRemoteClient:
     def system_status(self) -> dict[str, Any]:
         return self._json(self._client.get("/api/v1/system/status"))
 
+    def tela_status(self) -> dict[str, Any]:
+        return self._json(self._client.get("/api/v1/setup/tela"))
+
     def list_projects(self) -> list[dict[str, Any]]:
         return self._json(self._client.get("/api/v1/projects"))
 
@@ -73,7 +76,7 @@ class ShineRemoteClient:
         entity_id: str | None = None,
     ) -> dict[str, Any]:
         content = file_path.read_bytes()
-        data = {"kind": kind, "role": role}
+        data = {"asset_kind": kind, "role": role}
         if entity_id:
             data["entity_id"] = entity_id
         asset = self._json(
@@ -84,8 +87,24 @@ class ShineRemoteClient:
             )
         )
         asset_id = asset["id"]
-        self._json(self._client.post(f"/api/v1/assets/{asset_id}/approve", json={"actor": "colab-agent"}))
-        return self._json(self._client.post(f"/api/v1/assets/{asset_id}/lock", json={"actor": "colab-agent"}))
+        for action, suffix in (("asset_approve", "approve"), ("asset_lock", "lock")):
+            grant = self._json(
+                self._client.post(
+                    "/api/v1/preparation/approval-grants",
+                    json={"action": action, "target_id": asset_id},
+                )
+            )
+            asset = self._json(
+                self._client.post(
+                    f"/api/v1/assets/{asset_id}/{suffix}",
+                    json={
+                        "grant_id": grant["grant_id"],
+                        "snapshot": grant["snapshot"],
+                        "evidence": "colab-operator",
+                    },
+                )
+            )
+        return asset
 
     def freeze_style(
         self,
@@ -96,17 +115,19 @@ class ShineRemoteClient:
     ) -> dict[str, Any]:
         draft = {
             "film_type": film_type,
-            "visual_style": visual_style,
+            "photography_language": visual_style,
+            "shot_blocking": "Grounded single-camera blocking with clear spatial continuity",
             "color_palette": "Warm tungsten highlights with cool slate shadows",
-            "lighting_style": "Motivated practical soft key with gentle rim light",
-            "camera_grammar": "Steady medium shot, subtle natural push-in",
-            "audio_style": "Clean natural room ambience, synced foley",
+            "lighting_tone": "Motivated practical soft key with gentle rim light",
+            "lens_texture": "35mm anamorphic cinema lens, organic film grain, shallow depth of field",
+            "editing_rhythm": "Measured narrative pacing with clean motivated cuts",
+            "sound_performance": "Clean natural room ambience, synced foley, realistic voice presence",
         }
-        self._json(self._client.put(f"/api/v1/projects/{project_id}/style-draft", json=draft))
+        self._json(self._client.put(f"/api/v1/projects/{project_id}/style/draft", json=draft))
         return self._json(
             self._client.post(
-                f"/api/v1/projects/{project_id}/style-freeze",
-                json={"approved_by": "colab-agent", "approval_note": "remote agent production"},
+                f"/api/v1/projects/{project_id}/style/freeze",
+                json={"approval_note": "remote operator production"},
             )
         )
 
@@ -119,37 +140,45 @@ class ShineRemoteClient:
         duration_s: float,
         bindings: list[dict[str, Any]],
         dialogue: list[dict[str, Any]] | None = None,
-        width: int = 1280,
-        height: int = 720,
     ) -> dict[str, Any]:
         shot = self._json(
             self._client.post(
                 f"/api/v1/projects/{project_id}/shots",
                 json={
                     "name": name,
-                    "scene_id": "scene-1",
-                    "order_index": 1,
                     "spec": {
-                        "scene_summary": scene_summary,
-                        "duration_s": duration_s,
+                        "story_beat": scene_summary,
+                        "duration_target_s": max(4.0, float(duration_s)),
                         "camera": {"shot_size": "medium shot", "movement": "slow push in"},
                         "dialogue": dialogue or [],
-                        "output_width": width,
-                        "output_height": height,
                     },
+                    "bindings": bindings,
                 },
-            )
-        )
-        self._json(
-            self._client.put(
-                f"/api/v1/shots/{shot['id']}/bindings",
-                json={"bindings": bindings},
             )
         )
         return shot
 
-    def create_job(self, shot_id: str, *, seed: int = 42) -> dict[str, Any]:
-        return self._json(self._client.post(f"/api/v1/shots/{shot_id}/jobs", json={"seed": seed}))
+    def create_job(
+        self,
+        project_id: str,
+        shot_id: str,
+        *,
+        provider: str = "tela",
+        width: int = 672,
+        height: int = 384,
+        fps: int = 24,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "shot_id": shot_id,
+            "provider": provider,
+            "output": {"width": width, "height": height, "fps": fps},
+        }
+        if provider == "tela":
+            payload["generation_strategy"] = {
+                "variant_id": "h3-ref2va-int8-convrot",
+                "accelerator_id": "native20",
+            }
+        return self._json(self._client.post(f"/api/v1/projects/{project_id}/jobs", json=payload))
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self._json(self._client.get(f"/api/v1/jobs/{job_id}"))
@@ -170,7 +199,7 @@ class ShineRemoteClient:
         raise TimeoutError(f"Job {job_id} did not reach terminal state within {timeout_s}s")
 
     def download_job_media(self, job_id: str, output_path: Path) -> Path:
-        with self._client.stream("GET", f"/api/v1/operator/jobs/{job_id}/media") as resp:
+        with self._client.stream("GET", f"/api/v1/jobs/{job_id}/media") as resp:
             if resp.status_code >= 400:
                 body = resp.read().decode("utf-8", errors="replace")
                 raise RuntimeError(f"Download failed HTTP {resp.status_code}: {body[:500]}")
@@ -209,10 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--title", default="Colab Remote Production")
     p_prod.add_argument("--prompt", required=True, help="Scene action summary for the shot")
     p_prod.add_argument("--image", action="append", required=True, help="Reference image path (repeat for multiple)")
+    p_prod.add_argument("--provider", choices=["tela", "comfyui", "mock"], default="tela")
     p_prod.add_argument("--duration", type=float, default=5.0)
-    p_prod.add_argument("--width", type=int, default=1280)
-    p_prod.add_argument("--height", type=int, default=720)
-    p_prod.add_argument("--seed", type=int, default=42)
+    p_prod.add_argument("--width", type=int, default=672)
+    p_prod.add_argument("--height", type=int, default=384)
     p_prod.add_argument("--out", required=True, help="Local path to save the rendered video")
 
     args = parser.parse_args(argv)
@@ -220,7 +249,13 @@ def main(argv: list[str] | None = None) -> int:
 
     with ShineRemoteClient(url, token) as client:
         if args.cmd == "health":
-            print(json.dumps({"health": client.health(), "system": client.system_status()}, ensure_ascii=False, indent=2))
+            print(
+                json.dumps(
+                    {"health": client.health(), "system": client.system_status(), "tela": client.tela_status()},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
         if args.cmd == "projects":
             print(json.dumps(client.list_projects(), ensure_ascii=False, indent=2))
@@ -248,14 +283,21 @@ def main(argv: list[str] | None = None) -> int:
                 scene_summary=args.prompt,
                 duration_s=args.duration,
                 bindings=bindings,
+            )
+            job = client.create_job(
+                pid,
+                shot["id"],
+                provider=args.provider,
                 width=args.width,
                 height=args.height,
             )
-            job = client.create_job(shot["id"], seed=args.seed)
             final = client.wait_for_job(job["id"])
             print(json.dumps(final, ensure_ascii=False, indent=2))
             if final.get("status") != "PASSED":
                 return 2
+            if not final.get("artifact_id"):
+                print("Job PASSED in simulated/mock mode (no real video artifact to download).")
+                return 0
             saved = client.download_job_media(job["id"], Path(args.out))
             print(f"Saved rendered video to {saved} ({saved.stat().st_size} bytes)")
             return 0
