@@ -640,7 +640,7 @@ def execute_operation(factory, settings, identity, digest, actor, *, runner=None
         op = InstanceOperation.model_validate(payload["operation"])
         if runner.is_mock != (op.mode == "fake"):
             raise HTTPException(409, "EXECUTOR_MODE_MISMATCH")
-        if not runner.is_mock and (os.name != "nt" or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1"):
+        if not runner.is_mock and (os.name not in {"nt", "posix"} or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1"):
             raise HTTPException(409, "LOCAL_EXECUTION_NOT_ENABLED")
         root = instance_root(settings, op.name, op.mode)
         if (

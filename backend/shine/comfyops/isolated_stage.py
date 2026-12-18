@@ -7,13 +7,93 @@ process running outside the shared resource ledger.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import multiprocessing
 import os
+import re
+import signal
+import tempfile
 import time
+from pathlib import Path
+
+_NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV|Tela)?Handoff-[a-f0-9]{32}")
+
+
+def _posix_job_dir() -> Path:
+    base = os.getenv("SHINE_POSIX_JOB_DIR", "").strip()
+    root = Path(base) if base else Path(tempfile.gettempdir()) / "shine-posix-jobs"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def posix_job_record_path(name: str) -> Path:
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    return _posix_job_dir() / f"{digest}.json"
+
+
+def posix_pgid_live_pids(pgid: int) -> list[int]:
+    """Return live non-zombie PIDs currently belonging to POSIX process group ``pgid``."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return []
+    live: list[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8")
+            fields = raw.rsplit(")", 1)[1].split()
+            if len(fields) < 3 or fields[0] in {"Z", "X", "x"}:
+                continue
+            if int(fields[2]) == pgid:
+                live.append(int(entry.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return live
+
+
+def posix_terminate_pgid(pgid: int, *, timeout: float) -> dict:
+    """Terminate an entire POSIX process group and confirm no live member remains."""
+    if not isinstance(pgid, int) or pgid <= 0 or timeout <= 0:
+        raise RuntimeError("ISOLATED_GROUP_EXIT_UNCONFIRMED")
+    initial = posix_pgid_live_pids(pgid)
+    seen = set(initial)
+    if not initial:
+        return {"active_processes": 0, "total_processes": 0, "members_waited": 0}
+    deadline = time.monotonic() + timeout
+    sigkill_at = time.monotonic() + min(1.5, timeout / 3.0)
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    sent_kill = False
+    while True:
+        alive = posix_pgid_live_pids(pgid)
+        seen.update(alive)
+        if not alive:
+            return {"active_processes": 0, "total_processes": len(seen), "members_waited": len(seen)}
+        now = time.monotonic()
+        if not sent_kill and now >= sigkill_at:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            sent_kill = True
+        if now >= deadline:
+            raise RuntimeError("ISOLATED_GROUP_EXIT_UNCONFIRMED")
+        time.sleep(0.05)
 
 
 def _child(connection, target, args):
     try:
+        if os.name != "nt" and hasattr(os, "setsid"):
+            try:
+                os.setsid()
+            except OSError:
+                pass
         connection.send("READY")
         if connection.recv() != "START":
             return
@@ -33,11 +113,42 @@ def _child(connection, target, args):
 
 
 class WindowsJob:
-    """Bind one owned child to the lifetime of this supervisor process."""
+    """Bind one owned child to the lifetime of this supervisor process.
+
+    Uses a Win32 kill-on-close Job Object on Windows and a dedicated POSIX
+    process group with ``/proc`` membership verification on Linux.
+    """
 
     def __init__(self, name=None):
-        if os.name != "nt":
-            raise RuntimeError("ISOLATED_STAGE_REQUIRES_WINDOWS_JOB_OBJECT")
+        self._posix = os.name != "nt"
+        self._name = name
+        self._pgid: int | None = None
+        self._root_pid: int | None = None
+        self._record_path: Path | None = None
+        self._terminated_posix = False
+        if self._posix:
+            if name is not None:
+                if not isinstance(name, str) or not _NAMED_JOB_RE.fullmatch(name):
+                    raise ValueError("NAMED_JOB_ID_INVALID")
+                record_path = posix_job_record_path(name)
+                if record_path.exists():
+                    try:
+                        existing = json.loads(record_path.read_text(encoding="utf-8"))
+                        if posix_pgid_live_pids(int(existing.get("pgid") or 0)):
+                            raise OSError(183, "NAMED_JOB_ALREADY_EXISTS")
+                    except OSError as exc:
+                        if exc.errno == 183:
+                            raise
+                    except (ValueError, TypeError):
+                        pass
+                    record_path.unlink(missing_ok=True)
+                fd = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump({"job_name": name, "pgid": None, "root_pid": None, "root_birth": None}, stream)
+                self._record_path = record_path
+            self._kernel = None
+            self._handle = True
+            return
         import ctypes
         from ctypes import wintypes
 
@@ -87,6 +198,19 @@ class WindowsJob:
             raise OSError(error, "SetInformationJobObject")
 
     def attach(self, pid):
+        if self._posix:
+            from shine.comfyops.installer import process_identity
+
+            pgid = os.getpgid(int(pid))
+            birth = process_identity(int(pid))
+            self._pgid = pgid
+            self._root_pid = int(pid)
+            if self._record_path is not None:
+                payload = {"job_name": self._name, "pgid": pgid, "root_pid": int(pid), "root_birth": birth}
+                tmp = self._record_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(tmp, self._record_path)
+            return
         import ctypes
 
         process = self._kernel.OpenProcess(0x0100 | 0x0001, False, pid)  # SET_QUOTA | TERMINATE
@@ -100,6 +224,18 @@ class WindowsJob:
 
     def terminate_and_wait(self, *, timeout):
         """Stop remaining owned descendants and prove the Job Object is empty."""
+        if self._posix:
+            if not self._handle or timeout <= 0:
+                raise RuntimeError("ISOLATED_GROUP_EXIT_UNCONFIRMED")
+            evidence = (
+                posix_terminate_pgid(self._pgid, timeout=timeout)
+                if self._pgid
+                else {"active_processes": 0, "total_processes": 0, "members_waited": 0}
+            )
+            self._terminated_posix = True
+            if self._record_path is not None:
+                self._record_path.unlink(missing_ok=True)
+            return evidence
         import ctypes
         from ctypes import wintypes
 
@@ -171,6 +307,10 @@ class WindowsJob:
 
     def active_process_count(self):
         """Return the kernel-reported active member count, or None if unknown."""
+        if self._posix:
+            if not self._handle:
+                return None
+            return len(posix_pgid_live_pids(self._pgid)) if self._pgid else 0
         import ctypes
         from ctypes import wintypes
 
@@ -195,6 +335,18 @@ class WindowsJob:
         return int(info.ActiveProcesses)
 
     def close(self):
+        if self._posix:
+            if self._handle:
+                if self._pgid and not self._terminated_posix:
+                    try:
+                        os.killpg(self._pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if self._record_path is not None:
+                    if not self._pgid or not posix_pgid_live_pids(self._pgid):
+                        self._record_path.unlink(missing_ok=True)
+                self._handle = None
+            return
         if self._handle:
             self._kernel.CloseHandle(self._handle)
             self._handle = None

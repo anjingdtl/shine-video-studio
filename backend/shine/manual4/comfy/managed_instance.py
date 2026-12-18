@@ -16,7 +16,6 @@ Isolation & Single-Authority guarantees:
 from __future__ import annotations
 
 import logging
-import os
 import secrets
 import threading
 import time
@@ -80,7 +79,7 @@ def _renderer_is_gone(state: M4RendererState) -> bool:
                 return False
         except Exception:
             return False
-    if state.port and os.name == "nt":
+    if state.port:
         try:
             if windows_port_listeners(int(state.port)):
                 return False

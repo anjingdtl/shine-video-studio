@@ -536,7 +536,11 @@ def resolve_shared_comfy_launch(
     if recipe is not None:
         renderer = recipe["renderer"]
         comfy_root = Path(renderer["root"]).resolve()
-        python_exe = Path(renderer["python"]).resolve()
+        python_exe = (
+            Path(os.path.abspath(renderer["python"]))
+            if os.name != "nt"
+            else Path(renderer["python"]).resolve()
+        )
         adapter_dir = Path(renderer["adapter_dir"]).resolve()
         bootstrap = Path(renderer["bootstrap"]).resolve()
         adapter_sha = str(renderer["adapter_sha256"])
@@ -631,11 +635,20 @@ def resolve_shared_comfy_launch(
         comfy_root = root_cand.resolve()
         if not (comfy_root / "main.py").is_file():
             continue
+        env_py = os.getenv("SHINE_COMFY_PYTHON", "").strip()
         py_candidates = [
+            *([Path(env_py)] if env_py else []),
             comfy_root / ".venv" / "Scripts" / "python.exe",
             comfy_root.parent / "python_embeded" / "python.exe",
+            comfy_root / ".venv" / "bin" / "python",
+            comfy_root / ".venv" / "bin" / "python3",
+            comfy_root / "venv" / "bin" / "python",
         ]
-        python_exe = next((p.resolve() for p in py_candidates if p.is_file()), None)
+        python_exe = next(
+            (Path(os.path.abspath(str(p))) if os.name != "nt" else p.resolve()
+             for p in py_candidates if p.is_file()),
+            None,
+        )
         adapter_dir = (comfy_root / "custom_nodes" / "shine_comfy_handoff").resolve()
         if python_exe is None or not adapter_dir.is_dir() or not bootstrap.is_file():
             continue

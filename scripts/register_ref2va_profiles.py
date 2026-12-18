@@ -9,12 +9,14 @@ skipped (delete it first to re-register a changed graph).
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 API = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
+BEARER_TOKEN = (sys.argv[2] if len(sys.argv) > 2 else os.getenv("SHINE_API_BEARER_TOKEN", "")).strip()
 WORKFLOWS = [
     Path(__file__).resolve().parents[1] / "config" / "workflows" / "ref2va-2img.json",
     Path(__file__).resolve().parents[1] / "config" / "workflows" / "ref2va-2img-1aud.json",
@@ -28,11 +30,14 @@ WORKFLOWS = [
 
 def request(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if BEARER_TOKEN:
+        headers["Authorization"] = f"Bearer {BEARER_TOKEN}"
     req = urllib.request.Request(
         API + path,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as response:

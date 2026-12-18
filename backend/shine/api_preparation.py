@@ -398,7 +398,7 @@ def execute_install(
     if body.executor == "local":
         import os
 
-        if os.name != "nt" or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1":
+        if os.name not in {"nt", "posix"} or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1":
             raise HTTPException(409, "LOCAL_EXECUTOR_UNAVAILABLE")
         db.rollback()
         try:

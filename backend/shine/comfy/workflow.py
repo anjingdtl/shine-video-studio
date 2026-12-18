@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 from typing import Any
 
@@ -154,6 +155,33 @@ def validate_against_object_info(
                 details={"parameter": logical, "path": path},
             )
     return {"missing_nodes": sorted(set(missing_nodes)), "missing_inputs": missing_inputs}
+
+
+#: Weight file suffixes whose subfolder separators must match the host OS for ComfyUI validation.
+_MODEL_PATH_SUFFIXES = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf")
+
+
+def normalize_graph_model_paths(graph: dict[str, Any], *, posix: bool | None = None) -> dict[str, Any]:
+    """Convert Windows backslash separators in model-file inputs to '/' on POSIX hosts.
+
+    Windows graphs stay byte-identical so frozen hashes and tests are untouched.
+    On Linux, ComfyUI's ``folder_paths`` enumerates models with POSIX slashes and
+    rejects backslash-separated model names.
+    """
+    use_posix = (os.name != "nt") if posix is None else bool(posix)
+    if not use_posix:
+        return graph
+    normalized = copy.deepcopy(graph)
+    for node in normalized.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for key, value in inputs.items():
+            if isinstance(value, str) and "\\" in value and value.lower().endswith(_MODEL_PATH_SUFFIXES):
+                inputs[key] = value.replace("\\", "/")
+    return normalized
 
 
 def apply_parameters(graph: dict[str, Any], parameter_map: dict[str, str], values: dict[str, Any]) -> dict[str, Any]:

@@ -6,7 +6,6 @@ import os
 import platform
 import re
 import uuid
-from ctypes import wintypes
 from pathlib import Path
 
 from shine.llm.base import LLMNotConfigured
@@ -28,16 +27,22 @@ class SecureStoreUnavailable(LLMNotConfigured):
     code = "LLM_SECURE_STORE_UNAVAILABLE"
 
 
-class _DataBlob(ctypes.Structure):
-    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+def _dpapi_blob_type():
+    from ctypes import wintypes
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    return _DataBlob
 
 
 def _dpapi_wrap(data: bytes) -> bytes:
     crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    blob_cls = _dpapi_blob_type()
     buffer = ctypes.create_string_buffer(data, len(data))
-    blob_in = _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
-    blob_out = _DataBlob()
+    blob_in = blob_cls(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    blob_out = blob_cls()
     if not crypt32.CryptProtectData(
         ctypes.byref(blob_in),
         "Shine local provider key",
@@ -57,9 +62,10 @@ def _dpapi_wrap(data: bytes) -> bytes:
 def _dpapi_unwrap(data: bytes) -> bytes:
     crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    blob_cls = _dpapi_blob_type()
     buffer = ctypes.create_string_buffer(data, len(data))
-    blob_in = _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
-    blob_out = _DataBlob()
+    blob_in = blob_cls(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    blob_out = blob_cls()
     if not crypt32.CryptUnprotectData(
         ctypes.byref(blob_in),
         None,

@@ -440,8 +440,37 @@ def probe_gpu(runner=None, selected_uuid: str | None = None) -> dict:
     }
 
 
+def _linux_memory_status(meminfo_path: Path = Path("/proc/meminfo")) -> dict:
+    try:
+        info: dict[str, int] = {}
+        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            parts = rest.split()
+            if parts and parts[0].isdecimal():
+                info[key.strip()] = int(parts[0])  # kB
+        total_kb = info.get("MemTotal", 0)
+        avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+        if total_kb <= 0:
+            return {"status": "BLOCKED", "reason": "RAM_UNAVAILABLE"}
+        swap_total_kb = info.get("SwapTotal", 0)
+        swap_free_kb = info.get("SwapFree", 0)
+        load_pct = int(round((1.0 - avail_kb / total_kb) * 100)) if total_kb else 0
+        return {
+            "status": "OK",
+            "ram_mb": total_kb // 1024,
+            "ram_available_mb": avail_kb // 1024,
+            "commit_total_mb": (total_kb + swap_total_kb) // 1024,
+            "commit_available_mb": (avail_kb + swap_free_kb) // 1024,
+            "memory_load_percent": max(0, min(100, load_pct)),
+        }
+    except Exception:
+        return {"status": "BLOCKED", "reason": "RAM_UNAVAILABLE"}
+
+
 def _memory_status() -> dict:
-    """GlobalMemoryStatusEx via ctypes; no subprocess and no wmic dependency."""
+    """Read host physical/commit memory (Win32 GlobalMemoryStatusEx or Linux /proc/meminfo)."""
+    if os.name != "nt":
+        return _linux_memory_status()
     try:
         import ctypes
 
@@ -587,9 +616,10 @@ def _isolated_python(deployment_dir: Path | None) -> Path | None:
     instances = Path(deployment_dir) / "instances"
     if not instances.is_dir():
         return None
-    for candidate in sorted(instances.glob("*/.venv/Scripts/python.exe")):
-        if candidate.is_file():
-            return candidate
+    for pattern in ("*/.venv/Scripts/python.exe", "*/.venv/bin/python", "*/.venv/bin/python3"):
+        for candidate in sorted(instances.glob(pattern)):
+            if candidate.is_file():
+                return candidate
     return None
 
 

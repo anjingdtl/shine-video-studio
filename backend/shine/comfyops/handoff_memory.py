@@ -39,9 +39,26 @@ def evaluate_readiness(*, available_ram_bytes, gpu, min_ram_mb, min_vram_mb, exp
             "min_ram_mb": min_ram_mb, "min_vram_mb": min_vram_mb}
 
 
+def _linux_available_ram() -> int:
+    try:
+        text = open("/proc/meminfo", encoding="utf-8").read()
+    except OSError as exc:
+        raise ValueError("HANDOFF_RAM_PROBE_UNAVAILABLE") from exc
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdecimal():
+            values[key.strip()] = int(parts[0]) * 1024
+    available = values.get("MemAvailable", values.get("MemFree"))
+    if available is None or available < 0:
+        raise ValueError("HANDOFF_RAM_PROBE_UNAVAILABLE")
+    return int(available)
+
+
 def windows_available_ram():
     if os.name != "nt":
-        raise ValueError("HANDOFF_RAM_PROBE_REQUIRES_WINDOWS")
+        return _linux_available_ram()
     import ctypes
     from ctypes import wintypes
 

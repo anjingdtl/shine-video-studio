@@ -190,7 +190,7 @@ def execution_context(actor: Operator, settings: SettingsDep, db: DBSession):
         **current_scope(db, settings),
         "administrator_roots": settings.comfy_probe_roots,
         "administrator_ports": settings.comfy_probe_ports,
-        "local_execution_enabled": os.name == "nt" and os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") == "1",
+        "local_execution_enabled": os.name in {"nt", "posix"} and os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") == "1",
         "providers": {
             "image": "ComfyImageProvider"
             if os.getenv("SHINE_IMAGE_COMFY_URL")
@@ -372,7 +372,7 @@ def external_backup_execute(
         if not plan:
             raise HTTPException(404, "PLAN_NOT_FOUND")
         mock = plan.payload.get("is_mock", False)
-    if not mock and (os.name != "nt" or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1"):
+    if not mock and (os.name not in {"nt", "posix"} or os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") != "1"):
         raise HTTPException(409, "LOCAL_EXECUTION_NOT_ENABLED")
     try:
         aid = execute_backup(

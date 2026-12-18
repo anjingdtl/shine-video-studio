@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -96,8 +95,6 @@ def verify_loopback_listener_ownership(port: int, group: OwnedProcessGroup) -> i
     is Job membership plus the listener's own birth — never equality to the root
     PID. Returns the listener PID so the caller can bind it to the handoff responder.
     """
-    if os.name != "nt":
-        return group.pid
     listener_pid = windows_loopback_listener_pid(port)
     listener_birth = process_identity(listener_pid)
     if not listener_birth or not group.owns(listener_pid, listener_birth):

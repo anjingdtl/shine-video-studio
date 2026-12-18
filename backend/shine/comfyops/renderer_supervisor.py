@@ -23,10 +23,65 @@ from shine.comfyops.installer import process_identity
 from shine.security import is_loopback_url
 
 
-def windows_port_listeners(port):
-    """Read all Windows IPv4 listeners on this port, including wildcard binds."""
-    if os.name != "nt" or type(port) is not int or not 0 < port < 65536:
+def _posix_port_listeners(port: int) -> list[tuple[str, int]]:
+    """Read Linux IPv4 TCP LISTEN sockets on ``port`` via ``/proc/net/tcp`` and ``/proc/<pid>/fd``."""
+    tcp_path = Path("/proc/net/tcp")
+    if not tcp_path.is_file():
         raise ValueError("COMFY_LISTENER_UNVERIFIED")
+    inodes: dict[str, str] = {}
+    try:
+        lines = tcp_path.read_text(encoding="utf-8").splitlines()[1:]
+    except OSError as exc:
+        raise ValueError("COMFY_LISTENER_UNVERIFIED") from exc
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3] != "0A":  # 0A == TCP_LISTEN
+            continue
+        hex_ip, _, hex_port = parts[1].partition(":")
+        try:
+            local_port = int(hex_port, 16)
+            if local_port != port:
+                continue
+            address = socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
+        except (ValueError, struct.error):
+            continue
+        inodes[parts[9]] = address
+    if not inodes:
+        return []
+    found: list[tuple[str, int]] = []
+    matched_inodes: set[str] = set()
+    proc_root = Path("/proc")
+    for entry in proc_root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        fd_dir = entry / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        pid = int(entry.name)
+        for fd_link in fds:
+            try:
+                target = os.readlink(fd_link)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inode = target[8:-1]
+                if inode in inodes:
+                    found.append((inodes[inode], pid))
+                    matched_inodes.add(inode)
+    for inode, address in inodes.items():
+        if inode not in matched_inodes:
+            found.append((address, 0))
+    return found
+
+
+def windows_port_listeners(port):
+    """Read all IPv4 listeners on this port, including wildcard binds (Win32 or Linux /proc)."""
+    if type(port) is not int or not 0 < port < 65536:
+        raise ValueError("COMFY_LISTENER_UNVERIFIED")
+    if os.name != "nt":
+        return _posix_port_listeners(port)
     import ctypes
     from ctypes import wintypes
 

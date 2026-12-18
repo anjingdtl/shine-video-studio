@@ -573,7 +573,7 @@ def adopt_existing_installation(
             "count": len((report.get("node_packages") or {}).get("packages") or []),
             "expected_by_catalog": (report.get("node_packages") or {}).get("expected_by_catalog") or [],
         },
-        "python": str(Path(python_value).resolve()),
+        "python": os.path.abspath(python_value) if os.name != "nt" else str(Path(python_value).resolve()),
         "python_sha256": hashlib.sha256(Path(python_value).read_bytes()).hexdigest(),
         "node_fingerprints": node_fingerprints,
         "verified_h3_files": (prior_adoption.get("verified_h3_files") or []) if capability != "h3" else [

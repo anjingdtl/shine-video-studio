@@ -211,8 +211,8 @@ def target_holder(db, storage_root: str | None, *, exclude_attempt_id: str | Non
 
 
 def local_execution_enabled() -> bool:
-    """The local executor stays opt-in on the authorized Windows host."""
-    return os.name == "nt" and os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") == "1"
+    """The local executor stays opt-in on supported Windows and Linux hosts."""
+    return os.name in {"nt", "posix"} and os.getenv("SHINE_ENABLE_LOCAL_EXECUTION") == "1"
 
 
 def attempt_view(attempt: InstallationAttempt) -> dict:

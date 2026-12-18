@@ -515,7 +515,7 @@ def start_image_renderer(factory, settings, *, instance_id: str, actor: str,
             "requested_instance_id": instance_id,
             "recipe_instance_id": renderer.get("instance_id"),
         })
-    if os.name != "nt":
+    if os.name not in {"nt", "posix"}:
         raise HTTPException(409, "IMAGE_RENDERER_WINDOWS_ONLY")
     port = int(renderer["port"])
     key = image_startup_key(instance_id)

@@ -30,6 +30,9 @@ _SENSITIVE_KEYS = frozenset(
         "refresh_token",
         "operator_token",
         "operator_token_sha256",
+        "api_token",
+        "api_token_sha256",
+        "api_bearer_token",
     }
 )
 

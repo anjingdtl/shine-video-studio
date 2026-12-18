@@ -48,7 +48,7 @@ from shine.comfy.vram_guard import (
     is_cuda_oom_error,
     video_latent_frames,
 )
-from shine.comfy.workflow import apply_parameters, graph_hash
+from shine.comfy.workflow import apply_parameters, graph_hash, normalize_graph_model_paths
 from shine.foundation.h3 import (
     H3ExecutionError,
     H3ReferenceInput,
@@ -279,6 +279,7 @@ def prepare_mv_submission(
             {"unmapped_parameters": extra},
         )
     graph = apply_parameters(compiled.graph, compiled.parameter_map, values)
+    graph = normalize_graph_model_paths(graph)
     return PreparedSubmission(
         prompt=graph,
         prompt_graph_sha256=graph_hash(graph),

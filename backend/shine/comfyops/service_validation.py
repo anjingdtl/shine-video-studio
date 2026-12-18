@@ -213,7 +213,7 @@ def validate_registered_workflow(db: Session, settings: Settings, profile_id: st
     from shine.comfyops.scheduler import resource_slot
     from shine.db import make_session_factory
 
-    if os.name != "nt":
+    if os.name not in {"nt", "posix"}:
         raise HTTPException(409, "SERVICE_VALIDATION_WINDOWS_ONLY")
     profile = db.get(WorkflowProfile, profile_id)
     if profile is None:
@@ -623,7 +623,7 @@ def validate_services(db: Session, settings: Settings, project_id: str | None, r
     This endpoint starts only installed local binaries, refuses to run beside an
     active runtime with a live Worker, and never loads H3 or review weights.
     """
-    if os.name != "nt":
+    if os.name not in {"nt", "posix"}:
         raise HTTPException(409, "SERVICE_VALIDATION_WINDOWS_ONLY")
     candidate = db.get(AppSetting, CANDIDATE_KEY)
     if candidate is None:

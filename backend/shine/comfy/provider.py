@@ -41,6 +41,7 @@ from shine.comfy.workflow import (
     apply_parameters,
     generic_h3_parameters,
     graph_hash,
+    normalize_graph_model_paths,
     prune_unused_reference_nodes,
     validate_against_object_info,
     validate_graph,
@@ -118,6 +119,7 @@ def prepare_workflow_submission(
     # Frozen static profiles can have more loaders than this request binds.
     used_loaders = {parameter_map[key].split(".", 1)[0] for key in references}
     graph = prune_unused_reference_nodes(graph, used_loaders)
+    graph = normalize_graph_model_paths(graph)
     return PreparedSubmission(
         prompt=graph,
         prompt_graph_sha256=graph_hash(graph),

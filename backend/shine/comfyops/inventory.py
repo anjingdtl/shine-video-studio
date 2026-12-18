@@ -27,7 +27,7 @@ class WindowsHostProbe:
         self.http = http or build_client("http://127.0.0.1", 3, follow_redirects=False)
 
     def scan(self):
-        if platform.system() != "Windows" and self.run is subprocess.run:
+        if platform.system() not in {"Windows", "Linux"} and self.run is subprocess.run:
             raise ValueError("WINDOWS_HOST_REQUIRED")
         result = {
             "source": "WindowsHostProbe",
@@ -49,24 +49,39 @@ class WindowsHostProbe:
             result["gpu"] = [x.strip().split(", ") for x in proc.stdout.splitlines()]
         except (OSError, subprocess.SubprocessError):
             result["coverage"].append("GPU_UNAVAILABLE")
-        try:
-            proc = self.run(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-CimInstance Win32_OperatingSystem | "
-                    "Select-Object TotalVisibleMemorySize,FreePhysicalMemory | ConvertTo-Json -Compress",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=True,
-            )
-            result["memory"] = json.loads(proc.stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            result["coverage"].append("MEMORY_UNAVAILABLE")
+        if platform.system() == "Linux" and self.run is subprocess.run:
+            try:
+                meminfo: dict[str, int] = {}
+                for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                    key, _, rest = line.partition(":")
+                    parts = rest.split()
+                    if parts and parts[0].isdecimal():
+                        meminfo[key.strip()] = int(parts[0])
+                result["memory"] = {
+                    "TotalVisibleMemorySize": meminfo.get("MemTotal", 0),
+                    "FreePhysicalMemory": meminfo.get("MemAvailable", meminfo.get("MemFree", 0)),
+                }
+            except OSError:
+                result["coverage"].append("MEMORY_UNAVAILABLE")
+        else:
+            try:
+                proc = self.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Get-CimInstance Win32_OperatingSystem | "
+                        "Select-Object TotalVisibleMemorySize,FreePhysicalMemory | ConvertTo-Json -Compress",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                result["memory"] = json.loads(proc.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result["coverage"].append("MEMORY_UNAVAILABLE")
         for root in self.roots:
             item = {"root": str(root), "exists": root.is_dir(), "models": [], "nodes": [], "workflows": []}
             if root.is_dir():

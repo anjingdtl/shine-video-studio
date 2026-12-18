@@ -89,6 +89,7 @@ def gpu_arbitrator_lock(data_dir: Path | str, timeout_s: float = 15.0):
         raise HTTPException(409, {"code": "PLATFORM_GPU_ARBITRATOR_BUSY", "message": "GPU 仲裁锁正忙，请稍后重试。"})
 
     win_handle = None
+    posix_fd = None
     try:
         if os.name == "nt":
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -111,6 +112,29 @@ def gpu_arbitrator_lock(data_dir: Path | str, timeout_s: float = 15.0):
                     409,
                     {"code": "PLATFORM_GPU_ARBITRATOR_BUSY", "message": "GPU 仲裁锁正忙，请稍后重试。"},
                 )
+        elif not (isinstance(data_dir, str) and data_dir.startswith("memory:")):
+            import fcntl
+            import tempfile
+
+            lock_dir = Path(tempfile.gettempdir()) / "shine-locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:40]
+            lock_path = lock_dir / f"gpu-arbitrator-{digest}.lock"
+            posix_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            deadline = time.monotonic() + max(timeout_s, 0.1)
+            while True:
+                try:
+                    fcntl.flock(posix_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        os.close(posix_fd)
+                        posix_fd = None
+                        raise HTTPException(
+                            409,
+                            {"code": "PLATFORM_GPU_ARBITRATOR_BUSY", "message": "GPU 仲裁锁正忙，请稍后重试。"},
+                        ) from None
+                    time.sleep(0.02)
         held[name] = 1
         try:
             yield
@@ -121,6 +145,13 @@ def gpu_arbitrator_lock(data_dir: Path | str, timeout_s: float = 15.0):
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.ReleaseMutex(win_handle)
             kernel32.CloseHandle(win_handle)
+        if posix_fd is not None:
+            import fcntl
+
+            try:
+                fcntl.flock(posix_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(posix_fd)
         lock.release()
 
 
@@ -212,7 +243,7 @@ def is_m4_renderer_gone_for_lease(data_dir: Path | str, lease_id: str) -> bool:
                 return False
         except Exception:
             return False
-    if port and os.name == "nt":
+    if port:
         try:
             if windows_port_listeners(int(port)):
                 return False
@@ -361,7 +392,7 @@ def is_mv_renderer_gone_for_lease(data_dir: Path | str, lease_id: str) -> bool:
     except Exception:  # noqa: BLE001
         return False
     port = state.get("port")
-    if isinstance(port, int) and os.name == "nt":
+    if isinstance(port, int):
         try:
             if windows_port_listeners(port):
                 return False

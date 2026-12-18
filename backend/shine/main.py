@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -651,6 +653,28 @@ def create_app(
                     )
             except Exception:  # noqa: BLE001 - uninitialized DB is handled by the route itself
                 pass
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def _api_token_guard(request: Request, call_next):
+        """Require a Bearer token on all API routes whenever SHINE_API_TOKEN_SHA256 is set.
+
+        Tunnel daemons (such as cloudflared on Colab) arrive over loopback, so
+        this check applies regardless of client IP whenever configured.
+        """
+        expected = (settings.api_token_sha256 or "").strip().lower()
+        if expected and request.method != "OPTIONS" and request.url.path != "/health":
+            auth = (request.headers.get("authorization") or "").strip()
+            token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
+            if not token or not hmac.compare_digest(digest, expected):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Valid Bearer API token required."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
         return await call_next(request)
 
     @app.middleware("http")

@@ -64,12 +64,33 @@ def _stamp_from_iso(value: str) -> int | None:
     return (elapsed // timedelta(microseconds=1)) * 10 + _FILETIME_UNIX_DELTA
 
 
+def _linux_creation_stamps() -> dict[int, int]:
+    from pathlib import Path
+
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return {}
+    stamps: dict[int, int] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = (entry / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            if len(fields) > 19 and fields[0] not in {"Z", "X", "x"}:
+                stamps[int(entry.name)] = int(fields[19])
+        except (OSError, ValueError, IndexError):
+            continue
+    return stamps
+
+
 def creation_stamps(*, timeout: int = 120) -> dict[int, int]:
     """Map every visible PID to its creation stamp.
 
     Returns an empty mapping when the query cannot run. An empty mapping is
     unknown evidence, never proof that a process is gone.
     """
+    if os.name != "nt":
+        return _linux_creation_stamps()
     try:
         completed = subprocess.run(
             [_POWERSHELL, "-NoProfile", "-Command", _STAMP_QUERY],

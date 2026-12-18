@@ -238,13 +238,25 @@ def _source_software_state(root: Path, catalog: dict) -> dict:
                                             "INSTALLED_VERSION_OBSERVED"} else "NONE")
     )
 
+    env_python = os.getenv("SHINE_COMFY_PYTHON", "").strip()
     python_candidates = (
+        *((Path(env_python),) if env_python else ()),
         root.parent / "python_embeded" / "python.exe",
         root.parent / "python_embedded" / "python.exe",
         root / ".venv" / "Scripts" / "python.exe",
         root / "venv" / "Scripts" / "python.exe",
+        root / ".venv" / "bin" / "python",
+        root / ".venv" / "bin" / "python3",
+        root / "venv" / "bin" / "python",
+        root / "venv" / "bin" / "python3",
     )
-    python = next((path.resolve() for path in python_candidates if path.is_file()), None)
+    # On POSIX a venv's bin/python is a symlink to the system interpreter;
+    # resolving the symlink would bypass pyvenv.cfg and drop the venv packages.
+    python = next(
+        (Path(os.path.abspath(str(path))) if os.name != "nt" else path.resolve()
+         for path in python_candidates if path.is_file()),
+        None,
+    )
     expected_nodes = [c["component_id"] for c in catalog.get("components", [])
                       if c.get("kind") == "node"]
     pack_dirs, _missing = resolve_node_pack_dirs(root, catalog)

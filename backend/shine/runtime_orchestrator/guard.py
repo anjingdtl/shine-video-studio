@@ -32,8 +32,11 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import tempfile
 import threading
+import time
 from contextlib import contextmanager
+from pathlib import Path
 
 _GUARD_PREFIX = "Global\\ShineRendererLifecycle-"
 _GUARD_TIMEOUT_SECONDS = 30.0
@@ -105,9 +108,6 @@ def renderer_lifecycle_guard(installation_id: str, timeout_s: float = _GUARD_TIM
     the single resident Worker remain the serialization, and the tests exercise
     the decision logic rather than the mutex.
     """
-    if os.name != "nt":
-        yield None
-        return
     name = lifecycle_guard_name(installation_id)
     held = _held_names()
     if name in held:
@@ -118,6 +118,40 @@ def renderer_lifecycle_guard(installation_id: str, timeout_s: float = _GUARD_TIM
             held[name] -= 1
             if not held[name]:
                 del held[name]
+        return
+    if os.name != "nt":
+        import fcntl
+
+        lock_dir = Path(tempfile.gettempdir()) / "shine-locks"
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:40]
+            lock_path = lock_dir / f"lifecycle-{digest}.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise LifecycleGuardUnavailable(
+                f"the lifecycle lock for {installation_id} could not be created ({exc})"
+            ) from exc
+        deadline = time.monotonic() + max(timeout_s, 0.0)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LifecycleGuardBusy(
+                            f"another executor holds the lifecycle guard for {installation_id}"
+                        ) from None
+                    time.sleep(0.02)
+            held[name] = 1
+            try:
+                yield fd
+            finally:
+                del held[name]
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
         return
     kernel32 = _kernel32()
     handle = kernel32.CreateMutexW(None, 0, name)

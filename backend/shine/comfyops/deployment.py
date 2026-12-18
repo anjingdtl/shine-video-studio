@@ -1065,12 +1065,12 @@ def generate_configuration(db, settings: Settings, project_id: str | None, *,
                                                  capability=capability)
         if blockers:
             raise HTTPException(409, {"code": "ADOPTED_INSTALLATION_CHANGED", "blockers": blockers})
-        python = Path(payload["python"]).resolve()
+        python = Path(os.path.abspath(payload["python"])) if os.name != "nt" else Path(payload["python"]).resolve()
     else:
-        python = root / ".venv" / "Scripts" / "python.exe"
+        python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         raise HTTPException(409, "INSTANCE_VENV_MISSING")
-    venv_python = str(python.resolve())
+    venv_python = os.path.abspath(str(python)) if os.name != "nt" else str(python.resolve())
     # 1) Prepare the handoff adapter. Adoption only validates existing bytes;
     # it never writes into the user's ComfyUI tree.
     # 2) GPU identity from the live probe — a generated recipe without the real
@@ -1375,7 +1375,7 @@ def installed_instance_blockers(db, settings, instance, catalog):
             install_blockers.extend(adopted_installation_blockers(instance, catalog))
             return sorted(set(install_blockers))
         if (not root.is_relative_to((settings.comfyops_dir / "instances").resolve())
-                or not (root / ".venv/Scripts/python.exe").is_file()
+                or not (root / (".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python")).is_file()
                 or not (root / "main.py").is_file()
                 or not (root / ".shine-requirements.txt").is_file()
                 or not payload.get("dependency_hash")):

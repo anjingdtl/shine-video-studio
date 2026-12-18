@@ -862,7 +862,14 @@ def managed_review_ports(db) -> list[int]:
 
 def _process_command_line(pid: int) -> str | None:
     if os.name != "nt":
-        return None
+        from pathlib import Path
+
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        parts = [item.decode("utf-8", errors="replace") for item in raw.split(b"\x00") if item]
+        return " ".join(parts) if parts else None
     try:
         import subprocess
 

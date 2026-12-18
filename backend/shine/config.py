@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ class Settings:
     comfy_probe_ports: tuple[int, ...] = ()
     operator_id: str = ""
     operator_token_sha256: str = ""
+    api_token_sha256: str = ""
     allow_non_loopback_api: bool = False
     managed_recipe_path: str = ''
     managed_recipe_sha256: str = ''
@@ -100,6 +102,10 @@ class Settings:
             "no",
             "off",
         }
+        api_token_sha256 = os.getenv("SHINE_API_TOKEN_SHA256", "").strip().lower()
+        raw_api_token = os.getenv("SHINE_API_BEARER_TOKEN", "").strip()
+        if not api_token_sha256 and raw_api_token:
+            api_token_sha256 = hashlib.sha256(raw_api_token.encode("utf-8")).hexdigest()
         return cls(
             data_dir=data_dir,
             database_url=database_url,
@@ -124,6 +130,7 @@ class Settings:
             # Only an in-process caller (the offline test fixture) may lower it.
             operator_id=os.getenv("SHINE_OPERATOR_ID", ""),
             operator_token_sha256=os.getenv("SHINE_OPERATOR_TOKEN_SHA256", ""),
+            api_token_sha256=api_token_sha256,
             # The ordinary project API has no per-request authentication yet, so
             # it must only answer loopback clients. A deliberate LAN exposure
             # needs this explicit opt-in and a real authentication story.

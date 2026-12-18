@@ -8,6 +8,7 @@ resource lease and reconcile any interrupted external submission.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -15,7 +16,12 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from shine.comfyops.isolated_stage import WindowsJob
+from shine.comfyops.isolated_stage import (
+    WindowsJob,
+    posix_job_record_path,
+    posix_pgid_live_pids,
+    posix_terminate_pgid,
+)
 
 _NAMED_JOB_RE = re.compile(r"Local\\Shine(?:M4|MV|Tela)?Handoff-[a-f0-9]{32}")
 # Win32 CREATE_SUSPENDED, which ``subprocess`` does not export: the process is created with
@@ -25,10 +31,29 @@ CREATE_SUSPENDED = 0x00000004
 
 def inspect_named_group(name, pid, birth):
     """Read-only cross-process membership check; never terminates or adopts a process."""
-    if (os.name != "nt" or not isinstance(name, str)
+    if (not isinstance(name, str)
             or not _NAMED_JOB_RE.fullmatch(name)
             or type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth.isdecimal()):
         raise ValueError("NAMED_JOB_ID_INVALID")
+    if os.name != "nt":
+        from shine.comfyops.installer import process_identity
+
+        record_path = posix_job_record_path(name)
+        if not record_path.is_file():
+            return False
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            pgid = int(record.get("pgid") or 0)
+        except (OSError, ValueError, TypeError):
+            return False
+        if pgid <= 0:
+            return False
+        if process_identity(pid) != birth:
+            return False
+        try:
+            return os.getpgid(pid) == pgid
+        except ProcessLookupError:
+            return False
     import ctypes
     from ctypes import wintypes
 
@@ -81,8 +106,23 @@ def named_group_active_processes(name):
     else raises, because a lease may only be released when the renderer is
     *provably* gone — uncertainty is never death.
     """
-    if os.name != "nt" or not isinstance(name, str) or not _NAMED_JOB_RE.fullmatch(name):
+    if not isinstance(name, str) or not _NAMED_JOB_RE.fullmatch(name):
         raise ValueError("NAMED_JOB_ID_INVALID")
+    if os.name != "nt":
+        record_path = posix_job_record_path(name)
+        if not record_path.is_file():
+            return 0
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            pgid = int(record.get("pgid") or 0)
+        except (OSError, ValueError, TypeError) as exc:
+            raise OSError(0, "NAMED_JOB_QUERY_UNAVAILABLE") from exc
+        if pgid <= 0:
+            return 0
+        count = len(posix_pgid_live_pids(pgid))
+        if count == 0:
+            record_path.unlink(missing_ok=True)
+        return count
     import ctypes
     from ctypes import wintypes
 
@@ -122,10 +162,27 @@ def terminate_named_group(name, *, timeout=10):
     kernel must confirm that no member survives. The caller is responsible for
     proving that the recorded PID and birth identity still belong to this group.
     """
-    if os.name != "nt" or not isinstance(name, str) or not _NAMED_JOB_RE.fullmatch(name):
+    if not isinstance(name, str) or not _NAMED_JOB_RE.fullmatch(name):
         raise ValueError("NAMED_JOB_ID_INVALID")
     if timeout <= 0:
         raise ValueError("NAMED_JOB_ID_INVALID")
+    if os.name != "nt":
+        record_path = posix_job_record_path(name)
+        if not record_path.is_file():
+            raise ValueError("NAMED_JOB_NOT_FOUND")
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            pgid = int(record.get("pgid") or 0)
+        except (OSError, ValueError, TypeError) as exc:
+            raise OSError(0, "NAMED_JOB_QUERY_UNAVAILABLE") from exc
+        try:
+            evidence = posix_terminate_pgid(pgid, timeout=timeout) if pgid > 0 else {
+                "active_processes": 0, "total_processes": 0, "members_waited": 0,
+            }
+        except RuntimeError as exc:
+            raise RuntimeError("NAMED_JOB_EXIT_UNCONFIRMED") from exc
+        record_path.unlink(missing_ok=True)
+        return {"job_name": name, "active_processes": 0, "total_processes": evidence["total_processes"]}
     import ctypes
     from ctypes import wintypes
 
@@ -237,8 +294,6 @@ class OwnedProcessGroup:
     def launch(
         cls, argv, *, cwd, env=None, pinned_files=(), job_name=None, expected_digests=None, _expected_pins=None,
     ):
-        if os.name != "nt":
-            raise RuntimeError("OWNED_PROCESS_GROUP_REQUIRES_WINDOWS")
         if not argv or not Path(argv[0]).is_absolute() or not Path(cwd).is_dir():
             raise ValueError("OWNED_PROCESS_LAUNCH_INVALID")
         pins = {}
@@ -264,6 +319,54 @@ class OwnedProcessGroup:
         recipe = {"argv": tuple(str(arg) for arg in argv), "cwd": str(Path(cwd).resolve()),
                   "env": dict(os.environ if env is None else env), "job_name": job_name}
         env = recipe["env"]
+        if os.name != "nt":
+            if any("\x00" in str(k) or "\x00" in str(v) or "=" in str(k) for k, v in env.items()):
+                raise ValueError("OWNED_PROCESS_ENV_INVALID")
+            job = WindowsJob(name=job_name)
+            source_fds: list[int] = []
+            proc = None
+            try:
+                for name, expected in pins.items():
+                    fd = os.open(name, os.O_RDONLY)
+                    source_fds.append(fd)
+                    with Path(name).open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                            raise ValueError("OWNED_PROCESS_SOURCE_CHANGED")
+                proc = subprocess.Popen(
+                    list(recipe["argv"]),
+                    cwd=recipe["cwd"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                job.attach(proc.pid)
+                if _expected_pins is not None:
+                    for name, expected in _expected_pins.items():
+                        try:
+                            with Path(name).open("rb") as stream:
+                                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                        except OSError as exc:
+                            raise ValueError("OWNED_PROCESS_SOURCE_CHANGED") from exc
+                        if actual != expected:
+                            raise ValueError("OWNED_PROCESS_SOURCE_CHANGED")
+                return cls(job, proc, proc.pid, recipe, pins, source_fds)
+            except BaseException:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except OSError:
+                        pass
+                job.close()
+                for fd in source_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
         import ctypes
         from ctypes import wintypes
 
@@ -350,6 +453,22 @@ class OwnedProcessGroup:
 
     def terminate(self, *, timeout=10):
         """Terminate this job and confirm the kernel reports no remaining members."""
+        if os.name != "nt":
+            if not self._job or not self._job._handle or timeout <= 0:
+                raise RuntimeError("OWNED_PROCESS_GROUP_UNAVAILABLE")
+            deadline = time.monotonic() + timeout
+            evidence = self._job.terminate_and_wait(timeout=timeout)
+            if self._process is not None:
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    self._process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("OWNED_PROCESS_GROUP_EXIT_UNCONFIRMED") from exc
+            if type(evidence.get("active_processes")) is not int or evidence["active_processes"] != 0:
+                raise RuntimeError("OWNED_PROCESS_GROUP_EXIT_UNCONFIRMED")
+            self._terminated = True
+            self._close_source_handles()
+            return {"pid": self.pid, **evidence}
         from ctypes import wintypes
 
         if not self._job or not self._job._handle or timeout <= 0:
@@ -375,6 +494,16 @@ class OwnedProcessGroup:
         """
         if self._terminated or not self._job or not self._job._handle:
             return None
+        if os.name != "nt":
+            if self._process is None:
+                return None
+            rc = self._process.poll()
+            if rc is None:
+                return None
+            active = self._job.active_process_count()
+            if active is None or active > 0:
+                return None
+            return int(rc)
         import ctypes
         from ctypes import wintypes
 
@@ -395,6 +524,14 @@ class OwnedProcessGroup:
 
     def _close_source_handles(self):
         if self._source_handles:
+            if os.name != "nt":
+                for fd in self._source_handles:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._source_handles = []
+                return
             import ctypes
 
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -435,13 +572,25 @@ class OwnedProcessGroup:
 
     def owns(self, pid, birth):
         """Check liveness, birth and job membership using one process handle."""
-        import ctypes
-        from ctypes import wintypes
-
         if not self._job or not self._job._handle:
             raise RuntimeError("OWNED_PROCESS_GROUP_UNAVAILABLE")
         if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth:
             return False
+        if os.name != "nt":
+            from shine.comfyops.installer import process_identity
+
+            if process_identity(pid) != birth:
+                return False
+            pgid = getattr(self._job, "_pgid", None)
+            if not pgid:
+                return False
+            try:
+                return os.getpgid(pid) == pgid
+            except ProcessLookupError:
+                return False
+        import ctypes
+        from ctypes import wintypes
+
         kernel = self._job._kernel
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.OpenProcess.restype = wintypes.HANDLE
@@ -476,10 +625,17 @@ class OwnedProcessGroup:
             self._job.close()
             self._job = None
         if self._process:
-            import ctypes
+            if os.name != "nt":
+                try:
+                    self._process.poll()
+                except OSError:
+                    pass
+                self._process = None
+            else:
+                import ctypes
 
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel.CloseHandle(self._process)
-            self._process = None
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel.CloseHandle(self._process)
+                self._process = None
         self._close_source_handles()
