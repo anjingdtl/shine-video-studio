@@ -127,6 +127,11 @@ def probe_tela_binary(executable: Path, *, timeout: float = 30.0) -> dict[str, A
     env["TELA_OFFLINE"] = "1"
     env["NO_PROXY"] = "localhost,127.0.0.1,::1"
     env["no_proxy"] = "localhost,127.0.0.1,::1"
+    if os.name != "nt":
+        lib_dir = (exe.parent.parent / "lib") if exe.parent.name.lower() == "bin" else (exe.parent / "lib")
+        if lib_dir.is_dir():
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{existing_ld}" if existing_ld else str(lib_dir)
 
     with tempfile.TemporaryDirectory(prefix="shine-tela-probe-") as tmp:
         tmp_path = Path(tmp)
