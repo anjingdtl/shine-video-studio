@@ -448,7 +448,7 @@ describe('MV preparation', () => {
     expect(await screen.findByText(/已排好 2 个镜头/)).toBeTruthy();
     expect(save).toHaveBeenCalledWith('mv-p1', expect.objectContaining({
       director_intent: '雪夜剧场', width: 768, height: 1344, fps_num: 24,
-      audio_lock_mode: 'latent_mask', max_segment_s: 10, accelerator_id: 'pdd8',
+      audio_lock_mode: 'latent_mask', max_segment_s: 10,
     }));
     expect(propose).toHaveBeenCalledWith('mv-p1', { director_intent: '雪夜剧场', use_llm: false });
     expect(apply).toHaveBeenCalledWith('mv-p1', { expected_revision_no: 1, segments: suggestion.segments });
@@ -580,6 +580,48 @@ describe('MV optional H3 assembly', () => {
 });
 
 describe('MVStudioApp (UI-01)', () => {
+  it.each([
+    ['pdd8', {}],
+    ['pika6', { accelerator_id: 'pika6' }],
+    ['tela', { provider: 'tela' }],
+  ])('uses the single production choice for %s without editing the project default', async (route, request) => {
+    const projectId = 'mv-choice-' + route;
+    localStorage.removeItem('shine:mv-engine:' + projectId);
+    const ov = makeOverview();
+    ov.project.id = projectId;
+    const stub = new StudioStub([
+      { method: 'GET', pattern: /\/setup\/summary/, respond: () => ({ body: {
+        capabilities: { h3_pika: { state: 'READY' } },
+        tela: { capabilities: { mv: { available: true } } },
+      } }) },
+    ]);
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const start = vi.spyOn(mvApi, 'startRun').mockResolvedValue({
+      run_id: 'active', status: 'QUEUED', job_ids: ['new'], overview: ov,
+    });
+    try {
+      render(<MVStudioApp projectId={projectId} onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+      fireEvent.click(await screen.findByRole('button', { name: /MV 独立制片/ }));
+      const pick = screen.getByRole<HTMLSelectElement>('combobox', { name: 'MV 出镜方案' });
+      expect(pick.value).toBe('pdd8');
+      await waitFor(() => expect([...pick.options].map(({ value, disabled }) => [value, disabled])).toEqual([
+        ['pdd8', false], ['pika6', false], ['tela', false],
+      ]));
+      if (route !== 'pdd8') fireEvent.change(pick, { target: { value: route } });
+      fireEvent.click(screen.getByRole('button', { name: '全曲一键开拍' }));
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      const payload = start.mock.calls[0][1];
+      expect(payload).toMatchObject({ scope_kind: 'all', ...request });
+      if (!('provider' in request)) expect(payload).not.toHaveProperty('provider');
+      if (!('accelerator_id' in request)) expect(payload).not.toHaveProperty('accelerator_id');
+      expect(stub.calls.some(call => call.method === 'PATCH' && call.url.includes('/settings'))).toBe(false);
+    } finally {
+      stub.restore();
+      localStorage.removeItem('shine:mv-engine:' + projectId);
+    }
+  });
+
   it('renders all 4 stages, allows manual timeline save even when analysis failed, and triggers run + delivery directly', async () => {
     const ov = makeOverview();
     vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);

@@ -35,6 +35,9 @@ CAPABILITY_REVIEW = "review"
 CAPABILITY_RELAYVSR = "relayvsr"
 CAPABILITY_H3_LMS = "h3_lms"
 CAPABILITY_H3_FL2VA = "h3_fl2va"
+CAPABILITY_H3_PIKA = "h3_pika"
+PIKA_CATALOG = "h3-pika-flex-ref2va-windows-x64"
+H3_OPTIONAL_RECIPE_CAPABILITIES = frozenset({CAPABILITY_H3_LMS, CAPABILITY_H3_PIKA})
 LMS_CATALOG = "h3-lms-sharpness-windows-x64"
 CAPABILITY_IMAGE_LORAS = "image_loras"
 CAPABILITY_CHARACTER_SHEET = "character_sheet"
@@ -48,7 +51,7 @@ CAPABILITY_MOSS_BASE = "moss_base"
 #: Every capability a plan may carry.  A capability outside this set is
 #: refused by name instead of silently falling back to a default.
 CAPABILITIES = (CAPABILITY_BASE_TOOLS, CAPABILITY_H3, CAPABILITY_IMAGE, CAPABILITY_REVIEW,
-                CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
+                CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA, CAPABILITY_H3_PIKA,
                 CAPABILITY_IMAGE_LORAS, CAPABILITY_CHARACTER_SHEET, CAPABILITY_H3_MOTION_LORAS,
                 CAPABILITY_MOSS_KREA2, CAPABILITY_MOSS_FAST_LORA, CAPABILITY_MOSS_BASE, CAPABILITY_MV_AUDIO)
 
@@ -65,6 +68,7 @@ CATALOG_CAPABILITIES: dict[str, tuple[str, str]] = {
     "qwen-image-2.1-windows-x64": (CAPABILITY_IMAGE, "shine-qwen-image-21-windows-x64"),
     "relayvsr-x2-windows-x64": (CAPABILITY_RELAYVSR, "shine-relayvsr-x2-windows-x64"),
     LMS_CATALOG: (CAPABILITY_H3_LMS, f"shine-{LMS_CATALOG}"),
+    PIKA_CATALOG: (CAPABILITY_H3_PIKA, f"shine-{PIKA_CATALOG}"),
     MV_AUDIO_CATALOG: (CAPABILITY_MV_AUDIO, f"shine-{MV_AUDIO_CATALOG}"),
     "qwen-image-loras-windows-x64": (CAPABILITY_IMAGE_LORAS, "shine-qwen-image-loras-windows-x64"),
     "qwen-character-sheet-windows-x64": (CAPABILITY_CHARACTER_SHEET, "shine-qwen-character-sheet-windows-x64"),

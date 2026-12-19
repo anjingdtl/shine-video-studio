@@ -142,6 +142,7 @@ class MVStartRunBody(BaseModel):
     seed_override: int | None = None
     idempotency_key: str | None = None
     provider: Literal["comfyui", "tela"] = "comfyui"
+    accelerator_id: Literal["pdd8", "pika6", "native20"] | None = None
 
 
 class MVSelectCandidateBody(BaseModel):
@@ -379,6 +380,7 @@ def post_mv_start_run(
         seed_override=body.seed_override,
         idempotency_key=body.idempotency_key,
         provider=body.provider,
+        accelerator_id=body.accelerator_id,
     )
     db.commit()
     return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}

@@ -922,6 +922,9 @@ export type M4ProductionState = {
       steps: number;
       requires_pdd: boolean | null;
       label?: string;
+      providers?: string[];
+      variant_ids?: string[];
+      note?: string;
       verified?: boolean;
       unverified_reason?: string | null;
       blockers?: Array<{ code?: string; detail?: string }>;

@@ -2406,6 +2406,10 @@ export type StrategyOptions = {
   accelerators: Array<{
     accelerator_id: string;
     steps: number;
+    label?: string;
+    providers?: string[];
+    variant_ids?: string[];
+    note?: string;
     verified: boolean;
     unverified_reason?: string | null;
     blockers?: Array<{ code: string; detail?: string }>;

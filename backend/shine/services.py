@@ -2080,6 +2080,7 @@ def make_render_request(
     settings: Any = None,
     frozen_generation: Mapping[str, Any] | None = None,
     frozen_tela_runtime: Mapping[str, Any] | None = None,
+    frozen_tail_required: bool | None = None,
 ) -> tuple[RenderRequest, list[Asset], dict[str, Any]]:
     if not project.frozen_style_version_id:
         raise HTTPException(status_code=409, detail="Freeze the Style Bible before creating a render job")
@@ -2170,6 +2171,15 @@ def make_render_request(
         spec = request_shot_spec(spec)
     hold_latent: dict[str, Any] | None = None
     real_take = is_real_render_provider(body.provider) and not offline
+    # The confirmed package already resolved which take a later pin will use,
+    # even when the editable shot did not name a source. Only standalone or
+    # legacy requests fall back to explicit saved-shot source IDs.
+    save_tail = False
+    if body.provider == RenderProvider.TELA or (real_take and base_strategy is not None):
+        save_tail = (
+            frozen_tail_required if frozen_tail_required is not None
+            else _shot_is_continued_from(db, project.id, shot)
+        )
     tail_inputs: dict[str, Any] = {}
     same_scene_intents = same_scene_cut_source_intents(db, project.id, spec)
     if real_take and spec.continuity.mode.value != "cut":
@@ -2473,7 +2483,7 @@ def make_render_request(
                     db,
                     settings,
                     shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
-                    shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+                    shots_needing_tail_save=[shot_label] if save_tail else None,
                     shots_non_ref2va=[shot_label] if strategy.generation_mode != "Ref2VA" else None,
                     shots_with_motion_loras=(
                         [shot_label]
@@ -2644,7 +2654,7 @@ def make_render_request(
                     db,
                     settings,
                     shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
-                    shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+                    shots_needing_tail_save=[shot_label] if save_tail else None,
                     shots_non_ref2va=[shot_label] if strategy.generation_mode != "Ref2VA" else None,
                     shots_with_motion_loras=[shot_label] if has_motion else None,
                 )
@@ -2950,8 +2960,7 @@ def make_render_request(
         # rows only when a later shot continues from it.  The frame count comes from the request's
         # own length in one place, so this preflight and the Worker compile one graph.
         tail_inputs = request_tail_inputs(
-            tail_latent=real_take and not is_fl2va_graph
-            and _shot_is_continued_from(db, project.id, shot),
+            tail_latent=real_take and not is_fl2va_graph and save_tail,
             hold_latent=hold_latent is not None,
             duration_s=spec.duration_target_s,
         )
@@ -2994,7 +3003,7 @@ def make_render_request(
             db,
             settings,
             shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
-            shots_needing_tail_save=[shot_label] if _shot_is_continued_from(db, project.id, shot) else None,
+            shots_needing_tail_save=[shot_label] if save_tail else None,
             shots_non_ref2va=[shot_label] if shot_mode != "Ref2VA" else None,
             shots_with_motion_loras=[shot_label] if motion_resolution.get("motion_loras") else None,
             frozen_tela_runtime=frozen_tela_runtime,
@@ -3031,7 +3040,7 @@ def make_render_request(
             )
 
             tail_inputs = request_tail_inputs(
-                tail_latent=real_take and _shot_is_continued_from(db, project.id, shot),
+                tail_latent=real_take and save_tail,
                 hold_latent=hold_latent is not None, duration_s=spec.duration_target_s,
             )
             try:
@@ -3517,6 +3526,7 @@ def create_render_job(
     series_item_id: str | None = None,
     frozen_generation: Mapping[str, Any] | None = None,
     frozen_tela_runtime: Mapping[str, Any] | None = None,
+    frozen_tail_required: bool | None = None,
 ) -> tuple[Job, dict[str, Any]]:
     """Create one render job for a shot, with every production gate applied.
 
@@ -3604,6 +3614,14 @@ def create_render_job(
                 "message": "这个镜头的拍摄归属已经不在本次连续制作里",
                 "shot_id": shot.id,
             })
+        if frozen_tail_required is None and is_real_render_provider(body.provider) and not offline:
+            from shine.director.package import frozen_package_for_series, frozen_package_tail_source_ids
+
+            package, _ = frozen_package_for_series(db, series.id)
+            if package is not None:
+                sources = frozen_package_tail_source_ids(db, package)
+                if sources is not None:
+                    frozen_tail_required = shot.id in sources
     if is_real_render_provider(body.provider) and not offline:
         for binding in shot.bindings:
             if (binding.asset.provenance or {}).get("offline_only"):
@@ -3643,6 +3661,7 @@ def create_render_job(
         idempotency_key=idempotency_key, settings=settings,
         frozen_generation=frozen_generation,
         frozen_tela_runtime=frozen_tela_runtime,
+        frozen_tail_required=frozen_tail_required,
     )
     if is_real_render_provider(body.provider):
         from shine.quality.input_assessment import assessment_for_request

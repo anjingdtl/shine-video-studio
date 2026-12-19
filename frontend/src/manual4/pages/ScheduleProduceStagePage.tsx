@@ -1,4 +1,5 @@
 import { RenderEnginePicker } from '../../shared/RenderEnginePicker';
+import { samplingOptionApplies } from '../../shared/samplingScope';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 import {
@@ -246,6 +247,12 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     items: Array<Record<string, unknown>>;
   } | null>(null);
 
+  const samplingRows: M4ProductionState['options']['accelerators'] = state?.options.accelerators?.length
+    ? state.options.accelerators
+    : [
+        { id: 'pdd8', steps: 8, requires_pdd: true, label: 'PDD' },
+        { id: 'native20', steps: 20, requires_pdd: false, label: '原生' },
+      ];
   const selectedVariantObj = state?.options.variants.find((v) => v.variant_id === variantId);
   const selectedVariantLoraSupported =
     typeof selectedVariantObj?.lora_supported === 'boolean'
@@ -1363,21 +1370,22 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
             Ref2VA 采样：
             <select className="m4-input" value={activeRun?.config?.accelerator_id ?? acceleratorId} disabled={hasActiveRun}
               onChange={(e) => { markEdited(); setAcceleratorId(e.target.value); }}>
-              {(state?.options.accelerators?.length
-                ? state.options.accelerators
-                : [
-                    { id: 'pdd8', steps: 8, requires_pdd: true, label: 'PDD' },
-                    { id: 'native20', steps: 20, requires_pdd: false, label: '原生' },
-                  ]
-              )
-                .filter((a) => a.requires_pdd !== null)
+              {samplingRows
+                .filter((a) => a.requires_pdd !== null && (
+                  a.id === (activeRun?.config?.accelerator_id ?? acceleratorId)
+                  || samplingOptionApplies(a, renderProvider, variantId)))
                 .map((a) => (
-                  <option key={a.id} value={a.id} disabled={a.verified === false}>
-                    {a.label?.trim() || (a.id === 'pdd8' ? 'PDD' : a.id === 'native20' ? '原生' : a.id)} ({a.steps} 步){a.verified === false ? '（可选未就绪）' : ''}
+                  <option key={a.id} value={a.id}
+                    disabled={a.verified === false || !samplingOptionApplies(a, renderProvider, variantId)}>
+                    {'note' in a && a.note && a.label ? a.label
+                      : `${a.label?.trim() || (a.id === 'pdd8' ? 'PDD' : a.id === 'native20' ? '原生' : a.id)} (${a.steps} 步)`}
+                    {a.verified === false ? '（可选未就绪）' : ''}
                   </option>
                 ))}
             </select>
           </label>
+          {state?.options.accelerators.find((a) => a.id === (activeRun?.config?.accelerator_id ?? acceleratorId))?.note
+            && <small>{state.options.accelerators.find((a) => a.id === (activeRun?.config?.accelerator_id ?? acceleratorId))?.note}</small>}
           <label>
             分辨率档位：
             <select

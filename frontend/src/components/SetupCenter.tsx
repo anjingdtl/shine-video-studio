@@ -88,6 +88,7 @@ const CAP_LABELS: Record<CapabilityKey, string> = {
   h3_fl2va: 'H3 首帧 / 首尾帧',
   h3_motion_loras: 'H3 运镜预设',
   h3_lms: 'H3 细节精修',
+  h3_pika: 'Pika 6步（可选）',
   image: '素材出图（Qwen）',
   moss_krea2: 'MOSS + Krea 2 电影质感',
   moss_fast_lora: 'MOSS 4 步加速',
@@ -121,7 +122,7 @@ type DetectionSnapshot = {
 };
 
 const EMPTY_CAPS: Record<CapabilityKey, boolean> = {
-  h3: false, h3_fl2va: false, h3_motion_loras: false, h3_lms: false,
+  h3: false, h3_fl2va: false, h3_motion_loras: false, h3_lms: false, h3_pika: false,
   image: false, moss_krea2: false, moss_fast_lora: false, moss_base: false,
   image_loras: false, character_sheet: false, relayvsr: false, vlm: false, asr: false, mv_audio_analysis: false,
 };
@@ -273,6 +274,9 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
   const lms = summary?.capabilities?.h3_lms;
   const lmsWant = caps.h3_lms && lms?.state !== 'READY';
   const lmsBytes = lms?.missing_bytes ?? null;
+  const pika = summary?.capabilities?.h3_pika;
+  const pikaWant = caps.h3_pika && pika?.state !== 'READY' && pika?.state !== 'VERIFIED_RENDER';
+  const pikaBytes = pika?.missing_bytes ?? null;
   const imageLoraPack = summary?.capabilities?.image_loras;
   const imageLorasWant = caps.image_loras && !imageLoraPack?.facts?.RESOURCE_REGISTERED;
   const imageLoraBytes = imageLoraPack?.missing_bytes ?? null;
@@ -295,6 +299,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     + (mvAudioWant ? mvAudioBytes ?? 0 : 0)
     + (relayvsrWant ? capDownloadBytes('relayvsr', RELAYVSR_BYTES) ?? 0 : 0)
     + (lmsWant ? lmsBytes ?? 0 : 0)
+    + (pikaWant ? pikaBytes ?? 0 : 0)
     + (imageLorasWant ? imageLoraBytes ?? 0 : 0)
     + (motionWant ? motionBytes ?? 0 : 0);
 
@@ -310,10 +315,11 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (mvAudioWant) rows.push({ key: 'mv_audio_analysis', label: CAP_LABELS.mv_audio_analysis, bytes: mvAudioBytes });
     if (relayvsrWant) rows.push({ key: 'relayvsr', label: 'RelayVSR 2X 超分权重', bytes: capDownloadBytes('relayvsr', RELAYVSR_BYTES) });
     if (lmsWant) rows.push({ key: 'h3_lms', label: CAP_LABELS.h3_lms, bytes: lmsBytes });
+    if (pikaWant) rows.push({ key: 'h3_pika', label: CAP_LABELS.h3_pika, bytes: pikaBytes });
     if (imageLorasWant) rows.push({ key: 'image_loras', label: CAP_LABELS.image_loras, bytes: imageLoraBytes });
     if (motionWant) rows.push({ key: 'h3_motion_loras', label: CAP_LABELS.h3_motion_loras, bytes: motionBytes });
     return rows;
-  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, imageLorasWant, imageLoraBytes, motionWant, motionBytes, mvAudioWant, mvAudioBytes, h3Bytes, imageBytes, selectedVariant, summary]);
+  }, [h3Want, imageWant, mossWant, mossFastWant, mossBaseWant, vlmWant, asrWant, relayvsrWant, lmsWant, lmsBytes, pikaWant, pikaBytes, imageLorasWant, imageLoraBytes, motionWant, motionBytes, mvAudioWant, mvAudioBytes, h3Bytes, imageBytes, selectedVariant, summary]);
 
   const selectedCaps = CAPABILITY_ORDER.filter((key) => caps[key]);
   const anyCapSelected = selectedCaps.length > 0;
@@ -325,7 +331,7 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
       return pendingRepair ? '一键补装基础工具' : '勾选上方卡片后批量整备';
     }
     if (!capabilityRows.length) {
-      if (caps.relayvsr || caps.h3_lms || caps.image_loras || caps.h3_motion_loras || caps.moss_fast_lora || caps.moss_base) {
+      if (caps.relayvsr || caps.h3_lms || caps.h3_pika || caps.image_loras || caps.h3_motion_loras || caps.moss_fast_lora || caps.moss_base) {
         return '确认整备所选能力';
       }
       return pendingRepair ? '一键补装基础工具' : '确认并完成配置（不下载）';
@@ -340,10 +346,10 @@ export function SetupCenter({ projectId, refreshEpoch = 0, onPrepSubmitted }: Pr
     if (row.key === 'asr') return `确认下载语音核对（约 ${gib(row.bytes)}）`;
     if (row.key === 'mv_audio_analysis') return '确认整备 MV 歌词对时';
     if (row.key === 'relayvsr') return `确认准备 RelayVSR 超分（约 ${gib(row.bytes)}）`;
-    if (row.key === 'image_loras' || row.key === 'h3_motion_loras' || row.key === 'h3_lms') return '确认整备所选能力';
+    if (row.key === 'image_loras' || row.key === 'h3_motion_loras' || row.key === 'h3_lms' || row.key === 'h3_pika') return '确认整备所选能力';
     if (selectedVariant && !selectedVariant.auto_download_allowed) return '确认准备 H3 候选模型';
     return `确认准备 H3 权重（约 ${gib(row.bytes)}）`;
-  }, [anyCapSelected, capabilityRows, selectedCaps.length, caps.relayvsr, caps.h3_lms, caps.image_loras, caps.h3_motion_loras, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
+  }, [anyCapSelected, capabilityRows, selectedCaps.length, caps.relayvsr, caps.h3_lms, caps.h3_pika, caps.image_loras, caps.h3_motion_loras, caps.moss_fast_lora, caps.moss_base, pendingRepair, selectedVariant]);
 
   const canPrepare = (!envBlocked || onlyLoraPacks) && !running && !!storage && !storage.requires_selection
     && !!summary && (anyCapSelected || pendingRepair)

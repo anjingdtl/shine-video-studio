@@ -1,6 +1,6 @@
 import { api } from '../api';
-import type { TelaReadiness } from '../components/SetupTelaCard';
-import { RenderEnginePicker, renderEngineLabel, type RenderEngine, type RenderEngineOption } from '../shared/RenderEnginePicker';
+import type { SetupSummary } from '../components/SetupEnvironmentStatus';
+import { renderEngineLabel } from '../shared/RenderEnginePicker';
 import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -100,12 +100,26 @@ function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function rememberedMvEngine(projectId: string): RenderEngine {
+type MVRenderChoice = 'pdd8' | 'pika6' | 'tela' | 'native20';
+const MV_RENDER_CHOICES: Record<MVRenderChoice, string> = {
+  pdd8: 'ComfyUI · PDD 8步（默认）',
+  pika6: 'ComfyUI · Pika 6步（可选）',
+  tela: 'Tela · Mie-Tela',
+  native20: 'ComfyUI · 原生20步（原项目设置）',
+};
+
+function rememberedMvChoice(projectId: string): MVRenderChoice | null {
   try {
-    return localStorage.getItem('shine:mv-engine:' + projectId) === 'tela' ? 'tela' : 'comfyui';
+    const saved = localStorage.getItem('shine:mv-engine:' + projectId);
+    return saved === 'tela' || saved === 'pdd8' || saved === 'pika6' || saved === 'native20' ? saved : null;
   } catch {
-    return 'comfyui';
+    return null;
   }
+}
+
+function mvComfyChoice(accelerator: string | undefined): MVRenderChoice {
+  if (accelerator === 'native20' || accelerator === 'pika6') return accelerator;
+  return 'pdd8';
 }
 
 type Props = {
@@ -213,7 +227,6 @@ export function MVStudioApp({
   const [fpsKey, setFpsKey] = useState('24/1');
   const [maxSegmentS, setMaxSegmentS] = useState(8);
   const [audioLockMode, setAudioLockMode] = useState<MVAudioLockMode>('latent_mask');
-  const [acceleratorId, setAcceleratorId] = useState('pdd8');
   const [projectLoras, setProjectLoras] = useState<MVLoraSelection>({});
 
   // Shared asset center picker
@@ -234,32 +247,30 @@ export function MVStudioApp({
   // Delivery controls
   const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('lossless_mkv');
   const [retakeSeed, setRetakeSeed] = useState<string>('');
-  const [renderEngine, setRenderEngine] = useState<RenderEngine>(() => rememberedMvEngine(projectId));
-  const [renderEngineOptions, setRenderEngineOptions] = useState<RenderEngineOption[]>([]);
+  const [chosenRoute, setChosenRoute] = useState<MVRenderChoice | null>(() => rememberedMvChoice(projectId));
+  const [routeSetup, setRouteSetup] = useState<SetupSummary | null>(null);
   useEffect(() => {
-    setRenderEngine(rememberedMvEngine(projectId));
-    setRenderEngineOptions([]);
+    setChosenRoute(rememberedMvChoice(projectId));
+    setRouteSetup(null);
   }, [projectId]);
   useEffect(() => {
     if (stage !== 'produce') return;
     let mounted = true;
-    // Setup owns the machine readiness. Do not ask the other pipeline's
-    // project endpoint: a native MV deliberately has no Director7 settings.
-    void api<TelaReadiness>('/setup/tela').then((res) => {
-      if (mounted) setRenderEngineOptions([{
-        provider: 'tela', label: 'Tela', available: Boolean(res.capabilities?.ref2va_independent?.available),
-        supports_continuity: res.capabilities?.continuity?.available,
-        supports_mv: res.capabilities?.mv?.available,
-        continuity_blockers: res.capabilities?.continuity?.blockers,
-        version: res.binary?.version,
-      }]);
-    }).catch(() => { if (mounted) setRenderEngineOptions([]); });
+    // A single choice for this run; machine availability still comes from Setup.
+    void api<SetupSummary>('/setup/summary').then((res) => {
+      if (mounted) setRouteSetup(res);
+    }).catch(() => { if (mounted) setRouteSetup(null); });
     return () => { mounted = false; };
   }, [projectId, stage]);
-  const mvTelaReady = Boolean(renderEngineOptions.find((option) => option.provider === 'tela')?.supports_mv);
-  function changeEngine(engine: RenderEngine) {
-    setRenderEngine(engine);
-    try { localStorage.setItem('shine:mv-engine:' + projectId, engine); } catch { /* optional preference */ }
+  const route = chosenRoute ?? mvComfyChoice(overview?.settings.accelerator_id);
+  const telaSetup = routeSetup?.tela;
+  const pikaSetup = routeSetup?.capabilities?.h3_pika;
+  const mvTelaNeedsSetup = telaSetup?.capabilities?.mv?.available === false;
+  const mvPikaNeedsSetup = Boolean(pikaSetup && pikaSetup.state !== 'READY' && pikaSetup.state !== 'VERIFIED_RENDER');
+  const routeNeedsSetup = route === 'tela' ? mvTelaNeedsSetup : route === 'pika6' && mvPikaNeedsSetup;
+  function changeRoute(choice: MVRenderChoice) {
+    setChosenRoute(choice);
+    try { localStorage.setItem('shine:mv-engine:' + projectId, choice); } catch { /* optional preference */ }
   }
 
   // Master-clock synced preview (shared with lyrics/cluster audition)
@@ -292,7 +303,6 @@ export function MVStudioApp({
       setFpsKey(`${ov.settings.fps_num}/${ov.settings.fps_den}`);
       setMaxSegmentS(ov.settings.max_segment_s);
       setAudioLockMode(ov.settings.audio_lock_mode);
-      setAcceleratorId(ov.settings.accelerator_id);
       setProjectLoras(ov.settings.lora_selection ?? {});
     }
     setProposal(null);
@@ -565,7 +575,6 @@ export function MVStudioApp({
         fps_den: fd,
         max_segment_s: maxSegmentS,
         audio_lock_mode: audioLockMode,
-        accelerator_id: acceleratorId,
         lora_selection: projectLoras,
         song_language: songLanguage,
         director_intent: directorIntent,
@@ -754,7 +763,8 @@ export function MVStudioApp({
         scope_kind: scope,
         segment_keys: keys,
         seed_override: Number.isFinite(parsedSeed) ? parsedSeed : null,
-        ...(renderEngine === 'tela' ? { provider: 'tela' as const } : {}),
+        ...(route === 'tela' ? { provider: 'tela' as const }
+          : chosenRoute ? { accelerator_id: route } : {}),
       });
       syncLocalFromOverview(res.overview, false);
       reportInfo(scope === 'all' ? '已启动全曲 MV 生产批次，后台唯一 Worker 将逐段渲染。' : `已启动局部重拍（${keys?.join(', ')}）。`);
@@ -1129,13 +1139,6 @@ export function MVStudioApp({
                 {(Object.keys(LOCK_LABELS) as MVAudioLockMode[]).map((k) => (
                   <option key={k} value={k}>{LOCK_LABELS[k]}</option>
                 ))}
-              </select>
-            </label>
-            <label className="mv-field">
-              <span>H3 采样预设</span>
-              <select value={acceleratorId} onChange={(e) => setAcceleratorId(e.target.value)}>
-                <option value="pdd8">PDD 8 步加速（默认推荐）</option>
-                <option value="native20">原生 20 步采样</option>
               </select>
             </label>
           </div>
@@ -1584,15 +1587,45 @@ export function MVStudioApp({
               )}
             </div>
             <div className="mv-row">
-              <RenderEnginePicker
-                mv options={renderEngineOptions}
-                value={activeRun ? activeRun.jobs[0]?.render_provider ?? 'comfyui' : renderEngine}
-                locked={Boolean(activeRun)} disabled={busy || Boolean(activeRun)} onChange={changeEngine}
-              />
+              <div className="render-engine-choice">
+                <label>
+                  MV 出镜方案：
+                  <select
+                    className="m4-input" aria-label="MV 出镜方案"
+                    value={activeRun ? (activeRun.jobs[0]?.render_provider === 'tela'
+                      ? 'tela' : mvComfyChoice(activeRun.jobs[0]?.accelerator_id)) : route}
+                    disabled={busy || Boolean(activeRun)}
+                    onChange={(event) => changeRoute(event.target.value as MVRenderChoice)}
+                  >
+                    <option value="pdd8">{MV_RENDER_CHOICES.pdd8}</option>
+                    <option value="pika6" disabled={mvPikaNeedsSetup && route !== 'pika6' && !activeRun}>
+                      {MV_RENDER_CHOICES.pika6}{mvPikaNeedsSetup && !activeRun ? ' · 待整备' : ''}
+                    </option>
+                    <option value="tela" disabled={mvTelaNeedsSetup && route !== 'tela' && !activeRun}>
+                      {MV_RENDER_CHOICES.tela}{telaSetup?.binary?.version ? ' v' + telaSetup.binary.version : ''}
+                      {mvTelaNeedsSetup && !activeRun ? ' · 待整备' : ''}
+                    </option>
+                    {(route === 'native20' || overview.settings.accelerator_id === 'native20'
+                      || activeRun?.jobs[0]?.accelerator_id === 'native20'
+                        && activeRun?.jobs[0]?.render_provider !== 'tela') && (
+                      <option value="native20">{MV_RENDER_CHOICES.native20}</option>
+                    )}
+                  </select>
+                </label>
+                {activeRun ? <small style={{ marginLeft: 7 }}>当前批次已锁定</small> : (
+                  <p className="strategy-note">
+                    {route === 'pika6'
+                      ? '支持 24 fps、原生锁音、普通图片参考、单窗独立镜与钉住续写。不叠其他 LoRA。'
+                      : route === 'tela' ? '锁定现有母带，接拍使用 Mie-Tela 原始尾段。'
+                        : '通过原 ComfyUI 流程渲染。'}
+                    {' '}只作用于本次开拍或重拍，不改已交付版本。
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
                 className="btn-primary"
-                disabled={busy || Boolean(activeRun) || !timeline || (renderEngine === 'tela' && !mvTelaReady)}
+                disabled={busy || Boolean(activeRun) || !timeline || routeNeedsSetup}
                 onClick={() => void handleStartRun('all')}
               >
                 <Video size={14} /> 全曲一键开拍
@@ -1689,7 +1722,10 @@ export function MVStudioApp({
                             <MVLoraReceipt frozen={latest.frozen_loras} />
                             {latest.elapsed_seconds != null && <span style={{ marginLeft: 6, fontSize: '0.78rem' }}>{latest.elapsed_seconds.toFixed(1)}s</span>}
                             {latest.provider_job_id && <div style={{ fontSize: '0.72rem', opacity: 0.65 }}>prompt: {latest.provider_job_id.slice(0, 10)}…</div>}
-                            <small>{renderEngineLabel(latest.render_provider ?? 'comfyui', latest.render_protocol)}</small>
+                            <small>{latest.render_provider !== 'tela'
+                              && ['pdd8', 'pika6', 'native20'].includes(latest.accelerator_id)
+                              ? MV_RENDER_CHOICES[mvComfyChoice(latest.accelerator_id)]
+                              : renderEngineLabel(latest.render_provider ?? 'comfyui', latest.render_protocol)}</small>
                             {latest.failure_detail && <div style={{ color: '#f87171', fontSize: '0.78rem' }}>{latest.failure_code}: {latest.failure_detail}</div>}
                             {seg.selection && !isCurrent(seg.selection) && (
                               <div
@@ -1728,7 +1764,7 @@ export function MVStudioApp({
                           <button
                             type="button"
                             className="btn-secondary"
-                            disabled={busy || Boolean(activeRun) || (renderEngine === 'tela' && !mvTelaReady)}
+                            disabled={busy || Boolean(activeRun) || routeNeedsSetup}
                             onClick={() => void handleStartRun('segments', [seg.segment_key])}
                           >
                             重拍此段

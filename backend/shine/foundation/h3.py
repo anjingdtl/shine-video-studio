@@ -41,7 +41,6 @@ from shine.comfy.graph_compiler import (
     STANDARD_SECOND_PASS_RECIPE,
     TAIL_LATENT_PREFIX,
     TOTAL_REFERENCE_LIMIT,
-    VARIANT_ACCELERATORS,
     VIDEO_REFERENCE_LIMIT,
     CompiledWorkflow,
     ContextWindowSpec,
@@ -53,6 +52,7 @@ from shine.comfy.graph_compiler import (
     compile_ref2va_workflow,
     is_low_vram_guard_variant,
     low_vram_attention_form_of_graph,
+    ref2va_accelerator_ids,
     resolve_frozen_graph_execution_form,
     resolve_frozen_graph_form,
     validate_style_lora_trigger_word,
@@ -312,7 +312,7 @@ def verified_variants_catalog() -> list[dict[str, Any]]:
             "label": row["label"],
             "verified": True,
             "lora_supported": bool(row.get("lora_supported", False)),
-            "accelerators": list(VARIANT_ACCELERATORS[row["variant_id"]]),
+            "accelerators": list(ref2va_accelerator_ids(row["variant_id"])),
         }
         for row in model_variant_options()
         if row["verified"]

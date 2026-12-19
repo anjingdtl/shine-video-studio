@@ -70,7 +70,7 @@ def _has_ffmpeg(settings) -> bool:
     return bool(shutil.which(settings.ffmpeg_path) and shutil.which(settings.ffprobe_path))
 
 
-def _chained_studio(client, *, shots: int):
+def _chained_studio(client, *, shots: int, continuity_specs=None):
     """A project whose shots form one continuity chain."""
     project_id = create_project(client, "跨批次续接")
     style = freeze_style(client, project_id)
@@ -78,7 +78,10 @@ def _chained_studio(client, *, shots: int):
     approve_lock(client, subject["id"])
     created = []
     for index in range(shots):
-        continuity = {} if index == 0 else {"mode": "last_frame", "previous_shot_id": created[-1]["id"]}
+        if continuity_specs is not None:
+            continuity = continuity_specs[index]
+        else:
+            continuity = {} if index == 0 else {"mode": "last_frame", "previous_shot_id": created[-1]["id"]}
         created.append(
             create_shot(
                 client, project_id, style["id"],
@@ -111,7 +114,7 @@ def _confirm_plan(client, studio, *, target_seconds: int) -> None:
     assert confirmed.status_code == 200, confirmed.text
 
 
-def _strategy_run(factory, studio, settings, *, batch_limit: int) -> dict:
+def _strategy_run(factory, studio, settings, *, batch_limit: int, accelerator_id=None) -> dict:
     """The strategy-bound package frozen from the confirmed plan, and the run dispatched from it.
 
     A continuation is held by the per-shot compiled graph, which is how a film is shot; a
@@ -124,8 +127,11 @@ def _strategy_run(factory, studio, settings, *, batch_limit: int) -> dict:
 
     with factory.begin() as db:
         project = db.get(Project, studio["project"])
+        strategy = DEFAULT_STRATEGY if accelerator_id is None else DEFAULT_STRATEGY.model_copy(
+            update={"accelerator_id": accelerator_id},
+        )
         package = build_package(
-            db, project, settings=settings, strategy=DEFAULT_STRATEGY.model_dump(mode="json"),
+            db, project, settings=settings, strategy=strategy.model_dump(mode="json"),
             policy={"batch_shot_limit": batch_limit, "split_continuity": True},
         )
         confirm_package(db, package, actor="local-user")
@@ -246,6 +252,42 @@ def _assert_holds_the_preceding_take(db, job: Job, source: Job) -> None:
     assert artifact.provenance["mode"] == "latent_tail"
     assert artifact.provenance["source"]["job_id"] == source.id
     assert artifact.provenance["source"]["shot_id"] == source.shot_id
+
+
+@pytest.mark.parametrize("accelerator_id", ["pdd8", "pika6"])
+@pytest.mark.parametrize("batch_limit", [1, 2])
+def test_frozen_implicit_pinned_source_requests_its_tail(api, monkeypatch, accelerator_id, batch_limit):
+    """A saved pin without an explicit ID already resolves its source in the confirmed plan."""
+    from shine.director.models import DirectorPackageVersion
+    from shine.director.package import frozen_package_tail_source_ids, frozen_shot_generation_for_package
+    from tests.test_director_long_form import _advance
+
+    client, factory, settings = api
+    real = replace(settings, render_provider="comfyui")
+    _stub_strategy_blockers(monkeypatch)
+    studio = _chained_studio(
+        client, shots=3,
+        continuity_specs=[{"mode": "cut"}, {"mode": "last_frame"}, {"mode": "cut"}],
+    )
+    first, second, cut = [row["id"] for row in studio["shots"]]
+    _confirm_plan(client, studio, target_seconds=18)
+    run = _strategy_run(factory, studio, real, batch_limit=batch_limit, accelerator_id=accelerator_id)
+    _advance(factory, real, run["id"])
+    with factory() as db:
+        assert db.get(Shot, second).spec["continuity"].get("previous_shot_id") is None
+        package = db.get(DirectorPackageVersion, run["package_id"])
+        downstream, _ = frozen_shot_generation_for_package(db, package, second)
+        assert downstream["continuity_source_shot_ids"] == [first]
+        assert downstream["mode_resolution"]["holds_tail_latent"] is True
+        independent, _ = frozen_shot_generation_for_package(db, package, cut)
+        assert independent["continuity_source_shot_ids"] == []
+        assert independent["mode_resolution"]["holds_tail_latent"] is False
+        assert frozen_package_tail_source_ids(db, package) == {first}
+        source = db.scalar(select(Job).where(Job.shot_id == first))
+        assert source is not None
+        assert source.request["strategy"]["accelerator_id"] == accelerator_id
+        assert source.request.get("hold_latent") is None
+        assert source.request.get("tail_latent") is True
 
 
 @pytest.fixture
@@ -404,7 +446,8 @@ def test_reference_limit_is_visible_and_the_original_run_can_resume(api, monkeyp
         _assert_holds_the_preceding_take(db, final, source)
 
 
-def test_a_later_series_binds_the_earlier_series_real_tail(api, monkeypatch, fake_comfy):
+@pytest.mark.parametrize("implicit", [False, True])
+def test_a_later_series_binds_the_earlier_series_real_tail(api, monkeypatch, fake_comfy, implicit):
     """Four chained shots, one shot per batch: three of them cross a series."""
     from shine import worker
 
@@ -415,7 +458,8 @@ def test_a_later_series_binds_the_earlier_series_real_tail(api, monkeypatch, fak
     fake_comfy.output_bytes = make_test_video_bytes(duration_s=6.0)
     tail = _renderer_that_keeps_tails(monkeypatch, fake_comfy)
     _stub_strategy_blockers(monkeypatch)
-    studio = _chained_studio(client, shots=4)
+    continuity_specs = [{"mode": "cut"}] + [{"mode": "last_frame"}] * 3 if implicit else None
+    studio = _chained_studio(client, shots=4, continuity_specs=continuity_specs)
     _confirm_plan(client, studio, target_seconds=24)
     run = _strategy_run(factory, studio, real, batch_limit=1)
 

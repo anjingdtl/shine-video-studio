@@ -27,7 +27,15 @@ from typing import Any
 from sqlalchemy import select
 
 from shine.comfyops import deployment
-from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS, CAPABILITY_MV_AUDIO, LMS_CATALOG
+from shine.comfyops.capability import (
+    CAPABILITY_H3_FL2VA,
+    CAPABILITY_H3_LMS,
+    CAPABILITY_H3_PIKA,
+    CAPABILITY_MV_AUDIO,
+    H3_OPTIONAL_RECIPE_CAPABILITIES,
+    LMS_CATALOG,
+    PIKA_CATALOG,
+)
 from shine.comfyops.instances import instance_identity, instance_root
 from shine.comfyops.models import ComfyInstance
 from shine.materialprep.engines import moss_krea2
@@ -51,6 +59,7 @@ CATALOG_FILE_BY_CAPABILITY = {
     "moss_base": deployment.MOSS_KREA2_CATALOG,
     "relayvsr": RELAYVSR_CATALOG,
     CAPABILITY_H3_LMS: LMS_CATALOG,
+    CAPABILITY_H3_PIKA: PIKA_CATALOG,
     "image_loras": deployment.IMAGE_LORA_CATALOG,
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
     "h3_motion_loras": deployment.H3_MOTION_LORA_CATALOG,
@@ -68,6 +77,7 @@ CAPABILITY_LABELS = {
     "asr": "语音核对",
     "relayvsr": "RelayVSR 2X 精修",
     CAPABILITY_H3_LMS: "H3 LMS 细节精修（实验性）",
+    CAPABILITY_H3_PIKA: "Pika 6步（可选）",
     CAPABILITY_H3_FL2VA: "H3 FL2VA（首帧 / 首尾帧）",
     "image_loras": "生图风格 LoRA 包",
     "character_sheet": "角色二视图定妆照",
@@ -77,7 +87,7 @@ CAPABILITY_LABELS = {
 
 CAPABILITIES = tuple(CAPABILITY_LABELS)
 OPTIONAL_CAPABILITIES = frozenset({
-    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", CAPABILITY_H3_LMS, CAPABILITY_H3_FL2VA,
+    *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", *H3_OPTIONAL_RECIPE_CAPABILITIES, CAPABILITY_H3_FL2VA,
     "image_loras", "character_sheet", "h3_motion_loras", CAPABILITY_MV_AUDIO,
 })
 IMAGE_LORA_PACK_CAPABILITIES = deployment.FILES_ONLY_CAPABILITIES
@@ -167,7 +177,7 @@ def _catalog_components(catalog: dict) -> dict[str, dict]:
 
 def model_file_presence(models_root: str | Path | None, catalog: dict, component_ids=None,
                         *, package_root: str | Path | None = None,
-                        declared: dict | None = None) -> dict[str, Any]:
+                        declared: dict | None = None, exact_served_paths: bool = False) -> dict[str, Any]:
     """Cheap, read-only presence check: right path *and* right byte count.
 
     ``models_root`` is the ComfyUI ``models`` directory (``<root>/models`` for an
@@ -203,7 +213,10 @@ def model_file_presence(models_root: str | Path | None, catalog: dict, component
                 if candidate.is_file():
                     target = candidate
             elif base is not None and family and not relative.is_absolute():
-                target = next(iter(component_model_sources(base, component, relative, declared or {})), None)
+                target = (
+                    base / relative if exact_served_paths
+                    else next(iter(component_model_sources(base, component, relative, declared or {})), None)
+                )
             ok = False
             if target is not None:
                 try:
@@ -520,7 +533,7 @@ def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, 
         return moss_krea2.setup_component_ids(catalog, capability)
     if capability == "relayvsr":
         return set(RELAYVSR_COMPONENTS)
-    if capability == CAPABILITY_H3_LMS:
+    if capability in H3_OPTIONAL_RECIPE_CAPABILITIES:
         return set(_catalog_components(catalog))
     if capability == "h3_motion_loras":
         return set(_catalog_components(catalog))
@@ -1013,10 +1026,11 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
                               if path.name == "shine-node-paths.yaml"), None)
     declared = (declared_model_family_roots(Path(installation["root"]), extra_config=extra)
                 if installation and installation.get("root")
-                and capability in {"h3", "image", CAPABILITY_H3_LMS, *moss_krea2.SETUP_CAPABILITIES}
+                and capability in {"h3", "image", *H3_OPTIONAL_RECIPE_CAPABILITIES, *moss_krea2.SETUP_CAPABILITIES}
                 else {})
+    pika = capability == CAPABILITY_H3_PIKA
     presence = model_file_presence(served_root, catalog, component_ids, package_root=package_root,
-                                   declared=declared)
+                                   declared=declared, **({"exact_served_paths": True} if pika else {}))
     served_roots = [root for root in (served_root,) if root]
     served_roots.extend(str(path) for paths in declared.values() for path in paths)
     if package_root is not None:
@@ -1024,7 +1038,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
     if capability in IMAGE_LORA_PACK_CAPABILITIES and settings is not None:
         served_roots.append(str(Path(settings.comfyops_dir) / "models" / "loras"))
     served_files = None
-    if capability == CAPABILITY_H3_LMS and served_root:
+    if capability in H3_OPTIONAL_RECIPE_CAPABILITIES and served_root:
         from shine.comfyops.existing_installation import component_model_sources
 
         # Pin the exact ComfyUI filenames; an installed package or a different
@@ -1032,7 +1046,10 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
         served_files = {
             component["component_id"]: {
                 path.resolve() for item in component["files"]
-                for path in component_model_sources(Path(served_root), component, Path(item["relative_path"]), declared)
+                for path in (
+                    [Path(served_root) / item["relative_path"]] if pika
+                    else component_model_sources(Path(served_root), component, Path(item["relative_path"]), declared)
+                )
             }
             for component in catalog["components"]
         }
@@ -1056,7 +1073,7 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             }
     unplaced = [item for item in presence["missing"]
                 if item["component_id"] not in evidence["in_place"]]
-    if capability in IMAGE_LORA_PACK_CAPABILITIES or capability in {CAPABILITY_H3_LMS, CAPABILITY_MV_AUDIO}:
+    if capability in {*IMAGE_LORA_PACK_CAPABILITIES, CAPABILITY_H3_LMS, CAPABILITY_MV_AUDIO}:
         # Include MV wheels even though they are not model files. Restore stale
         # or corrupt packages from verified bytes rather than trusting size.
         for cid in component_ids - evidence["in_place"]:
@@ -1233,20 +1250,23 @@ def capability_report(db, settings, capability: str, *, installation: dict | Non
             facts["WORKFLOW_VALIDATED"] = available
             facts["PRODUCTION_READY"] = bool(facts["FILES_VERIFIED"] and available)
             advisories.extend(report.get("blockers") or [])
-        elif capability == CAPABILITY_H3_LMS:
+        elif capability in H3_OPTIONAL_RECIPE_CAPABILITIES:
             facts["INSTANCE_BOUND"] = bool(
                 component_ids and component_ids <= evidence["in_place"] and (installation or {}).get("instance_id")
             )
-            sealed = (sealed_optional_capabilities(db, settings) or {}).get(CAPABILITY_H3_LMS) if (
+            sealed = (sealed_optional_capabilities(db, settings) or {}).get(capability) if (
                 facts["INSTANCE_BOUND"] and db is not None
                 and installation["instance_id"] == _runtime_instance_id(db, settings)
             ) else None
             facts["WORKFLOW_VALIDATED"] = bool(sealed and sealed.get("available"))
             if sealed and not sealed.get("available"):
                 advisories.append({
-                    "code": "LMS_NODES_UNAVAILABLE",
-                    "message": "当前 ComfyUI 缺少 LMS 节点或有效输入，请在基础配置中核对。",
+                    "code": "LMS_NODES_UNAVAILABLE" if capability == CAPABILITY_H3_LMS else "PIKA_NODES_UNAVAILABLE",
+                    "message": f"当前 ComfyUI 缺少{CAPABILITY_LABELS[capability]}节点或输入，请在基础配置核对。",
                     "missing_nodes": sealed.get("missing_nodes") or [],
+                    **({"missing_inputs": sealed.get("missing_inputs") or [],
+                        "missing_weights": sealed.get("missing_weights") or []}
+                       if capability == CAPABILITY_H3_PIKA else {}),
                 })
         elif capability == CAPABILITY_MV_AUDIO:
             mv_audio = deployment.mv_audio_analysis_readiness(settings)
@@ -1510,6 +1530,8 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
             return "READY", "可在拍摄设置启用 2X 超分，后期成片时自动精修。", None
         if capability == CAPABILITY_H3_LMS:
             return "READY", "LMS 文件与节点已核验，可选作同分辨率实验性精修。", None
+        if capability == CAPABILITY_H3_PIKA:
+            return "READY", "Pika 文件与节点已核验，可在短剧 Ref2VA 或 MV 单窗原生锁音中选用 Pika 6步。", None
         if capability in {"vlm", "asr"}:
             return "READY", "审片资源已就绪，将在出片质检时自动提供建议。", None
         if capability == CAPABILITY_MV_AUDIO:

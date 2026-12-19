@@ -1,0 +1,74 @@
+{
+  "catalog_id": "shine-h3-pika-flex-ref2va-windows-x64",
+  "catalog_version": "1.0",
+  "schema_version": 1,
+  "generated": "2026-12-19",
+  "platform": {
+    "os": "windows-x64"
+  },
+  "components": [
+    {
+      "component_id": "pika-h3-flex-ref2va-bf16",
+      "kind": "model",
+      "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+      "origin_repo": "Comfy-Org/MiniMax-H3",
+      "origin_revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+      "origin_kind": "huggingface-lfs",
+      "license_id": "minimax-h3-community-license-agreement",
+      "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+      "usage": "research",
+      "destination_family": "loras",
+      "role": "pika_adapter",
+      "dependencies": [],
+      "files": [
+        {
+          "relative_path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+          "size": 1956172304,
+          "sha256": "de3745ceb7d8d5c20898dd8fa3a05f1c0b00089ccd55297b2a8bab95c766b0e0",
+          "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ]
+    },
+    {
+      "component_id": "pika-h3-video-vae-int8",
+      "kind": "model",
+      "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+      "origin_repo": "Comfy-Org/MiniMax-H3",
+      "origin_revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+      "origin_kind": "huggingface-lfs",
+      "license_id": "minimax-h3-community-license-agreement",
+      "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+      "usage": "research",
+      "destination_family": "vae",
+      "role": "pika_video_vae",
+      "dependencies": [],
+      "files": [
+        {
+          "relative_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+          "size": 2811065184,
+          "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
+          "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cas-bridge.xethub.hf.co"
+          ]
+        }
+      ]
+    }
+  ],
+  "dependency_policy": {
+    "upstream_template_commit": "eabca39e45ea28b45ebba760e0d39aad3433acfb",
+    "upstream_workflow_sha256": "c6dd0fd6ea61a1246ff5e3f4391b36823a729fdc6617df6dd901d377bfe0af3c",
+    "sampler": "lcm",
+    "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0",
+    "cfg": 1.0,
+    "adapter_strength": 1.0
+  },
+  "total_bytes": 4767237488
+}

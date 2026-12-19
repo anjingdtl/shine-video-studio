@@ -55,7 +55,7 @@ _MOSS_KREA2_CATALOG_IDS = {MOSS_KREA2_CATALOG_ID, f"shine-{MOSS_KREA2_CATALOG_ID
 
 
 def _catalogues() -> list[dict]:
-    from shine.comfyops.capability import LMS_CATALOG
+    from shine.comfyops.capability import LMS_CATALOG, PIKA_CATALOG
 
     rows: list[dict] = []
     seen_ids: set[str] = set()
@@ -64,6 +64,7 @@ def _catalogues() -> list[dict]:
         lambda: deployment.load_deployment_catalog(IMAGE_CATALOG_ID),
         lambda: deployment.load_deployment_catalog(RELAYVSR_CATALOG_ID),
         lambda: deployment.load_deployment_catalog(LMS_CATALOG),
+        lambda: deployment.load_deployment_catalog(PIKA_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.IMAGE_LORA_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.H3_MOTION_LORA_CATALOG),
         lambda: deployment.load_deployment_catalog(deployment.CHARACTER_SHEET_CATALOG),
@@ -475,7 +476,7 @@ def report(db) -> dict:
     A file found on disk is a *candidate*, never a verified byte; the report
     keeps those two facts apart so the page cannot turn a scan into a claim.
     """
-    from shine.comfyops.capability import CAPABILITY_H3_LMS, LMS_CATALOG
+    from shine.comfyops.capability import CAPABILITY_H3_LMS, CAPABILITY_H3_PIKA, LMS_CATALOG, PIKA_CATALOG
     from shine.materialprep.engines import moss_krea2
 
     state = read_state(db)
@@ -501,6 +502,8 @@ def report(db) -> dict:
             required_h3_ids = None
         elif catalog_id == f"shine-{LMS_CATALOG}":
             default_cap = CAPABILITY_H3_LMS
+        elif catalog_id == f"shine-{PIKA_CATALOG}":
+            default_cap = CAPABILITY_H3_PIKA
             required_h3_ids = None
         elif catalog_id == f"shine-{deployment.H3_MOTION_LORA_CATALOG}":
             default_cap = "h3_motion_loras"

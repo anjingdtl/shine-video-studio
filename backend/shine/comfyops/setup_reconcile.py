@@ -36,7 +36,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from shine.comfyops import deployment, verification_receipts
-from shine.comfyops.capability import CAPABILITY_H3_LMS, CAPABILITY_RELAYVSR
+from shine.comfyops.capability import CAPABILITY_RELAYVSR, H3_OPTIONAL_RECIPE_CAPABILITIES
 from shine.materialprep.engines import moss_krea2
 
 logger = logging.getLogger(__name__)
@@ -215,7 +215,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
                 "components": [row for row in catalog["components"] if row["component_id"] in component_ids],
             }
         served_placed: list[str] = []
-        if capability in {CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS} and path:
+        if capability in {CAPABILITY_RELAYVSR, *H3_OPTIONAL_RECIPE_CAPABILITIES} and path:
             # Place verified bytes before inspection so the receipt binds the
             # exact file the renderer will load, including freshly downloaded weights.
             if claim_guard is not None:
@@ -299,7 +299,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         reconciled_attempts = reconcile_stopped_isolated_attempts(
             db, settings, actor=actor, evidence=f"setup-reconcile:{capability}"
         )
-        if capability in {CAPABILITY_RELAYVSR, CAPABILITY_H3_LMS} and path:
+        if capability in {CAPABILITY_RELAYVSR, *H3_OPTIONAL_RECIPE_CAPABILITIES} and path:
             # Manual intake may have filled the cache during this reconciliation.
             served_placed.extend(_place_pinned_served_models(
                 db, settings, catalog, Path(path) / "models", actor=actor, capability=capability,
@@ -373,7 +373,7 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
             row for row in verified
             if Path(row["source"]).parent != cache_root
             and Path(row["source"]).resolve() not in served_path_set
-            and (capability == CAPABILITY_H3_LMS
+            and (capability in H3_OPTIONAL_RECIPE_CAPABILITIES
                  or (not adopted and row["source"] in candidate_paths)
                  or (adoption is not None and not adopted and _verified_key(row) in required))
         ]

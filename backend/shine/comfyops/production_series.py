@@ -350,6 +350,7 @@ def create_series(
     defer_first: bool = False,
     frozen_generation_by_shot: Mapping[str, Mapping[str, Any]] | None = None,
     frozen_tela_runtime: Mapping[str, Any] | None = None,
+    frozen_tail_source_ids: frozenset[str] | None = None,
 ) -> tuple[ProductionSeries, Job | None]:
     """Create one production series and queue its first shot.
 
@@ -589,6 +590,11 @@ def create_series(
             series_item_id=first_item.id,
             frozen_generation=first_frozen_generation,
             frozen_tela_runtime=series_tela_runtime,
+            # The first job is compiled before RunBatch is linked to this
+            # series, so the run passes us its already-frozen source set.
+            frozen_tail_required=(
+                first_shot.id in frozen_tail_source_ids if frozen_tail_source_ids is not None else None
+            ),
         )
         first_item.job_id = job.id
         first_item.status = "QUEUED"

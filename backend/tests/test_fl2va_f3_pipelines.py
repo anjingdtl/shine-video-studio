@@ -686,3 +686,117 @@ def test_f3_seven_stage_fl2va_bridges_next_first_frame_on_a_cut_shot(studio, mon
         # A shot that starts on a cut holds nothing, and a keyframe-mode take keeps no tail.
         assert not req_dict.get("hold_latent")
         assert not req_dict.get("tail_latent", False)
+
+
+@pytest.mark.parametrize("use_explicit_first", [False, True])
+def test_f3_manual4_worker_uses_the_planned_opening_on_a_hard_cut(
+    studio, monkeypatch, use_explicit_first,
+):
+    """A ready frozen I2VA must reach the actual dispatch branch with the intended picture."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from shine.manual4 import worker as m4_worker
+
+    client, platform_factory, _tmp, settings = studio
+    _stub_fl2va_ready(monkeypatch, True)
+    project = client.post(
+        "/api/v1/platform/manual4-projects", headers=LOCAL, json={"title": "原生四阶空镜首帧"},
+    )
+    assert project.status_code == 201, project.text
+    base = f"/api/v1/manual4/projects/{project.json()['id']}"
+    source = "第1集：空镜（目标总时长：5s）\n第1镜（5s）：硬切到无人的练习室，镜头固定。\n场景：练习室\n"
+    imported = client.post(
+        f"{base}/storyboard/import", headers=LOCAL, data={"text": source, "filename": "scene.txt"},
+    )
+    assert imported.status_code in (200, 201), imported.text
+    confirmed = client.post(
+        f"{base}/storyboard/confirm", headers=LOCAL, json={"acknowledge_duration_mismatch": False},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    shot = client.get(f"{base}/production/state").json()["episodes"][0]["shots"][0]
+    shot_base = f"{base}/shots/{shot['id']}"
+
+    def upload_scene(name, marker):
+        raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64 + marker
+        upload = client.post(
+            f"{base}/assets/upload", headers=LOCAL, data={"family": "scene", "entity_name": name},
+            files={"file": ("fixture.png", raw, "image/png")},
+        )
+        assert upload.status_code in (200, 201), upload.text
+        asset = upload.json()["asset"]["id"]
+        promoted = client.post(f"{base}/assets/{asset}/promote", headers=LOCAL, json={})
+        assert promoted.status_code == 200, promoted.text
+        return asset, raw
+
+    ordinary, ordinary_bytes = upload_scene("练习室", b"ordinary")
+    bindings = [{"asset_version_id": ordinary, "use_as": "image", "role_label": "练习室"}]
+    selected, selected_bytes = ordinary, ordinary_bytes
+    roles = {}
+    if use_explicit_first:
+        selected, selected_bytes = upload_scene("指定开场图", b"explicit")
+        bindings.append({"asset_version_id": selected, "use_as": "image", "role_label": "指定开场图"})
+        roles[selected] = "first_frame"
+    bound = client.put(f"{shot_base}/bindings", headers=LOCAL, json={"bindings": bindings})
+    assert bound.status_code == 200, bound.text
+    options = client.put(f"{shot_base}/render-options", headers=LOCAL, json={
+        "continuity_mode": "cut", "generation_mode_override": "I2VA" if use_explicit_first else "auto",
+        "frame_roles": roles,
+    })
+    assert options.status_code == 200, options.text
+    row = options.json()["state"]["episodes"][0]["shots"][0]
+    assert row["mode_resolution"]["blocked_code"] is None
+    assert row["mode_resolution"]["first_frame_asset_id"] == selected
+    assert row["mode_resolution"]["reason_code"] == (
+        "USER_SELECTED_I2VA" if use_explicit_first else "AUTO_EMPTY_SCENE_I2VA"
+    )
+    prompt = (
+        "integrated_multimodal_description: [Shot 1] Fixed camera in the empty practice room. "
+        "<Picture 1> aligns with the 0.00-second mark of the target video.\n"
+        "overall_soundscape: Quiet room ambience; no dialogue.\nnon_diegetic_music: N/A"
+    )
+    draft = client.put(f"{shot_base}/prompt/draft", headers=LOCAL, json={"prompt_text": prompt})
+    assert draft.status_code == 200, draft.text
+    frozen = client.post(f"{shot_base}/prompt/freeze", headers=LOCAL)
+    assert frozen.status_code == 200, frozen.text
+    config = {"scope_kind": "shot", "scope_target_ids": [shot["id"]], "provider": "comfyui"}
+    preview = client.post(f"{base}/production/snapshot/preview", headers=LOCAL, json=config)
+    assert preview.status_code == 200, preview.text
+    item = preview.json()["items"][0]
+    assert item["frame_roles"] == roles  # the automatic choice does not rewrite authored roles
+    assert item["generation_mode"] == "I2VA"
+    assert item["continuity_mode"] == "cut"
+    assert item["latent_hold_frames"] == 0
+    assert item["mode_resolution"]["first_frame_asset_id"] == selected
+
+    receipts = []
+
+    @contextmanager
+    def _fixture_renderer(*args, **kwargs):
+        yield SimpleNamespace(object_info=lambda: {}), None
+
+    def _capture_before_render(self, client, request, **kwargs):
+        receipts.append(request)
+        # Exercise real request construction without running an external renderer.
+        raise m4_worker.H3ExecutionError("TEST_CAPTURED_RENDER_INPUT", "fixture stopped at dispatch")
+
+    monkeypatch.setenv("SHINE_ENABLE_LOCAL_EXECUTION", "1")
+    monkeypatch.setattr(m4_worker, "managed_m4_comfyui", _fixture_renderer)
+    monkeypatch.setattr(m4_worker.ComfyH3Executor, "execute", _capture_before_render)
+    run = client.post(f"{base}/production/runs", headers=LOCAL, json=config)
+    assert run.status_code == 201, run.text
+    run_payload = run.json()["run"]
+    run_id = run_payload["id"]
+    saved = m4_worker.execute_next_m4_run(
+        platform_factory, client.app.state.m4_session_factory, settings, client.app.state.m4_root,
+        worker_id="w-plan-first-frame",
+    )
+    assert saved == run_id
+    with client.app.state.m4_session_factory() as db:
+        job = db.get(m4_worker.M4Job, run_payload["jobs"][0]["id"])
+        assert job.failure_code == "TEST_CAPTURED_RENDER_INPUT"
+    assert len(receipts) == 1
+    request = receipts[0]
+    assert request.generation_mode == "I2VA"
+    assert request.hold_latent is None and request.last_frame_reference is None
+    assert [reference.path.read_bytes() for reference in request.references] == [selected_bytes]

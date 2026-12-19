@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from fastapi import HTTPException
+
 from shine.comfy.graph_compiler import (
     FL2VA_ACCELERATORS,
     FL2VA_REQUIRED_NODES,
@@ -11,9 +13,13 @@ from shine.comfy.graph_compiler import (
     LATENT_UPSCALER,
     LMS_REQUIRED_NODES,
     PDD_FILE,
+    PIKA_ACCELERATOR_ID,
     VARIANT_ACCELERATORS,
+    GraphCompileError,
+    pika_recipe_identity,
+    validate_against_object_info,
 )
-from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS
+from shine.comfyops.capability import CAPABILITY_H3_FL2VA, CAPABILITY_H3_LMS, CAPABILITY_H3_PIKA
 from shine.foundation.h3 import CompiledWorkflow, compile_h3_ref2va_graph
 
 # Approved catalog mappings for the custom node classes in the minimum graph.
@@ -84,6 +90,35 @@ def _combo_weight_missing(
     expected_leaf = expected_filename.replace("\\", "/").split("/")[-1].lower()
     available = {str(item).replace("\\", "/").split("/")[-1].lower() for item in entry[0]}
     return expected_leaf not in available
+
+
+def _pika_runtime_capability(object_info: dict[str, Any]) -> dict[str, Any]:
+    """Check the actual optional graph on the existing renderer-validation pass."""
+    try:
+        recipe = pika_recipe_identity()
+        workflow = compile_h3_ref2va_graph(accelerator_id=PIKA_ACCELERATOR_ID, image_count=1)
+    except (GraphCompileError, HTTPException, KeyError):
+        # An optional catalog is not a dependency of the working baseline.
+        return {"available": False, "missing_nodes": [], "missing_inputs": ["PIKA_RECIPE_INVALID"],
+                "missing_weights": []}
+    checked = validate_against_object_info(workflow.graph, workflow.parameter_map, object_info)
+    missing_weights = []
+    for node_class, input_name, role in (
+        ("LoraLoaderModelOnly", "lora_name", "pika_adapter"),
+        ("VAELoader", "vae_name", "pika_video_vae"),
+    ):
+        expected = recipe["weights"][role]["name"].replace("\\", "/")
+        entry = ((object_info.get(node_class) or {}).get("input") or {}).get("required") or {}
+        choices = entry.get(input_name)
+        if not (isinstance(choices, list) and choices and isinstance(choices[0], list)
+                and any(str(value).replace("\\", "/") == expected for value in choices[0])):
+            missing_weights.append(expected)
+    return {
+        "available": not (checked["missing_nodes"] or checked["missing_inputs"] or missing_weights),
+        "missing_nodes": checked["missing_nodes"],
+        "missing_inputs": checked["missing_inputs"],
+        "missing_weights": missing_weights,
+    }
 
 
 def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
@@ -175,6 +210,7 @@ def probe_optional_capabilities(object_info: dict[str, Any]) -> dict[str, Any]:
             "available": not lms_missing_nodes,
             "missing_nodes": lms_missing_nodes,
         },
+        CAPABILITY_H3_PIKA: _pika_runtime_capability(object_info),
         CAPABILITY_H3_FL2VA: {
             "available": not fl2va_missing_nodes and not fl2va_missing_weights,
             "missing_nodes": fl2va_missing_nodes,

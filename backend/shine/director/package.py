@@ -323,6 +323,26 @@ def package_has_frozen_shot_generations(package: DirectorPackageVersion) -> bool
     return str(manifest.get("shot_generation_schema_version") or "") == SHOT_GENERATION_ROUTE_SCHEMA_VERSION
 
 
+def frozen_package_tail_source_ids(
+    db: Session, package: DirectorPackageVersion,
+) -> frozenset[str] | None:
+    """The source takes the confirmed package already says a later shot will hold.
+
+    Keep this a projection of the frozen dependency, not a second read of
+    the editable shot plan. In particular a pin may omit its source ID if
+    the confirmed episode order already resolved it. None means legacy.
+    """
+    if not package_has_frozen_shot_generations(package):
+        return None
+    sources: set[str] = set()
+    for episode in package_episodes(db, package.id):
+        for entry in episode_manifest(episode).get("shots", []):
+            generation = entry.get("generation") or {}
+            if (generation.get("mode_resolution") or {}).get("holds_tail_latent"):
+                sources.update(shot_id for shot_id in generation.get("continuity_source_shot_ids", []) if shot_id)
+    return frozenset(sources)
+
+
 def frozen_shot_generation_for_package(
     db: Session,
     package: DirectorPackageVersion,
@@ -341,30 +361,28 @@ def frozen_shot_generation_for_package(
     return None, is_legacy
 
 
+def frozen_package_for_series(
+    db: Session, series_id: str,
+) -> tuple[DirectorPackageVersion | None, str | None]:
+    """The existing Batch -> Run -> Package link; unattached series have no package."""
+    from shine.production.models import ProductionRun, ProductionRunBatch
+
+    batch = db.scalar(select(ProductionRunBatch).where(ProductionRunBatch.series_id == series_id))
+    run = db.get(ProductionRun, batch.run_id) if batch is not None else None
+    if run is None:
+        return None, None
+    return db.get(DirectorPackageVersion, run.package_id), run.package_id
+
+
 def frozen_shot_generation_for_series(
     db: Session,
     series_id: str,
     shot_id: str,
 ) -> tuple[dict[str, Any] | None, bool, str | None]:
-    """Single accessor resolving a series's frozen shot generation via Batch -> Run -> Package.
-
-    Returns ``(generation_snapshot, is_legacy_or_standalone, package_id)``.
-    Standalone ProductionSeries (not dispatched from a ProductionRunBatch) return
-    ``(None, True, None)`` so standalone series keep their request-time routing.
-    """
-    from shine.production.models import ProductionRun, ProductionRunBatch
-
-    batch = db.scalar(
-        select(ProductionRunBatch).where(ProductionRunBatch.series_id == series_id)
-    )
-    if batch is None:
-        return None, True, None
-    run = db.get(ProductionRun, batch.run_id)
-    if run is None:
-        return None, True, None
-    package = db.get(DirectorPackageVersion, run.package_id)
+    """Return (generation snapshot, is legacy or standalone, package id)."""
+    package, package_id = frozen_package_for_series(db, series_id)
     if package is None:
-        return None, False, run.package_id
+        return None, package_id is None, package_id
     gen, is_legacy = frozen_shot_generation_for_package(db, package, shot_id)
     return gen, is_legacy, package.id
 

@@ -495,6 +495,7 @@ def run_mv_production_once(
                 spec = MVSegmentRenderSpec(
                     tela_runtime=frozen.get("tela_runtime"),
                     tela_recipe_sha256=frozen.get("tela_recipe_sha256"),
+                    workflow_recipe_sha256=job.workflow_recipe_sha256,
 
                     style_loras=tuple(StyleLoraSpec(**item) for item in frozen_loras.get("style_loras", ())),
                     motion_loras=tuple(MotionLoraSpec(**item) for item in frozen_motion.get("motion_loras", ())),

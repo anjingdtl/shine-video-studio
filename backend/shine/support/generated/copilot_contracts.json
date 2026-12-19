@@ -4100,6 +4100,7 @@
                   "asr",
                   "relayvsr",
                   "h3_lms",
+                  "h3_pika",
                   "image_loras",
                   "character_sheet",
                   "h3_motion_loras",
@@ -4169,7 +4170,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "735d7c97b983a18813e858982673fb631d6839c4533f384aceff98d78b93b781"
+        "schema_digest": "c3755bd6da0e32f1a8069492ebd10f10982dac52193975309b213d0c123273d3"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4880,7 +4881,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "6bad8498f2c02fec7970befee2c50ff650f94f6279e2bb4f578770ebc2dd8033",
+      "api_contract_digest": "54bd924ef310d6762ed24334688af814b4d8e6e1715a8b8a11d0ba2edd541cb2",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4889,8 +4890,8 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "051c8ec4e301e34237925f36c667e85a6401add9e70a66d611e0d6fa8553e684",
-      "contract_revision": 9,
+      "contract_digest": "4998957a8facacbff67ac69739a9ecf4515a03a7b52450333c53a9e248c4b26b",
+      "contract_revision": 10,
       "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色二视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
@@ -4923,6 +4924,7 @@
             "asr",
             "relayvsr",
             "h3_lms",
+            "h3_pika",
             "image_loras",
             "character_sheet",
             "h3_motion_loras",
@@ -5041,7 +5043,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "6bad8498f2c02fec7970befee2c50ff650f94f6279e2bb4f578770ebc2dd8033",
+      "api_contract_digest": "54bd924ef310d6762ed24334688af814b4d8e6e1715a8b8a11d0ba2edd541cb2",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -9446,9 +9448,9 @@
     }
   ],
   "digests": {
-    "api_contract": "16bcff46a54d40791dcd88a2ea12338cd7125e6fbb112d2533f09b7b0a454a3b",
-    "api_schema": "42bbf142a983036fbdb6f3c7afe05cf2d3575d6d5e569c83cc2ef58b84160923",
-    "contracts": "701c21666ac30bfdffe6ba12bf8197a10cfedae5255ba5b37136f12fe6f94968"
+    "api_contract": "096e7a88adbb44cd58afd29efad5344bc0f6fada3e2ed42d141a4f2791a983ef",
+    "api_schema": "753ecb2ca3ba3e361f3a9422e0b22fc7779481f34ddc55192a43f3b5fad40869",
+    "contracts": "d1e987c37d082664705c1383563427b8ac4e294a4d3355d715e475a104e2e6cc"
   },
   "discovered": [
     {

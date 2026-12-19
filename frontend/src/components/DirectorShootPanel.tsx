@@ -1,4 +1,5 @@
 import { RenderEnginePicker } from '../shared/RenderEnginePicker';
+import { samplingOptionApplies } from '../shared/samplingScope';
 /**
  * V2 导演模式的按集状态卡与唯一开拍入口。
  *
@@ -795,18 +796,21 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
           </div>
           <div className="strategy-row" role="radiogroup" aria-label="画面加速">
             <span className="strategy-label">画面加速</span>
-            {options.accelerators.map((row) => (
+            {options.accelerators.filter((row) => row.accelerator_id === acceleratorId
+              || samplingOptionApplies(row, running ? frozenRenderBackend : renderBackend, variantId)).map((row) => (
               <button key={row.accelerator_id} type="button" role="radio"
                 aria-checked={acceleratorId === row.accelerator_id}
                 className={`strategy-option${acceleratorId === row.accelerator_id ? ' active' : ''}`}
-                disabled={!row.verified || running || busy !== ''}
+                disabled={!row.verified || !samplingOptionApplies(row, running ? frozenRenderBackend : renderBackend, variantId) || running || busy !== ''}
                 title={row.verified ? undefined : (row.blockers?.[0]?.detail || row.unverified_reason || '这个加速配方本机还没就绪')}
                 onClick={() => setAcceleratorId(row.accelerator_id)}>
-                {describeAccelerator(row.accelerator_id, row.steps)}
+                {row.label || describeAccelerator(row.accelerator_id, row.steps)}
                 {!row.verified && <em className="strategy-flag">本机未就绪</em>}
               </button>
             ))}
           </div>
+          {options.accelerators.find((row) => row.accelerator_id === acceleratorId)?.note
+            && <small>{options.accelerators.find((row) => row.accelerator_id === acceleratorId)?.note}</small>}
           <SecondPassSelector mode={secondPassMode} strength={lmsStrength} variantId={variantId}
             options={options.second_pass} disabled={running || busy !== ''} onMode={setSecondPassMode}
             onStrength={setLmsStrengthChoice} onGoSetup={onGoSetup} />

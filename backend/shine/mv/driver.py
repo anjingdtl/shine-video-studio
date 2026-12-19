@@ -28,6 +28,7 @@ from shine.comfy.graph_compiler import (
     H3_CONTEXT_WINDOWS_NODE,
     INT8_VARIANT_ID,
     MV_TAIL_LATENT_PREFIX,
+    PIKA_ACCELERATOR_ID,
     ContextWindowSpec,
     MotionLoraSpec,
     StyleLoraSpec,
@@ -139,6 +140,7 @@ class MVSegmentRenderSpec:
     ffprobe_path: str = "ffprobe"
     tela_runtime: dict[str, Any] | None = None
     tela_recipe_sha256: str | None = None
+    workflow_recipe_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -380,6 +382,7 @@ class MVNativeDriver:
         from shine.tela.mie_graph import MIE_TELA_PROTOCOL, compile_mie_ref2va_graph
 
         mie = (spec.tela_runtime or {}).get("protocol") == MIE_TELA_PROTOCOL
+        pika = spec.accelerator_id == PIKA_ACCELERATOR_ID
         t0 = time.monotonic()
         actual_prompt_sha = hashlib.sha256(spec.prompt_text.encode("utf-8")).hexdigest()
         if actual_prompt_sha != spec.prompt_sha256:
@@ -434,6 +437,8 @@ class MVNativeDriver:
             if spec.hold_latent is not None
             else {}
         )
+        if pika and not hold_inputs:
+            hold_inputs["render_frames"] = spec.window_plan.render_frames
         # Per-step VRAM is bounded by the window, not by the whole take.
         attention_duration_s = (
             window_spec.context_length / fps_float
@@ -449,7 +454,7 @@ class MVNativeDriver:
             video_count=len(videos),
             guide_frame_count=1 if spec.first_frame_guide_slot is not None else 0,
             threshold=spec.low_vram_attention_token_threshold,
-            force_low_vram_attention=spec.force_low_vram_attention,
+            force_low_vram_attention=False if pika else spec.force_low_vram_attention,
         )
         if mie:
             if (
@@ -488,6 +493,8 @@ class MVNativeDriver:
                 context_window=window_spec,
                 **hold_inputs,
             )
+        if pika and spec.workflow_recipe_sha256 != compiled.recipe_sha256:
+            raise H3ExecutionError("WORKFLOW_IDENTITY_CHANGED", "Pika MV 实际配方与冻结计划不一致。")
         validation = compiled.validated_against or {}
         if validation.get("missing_nodes") or validation.get("missing_inputs"):
             # The sequential inputs only exist from 0.48.0; an older renderer is short of the
@@ -687,6 +694,7 @@ class MVNativeDriver:
                 err_msg = format_comfy_history_error(err_info) or "ComfyUI MV 渲染失败。"
                 if (
                     not mie
+                    and not pika
                     and spec.retry_on_oom_with_low_vram
                     and not current_decision.enabled
                     and not fallback_triggered

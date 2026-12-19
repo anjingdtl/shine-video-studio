@@ -151,6 +151,31 @@ LMS_REQUIRED_NODES = frozenset({
 })
 
 
+PIKA_ACCELERATOR_ID = "pika6"
+
+
+def pika_recipe_identity() -> dict[str, Any]:
+    """The optional Pika recipe and exact model bytes come from one pinned catalog."""
+    from pathlib import PureWindowsPath
+
+    from shine.comfyops.capability import PIKA_CATALOG
+    from shine.comfyops.deployment import load_deployment_catalog
+
+    catalog = load_deployment_catalog(PIKA_CATALOG)
+    return {
+        "revision": catalog["catalog_version"],
+        **catalog["dependency_policy"],
+        "weights": {
+            component["role"]: {
+                "name": str(PureWindowsPath(*PureWindowsPath(item["relative_path"]).parts[1:])),
+                "sha256": item["sha256"],
+            }
+            for component in catalog["components"]
+            for item in component["files"]
+        },
+    }
+
+
 def lms_recipe_identity() -> dict[str, Any]:
     """Read the pinned sampling parameters and filenames from the optional catalog."""
     from pathlib import PureWindowsPath
@@ -236,6 +261,11 @@ ACCELERATORS = {
         "steps": 20,
         "requires_pdd": False,
     },
+    PIKA_ACCELERATOR_ID: {
+        "steps": 6,
+        "requires_pdd": False,
+        "label": "Pika 6步（可选）",
+    },
     "turbo4": {
         "steps": 4,
         "requires_pdd": None,  # unverified recipe - never compiled silently
@@ -249,6 +279,12 @@ VARIANT_ACCELERATORS = {
     W6A8_VARIANT_ID: ("native20",),
 }
 BASELINE_ACCELERATOR_ID = VARIANT_ACCELERATORS[INT8_VARIANT_ID][0]
+
+
+def ref2va_accelerator_ids(variant_id: str) -> tuple[str, ...]:
+    """Production options, separate from the minimum H3 and historical MV contract."""
+    audited = VARIANT_ACCELERATORS.get(variant_id, ())
+    return (*audited, PIKA_ACCELERATOR_ID) if variant_id == INT8_VARIANT_ID else audited
 
 
 class GraphCompileError(ValueError):
@@ -1109,6 +1145,20 @@ def _context_window_nodes(node_id: str, model_ref: list[Any], window: ContextWin
     }
 
 
+def _pika_ref2va_stack(
+    checkpoint: str, recipe: dict[str, Any],
+) -> tuple[dict[str, Any], list[Any], list[Any]]:
+    """The official single adapter/sigma path, shared by short drama and MV."""
+    return {
+        "10": {"class_type": "UNETLoader", "inputs": {"unet_name": checkpoint, "weight_dtype": "default"}},
+        "11": {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": ["10", 0], "lora_name": recipe["weights"]["pika_adapter"]["name"],
+            "strength_model": recipe["adapter_strength"],
+        }},
+        "17": {"class_type": "ManualSigmas", "inputs": {"sigmas": recipe["sigmas"]}},
+    }, ["11", 0], ["17", 0]
+
+
 def compile_ref2va_workflow(
     *,
     variant_id: str = INT8_VARIANT_ID,
@@ -1155,6 +1205,15 @@ def compile_ref2va_workflow(
             "ACCELERATOR_UNVERIFIED",
             "这个加速配方还没有真机验收，不能用于生产编译。",
             {"accelerator_id": accelerator_id},
+        )
+    pika = accelerator_id == PIKA_ACCELERATOR_ID
+    if pika and first_frame_guide_slot is not None:
+        raise GraphCompileError(
+            "PIKA_REF2VA_UNSUPPORTED", "Pika 6步目前只开放普通图片参考及钉住续写，不支持额外指定图片首帧。",
+        )
+    if pika and (audio_count or video_count):
+        raise GraphCompileError(
+            "PIKA_REF2VA_UNSUPPORTED", "Pika 6步暂不支持外部音频或视频参考；镜头内原生声音正常生成。",
         )
     if image_count < 1 and video_count < 1:
         raise GraphCompileError(
@@ -1203,6 +1262,10 @@ def compile_ref2va_workflow(
                 {"first_frame_guide_slot": guide_slot, "image_count": image_count},
             )
     lms = second_pass is not None and second_pass.recipe_id == LMS_SECOND_PASS_RECIPE
+    if pika and (second_pass is not None or style_loras or motion_loras or _legacy_realism_lora):
+        raise GraphCompileError(
+            "PIKA_REF2VA_UNSUPPORTED", "Pika 6步自带唯一加速 LoRA，目前不支持叠加任何 LoRA 或二次采样。",
+        )
     if lms:
         strength = LMS_DEFAULT_STRENGTH if second_pass.lms_strength is None else second_pass.lms_strength
         if not 0 < strength <= 1.0 or second_pass.latent_scale != 1.0:
@@ -1231,6 +1294,10 @@ def compile_ref2va_workflow(
         # One plain pass is bounded; a longer take is still one sampling run, only windowed.
         context_window = default_context_window()
     window = validate_context_window_spec(context_window)
+    if pika and window is not None:
+        raise GraphCompileError(
+            "PIKA_REF2VA_UNSUPPORTED", "Pika 6步目前支持单次采样窗口，请缩短该镜或改选原配方。",
+        )
     ids = REF2VA_TAIL_NODE_IDS
 
     variant = variant_id or INT8_VARIANT_ID
@@ -1240,6 +1307,8 @@ def compile_ref2va_workflow(
             {"variant_id": variant_id},
         )
     candidate = variant == W6A8_VARIANT_ID
+    if pika and variant != INT8_VARIANT_ID:
+        raise GraphCompileError("PIKA_REF2VA_UNSUPPORTED", "Pika 6步使用正式 Ref2VA INT8 ConvRot 基底。")
     if candidate and (accelerator_id not in VARIANT_ACCELERATORS[variant] or second_pass is not None):
         raise GraphCompileError("VARIANT_RECIPE_UNVERIFIED", "该候选模型仅登记 native20 单采配方。")
     normalized_loras = validate_style_lora_specs(style_loras, variant_id=variant)
@@ -1260,30 +1329,42 @@ def compile_ref2va_workflow(
         effective_low_vram = bool(low_vram_decision.enabled)
     else:
         effective_low_vram = True
-    graph, model_out_ref = _model_stack(
-        checkpoint,
-        sage_attention=accelerator_id != "pdd8",
-        lowend=candidate,
-        low_vram_attention=effective_low_vram,
-        style_loras=normalized_loras,
-        motion_loras=normalized_motion_loras,
-        legacy_realism_lora=_legacy_realism_lora,
-    )
-    sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
-        accelerator_id,
-        steps,
-        model_out_ref=model_out_ref,
-    )
-    graph.update(sampling)
+    pika_recipe = pika_recipe_identity() if pika else None
+    if pika_recipe is not None:
+        # Official template: base + one adapter, no alternate model patch/sigma shift,
+        # no PDD sampler or second pass. Native Ref2VA conditioning and continuity
+        # still use exactly the same path as the unmodified choices below.
+        effective_low_vram = False
+        graph, guider_model_input, sampler_sigmas_input = _pika_ref2va_stack(checkpoint, pika_recipe)
+    else:
+        graph, model_out_ref = _model_stack(
+            checkpoint,
+            sage_attention=accelerator_id != "pdd8",
+            lowend=candidate,
+            low_vram_attention=effective_low_vram,
+            style_loras=normalized_loras,
+            motion_loras=normalized_motion_loras,
+            legacy_realism_lora=_legacy_realism_lora,
+        )
+        sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
+            accelerator_id,
+            steps,
+            model_out_ref=model_out_ref,
+        )
+        graph.update(sampling)
     if window is not None:
         graph.update(_context_window_nodes("87", guider_model_input, window))
         guider_model_input = ["87", 0]
 
+    video_vae = (
+        pika_recipe["weights"]["pika_video_vae"]["name"] if pika_recipe is not None
+        else W6A8_VIDEO_VAE if candidate else VIDEO_VAE
+    )
     # Loaders: text encoder, both VAEs, the frame-grid length expression and
     # one LoadImage per image reference starting at node 40.
     graph.update({
         "20": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
-        "21": {"class_type": "VAELoader", "inputs": {"vae_name": W6A8_VIDEO_VAE if candidate else VIDEO_VAE}},
+        "21": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
         "22": {"class_type": "VAELoader", "inputs": {"vae_name": AUDIO_VAE}},
         "30": {
             "class_type": "ComfyMathExpression",
@@ -1389,7 +1470,10 @@ def compile_ref2va_workflow(
             "inputs": {"model": guider_model_input, "conditioning": list(positive_cond_ref)},
         },
         "51": {"class_type": "RandomNoise", "inputs": {"noise_seed": 77}},
-        "52": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "52": {
+            "class_type": "KSamplerSelect",
+            "inputs": {"sampler_name": pika_recipe["sampler"] if pika_recipe is not None else "euler"},
+        },
         "53": {
             "class_type": "SamplerCustomAdvanced",
             "inputs": {
@@ -1525,7 +1609,9 @@ def compile_ref2va_workflow(
     tail_marks = [mark for mark, on in (
         ("tail", saves_tail), ("hold", hold is not None), ("window", window is not None),
     ) if on]
-    compiler_version = ("shine.graph_compiler.v4-lms" if lms else _recipe_version(
+    compiler_version = (
+        "shine.graph_compiler.pika-flex-ref2va.v1" if pika else "shine.graph_compiler.v4-lms" if lms
+        else _recipe_version(
         variant, legacy_realism_lora=_legacy_realism_lora,
     )) + (f"+{'-'.join(tail_marks)}" if tail_marks else "")
     recipe_payload: dict[str, Any] = {
@@ -1538,6 +1624,8 @@ def compile_ref2va_workflow(
         "image_count": image_count,
         "audio_count": audio_count,
     }
+    if pika_recipe is not None:
+        recipe_payload["pika_recipe"] = pika_recipe
     if not _legacy_realism_lora and not candidate:
         recipe_payload["style_loras"] = [
             {
@@ -1584,6 +1672,7 @@ def compile_ref2va_workflow(
         validated_against = validate_against_object_info(graph, parameter_map, object_info)
 
     graph_version = (
+        "dynamic-compiler-pika-flex-ref2va-v1" if pika else
         "dynamic-compiler-v4-lms" if lms else "dynamic-compiler-v2"
         if candidate
         else ("dynamic-compiler-v1" if _legacy_realism_lora else "dynamic-compiler-v3")
@@ -1603,6 +1692,7 @@ def compile_ref2va_workflow(
         "accelerator_id": accelerator_id,
         "second_pass": bool(second_pass),
         **({"second_pass_contract": second_pass.canonical_dict()} if lms else {}),
+        **({"pika_recipe": pika_recipe} if pika_recipe is not None else {}),
         "graph_version": graph_version,
         "source": "per_shot_compiled_recipe",
         "continuity_modes": continuity_modes,
@@ -2275,10 +2365,27 @@ def compile_mv_ref2va_workflow(
             {"audio_lock_mode": audio_lock_mode, "allowed": list(MV_AUDIO_LOCK_MODES)},
         )
     window = validate_context_window_spec(context_window)
-    window = validate_context_window_spec(context_window)
     pinned_window = _resolve_latent_hold(
         hold_latent_frames, render_frames, first_frame_guide_slot=first_frame_guide_slot,
     )
+    pika = accelerator_id == PIKA_ACCELERATOR_ID
+    if pika and (
+        variant_id not in (None, "", INT8_VARIANT_ID)
+        or float(fps) != FPS
+        or lock_mode != "latent_mask"
+        or first_frame_guide_slot is not None
+        or video_count
+        or style_loras
+        or motion_loras
+        or window is not None
+        or (render_frames is not None and int(render_frames) > H3_HARD_MAX_FRAMES)
+    ):
+        raise GraphCompileError(
+            "MV_ACCELERATOR_UNSUPPORTED",
+            "Pika 6步 MV 只支持 Ref2VA INT8、24fps、原生音频锁、普通图片参考、独立镜或钉住续写的单窗；"
+            "不叠其他 LoRA、不接像素首帧或视频参考。",
+            {"accelerator_id": accelerator_id},
+        )
     if accelerator_id not in ACCELERATORS:
         raise GraphCompileError(
             "ACCELERATOR_UNKNOWN",
@@ -2349,21 +2456,26 @@ def compile_mv_ref2va_workflow(
     else:
         effective_low_vram = True
 
-    graph, model_out_ref = _model_stack(
-        checkpoint,
-        sage_attention=accelerator_id != "pdd8",
-        lowend=candidate,
-        low_vram_attention=effective_low_vram,
-        style_loras=normalized_loras,
-        motion_loras=normalized_motion_loras,
-        legacy_realism_lora=False,
-    )
-    sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
-        accelerator_id,
-        steps,
-        model_out_ref=model_out_ref,
-    )
-    graph.update(sampling)
+    pika_recipe = pika_recipe_identity() if pika else None
+    if pika_recipe is not None:
+        effective_low_vram = False
+        graph, guider_model_input, sampler_sigmas_input = _pika_ref2va_stack(checkpoint, pika_recipe)
+    else:
+        graph, model_out_ref = _model_stack(
+            checkpoint,
+            sage_attention=accelerator_id != "pdd8",
+            lowend=candidate,
+            low_vram_attention=effective_low_vram,
+            style_loras=normalized_loras,
+            motion_loras=normalized_motion_loras,
+            legacy_realism_lora=False,
+        )
+        sampling, guider_model_input, sampler_sigmas_input = _sampling_stack(
+            accelerator_id,
+            steps,
+            model_out_ref=model_out_ref,
+        )
+        graph.update(sampling)
     if window is not None:
         # The windows wrap the accelerated model right before the guider; the sigmas keep
         # coming from the accelerator's own output.
@@ -2372,7 +2484,10 @@ def compile_mv_ref2va_workflow(
 
     graph.update({
         "20": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP, "type": "minimax", "device": "default"}},
-        "21": {"class_type": "VAELoader", "inputs": {"vae_name": W6A8_VIDEO_VAE if candidate else VIDEO_VAE}},
+        "21": {"class_type": "VAELoader", "inputs": {
+            "vae_name": pika_recipe["weights"]["pika_video_vae"]["name"] if pika_recipe is not None
+            else W6A8_VIDEO_VAE if candidate else VIDEO_VAE,
+        }},
         "22": {"class_type": "VAELoader", "inputs": {"vae_name": AUDIO_VAE}},
     })
     parameter_map: dict[str, str] = {
@@ -2517,7 +2632,9 @@ def compile_mv_ref2va_workflow(
             "inputs": {"model": guider_model_input, "conditioning": list(positive_cond_ref)},
         },
         "51": {"class_type": "RandomNoise", "inputs": {"noise_seed": 77}},
-        "52": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "52": {"class_type": "KSamplerSelect", "inputs": {
+            "sampler_name": pika_recipe["sampler"] if pika_recipe is not None else "euler",
+        }},
         "53": {
             "class_type": "SamplerCustomAdvanced",
             "inputs": {
@@ -2560,7 +2677,7 @@ def compile_mv_ref2va_workflow(
     if lock_mode in {"latent_mask", "add_guide"}:
         media_transfers["audio"] = dict(AUDIO_TRANSFER)
 
-    compiler_version = "shine.mv_graph_compiler.v2"
+    compiler_version = "shine.mv_graph_compiler.pika-flex-lock.v1" if pika else "shine.mv_graph_compiler.v2"
     recipe_payload: dict[str, Any] = {
         "definition": MV_WORKFLOW_DEFINITION,
         "compiler": compiler_version,
@@ -2581,6 +2698,8 @@ def compile_mv_ref2va_workflow(
         recipe_payload["latent_hold"] = hold
     if candidate_digest:
         recipe_payload["variant_recipe_sha256"] = candidate_digest
+    if pika_recipe is not None:
+        recipe_payload["pika_recipe"] = pika_recipe
     recipe_sha256 = graph_hash(recipe_payload)
 
     validate_graph(graph)
@@ -2605,6 +2724,7 @@ def compile_mv_ref2va_workflow(
         "video_only_output": True,
         "recipe_sha256": recipe_sha256,
         "low_vram_attention": effective_low_vram,
+        **({"pika_recipe": pika_recipe} if pika_recipe is not None else {}),
         **({"context_windows": window.canonical_dict()} if window is not None else {}),
         **({"latent_hold": dict(hold)} if hold is not None else {}),
         **({"pinned_continuation": pinned_window.evidence(

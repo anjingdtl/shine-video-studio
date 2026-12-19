@@ -1328,6 +1328,17 @@ def _execute_single_job(
                     if ver_id:
                         ref_by_ver[ver_id] = ref_obj
                 first_ver_id = next((k for k, v in shot_frame_roles.items() if v == "first_frame"), None)
+                # A pure empty shot can already have an exact first image chosen by the
+                # automatic mode policy. Use that frozen choice, never the first upload.
+                # Authored roles still win, including for legacy snapshots.
+                frozen_mode = snap_item.get("mode_resolution")
+                if (
+                    first_ver_id is None
+                    and isinstance(frozen_mode, dict)
+                    and frozen_mode.get("source") == "auto"
+                    and frozen_mode.get("mode") == shot_generation_mode
+                ):
+                    first_ver_id = str(frozen_mode.get("first_frame_asset_id") or "") or None
                 last_ver_id = next((k for k, v in shot_frame_roles.items() if v == "last_frame"), None)
                 if uses_continuity_last and next_first_h3_ref is not None:
                     eff_last_frame_ref = next_first_h3_ref

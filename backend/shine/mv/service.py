@@ -25,7 +25,13 @@ from shine.comfy.graph_compiler import (
     INT8_VARIANT_ID,
     MAX_STYLE_LORAS,
     MV_AUDIO_LOCK_MODES,
+    PIKA_ACCELERATOR_ID,
     VARIANT_ACCELERATORS,
+    GraphCompileError,
+    MotionLoraSpec,
+    StyleLoraSpec,
+    compile_mv_ref2va_workflow,
+    ref2va_accelerator_ids,
 )
 from shine.comfyops.models import ResourceLease
 from shine.config import Settings
@@ -232,6 +238,7 @@ def _mv_run_request_sha(
     seed_override: int | None,
     lora_plan: dict[str, Any] | None = None,
     provider: str = "comfyui",
+    accelerator_override: str | None = None,
 ) -> str:
     """Canonical identity of one production request (never its random batch id)."""
     return _canonical_sha(
@@ -244,6 +251,7 @@ def _mv_run_request_sha(
             "seed_override": seed_override,
             **({"lora_plan": lora_plan} if lora_plan else {}),
             **({"provider": provider} if provider != "comfyui" else {}),
+            **({"accelerator_id": accelerator_override} if accelerator_override is not None else {}),
         }
     )
 
@@ -1298,7 +1306,7 @@ def update_mv_settings(
             )
         mv_proj.variant_id = variant_id
     if accelerator_id is not None:
-        allowed_acc = VARIANT_ACCELERATORS.get(mv_proj.variant_id, ("pdd8", "native20"))
+        allowed_acc = ref2va_accelerator_ids(mv_proj.variant_id) or ("pdd8", "native20")
         if accelerator_id not in allowed_acc:
             raise HTTPException(
                 400, {"code": "ACCELERATOR_UNKNOWN", "message": f"当前变体不支持加速预设：{accelerator_id}"}
@@ -2475,6 +2483,7 @@ def start_mv_production_run(
     seed_override: int | None = None,
     idempotency_key: str | None = None,
     provider: str = "comfyui",
+    accelerator_id: str | None = None,
 ) -> dict[str, Any]:
     """Freeze timeline & per-segment render requests, slice driving audio, and queue one MVProductionRun.
 
@@ -2532,6 +2541,18 @@ def start_mv_production_run(
     # message the workbench shows is the refusal here.
     _refuse_retired_continuity(all_segs)
 
+    # The UI's production route is a request, not a change to creative/placement facts.
+    # Old clients omit it and retain the stored default and their original idempotency hash.
+    if provider not in {"comfyui", "tela"}:
+        raise HTTPException(422, {"code": "MV_RENDER_PROVIDER_INVALID", "message": "未知出镜引擎。"})
+    if provider == "tela" and accelerator_id not in (None, "native20"):
+        raise HTTPException(409, {
+            "code": "TELA_MV_RECIPE_UNSUPPORTED", "message": "Tela MV 使用原生 20 步，不会替换显式选择的采样配方。",
+        })
+    if accelerator_id is not None and accelerator_id not in ref2va_accelerator_ids(mv_proj.variant_id):
+        raise HTTPException(409, {"code": "ACCELERATOR_UNKNOWN", "message": "当前 MV 变体不支持所选采样配方。"})
+    accelerator = "native20" if provider == "tela" else accelerator_id or mv_proj.accelerator_id
+
     def request_identity(frozen: dict[str, dict[str, Any]]) -> str:
         # A retry compares current choices with the *original* resolution. It never rediscovers
         # weights, changes a frozen fallback or fails merely because the installation changed.
@@ -2546,6 +2567,7 @@ def start_mv_production_run(
             project_id=project_id, timeline_revision_id=tl.id, master_sha256=master.sha256,
             scope_kind=scope_kind, segment_keys=[s.segment_key for s in target_segs],
             seed_override=seed_override, lora_plan=plan, provider=provider,
+            accelerator_override=accelerator_id,
         )
 
     if client_key:
@@ -2573,7 +2595,8 @@ def start_mv_production_run(
                         "message": (
                             "历史请求缺少身份摘要，请先核对原批次，不要重复发起。"
                             if not existing_run.request_sha256
-                            else "该幂等键已经用于另一次生产请求（引擎、时间轴、母带、范围、片段、种子或 LoRA 不同），"
+                            else "该幂等键已经用于另一次生产请求"
+                            "（引擎、采样配方、时间轴、母带、范围、片段、种子或 LoRA 不同），"
                             "不会复用旧批次；请换一个幂等键后重新发起。"
                         ),
                         "run_id": existing_run.id,
@@ -2601,8 +2624,17 @@ def start_mv_production_run(
             },
         )
 
-    if provider not in {"comfyui", "tela"}:
-        raise HTTPException(422, {"code": "MV_RENDER_PROVIDER_INVALID", "message": "未知出镜引擎。"})
+    if accelerator == PIKA_ACCELERATOR_ID:
+        from shine.strategy import GenerationStrategy, strategy_blockers
+
+        blockers = strategy_blockers(
+            GenerationStrategy(model_variant_id=mv_proj.variant_id, accelerator_id=accelerator), db, settings,
+        )
+        if blockers:
+            raise HTTPException(409, {
+                "code": "STRATEGY_BLOCKED", "message": "Pika MV 当前无法使用；请在基础配置整备后重试。",
+                "blockers": blockers,
+            })
     frozen_tela_runtime = None
     if provider == "tela":
         from shine.tela.binding import frozen_h3_runtime, tela_machine_readiness
@@ -2722,6 +2754,7 @@ def start_mv_production_run(
             run=run,
             seed_override=seed_override,
             now=now,
+            accelerator=accelerator,
             frozen_tela_runtime=frozen_tela_runtime,
         )
     except Exception:
@@ -2743,6 +2776,7 @@ def start_mv_production_run(
         {
             "scope_kind": scope_kind, "job_count": len(created_jobs), "timeline_revision_no": tl.revision_no,
             **({"provider": provider} if provider != "comfyui" else {}),
+            **({"accelerator_id": accelerator_id} if accelerator_id is not None else {}),
         },
         project_id=project_id,
     )
@@ -2781,6 +2815,7 @@ def _freeze_run_jobs(
     run: MVProductionRun,
     seed_override: int | None,
     now,
+    accelerator: str,
     frozen_tela_runtime: dict[str, Any] | None = None,
 ) -> list[MVRenderJob]:
     """Freeze one queued job per target segment, slicing each driving WAV from the verified master."""
@@ -2888,6 +2923,36 @@ def _freeze_run_jobs(
                 }
             )
 
+        loras = frozen_loras.get(seg.segment_key, {})
+        pika_recipe_sha: str | None = None
+        if accelerator == PIKA_ACCELERATOR_ID:
+            # Freeze the exact MV graph contract before queuing. The common
+            # compiler, not an extra UI or capability gate, owns recipe shape.
+            from shine.mv.driver import _context_window_spec
+
+            images = sum(ref["family"] == "image" for ref in compile_refs)
+            try:
+                pika = compile_mv_ref2va_workflow(
+                    image_count=images,
+                    video_count=sum(ref["family"] == "video" for ref in compile_refs),
+                    audio_lock_mode=seg.audio_lock_mode,
+                    first_frame_guide_slot=images if seg.continuity_mode == "internal_cut" and images else None,
+                    variant_id=mv_proj.variant_id,
+                    accelerator_id=accelerator,
+                    fps=tl.fps_num / tl.fps_den,
+                    style_loras=tuple(StyleLoraSpec(**row) for row in loras.get("style_loras", ())),
+                    motion_loras=tuple(MotionLoraSpec(**row) for row in
+                                       loras.get("motion_lora_resolution", {}).get("motion_loras", ())),
+                    context_window=_context_window_spec(window_plan),
+                    hold_latent_frames=MV_LATENT_HOLD_FRAMES if seg.continuity_mode == "latent_hold" else None,
+                    render_frames=window_plan.render_frames,
+                )
+            except GraphCompileError as exc:
+                raise HTTPException(409, {
+                    "code": exc.code, "message": exc.message, "segment_key": seg.segment_key,
+                    "details": exc.details,
+                }) from exc
+            pika_recipe_sha = pika.recipe_sha256
         perf_projection = resolve_mv_performance(
             mv_proj,
             tl,
@@ -2898,7 +2963,6 @@ def _freeze_run_jobs(
             render_frames=window_plan.render_frames,
             pad_audio_frames=window_plan.pad_audio_frames,
         )
-        loras = frozen_loras.get(seg.segment_key, {})
         try:
             compiled = compiler.compile_mv(
                 style_loras=loras.get("style_loras", ()),
@@ -3001,7 +3065,8 @@ def _freeze_run_jobs(
             continuity_mode=seg.continuity_mode,
             continuity_source_job_id=continuity_source_job_id,
             variant_id=mv_proj.variant_id,
-            accelerator_id="native20" if frozen_tela_runtime else mv_proj.accelerator_id,
+            accelerator_id=accelerator,
+            workflow_recipe_sha256=pika_recipe_sha,
             seed=effective_seed,
             prompt_text=compiled.prompt,
             prompt_sha256=compiled.prompt_sha256,

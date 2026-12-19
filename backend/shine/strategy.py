@@ -33,6 +33,7 @@ from shine.comfy.graph_compiler import (
     LMS_SECOND_PASS_RECIPE,
     MAX_STYLE_LORAS,
     PDD_FILE,
+    PIKA_ACCELERATOR_ID,
     STANDARD_SECOND_PASS_RECIPE,
     STYLE_LORA_STRENGTH_MAX,
     STYLE_LORA_STRENGTH_MIN,
@@ -44,6 +45,7 @@ from shine.comfy.graph_compiler import (
     validate_style_lora_trigger_word,
 )
 from shine.comfy.workflow import graph_hash as _dict_hash
+from shine.comfyops.capability import CAPABILITY_H3_PIKA
 
 
 class SecondPassConfig(BaseModel):
@@ -197,7 +199,12 @@ class GenerationStrategy(BaseModel):
         return self.model_copy(update={
             "generation_mode": mode,
             "model_variant_id": FL2VA_VARIANT_ID,
-            "accelerator_id": self.effective_fl2va_accelerator_id(),
+            # Keep the unsupported opt-in recipe so the existing strategy/graph
+            # errors can show the incompatible shot instead of silently using Turbo.
+            "accelerator_id": (
+                PIKA_ACCELERATOR_ID if self.accelerator_id == PIKA_ACCELERATOR_ID
+                else self.effective_fl2va_accelerator_id()
+            ),
             "second_pass": SecondPassConfig(enabled=False),
         })
 
@@ -381,10 +388,12 @@ _OPTIONAL_CAPABILITY_LABELS: dict[str, str] = {
     "audio_reference": "音频参考加载 (VHS_LoadAudioUpload)",
     "relayvsr": "RelayVSR 2X 超分",
     "h3_fl2va": "H3 FL2VA（首帧 / 首尾帧）",
+    CAPABILITY_H3_PIKA: ACCELERATORS[PIKA_ACCELERATOR_ID]["label"],
 }
 
 _OPTIONAL_CAPABILITY_CODES: dict[str, str] = {
     "pdd": "PDD_BACKEND_UNAVAILABLE",
+    CAPABILITY_H3_PIKA: "PIKA_BACKEND_UNAVAILABLE",
     "second_pass": "SECOND_PASS_BACKEND_UNAVAILABLE",
     "video_reference": "VIDEO_REFERENCE_BACKEND_UNAVAILABLE",
     "audio_reference": "AUDIO_REFERENCE_BACKEND_UNAVAILABLE",
@@ -402,6 +411,19 @@ def _optional_capability_blockers(db, settings, capability: str) -> list[dict]:
     (e.g. unconfigured machines or offline unit tests), recipe-verified
     options stay selectable.
     """
+    if capability == CAPABILITY_H3_PIKA:
+        from shine.comfyops.setup_summary import capability_report, resolve_installation
+
+        if db is None:
+            return [{"code": "PIKA_BACKEND_UNAVAILABLE", "detail": "请在基础配置整备 Pika 6步可选配方。"}]
+        report = capability_report(
+            db, settings, capability, installation=resolve_installation(db, settings)["selected"], project_id=None,
+        )
+        if report.get("state") in {"READY", "VERIFIED_RENDER"}:
+            return []
+        detail = (report.get("next_step") or {}).get("reason") or report.get("summary")
+        return [{"code": "PIKA_BACKEND_UNAVAILABLE", "capability": capability,
+                 "detail": detail, "message": detail, "causes": report.get("advisories") or []}]
     if db is None:
         return []
     from pathlib import Path
@@ -506,7 +528,7 @@ def optional_capabilities_overview(db=None, settings=None) -> dict[str, dict]:
 
         sealed = sealed_optional_capabilities(db, settings)
     overview: dict[str, dict] = {}
-    for key in ("pdd", "second_pass", "video_reference", "audio_reference"):
+    for key in ("pdd", "second_pass", "video_reference", "audio_reference", CAPABILITY_H3_PIKA):
         blockers = _optional_capability_blockers(db, settings, key)
         if sealed is None:
             status = "UNVERIFIED"
@@ -582,11 +604,10 @@ def accelerator_options(db=None, settings=None) -> list[dict]:
     rows: list[dict] = []
     for accelerator_id, spec in ACCELERATORS.items():
         recipe_verified = spec["requires_pdd"] is not None
-        blockers = (
-            _optional_capability_blockers(db, settings, "pdd")
-            if (recipe_verified and spec["requires_pdd"])
-            else []
+        optional = (
+            CAPABILITY_H3_PIKA if accelerator_id == PIKA_ACCELERATOR_ID else ("pdd" if spec["requires_pdd"] else None)
         )
+        blockers = _optional_capability_blockers(db, settings, optional) if optional else []
         verified = recipe_verified and not blockers
         unverified_reason = (
             None if verified
@@ -598,6 +619,12 @@ def accelerator_options(db=None, settings=None) -> list[dict]:
             "verified": verified,
             "unverified_reason": unverified_reason,
             "blockers": blockers,
+            **({
+                "label": spec["label"],
+                "providers": ["comfyui"],
+                "variant_ids": [INT8_VARIANT_ID],
+                "note": "仅用于短剧 Ref2VA 的普通图片参考和钉住续写；不要叠加 LoRA 或二次精修。",
+            } if accelerator_id == PIKA_ACCELERATOR_ID else {}),
         })
     return rows
 
@@ -1026,9 +1053,18 @@ def strategy_blockers(strategy: GenerationStrategy, db, settings=None) -> list[d
                 "code": "ACCELERATOR_UNVERIFIED",
                 "accelerator_id": strategy.accelerator_id,
             })
+        elif strategy.accelerator_id == PIKA_ACCELERATOR_ID:
+            if (strategy.model_variant_id != INT8_VARIANT_ID or strategy.second_pass.enabled
+                    or strategy.style_loras or strategy.upscale.enabled):
+                blockers.append({
+                    "code": "PIKA_REF2VA_UNSUPPORTED",
+                    "message": "Pika 6步只支持 Ref2VA INT8 单采；请关闭二采、制片期超分和额外 LoRA，或换回原配方。",
+                })
+            if db is not None:
+                blockers.extend(_optional_capability_blockers(db, settings, CAPABILITY_H3_PIKA))
         elif spec["requires_pdd"]:
             blockers.extend(_optional_capability_blockers(db, settings, "pdd"))
-        if strategy.second_pass.enabled:
+        if strategy.second_pass.enabled and strategy.accelerator_id != PIKA_ACCELERATOR_ID:
             blockers.extend(
                 second_pass_blockers(strategy.second_pass.recipe_id, strategy.model_variant_id, db, settings)
             )

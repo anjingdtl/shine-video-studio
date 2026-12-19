@@ -678,7 +678,10 @@ export const mvApi = {
 
   startRun: (
     projectId: string,
-    payload: { scope_kind: 'all' | 'segments'; segment_keys?: string[]; seed_override?: number | null; idempotency_key?: string; provider?: 'tela' },
+    payload: {
+      scope_kind: 'all' | 'segments'; segment_keys?: string[]; seed_override?: number | null;
+      idempotency_key?: string; provider?: 'tela'; accelerator_id?: 'pdd8' | 'pika6' | 'native20';
+    },
   ) =>
     api<{ run_id: string; status: string; job_ids: string[]; overview: MVOverview }>(
       `/mv/projects/${projectId}/runs`,

@@ -560,6 +560,7 @@ def get_production_state(
             "verified": live_acc.get("verified", v.get("requires_pdd") is not None),
             "unverified_reason": live_acc.get("unverified_reason"),
             "blockers": live_acc.get("blockers") or [],
+            **{key: live_acc[key] for key in ("providers", "variant_ids", "note") if key in live_acc},
         })
     promoted_assets = [
         _serialize_asset(a)

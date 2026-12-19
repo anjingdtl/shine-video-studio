@@ -633,6 +633,7 @@ def _create_series_for_batch(
         raise RunBlocked("WORKFLOW_PROFILE_MISSING")
 
     from shine.director.package import (
+        frozen_package_tail_source_ids,
         frozen_shot_generation_for_package,
         package_has_frozen_shot_generations,
     )
@@ -742,6 +743,7 @@ def _create_series_for_batch(
             defer_first=defer_first,
             frozen_generation_by_shot=frozen_generation_by_shot or None,
             frozen_tela_runtime=frozen_runtime,
+            frozen_tail_source_ids=frozen_package_tail_source_ids(db, package) if package else None,
         )
     except HTTPException as exc:
         from shine.h3.rulebook import summarize_rule_report
