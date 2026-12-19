@@ -1090,3 +1090,112 @@ describe('MVStudioApp batch controls (server state machine)', () => {
     expect(shootBtn.disabled).toBe(false);
   });
 });
+
+describe('MV optional dance director', () => {
+  it('keeps plain MV off and adopts only the checked proposal rows at the original revision', async () => {
+    const ov = importedSong();
+    const first = ov.timeline!.segments[0];
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const run = vi.spyOn(mvApi, 'startRun');
+    const propose = vi.spyOn(mvApi, 'proposeTimeline').mockResolvedValue({
+      master_id: ov.master!.id, total_frames: ov.timeline!.total_frames, llm_used: false, source: 'local_rules',
+      segments: [],
+      dance_director: {
+        expected_revision_no: ov.timeline!.revision_no, expected_master_sha256: ov.master!.sha256,
+        rows: [{
+          segment_key: first.segment_key, ordinal: first.ordinal, prompt_before: first.prompt_text,
+          prompt_after: 'Grounded movement', prior_motion: null, singing_preserved: true,
+          continuity_mode: first.continuity_mode, candidate_present: !!first.active_candidate_job_id,
+          plan: { version: 'mv-dance-1', style: 'pop', intensity: 'moderate', formation: 'single', source: 'local',
+            move: 'groove', entry_support: 'neutral', exit_support: 'right', accent_samples: [],
+            input_start: first.start_sample, input_end: first.end_sample },
+        }], skipped: [],
+      },
+    });
+    const adopt = vi.spyOn(mvApi, 'applyDance').mockResolvedValue({
+      timeline_revision_id: 'new-timeline', revision_no: 2,
+      changed_segment_keys: [first.segment_key], preserved_segment_keys: [], overview: ov,
+    });
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    const title = await screen.findByText('舞蹈导演', { exact: true });
+    expect(title.closest('details')).not.toHaveAttribute('open');
+    expect(propose).not.toHaveBeenCalled();
+    expect(adopt).not.toHaveBeenCalled();
+    // jsdom does not simulate native summary animation.
+    title.closest('details')!.open = true;
+    fireEvent.click(screen.getByRole('button', { name: '预览选中段编舞' }));
+    const preview = await screen.findByRole('region', { name: '编舞预览' });
+    fireEvent.change(within(preview).getByRole('combobox', { name: '第 1 段动作' }), { target: { value: 'sweep' } });
+    fireEvent.change(within(preview).getByRole('combobox', { name: '第 1 段模型' }),
+      { target: { value: 'mv_dance_v1_groove' } });
+    const accept = within(preview).getByRole('button', { name: '采用已勾选编舞' });
+    fireEvent.click(within(preview).getByRole('checkbox', { name: /采用第 1 段/ }));
+    expect(accept).toBeDisabled();
+    fireEvent.click(within(preview).getByRole('checkbox', { name: /采用第 1 段/ }));
+    fireEvent.click(accept);
+    await waitFor(() => expect(adopt).toHaveBeenCalledTimes(1));
+    const body = adopt.mock.calls[0][1];
+    expect(body.expected_revision_no).toBe(ov.timeline!.revision_no);
+    expect(body.expected_master_sha256).toBe(ov.master!.sha256);
+    expect(body.changes).toEqual([expect.objectContaining({
+      segment_key: first.segment_key, preset: 'mv_dance_v1_groove', plan: expect.objectContaining({ move: 'sweep' }),
+    })]);
+    expect(body).not.toHaveProperty('segments');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('does not replace unsaved ordinary timeline work on prepare', async () => {
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(importedSong());
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const propose = vi.spyOn(mvApi, 'proposeTimeline');
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    (await screen.findByText('舞蹈导演',{ exact: true })).closest('details')!.open = true;
+    fireEvent.change(screen.getByPlaceholderText(/中近景镜头/), { target: { value: '保留本稿。' } });
+    expect(screen.getByRole('button', { name: '预览选中段编舞' })).toBeDisabled();
+    expect(propose).not.toHaveBeenCalled();
+    expect(screen.getByText(/还有未保存的段落编辑/)).toBeVisible();
+  });
+
+  it('selects only overlapping editable shots by time or the ordinary current shot, without changing the timeline', async () => {
+    const ov = importedSong();
+    const [first, second] = ov.timeline!.segments;
+    const rate = ov.master!.sample_rate;
+    ov.timeline!.music_performance = {
+      schema_version: 'mv_music_performance_v1', master_sha256: ov.master!.sha256,
+      sample_rate: rate, decoded_samples: ov.master!.decoded_samples,
+      lyric_lines: [], singer_cast_map: {}, vocal_spans: [
+        { span_id: 'confirmed-gap', start_sample: second.start_sample, end_sample: second.start_sample + rate,
+          singer_ids: [], vocal_role: 'instrumental', user_overridden: true },
+        { span_id: 'uncertain', start_sample: first.start_sample, end_sample: first.end_sample,
+          singer_ids: [], vocal_role: 'instrumental', uncertainty_reason: '未确认' },
+      ],
+    };
+    vi.spyOn(mvApi, 'overview').mockResolvedValue(ov);
+    vi.spyOn(mvApi, 'listSharedLibrary').mockResolvedValue([]);
+    const proposal = vi.spyOn(mvApi, 'proposeTimeline');
+    const save = vi.spyOn(mvApi, 'saveTimeline');
+    render(<MVStudioApp projectId="mv-p1" initialStage="timeline" onBackToProjects={vi.fn()} onGoSetup={vi.fn()} />);
+    (await screen.findByText('舞蹈导演',{ exact: true })).closest('details')!.open = true;
+    const group = within(screen.getByRole('group', { name: '给哪些片段编舞' }));
+    const pick1 = group.getByRole('checkbox', { name: '第 1 段' });
+    const pick2 = group.getByRole('checkbox', { name: '第 2 段' });
+    fireEvent.click(group.getByRole('button', { name: '只选正在编辑的段' }));
+    expect(pick1).toBeChecked();
+    expect(pick2).not.toBeChecked();
+    fireEvent.click(group.getByRole('button', { name: '选择已确认间奏所在段' }));
+    expect(pick1).not.toBeChecked();
+    expect(pick2).toBeChecked();
+    fireEvent.click(group.getByRole('button', { name: '全选可编舞段' }));
+    expect(pick1).toBeChecked();
+    expect(pick2).toBeChecked();
+    group.getByText('按歌曲时间选段').closest('details')!.open = true;
+    fireEvent.change(group.getByRole('spinbutton', { name: '选段起点（秒）' }), { target: { value: second.start_sample / rate } });
+    fireEvent.change(group.getByRole('spinbutton', { name: '选段终点（秒）' }), { target: { value: (second.start_sample + rate) / rate } });
+    fireEvent.click(group.getByRole('button', { name: '选中时间范围内的段落' }));
+    expect(pick1).not.toBeChecked();
+    expect(pick2).toBeChecked();
+    expect(proposal).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+});

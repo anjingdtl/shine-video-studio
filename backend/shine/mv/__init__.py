@@ -15,6 +15,8 @@ MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.3.0"
 #: Next unused MV compiler revision used when a segment carries explicit adopted
 #: vocal/role performance staging (leaving historical 1.3.0 behavior byte-identical).
 MV_COMPILER_VERSION_PERFORMANCE = "shine-h3-mv-compiler/1.4.0"
+# Exact opt-in motion-reference wording; ordinary and adopted-vocal rendering keep 1.3/1.4.
+MV_COMPILER_VERSION_DANCE_REFERENCE = "shine-h3-mv-compiler/1.5.0"
 MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
 
 MV_PERFORMANCE_MODES = ("singing", "dance", "narrative", "plate")
@@ -37,6 +39,7 @@ __all__ = [
     "MV_AUDIO_LOCK_MODES",
     "MV_COMPILER_VERSION",
     "MV_COMPILER_VERSION_PERFORMANCE",
+    "MV_COMPILER_VERSION_DANCE_REFERENCE",
     "MV_CONTINUITY_MODES",
     "MV_PERFORMANCE_MODES",
     "MV_PIPELINE_KIND",

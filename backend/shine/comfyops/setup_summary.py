@@ -64,6 +64,7 @@ CATALOG_FILE_BY_CAPABILITY = {
     "character_sheet": deployment.CHARACTER_SHEET_CATALOG,
     "h3_motion_loras": deployment.H3_MOTION_LORA_CATALOG,
     CAPABILITY_MV_AUDIO: deployment.MV_AUDIO_CATALOG,
+    **deployment.MV_DANCE_CATALOGS,
 }
 H3_CATALOG = "h3-ref2va-windows-x64"
 
@@ -83,12 +84,14 @@ CAPABILITY_LABELS = {
     "character_sheet": "角色二视图定妆照",
     "h3_motion_loras": "H3 专用 Motion LoRA",
     CAPABILITY_MV_AUDIO: "歌词对时与演唱者建议",
+    "mv_dance_groove": "MV 舞感",
+    "mv_dance_beat": "MV 卡点",
 }
 
-CAPABILITIES = tuple(CAPABILITY_LABELS)
+CAPABILITIES = tuple(key for key in CAPABILITY_LABELS if key not in deployment.MV_DANCE_CATALOGS)
 OPTIONAL_CAPABILITIES = frozenset({
     *moss_krea2.SETUP_CAPABILITIES, "vlm", "asr", "relayvsr", *H3_OPTIONAL_RECIPE_CAPABILITIES, CAPABILITY_H3_FL2VA,
-    "image_loras", "character_sheet", "h3_motion_loras", CAPABILITY_MV_AUDIO,
+    "image_loras", "character_sheet", "h3_motion_loras", CAPABILITY_MV_AUDIO, *deployment.MV_DANCE_CATALOGS,
 })
 IMAGE_LORA_PACK_CAPABILITIES = deployment.FILES_ONLY_CAPABILITIES
 
@@ -535,7 +538,7 @@ def _component_ids_for(capability: str, catalog: dict, engine_params: dict[str, 
         return set(RELAYVSR_COMPONENTS)
     if capability in H3_OPTIONAL_RECIPE_CAPABILITIES:
         return set(_catalog_components(catalog))
-    if capability == "h3_motion_loras":
+    if capability == "h3_motion_loras" or capability in deployment.MV_DANCE_CATALOGS:
         return set(_catalog_components(catalog))
     if capability == CAPABILITY_MV_AUDIO:
         return set(deployment.MV_AUDIO_COMPONENTS)
@@ -1418,6 +1421,7 @@ def _two_step_projection(capability: str, facts: dict, *, missing_bytes: int,
             "label": "权重已核验，可供场景多视角生成使用"
             if capability == "character_sheet"
             else "权重已核验，由 H3 单镜预设按需加载" if capability == "h3_motion_loras"
+            else "权重已核验，由 MV 选中的舞蹈片段按需加载" if capability in deployment.MV_DANCE_CATALOGS
             else "权重已核验，由素材生图加载",
         }
     elif capability_state in {"READY", "VERIFIED_RENDER"}:
@@ -1488,6 +1492,13 @@ def _capability_verdict(capability: str, facts: dict, *, missing_bytes: int,
         return "FOUND", "已找到资源，尚未核验并登记。", {
             "code": "FILES_NOT_VERIFIED", "label": "核验已有文件",
             "reason": "文件已在本机，还没有逐字节核验。", "action": "RECONCILE",
+        }
+    if capability in deployment.MV_DANCE_CATALOGS:
+        if facts.get("RESOURCE_REGISTERED"):
+            return "READY", "权重已核验并落位；MV 默认不加载。", None
+        return "VERIFIED", "舞蹈模型字节已核验，待放入受管目录。", {
+            "code": "FILES_PENDING_PLACEMENT", "label": "整备舞蹈模型",
+            "reason": "复用已核验字节完成落位。", "action": "PREPARE_ENVIRONMENT",
         }
     if capability == "h3_motion_loras":
         if facts.get("RESOURCE_REGISTERED"):
@@ -1651,7 +1662,7 @@ def _progress(capabilities: dict[str, dict]) -> list[dict[str, str]]:
 def summary(db, settings, *, project_id: str | None = None,
             discovered: list[str] | None = None,
             variant_id: str | None = None,
-            report: dict[str, Any] | None = None) -> dict[str, Any]:
+            report: dict[str, Any] | None = None, include_mv_dance: bool = False) -> dict[str, Any]:
     """The one read-only snapshot every entry point shares.
 
     ``variant_id`` is the H3 stack the person chose; the h3 capability then
@@ -1681,7 +1692,8 @@ def summary(db, settings, *, project_id: str | None = None,
                                variant_id=variant_id if key == "h3" else None,
                                runtime_verified=runtime_verified if key == "h3" else False,
                                preparing=key in preparing_caps)
-        for key in CAPABILITIES if key != "character_sheet"
+        for key in (*CAPABILITIES, *(deployment.MV_DANCE_CATALOGS if include_mv_dance else ()))
+        if key != "character_sheet"
     }
     capabilities["character_sheet"] = _character_sheet_capability(capabilities["image"])
     from shine.strategy import optional_capabilities_overview

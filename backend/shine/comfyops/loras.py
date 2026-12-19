@@ -73,6 +73,13 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 #: on disk invalidates the entry immediately and re-hashes the file.
 _LORA_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
+# Not in the generic prompt/shot preset catalog. Only the trusted MV-segment context may use these.
+MV_DANCE_PRESETS: dict[str, tuple[tuple[str, float], ...]] = {
+    "mv_dance_v1_groove": (("groove", 0.85),),
+    "mv_dance_v1_beat": (("beat", 0.80),),
+    "mv_dance_v1_combo": (("groove", 0.85), ("beat", 0.80)),
+}
+
 
 class StyleLoraError(ValueError):
     """Domain error raised by the single Style LoRA executor/adjudicator."""
@@ -375,8 +382,18 @@ def project_h3_motion_loras(
     generation_mode: str = "Ref2VA", variant_id: str = INT8_VARIANT_ID,
     db: Session | None = None, settings: Any = None, object_info: dict[str, Any] | None = None,
     style_loras: Sequence[StyleLoraSpec] = (),
+    mv_segment: bool = False,
 ) -> dict[str, Any]:
-    """Read-only resolution and native fallback explanation for every surface."""
+    """Resolve exactly one motion choice. Explicit MV Dance never silently falls back."""
+    if mv_segment and explicit_preset in MV_DANCE_PRESETS:
+        specs = resolve_mv_dance_loras(settings, explicit_preset)
+        selected = distinct_motion_loras(specs, style_loras)
+        return {
+            "preset": explicit_preset, "resolved_preset": explicit_preset,
+            "motion_loras": [spec.canonical_dict() for spec in selected],
+            "style_deduplicated_ids": [spec.lora_id for spec in specs if spec not in selected],
+            "fallback_reason": "同一权重只按已选风格强度加载一次。" if len(specs) != len(selected) else None,
+        }
     specs = resolve_h3_motion_loras(
         motion_intent, explicit_preset=explicit_preset, generation_mode=generation_mode,
         variant_id=variant_id, db=db, settings=settings, object_info=object_info,
@@ -399,6 +416,43 @@ def project_h3_motion_loras(
         "motion_loras": [spec.canonical_dict() for spec in selected],
         "fallback_reason": reason,
     }
+
+
+def _mv_dance_packages(base: Path) -> dict[str, Path]:
+    from shine.comfyops.deployment import MV_DANCE_COMPONENTS
+
+    return {cid: base / "isolated-packages" / cid for cid in MV_DANCE_COMPONENTS}
+
+
+def _mv_dance_catalog_entry(kind: str) -> tuple[str, dict]:
+    from shine.comfyops.deployment import MV_DANCE_CATALOGS, load_deployment_catalog
+
+    row = load_deployment_catalog(MV_DANCE_CATALOGS[f"mv_dance_{kind}"])["components"][0]
+    return row["component_id"], row["files"][0]
+
+
+def resolve_mv_dance_loras(settings: Any, preset: str) -> tuple[MotionLoraSpec, ...]:
+    """Use the same installed bytes exposed to the existing Comfy motion loader."""
+    base = _comfyops_dir(settings)
+    roots = _mv_dance_packages(base) if base is not None else {}
+    specs = []
+    for kind, strength in MV_DANCE_PRESETS[preset]:
+        cid, item = _mv_dance_catalog_entry(kind)
+        filename = item["relative_path"]
+        root = roots.get(cid)
+        path = _motion_lora_file(filename, [root]) if root is not None else None
+        if path is None:
+            raise StyleLoraError(
+                "MV_DANCE_MODEL_MISSING", "所选舞蹈模型未就绪。请在舞蹈导演整备该件，或保留当前配方仅编舞。",
+                http_status=409, details={"component_id": cid, "capability": f"mv_dance_{kind}"},
+            )
+        if path.stat().st_size != item["size"] or _validated_lora_sha256(path) != item["sha256"]:
+            raise StyleLoraError(
+                "LORA_HASH_MISMATCH", "受管舞蹈模型与固定来源不符；请通过原整备重新核验。",
+                details={"component_id": cid},
+            )
+        specs.append(MotionLoraSpec(cid, filename, item["sha256"], strength, intent=preset))
+    return tuple(specs)
 
 
 def list_h3_motion_lora_presets(
@@ -459,9 +513,12 @@ def verify_frozen_motion_loras(
 ) -> None:
     """Verify the frozen choice against the selected installation without rerouting it."""
     roots = _motion_lora_search_roots(db, settings)
+    base = _comfyops_dir(settings)
+    dance_roots = _mv_dance_packages(base) if base is not None else {}
     visible = set(extract_comfy_lora_names(object_info) or ())
     for spec in specs:
-        path = _motion_lora_file(spec.lora_name, roots)
+        selected_roots = [dance_roots[spec.lora_id]] if spec.lora_id in dance_roots else roots
+        path = _motion_lora_file(spec.lora_name, selected_roots)
         if path is None or spec.lora_name not in visible:
             raise StyleLoraError(
                 "LORA_NOT_VISIBLE_IN_COMFYUI", "冻结的专用 Motion LoRA 已无法从本机受管渲染器读取。",
@@ -553,6 +610,7 @@ def ensure_style_lora_extra_paths_config(settings: Any) -> Path | None:
     roots = list(dict.fromkeys([
         loras_root, *_image_package_lora_roots(cfg_path.parents[1]),
         *_motion_package_lora_roots(cfg_path.parents[1]),
+        *(root for root in _mv_dance_packages(cfg_path.parents[1]).values() if root.is_dir()),
     ]))
     payload = {"shine_style_loras": {"loras": "\n".join(map(str, roots))}}
     try:

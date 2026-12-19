@@ -37,7 +37,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 
 from shine.comfyops.capability import CAPABILITY_H3_LMS, H3_OPTIONAL_RECIPE_CAPABILITIES
-from shine.comfyops.deployment import FILES_ONLY_CAPABILITIES
+from shine.comfyops.deployment import FILES_ONLY_CAPABILITIES, MV_DANCE_CATALOGS
 from shine.materialprep.engines import moss_krea2
 from shine.models import AppSetting, utcnow
 
@@ -130,9 +130,9 @@ def enqueue(db, *, project_id: str | None, capabilities: list[str], installation
     from shine.services import add_audit
 
     reconcile_mode = bool(reconcile_only or not adopt)
-    from shine.comfyops.setup_summary import CAPABILITIES, preparation_capabilities
+    from shine.comfyops.setup_summary import CAPABILITY_LABELS, preparation_capabilities
 
-    capabilities = preparation_capabilities(list(set(capabilities).intersection(CAPABILITIES)))
+    capabilities = preparation_capabilities(list(set(capabilities).intersection(CAPABILITY_LABELS)))
     if "h3" in capabilities:
         from shine.comfyops.variants import default_variant_id
 
@@ -718,7 +718,7 @@ def _step_reconcile(factory, settings, task) -> dict[str, Any]:
     request = task.get("request") or {}
     capabilities = [row for row in request.get("capabilities") or []
                     if row in {"h3", "image", *MOSS_ALL_CAPS, "relayvsr", *H3_OPTIONAL_RECIPE_CAPABILITIES,
-                               "image_loras", "character_sheet"}]
+                               "image_loras", "character_sheet", *MV_DANCE_CATALOGS}]
     if not capabilities:
         from shine.comfyops.local import reconcile_stopped_isolated_attempts
 

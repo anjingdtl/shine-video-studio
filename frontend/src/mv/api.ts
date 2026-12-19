@@ -93,7 +93,38 @@ export type MVSingingAssignment = {
   user_overridden?: boolean;
 };
 
+export type MVDanceChoices = {
+  style: 'pop' | 'urban' | 'lyrical';
+  intensity: 'gentle' | 'moderate' | 'strong';
+  formation: 'single' | 'together';
+  video_asset_id?: string;
+  video_start_ms?: number;
+  video_length_ms?: number;
+};
+export type MVDancePlan = MVDanceChoices & {
+  version: 'mv-dance-1'; source: 'local' | 'llm';
+  move: 'groove' | 'step_touch' | 'sweep' | 'quarter_turn' | 'side_travel' | 'resolve';
+  entry_support: 'left' | 'right' | 'neutral'; exit_support: 'left' | 'right' | 'neutral';
+  accent_samples: number[]; input_start: number; input_end: number;
+};
+export type MVDancePreset = 'none' | 'inherit' | 'mv_dance_v1_groove' | 'mv_dance_v1_beat' | 'mv_dance_v1_combo';
+export type MVDanceProposal = {
+  expected_revision_no: number; expected_master_sha256: string; source_analysis_id?: string;
+  skipped: string[];
+  rows: {
+    segment_key: string; ordinal: number; plan: MVDancePlan; prompt_before: string; prompt_after: string;
+    prior_motion: string | null; singing_preserved: boolean; continuity_mode: MVContinuityMode; candidate_present: boolean;
+  }[];
+};
+export type MVDanceAdoption = {
+  expected_revision_no: number; expected_master_sha256: string; source_analysis_id?: string;
+  changes?: { segment_key: string; plan: MVDancePlan | null; preset: MVDancePreset }[];
+  undo_revision_id?: string;
+};
+
 export type MVSegmentPerformancePlan = {
+  dance_director?: MVDancePlan;
+
   on_screen_refs?: MVSingerTargetRef[];
   listener_refs?: MVSingerTargetRef[];
   singing_assignments?: MVSingingAssignment[];
@@ -426,6 +457,7 @@ export type MVDelivery = {
 };
 
 export type MVOverview = {
+  dance_undo_revision_id?: string;
   project: {
     id: string;
     title: string;
@@ -544,6 +576,7 @@ export type MVOverview = {
 };
 
 export type MVProposal = {
+  dance_director?: MVDanceProposal;
   master_id: string;
   total_frames: number;
   llm_used: boolean;
@@ -666,7 +699,10 @@ export const mvApi = {
 
   proposeTimeline: (
     projectId: string,
-    payload: { director_intent?: string; use_llm?: boolean; llm_profile_id?: string },
+    payload: {
+      director_intent?: string; use_llm?: boolean; llm_profile_id?: string;
+      dance_choices?: MVDanceChoices; dance_segment_keys?: string[];
+    },
   ) =>
     api<MVProposal>(`/mv/projects/${projectId}/timeline/propose`, json('POST', payload)),
 
@@ -675,6 +711,11 @@ export const mvApi = {
     payload: { expected_revision_no: number | null; segments: MVSegmentPayload[] },
   ) =>
     api<{ revision_no: number; overview: MVOverview }>(`/mv/projects/${projectId}/timeline/apply-proposal`, json('POST', payload)),
+
+  applyDance: (projectId: string, dance_director: MVDanceAdoption) => api<{
+    timeline_revision_id: string; revision_no: number; changed_segment_keys: string[];
+    preserved_segment_keys: string[]; overview: MVOverview;
+  }>(`/mv/projects/${projectId}/timeline/apply-proposal`, json('POST', { dance_director })),
 
   startRun: (
     projectId: string,

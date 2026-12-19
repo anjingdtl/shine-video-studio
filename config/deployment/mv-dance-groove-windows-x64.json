@@ -1,0 +1,39 @@
+{
+  "catalog_id": "shine-mv-dance-groove-windows-x64",
+  "catalog_version": "2026.12.19.1",
+  "schema_version": 1,
+  "generated": "2026-12-19",
+  "platform": {
+    "os": "windows-x64"
+  },
+  "components": [
+    {
+      "component_id": "mv-dance-groove",
+      "kind": "model",
+      "revision": "b16583c0cac42993210d7a4465513aa55919ffc9",
+      "license_id": "minimax-h3-community-license",
+      "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE",
+      "usage": "research",
+      "origin_repo": "JOKER141/H3-Dance-LoRA_Beat-Sync-Concept-Slider",
+      "origin_revision": "b16583c0cac42993210d7a4465513aa55919ffc9",
+      "origin_kind": "huggingface-lfs",
+      "destination_family": "loras",
+      "dependencies": [],
+      "role": "motion_lora",
+      "status": "READY",
+      "files": [
+        {
+          "relative_path": "shine_mv_dance_groove.safetensors",
+          "sha256": "b671d0f9cef4f9f2400d55e73c552a7371b3eb43ddc0413c9b12f8ebdac7efa1",
+          "size": 155111592,
+          "url": "https://huggingface.co/JOKER141/H3-Dance-LoRA_Beat-Sync-Concept-Slider/resolve/b16583c0cac42993210d7a4465513aa55919ffc9/DANCE-minimax-h3.safetensors",
+          "redirect_hosts": [
+            "huggingface.co",
+            "us.aws.cdn.hf.co"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_bytes": 155111592
+}

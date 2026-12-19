@@ -544,3 +544,15 @@
     max-height: 260px;
   }
 }
+
+/* Optional choreography is tucked into the existing music-director stage. */
+.mv-dance-director > summary { cursor: pointer; padding-block: 4px; }
+.mv-dance-director fieldset { border: 0; padding: 0; margin-block: 14px; min-inline-size: 0; }
+.mv-dance-range { flex-wrap: wrap; }
+.mv-dance-range label { display: inline-flex; align-items: center; gap: 5px; padding: 5px 7px; }
+.mv-dance-preview { border-top: 1px solid var(--border, #343641); padding-block: 10px; overflow-wrap: anywhere; }
+.mv-dance-preview .mv-form-grid, .mv-dance-director .mv-form-grid { margin-block: 10px; }
+.mv-dance-director .mv-row { flex-wrap: wrap; }
+.mv-dance-video { width: min(100%, 300px); max-height: 180px; }
+.mv-dance-resources { margin-block-start: 10px; }
+.mv-dance-resources > summary { cursor: pointer; }

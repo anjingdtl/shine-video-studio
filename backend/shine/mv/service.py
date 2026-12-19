@@ -33,6 +33,7 @@ from shine.comfy.graph_compiler import (
     compile_mv_ref2va_workflow,
     ref2va_accelerator_ids,
 )
+from shine.comfyops.loras import MV_DANCE_PRESETS
 from shine.comfyops.models import ResourceLease
 from shine.config import Settings
 from shine.foundation.delivery_format import (
@@ -48,7 +49,7 @@ from shine.foundation.h3 import (
 )
 from shine.foundation.materials import resolve_library_version_file
 from shine.h3.compiler import H3PromptCompiler, PromptCompilationError
-from shine.models import Asset, Project, ProjectWorkflow, utcnow
+from shine.models import Asset, AuditEvent, Project, ProjectWorkflow, utcnow
 from shine.mv import (
     MV_CONTINUITY_MODES,
     MV_PERFORMANCE_MODES,
@@ -60,6 +61,18 @@ from shine.mv.analysis import analyze_music_master
 from shine.mv.audio_analysis import (
     audio_analysis_overview,
     queue_mv_audio_analysis_if_ready,
+)
+from shine.mv.dance import (
+    DANCE_PLAN_KEY,
+    MV_DANCE_STATUS,
+    DanceChoices,
+    strip_dance_visual_prompt,
+)
+from shine.mv.dance_arrangement import (
+    DanceAdoption,
+    adopt_mv_dance,
+    freeze_dance_motion_reference,
+    propose_mv_dance,
 )
 from shine.mv.delivery import (
     DEFAULT_MV_DELIVERY_PROFILE,
@@ -134,6 +147,15 @@ class MVLoraSelection(BaseModel):
         return result or None
 
 
+class MVSegmentLoraSelection(MVLoraSelection):
+    """Only a real MV segment may choose a dance preset; no free weights or filenames."""
+
+    @field_validator("motion_lora_preset")
+    @classmethod
+    def _check_motion(cls, value: str | None) -> str | None:
+        return value if value in MV_DANCE_PRESETS else super()._check_motion(value)
+
+
 def _effective_lora_selection(mv_proj: MVProject, seg: MVSegment) -> dict[str, Any]:
     """Omitted segment channels inherit. Disabled choices and legacy rows have no execution footprint."""
     selected = {**(mv_proj.lora_selection_json or {}), **(seg.lora_selection_json or {})}
@@ -161,15 +183,15 @@ def _freeze_mv_loras(
                 style = evaluate_style_lora_selection(
                     db, settings, selection.get("style_loras"), variant_id=mv_proj.variant_id,
                 )
+                motion = project_h3_motion_loras(
+                    None, explicit_preset=selection.get("motion_lora_preset", "none"),
+                    generation_mode="Ref2VA", variant_id=mv_proj.variant_id,
+                    db=db, settings=settings, style_loras=style, mv_segment=True,
+                )
             except StyleLoraError as exc:
                 raise HTTPException(exc.http_status, {
                     "code": exc.code, "message": exc.message, "details": exc.details, "segment_key": seg.segment_key,
                 }) from exc
-            motion = project_h3_motion_loras(
-                None, explicit_preset=selection.get("motion_lora_preset", "none"),
-                generation_mode="Ref2VA", variant_id=mv_proj.variant_id,
-                db=db, settings=settings, style_loras=style,
-            )
             cache[identity] = {
                 "style_loras": [item.canonical_dict() for item in style],
                 "motion_lora_resolution": motion,
@@ -897,6 +919,13 @@ def _segment_production_facts(
     perf_facts = _segment_performance_facts(mv_proj, tl, seg)
     if perf_facts is not None:
         facts["performance_facts"] = perf_facts
+    dance = (seg.performance_plan_json or {}).get(DANCE_PLAN_KEY)
+    # Text already participates via prompt_text. Only the otherwise unrepresented
+    # video range matters here; source/preview annotations alone cannot stale a take.
+    if dance and dance.get("video_asset_id"):
+        facts["dance_motion_reference"] = {key: dance[key] for key in (
+            "video_asset_id", "video_start_ms", "video_length_ms",
+        )}
     return facts
 
 
@@ -1669,14 +1698,11 @@ def _create_timeline_revision(
             cont_src = created_segs[-1].segment_key
 
         old_seg = old_by_key.get(seg_key)
+        same_clock = old_seg is not None and (
+            old_seg.start_sample, old_seg.end_sample,
+        ) == (span.start_sample, span.end_sample)
         raw_plan = raw.get("performance_plan") if "performance_plan" in raw else (
-            _director_plan(old_seg)
-            if (
-                old_seg is not None
-                and old_seg.start_sample == span.start_sample
-                and old_seg.end_sample == span.end_sample
-            )
-            else None
+            _director_plan(old_seg) if old_seg is not None and same_clock else None
         )
         try:
             clean_plan = canonicalize_segment_performance_plan(
@@ -1687,6 +1713,13 @@ def _create_timeline_revision(
         except ValueError as exc:
             raise MVTimelineError("MV_PERFORMANCE_PLAN_INVALID", f"第 {span.ordinal} 段表演计划无效：{exc}") from exc
 
+        dance_plan = (clean_plan or {}).get(DANCE_PLAN_KEY) or {}
+        prompt = str(raw.get("prompt_text") or "").strip()
+        if not dance_plan:
+            old_dance = raw_plan.get(DANCE_PLAN_KEY) if isinstance(raw_plan, dict) else None
+            if old_dance is None and old_seg is not None and not same_clock:
+                old_dance = (old_seg.performance_plan_json or {}).get(DANCE_PLAN_KEY)
+            prompt = strip_dance_visual_prompt(prompt, old_dance, master.sample_rate)
         if (
             old_seg is not None and old_seg.locked_by_user and raw.get("locked_by_user")
             and (old_seg.start_sample, old_seg.end_sample) == (span.start_sample, span.end_sample)
@@ -1697,7 +1730,19 @@ def _create_timeline_revision(
             if source_id or music_performance is not _UNSET:
                 clean_plan = {**(clean_plan or {}), _LOCKED_MUSIC_REVISION: source_id or old_seg.timeline_revision_id}
 
-        bindings = list(raw.get("reference_bindings") or [])
+        bindings = [
+            ref for ref in (raw.get("reference_bindings") or [])
+            if ref.get("role") != "dance_motion" or dance_plan.get("video_asset_id")
+        ]
+        lora_selection = (
+            MVSegmentLoraSelection.model_validate(raw.get("lora_selection") or {}).canonical()
+            if "lora_selection" in raw
+            else old_seg.lora_selection_json if old_seg is not None else None
+        )
+        if (lora_selection or {}).get("motion_lora_preset") in MV_DANCE_PRESETS and not dance_plan:
+            # A manual boundary change may invalidate its structured suggestions.
+            # Never leave a hidden enhancement armed on the resized or copied segment.
+            lora_selection = {**lora_selection, "motion_lora_preset": "none"}
         if (
             isinstance(music_performance, dict) and resolved_perf
             and perf_mode == "singing" and not raw.get("locked_by_user")
@@ -1721,14 +1766,10 @@ def _create_timeline_revision(
             audio_lock_mode=lock_mode,
             continuity_mode=cont_mode,
             continuity_source_segment_key=cont_src,
-            prompt_text=str(raw.get("prompt_text") or "").strip(),
+            prompt_text=prompt,
             reference_bindings_json=bindings,
             performance_plan_json=clean_plan,
-            lora_selection_json=(
-                MVLoraSelection.model_validate(raw.get("lora_selection") or {}).canonical()
-                if "lora_selection" in raw
-                else old_seg.lora_selection_json if old_seg is not None else None
-            ),
+            lora_selection_json=lora_selection,
             seed=int(raw["seed"]) if raw.get("seed") is not None and str(raw.get("seed")).strip() != "" else None,
             locked_by_user=bool(raw.get("locked_by_user", False)),
             revision=(old_seg.revision + 1) if old_seg is not None else 1,
@@ -2220,6 +2261,8 @@ def propose_mv_arrangement(
     director_intent: str | None = None,
     use_llm: bool = True,
     llm_profile_id: str | None = None,
+    dance_choices: DanceChoices | None = None,
+    dance_segment_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate an advisory MV arrangement proposal (never overwrites user-locked segments).
 
@@ -2232,6 +2275,11 @@ def propose_mv_arrangement(
         raise HTTPException(409, {"code": "MV_MASTER_REQUIRED", "message": "请先导入原始音乐母带。"})
     master = db.get(MVMusicMaster, mv_proj.current_master_id)
     assert master is not None
+    if dance_choices is not None:
+        return propose_mv_dance(
+            db, settings, mv_proj, master, choices=dance_choices, keys=dance_segment_keys,
+            use_llm=use_llm, llm_profile_id=llm_profile_id,
+        )
     intent = (director_intent if director_intent is not None else mv_proj.director_intent).strip()
 
     analysis = db.scalar(
@@ -2428,8 +2476,11 @@ def apply_mv_arrangement_proposal(
     *,
     proposal_segments: list[dict[str, Any]],
     expected_revision_no: int | None = None,
+    dance: DanceAdoption | None = None,
 ) -> dict[str, Any]:
     """Apply an arrangement proposal while strictly preserving any user-locked segments."""
+    if dance is not None:
+        return adopt_mv_dance(db, project_id, dance)
     _begin_mv_write(db)
     _, mv_proj = require_mv_project(db, project_id)
     cur_segs: list[MVSegment] = []
@@ -2623,6 +2674,19 @@ def start_mv_production_run(
                 "run_id": active_run.id,
             },
         )
+
+    for seg in target_segs:
+        dance_model = _effective_lora_selection(mv_proj, seg).get("motion_lora_preset") in MV_DANCE_PRESETS
+        dance_video = bool((seg.performance_plan_json or {}).get(DANCE_PLAN_KEY, {}).get("video_asset_id"))
+        if dance_model and (provider != "comfyui" or accelerator == PIKA_ACCELERATOR_ID
+                            or mv_proj.variant_id != INT8_VARIANT_ID):
+            raise HTTPException(409, {
+                "code": "STRATEGY_BLOCKED", "message": MV_DANCE_STATUS["lora"], "segment_key": seg.segment_key,
+            })
+        if dance_video and (provider != "comfyui" or accelerator == PIKA_ACCELERATOR_ID):
+            raise HTTPException(409, {
+                "code": "STRATEGY_BLOCKED", "message": MV_DANCE_STATUS["video"], "segment_key": seg.segment_key,
+            })
 
     if accelerator == PIKA_ACCELERATOR_ID:
         from shine.strategy import GenerationStrategy, strategy_blockers
@@ -2844,6 +2908,11 @@ def _freeze_run_jobs(
         resolved_refs = _resolve_binding_reference_files(
             db, settings, project_id, list(seg.reference_bindings_json or [])
         )
+        dance = (seg.performance_plan_json or {}).get(DANCE_PLAN_KEY)
+        if dance and dance.get("video_asset_id"):
+            resolved_refs = freeze_dance_motion_reference(
+                settings, project_id, seg.segment_key, dance, resolved_refs, driving_dir / "motion",
+            )
         if not resolved_refs:
             raise HTTPException(
                 409,
@@ -2977,6 +3046,7 @@ def _freeze_run_jobs(
                 pre_roll_s=pre_roll_s,
                 song_language=mv_proj.song_language,
                 performance_projection=perf_projection if perf_projection.get("has_adopted_contract") else None,
+                use_dance_motion_ref=any(ref.get("motion_reference") for ref in resolved_refs),
             )
         except PromptCompilationError as exc:
             raise HTTPException(400, {"code": exc.code, "message": str(exc), "details": exc.details}) from exc
@@ -3834,6 +3904,14 @@ def get_mv_workspace_overview(
         .where(Asset.project_id == project_id, Asset.kind.in_(("image", "video")))
         .order_by(Asset.created_at.asc())
     ).all()
+    dance_undo_revision = None
+    if tl is not None and any((s.performance_plan_json or {}).get(DANCE_PLAN_KEY) for s in segs):
+        latest_dance = db.scalar(select(AuditEvent).where(
+            AuditEvent.project_id == project_id,
+            AuditEvent.event_type.in_(("MV_DANCE_ADOPTED", "MV_DANCE_UNDONE")),
+        ).order_by(AuditEvent.created_at.desc()).limit(1))
+        if latest_dance is not None and latest_dance.event_type == "MV_DANCE_ADOPTED":
+            dance_undo_revision = latest_dance.entity_id
 
     def _selection_count(predicate) -> int:
         return sum(1 for s in segs if predicate(selection_by_key.get(s.segment_key) or {}))
@@ -3934,6 +4012,7 @@ def get_mv_workspace_overview(
             else None
         ),
         "audio_analysis": audio_analysis,
+        **({"dance_undo_revision_id": dance_undo_revision} if dance_undo_revision else {}),
         "references": [
             {
                 "id": a.id,

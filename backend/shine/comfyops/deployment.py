@@ -21,6 +21,7 @@ from sqlalchemy import select, text
 
 from shine.comfy.workflow import graph_hash
 from shine.comfyops.capability import MV_AUDIO_CATALOG as MV_AUDIO_CATALOG
+from shine.comfyops.capability import MV_DANCE_CATALOGS as MV_DANCE_CATALOGS
 from shine.comfyops.capability import REVIEW_RUNTIME_REQUIREMENTS
 from shine.comfyops.installer import TRUSTED_DOWNLOAD_HOSTS, PackageFile, PackageSpec, SourceWheelBuild, safe_target
 from shine.comfyops.managed_recipe import adapter_identity as managed_recipe_adapter_identity
@@ -750,7 +751,8 @@ H3_MOTION_LORA_CATALOG = "h3-motion-loras-windows-x64"
 H3_MOTION_LORA_COMPONENTS = tuple(
     row["component_id"] for row in load_deployment_catalog(H3_MOTION_LORA_CATALOG)["components"]
 )
-FILES_ONLY_CAPABILITIES = frozenset({"image_loras", "character_sheet", "h3_motion_loras"})
+MV_DANCE_COMPONENTS = tuple(cap.replace("_", "-") for cap in MV_DANCE_CATALOGS)
+FILES_ONLY_CAPABILITIES = frozenset({"image_loras", "character_sheet", "h3_motion_loras", *MV_DANCE_CATALOGS})
 IMAGE_LORA_CATALOG = "qwen-image-loras-windows-x64"
 IMAGE_LORA_COMPONENTS = (
     "qwen-image-2.1-lora-fix",
@@ -783,7 +785,7 @@ ALL_IMAGE_LORA_COMPONENTS = (*IMAGE_LORA_COMPONENTS, *CHARACTER_SHEET_COMPONENTS
 OPTIONAL_INSTALL_COMPONENTS = frozenset({
     *REVIEW_COMPONENTS.values(), *RELAYVSR_COMPONENTS, RELAYVSR_CORE, *ALL_IMAGE_LORA_COMPONENTS,
     *MOSS_KREA2_COMPONENTS,
-    *MOSS_OPTIONAL_COMPONENTS, *H3_MOTION_LORA_COMPONENTS, *MV_AUDIO_COMPONENTS,
+    *MOSS_OPTIONAL_COMPONENTS, *H3_MOTION_LORA_COMPONENTS, *MV_DANCE_COMPONENTS, *MV_AUDIO_COMPONENTS,
     "relayvsr-comfy-kitchen", "relayvsr-comfy-aimdo",
 })
 
@@ -807,7 +809,8 @@ def optional_only_plan(payload: dict | None) -> bool:
 
 def image_lora_only_plan(payload: dict | None) -> bool:
     packages = {row.get("id") for row in ((payload or {}).get("packages") or [])}
-    return bool(packages) and packages.issubset((*ALL_IMAGE_LORA_COMPONENTS, *H3_MOTION_LORA_COMPONENTS))
+    lora_components = (*ALL_IMAGE_LORA_COMPONENTS, *H3_MOTION_LORA_COMPONENTS, *MV_DANCE_COMPONENTS)
+    return bool(packages) and packages.issubset(lora_components)
 
 
 IMAGE_CAPABILITY_CATALOG = "qwen-image-2.1-windows-x64"

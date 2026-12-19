@@ -276,6 +276,7 @@ export const auditEventLabels: Record<string, string> = {
   MV_PROJECT_CREATED: '创建 MV 项目', MV_MASTER_IMPORTED: '导入 MV 音乐母带', MV_REFERENCE_UPLOADED: '上传 MV 参考素材',
   MV_TIMELINE_SAVED: '保存 MV 时间轴', MV_PRODUCTION_RUN_CREATED: '启动 MV 生产批次', MV_PRODUCTION_RUN_SETTLED: 'MV 生产批次结算',
   MV_RUN_CONTROLLED: '控制 MV 生产批次', MV_CANDIDATE_SELECTED: '选用 MV 片段候选', MV_DELIVERY_ASSEMBLED: '封装 MV 交付成片',
+  MV_DANCE_ADOPTED: '采用 MV 编舞', MV_DANCE_UNDONE: '撤销采用 MV 编舞',
   PROJECT_TERMINOLOGY_SAVED: '保存人名对照表',
   ASSET_UPLOADED: '上传素材', ASSET_APPROVED: '批准素材', ASSET_LOCKED: '锁定素材',
   ASSET_METADATA_UPDATED: '修改素材信息', ASSET_UNFROZEN: '解冻素材',

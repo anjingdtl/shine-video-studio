@@ -4213,6 +4213,7 @@ class H3PromptCompiler:
         pre_roll_s: float = 0.0,
         song_language: str = "Chinese",
         performance_projection: dict[str, Any] | None = None,
+        use_dance_motion_ref: bool = False,
         style_loras: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
         motion_loras: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     ) -> CompiledPrompt:
@@ -4231,7 +4232,12 @@ class H3PromptCompiler:
           per-character singing/listening/off-screen clauses mapped to request-local
           ``<Picture N>`` labels and physical render-window coordinates.
         """
-        from shine.mv import MV_COMPILER_VERSION, MV_COMPILER_VERSION_PERFORMANCE, MV_PERFORMANCE_MODES
+        from shine.mv import (
+            MV_COMPILER_VERSION,
+            MV_COMPILER_VERSION_DANCE_REFERENCE,
+            MV_COMPILER_VERSION_PERFORMANCE,
+            MV_PERFORMANCE_MODES,
+        )
 
         perf = str(performance_mode or "singing").strip().lower()
         if perf not in MV_PERFORMANCE_MODES:
@@ -4295,6 +4301,13 @@ class H3PromptCompiler:
                 label = f"<Video {vid_idx}>"
                 defined_labels.add(label)
                 label_map[label] = asset_id or label
+                if use_dance_motion_ref and role == "dance_motion":
+                    subject_lines.append(
+                        f"{label} is a silent choreography guide. Follow its weight shifts, "
+                        "orientation, footfalls and movement order only. Preserve the depicted "
+                        "performer, costume, set and camera established by the image references."
+                    )
+                    continue
                 desc = name or "motion and staging reference"
                 subject_lines.append(
                     f"{label} is the previous segment's clip, used only as a continuity reference for lighting, "
@@ -4620,7 +4633,9 @@ class H3PromptCompiler:
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         return CompiledPrompt(
             mode=GenerationMode.REF2VA,
-            compiler_version=effective_compiler_version,
+            compiler_version=(
+                MV_COMPILER_VERSION_DANCE_REFERENCE if use_dance_motion_ref else effective_compiler_version
+            ),
             rule_version=RULE_VERSION,
             skill_sha256=SKILL_SHA256,
             base_rule_sha256=BASE_RULE_SHA256,

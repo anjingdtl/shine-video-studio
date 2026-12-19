@@ -1574,9 +1574,16 @@ def canonicalize_segment_performance_plan(
         )
     assignments.sort(key=lambda item: (item["start_sample"], item["end_sample"], str(item.get("singer_id") or "")))
 
-    return {
+    result = {
         "on_screen_refs": on_screen,
         "singing_assignments": assignments,
         "listener_refs": listeners,
         "off_screen_singer_ids": off_screen,
     }
+    if "dance_director" in plan:
+        from shine.mv.dance import DANCE_PLAN_KEY, canonical_dance_plan
+
+        dance = canonical_dance_plan(plan[DANCE_PLAN_KEY], segment_start_sample, segment_end_sample)
+        if dance:
+            result[DANCE_PLAN_KEY] = dance
+    return result

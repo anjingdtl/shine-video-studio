@@ -253,6 +253,20 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
 
             user_lora_dir = managed_user_loras_dir(settings)
             user_files = sorted(user_lora_dir.glob("*.safetensors")) if user_lora_dir.is_dir() else []
+            if capability in deployment.MV_DANCE_CATALOGS and path:
+                from shine.comfyops.existing_installation import declared_model_family_roots, model_family_directories
+
+                selected = Path(path)
+                declared = declared_model_family_roots(selected)
+                for root in model_family_directories(selected / "models", "loras", declared):
+                    # Explicit dance reconciliation only. Honor the currently selected
+                    # installation and one folder level, not all drives or external links.
+                    if not root.is_dir():
+                        continue
+                    for candidate in (*root.iterdir(), *root.glob("*/*.safetensors")):
+                        if (candidate.suffix.casefold() == ".safetensors" and candidate.is_file()
+                                and candidate.resolve().is_relative_to(root.resolve())):
+                            user_files.append(candidate)
             for component in catalog.get("components") or []:
                 if component.get("kind") != "model":
                     continue
@@ -319,9 +333,10 @@ def reconcile_installation(db, settings, *, path: str | None, project_id: str | 
         if capability in deployment.FILES_ONLY_CAPABILITIES:
             from shine.comfyops.loras import IMAGE_LORA_BASE, sync_discovered_loras
 
-            sync_discovered_loras(
-                db, settings, base_model=IMAGE_LORA_BASE if capability != "h3_motion_loras" else "minimax_h3",
-            )
+            if capability not in deployment.MV_DANCE_CATALOGS:
+                sync_discovered_loras(
+                    db, settings, base_model=IMAGE_LORA_BASE if capability != "h3_motion_loras" else "minimax_h3",
+                )
             from shine.comfyops.loras import ensure_style_lora_extra_paths_config
 
             ensure_style_lora_extra_paths_config(settings)

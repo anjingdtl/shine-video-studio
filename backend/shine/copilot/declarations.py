@@ -48,7 +48,8 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
         label="补齐真实制作环境",
         description="复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色二视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
         params=_sorted_params(
-            # MV voice analysis and Pika downloads stay user-directed; preserve the delegated scope.
+            # Optional MV voice analysis, dance and Pika downloads stay user-directed.
+            # The HTTP enum is additive; delegated setup scope does not expand.
             _P("capabilities", type="string_list", max_length=12, enum=(
                 "h3", "image", "moss_krea2", "moss_fast_lora", "moss_base", "vlm", "asr",
                 "relayvsr", "h3_lms", "image_loras", "character_sheet", "h3_motion_loras",
@@ -78,8 +79,8 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
         rollback_policy="已下载文件保留；取消只影响未开始的步骤。",
         page="基础配置",
         examples=("把 H3 需要的模型文件补齐",),
-        note="只补齐缺失文件；不改别人的 ComfyUI 配置。",
-        contract_revision=10,
+        note="只补齐缺失文件；不改别人的 ComfyUI 配置。MV 舞蹈模型仍由人选择整备。",
+        contract_revision=11,
     ),
     CapabilityDeclaration(
         action_id="setup_reconcile",

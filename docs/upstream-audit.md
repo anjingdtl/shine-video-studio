@@ -1,5 +1,13 @@
 # Upstream source and license audit
 
+## 2026-12-19 FourBunny / JOKER141 MV 舞蹈导演资源
+
+- [原作者模型卡](https://huggingface.co/JOKER141/H3-Dance-LoRA_Beat-Sync-Concept-Slider)和[最初权重上传提交](https://huggingface.co/JOKER141/H3-Dance-LoRA_Beat-Sync-Concept-Slider/commit/5227c902cc02eef3a619da1037bcca7cd2ac5534)。制品固定至 revision `b16583c0cac42993210d7a4465513aa55919ffc9`，分别记录源清单、完整下载校验、受管落位。
+- Groove 源名 `DANCE-minimax-h3.safetensors`，155,111,592 B，SHA-256 `b671d0f9cef4f9f2400d55e73c552a7371b3eb43ddc0413c9b12f8ebdac7efa1`；Beat 源名 `Dance Beat-Sync Slider.safetensors`，38,815,752 B，SHA-256 `c80ee0a613b23b6c42a139ee12590e53183b0312863f47ea6f4c13a017c8a122`。RunningHub 对应文件实查同 SHA，正常来源仍用作者固定仓。
+- 两件各 416 个 BF16 tensor，分别 rank 16 和 rank 4；都与真机受管 ComfyUI H3 Ref2VA INT8 ConvRot 底座核对 208/208 个 A/B 层组，没有形状冲突。可选下载，不随仓库或发行包分发；文件就绪与真实主采样通过分别举证。
+- 适用[固定版 MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE)。按其地域、用途和责任条款使用；本轮仅作本机技术验证，不宣称无条件商用、云端部署或再分发。
+- [公开的单人编舞提示词方法](https://github.com/lj350201364/MiniMaxH3_Single_Dancer_Prompt_Skill/blob/3fbb1e07a977efc4df7d7644524a5e3de86b549d/SKILL.md)与[原厂参考能力示例](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt)仅作研究参考。项目编舞规则为自主实现，无复制第三方 Skill、脚本、节点或运行时；未验证作者社群内容不作为证据。
+
 ## 2026-12-17 Tela (`sfumato-ai/tela`) v0.5.23 可选推理后端审计
 
 - **Repository**: <https://github.com/sfumato-ai/tela>

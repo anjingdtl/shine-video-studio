@@ -16,10 +16,13 @@ from sqlalchemy.orm import Session
 from shine.foundation.delivery_format import delivery_content_type_for_path
 from shine.models import Asset
 from shine.mv.audio_analysis import cancel_mv_audio_analysis, queue_mv_audio_analysis, suggest_singer_anchor
+from shine.mv.dance import DanceChoices
+from shine.mv.dance_arrangement import DanceAdoption
 from shine.mv.delivery import DEFAULT_MV_DELIVERY_PROFILE
 from shine.mv.models import MVDelivery, MVMusicAnalysis, MVMusicMaster, MVRenderJob
 from shine.mv.service import (
     MVLoraSelection,
+    MVSegmentLoraSelection,
     apply_mv_arrangement_proposal,
     assemble_mv_delivery,
     control_mv_run,
@@ -80,7 +83,7 @@ class MVSegmentInputBody(BaseModel):
     prompt_text: str = ""
     reference_bindings: list[dict[str, Any]] = Field(default_factory=list)
     performance_plan: dict[str, Any] | None = None
-    lora_selection: MVLoraSelection | None = None
+    lora_selection: MVSegmentLoraSelection | None = None
     seed: int | None = None
     locked_by_user: bool = False
 
@@ -125,13 +128,16 @@ class MVProposeBody(BaseModel):
     director_intent: str | None = None
     use_llm: bool = True
     llm_profile_id: str | None = None
+    dance_choices: DanceChoices | None = None
+    dance_segment_keys: list[str] | None = None
 
 
 class MVApplyProposalBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision_no: int | None = None
-    segments: list[MVSegmentInputBody] = Field(min_length=1)
+    segments: list[MVSegmentInputBody] | None = Field(default=None, min_length=1)
+    dance_director: DanceAdoption | None = None
 
 
 class MVStartRunBody(BaseModel):
@@ -342,6 +348,8 @@ def post_mv_timeline_proposal(
         director_intent=body.director_intent,
         use_llm=body.use_llm,
         llm_profile_id=body.llm_profile_id,
+        dance_choices=body.dance_choices,
+        dance_segment_keys=body.dance_segment_keys,
     )
 
 
@@ -353,11 +361,16 @@ def post_mv_apply_proposal(
     db: MVDB,
     _actor: MVActor,
 ) -> dict[str, Any]:
+    if (body.segments is None) == (body.dance_director is None) or (
+        body.dance_director is not None and body.expected_revision_no is not None
+    ):
+        raise HTTPException(422, "请一次只提交普通排片或舞蹈建议（采用建议时只读取建议版本）。")
     res = apply_mv_arrangement_proposal(
         db,
         project_id,
-        proposal_segments=[s.model_dump(exclude_unset=True) for s in body.segments],
+        proposal_segments=[s.model_dump(exclude_unset=True) for s in body.segments or []],
         expected_revision_no=body.expected_revision_no,
+        dance=body.dance_director,
     )
     db.commit()
     return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}

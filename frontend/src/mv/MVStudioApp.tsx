@@ -23,6 +23,7 @@ import {
   type SharedLibraryAssetSummary,
 } from './api';
 import { MVLoraOptions, MVLoraReceipt } from './MVLoraOptions';
+import { MVDanceDirector, mvDanceLabel } from './MVDanceDirector';
 import { LyricsPerformancePanel } from './LyricsPerformancePanel';
 import { SegmentPerformanceEditor } from './SegmentPerformanceEditor';
 import './mv.css';
@@ -1306,6 +1307,14 @@ export function MVStudioApp({
               samplesPerFrame={master.sample_rate * timeline.fps_den / timeline.fps_num}
             />
 
+            <MVDanceDirector key={projectId} projectId={projectId} overview={overview} dirty={segmentsEdited}
+              currentSegmentKey={selectedDraft?.segment_key}
+              onAdopted={(next, message) => {
+                syncLocalFromOverview(next, true);
+                if (performanceEdited) setDraftPerformance(draftPerformance);
+                reportInfo(message);
+              }} />
+
             {selectedDraft && (
               <fieldset className="mv-grid-2 mv-shot-edits" disabled={busy}>
                 <div className="mv-card">
@@ -1418,7 +1427,8 @@ export function MVStudioApp({
 
                   <MVLoraOptions key={selectedDraft.segment_key} value={selectedDraft.lora_selection}
                     defaults={overview.settings.lora_selection ?? {}} supported={!!overview.settings.lora_supported}
-                    disabled={busy} onChange={(lora_selection) => updateSelectedDraft({ lora_selection })} />
+                    disabled={busy} danceOwnsMotion={!!selectedDraft.performance_plan?.dance_director}
+                    onChange={(lora_selection) => updateSelectedDraft({ lora_selection })} />
 
                   <label className="mv-field">
                     <span>自然语言表演与运镜提示词（可用 &lt;Picture 1&gt; 引用下方绑定素材；支持手写 [Shot 2] At 00:03.000 做镜内切镜）</span>
@@ -1701,6 +1711,9 @@ export function MVStudioApp({
                       </td>
                       <td>
                         <div>{seg.performance_mode}</div>
+                        {seg.performance_plan?.dance_director && <div>
+                          {mvDanceLabel(seg.lora_selection?.motion_lora_preset, seg.performance_plan.dance_director)}
+                        </div>}
                         <small style={{ opacity: 0.75 }}>{seg.audio_lock_mode === 'latent_mask' ? '母带锁定' : LOCK_LABELS[seg.audio_lock_mode]} · {SHORT_CONT_LABELS[seg.continuity_mode]}</small>
                         {seg.performance_projection?.has_adopted_contract && (
                           <div className="mv-advisory info" style={{ marginTop: 4 }}>

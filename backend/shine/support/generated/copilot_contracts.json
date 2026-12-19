@@ -4104,7 +4104,9 @@
                   "image_loras",
                   "character_sheet",
                   "h3_motion_loras",
-                  "mv_audio_analysis"
+                  "mv_audio_analysis",
+                  "mv_dance_groove",
+                  "mv_dance_beat"
                 ],
                 "type": "string"
               },
@@ -4170,7 +4172,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "c3755bd6da0e32f1a8069492ebd10f10982dac52193975309b213d0c123273d3"
+        "schema_digest": "c67ad9677cd9eb44f1a261dc057a93fc4aefb0ee4b2a4315f4eec2597b64e0d0"
       },
       "operation": "POST /api/v1/setup/prepare/execute",
       "parameters": [
@@ -4881,7 +4883,7 @@
   "capabilities": [
     {
       "action_id": "setup_repair",
-      "api_contract_digest": "54bd924ef310d6762ed24334688af814b4d8e6e1715a8b8a11d0ba2edd541cb2",
+      "api_contract_digest": "e770f0a327e3570f0e5cc9216a1d7890b35ce267a8b90dff96c6a10c8c15227a",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -4890,8 +4892,8 @@
       "authority": "GET /api/v1/setup/verdict",
       "availability": "AVAILABLE",
       "confirmation_policy": "显示要补的文件与安装位置，确认后由原安装器执行。",
-      "contract_digest": "4998957a8facacbff67ac69739a9ecf4515a03a7b52450333c53a9e248c4b26b",
-      "contract_revision": 10,
+      "contract_digest": "275466bc0259279462d6db22afde95c14b7d48debecdcabe6817007e2fe728b7",
+      "contract_revision": 11,
       "description": "复用统一安装器的持久准备任务。MOSS + Krea 2、生图风格 LoRA 包、角色二视图定妆照、H3 Motion LoRA、H3 LMS 细节精修（实验性，可选）按用户选择单独整备。",
       "dispatch": "setup_repair",
       "examples": [
@@ -4906,7 +4908,7 @@
       "introduced_version": "2.2.0",
       "label": "补齐真实制作环境",
       "module": "comfyops",
-      "note": "只补齐缺失文件；不改别人的 ComfyUI 配置。",
+      "note": "只补齐缺失文件；不改别人的 ComfyUI 配置。MV 舞蹈模型仍由人选择整备。",
       "occupancy_gate": "NONE",
       "page": "基础配置",
       "paid": false,
@@ -4928,7 +4930,9 @@
             "image_loras",
             "character_sheet",
             "h3_motion_loras",
-            "mv_audio_analysis"
+            "mv_audio_analysis",
+            "mv_dance_groove",
+            "mv_dance_beat"
           ],
           "has_default": false,
           "max_length": 13,
@@ -5043,7 +5047,7 @@
     },
     {
       "action_id": "setup_reconcile",
-      "api_contract_digest": "54bd924ef310d6762ed24334688af814b4d8e6e1715a8b8a11d0ba2edd541cb2",
+      "api_contract_digest": "e770f0a327e3570f0e5cc9216a1d7890b35ce267a8b90dff96c6a10c8c15227a",
       "api_operations": [
         "POST /api/v1/setup/prepare/execute",
         "GET /api/v1/setup/verdict"
@@ -9448,9 +9452,9 @@
     }
   ],
   "digests": {
-    "api_contract": "096e7a88adbb44cd58afd29efad5344bc0f6fada3e2ed42d141a4f2791a983ef",
-    "api_schema": "753ecb2ca3ba3e361f3a9422e0b22fc7779481f34ddc55192a43f3b5fad40869",
-    "contracts": "d1e987c37d082664705c1383563427b8ac4e294a4d3355d715e475a104e2e6cc"
+    "api_contract": "37b4a391db13075a47e9656dee063cd227f62f955bbd88cdeed96ec810eb1136",
+    "api_schema": "f3b9b969d70ca1b24e5a22887fb2ba47e652fb58fd7b5c9965689f8ad83da661",
+    "contracts": "a48277383764d7e04bf7e2bcc4aa0fe7acb6970bc97e5f76601167ee897d7e96"
   },
   "discovered": [
     {

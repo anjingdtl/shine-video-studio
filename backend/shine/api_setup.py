@@ -1808,7 +1808,7 @@ class PrepareRequest(BaseModel):
     capabilities: list[Literal[
         "h3", "image", "moss_krea2", "moss_fast_lora", "moss_base",
         "vlm", "asr", "relayvsr", "h3_lms", "h3_pika", "image_loras", "character_sheet", "h3_motion_loras",
-        "mv_audio_analysis",
+        "mv_audio_analysis", "mv_dance_groove", "mv_dance_beat",
     ]] = Field(
         min_length=1, max_length=13,
     )
@@ -1871,7 +1871,7 @@ def _discovered_roots(settings, db) -> list[str]:
 
 @router.get("/summary")
 def setup_summary(settings: SettingsDep, db: DBSession, project_id: str | None = None,
-                  variant_id: str | None = None):
+                  variant_id: str | None = None, include_mv_dance: bool = False):
     """The single read-only snapshot every setup entry point shares.
 
     ``GET`` performs no mutation: no file is written, no service is started and
@@ -1882,7 +1882,7 @@ def setup_summary(settings: SettingsDep, db: DBSession, project_id: str | None =
     from shine.comfyops.setup_summary import summary
 
     return summary(db, settings, project_id=project_id, variant_id=variant_id,
-                   discovered=_discovered_roots(settings, db))
+                   discovered=_discovered_roots(settings, db), include_mv_dance=include_mv_dance)
 
 
 @router.get("/missing-files")
