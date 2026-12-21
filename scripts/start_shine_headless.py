@@ -84,6 +84,43 @@ def _run_migrations(env: dict[str, str]) -> None:
         raise RuntimeError(f"Alembic migration failed:\n{res.stdout}\n{res.stderr}")
 
 
+def _adopted_weights_mtime_drifted(db) -> bool:
+    """Return True if the active adopted instance has weight mtime_ns drift on disk.
+
+    On Colab, the SQLite ledger persists on Google Drive while /content/ComfyUI/models
+    is re-downloaded onto a fresh ephemeral VM with new mtime_ns timestamps. Detecting
+    drift via fast stat() syscalls lets bootstrap re-adopt once and seal today's mtime_ns
+    so uvicorn and background workers never rehash 44+ GB on startup.
+    """
+    from shine.comfyops.adoption import _confirmed_rows_for
+    from shine.comfyops.models import ComfyInstance
+    from shine.comfyops.runtime_configuration import ACTIVE_KEY
+    from shine.models import AppSetting
+
+    active = db.get(AppSetting, ACTIVE_KEY)
+    if active is None or not isinstance(active.value, dict):
+        return False
+    identity = active.value.get("identity")
+    instance_id = identity.get("instance_id") if isinstance(identity, dict) else None
+    if not instance_id:
+        return False
+    instance = db.get(ComfyInstance, instance_id)
+    if instance is None or not isinstance(instance.payload, dict):
+        return False
+    adoption = instance.payload.get("adoption") or {}
+    for item in _confirmed_rows_for(adoption, "h3"):
+        source_raw = item.get("source")
+        recorded_mtime = item.get("mtime_ns")
+        if not source_raw or recorded_mtime is None:
+            continue
+        try:
+            if Path(source_raw).stat().st_mtime_ns != recorded_mtime:
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _bootstrap_comfyui_runtime(
     data_dir: Path,
     comfy_root: Path,
@@ -114,9 +151,13 @@ def _bootstrap_comfyui_runtime(
     actor = "colab-agent"
     try:
         with factory() as db:
-            report = runtime_report(db, settings)
-            if report.get("status") == "ACTIVE" and (skip_service_validation or report.get("services_verified")):
-                return {"status": "reused_active", "runtime": report}
+            mtime_drifted = _adopted_weights_mtime_drifted(db)
+            if not mtime_drifted:
+                report = runtime_report(db, settings)
+                if report.get("status") == "ACTIVE" and (skip_service_validation or report.get("services_verified")):
+                    return {"status": "reused_active", "runtime": report}
+            else:
+                print("      Detected weight mtime_ns drift vs Drive ledger -> refreshing adoption record once.")
 
         catalog = deployment.load_default_catalog()
         inspected = inspect(str(comfy_root), catalog)
@@ -168,6 +209,7 @@ def _bootstrap_comfyui_runtime(
                 catalog=catalog,
                 inspected=inspected,
                 verified=verified["verified"],
+                refresh_mtimes=mtime_drifted,
             )
             instance_id = adopted["instance_id"]
             generated = deployment.generate_configuration(
@@ -240,12 +282,24 @@ def _bootstrap_tela_runtime(data_dir: Path, tela_path: Path) -> dict[str, Any]:
         engine.dispose()
 
 
-def _wait_health(api_url: str, timeout_s: float = 45.0) -> dict[str, Any]:
+def _wait_health(
+    api_url: str,
+    timeout_s: float = 120.0,
+    *,
+    proc: subprocess.Popen | None = None,
+    log_path: Path | None = None,
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     last_err = ""
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            tail = ""
+            if log_path is not None and log_path.is_file():
+                tail = "\n" + log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+            raise RuntimeError(f"Shine API exited early (code={proc.returncode}){tail}")
+        remaining = max(1.0, deadline - time.monotonic())
         try:
-            with urllib.request.urlopen(f"{api_url}/health", timeout=3) as resp:
+            with urllib.request.urlopen(f"{api_url}/health", timeout=min(15.0, remaining)) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode("utf-8"))
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -429,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     processes: list[dict[str, Any]] = []
 
     print(f"[3/4] Starting Shine API on {api_url} ...")
+    api_log_path = logs_dir / "api.log"
     api_proc = _spawn_logged(
         [
             sys.executable, "-m", "uvicorn", "shine.main:app",
@@ -436,10 +491,22 @@ def main(argv: list[str] | None = None) -> int:
         ],
         cwd=REPO_ROOT,
         env=env,
-        log_path=logs_dir / "api.log",
+        log_path=api_log_path,
     )
     processes.append({"name": "api", "pid": api_proc.pid, "birth": process_identity(api_proc.pid)})
-    health = _wait_health(api_url)
+    try:
+        health = _wait_health(api_url, proc=api_proc, log_path=api_log_path)
+    except Exception:
+        if api_proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(api_proc.pid), signal.SIGTERM)
+                else:
+                    api_proc.terminate()
+                api_proc.wait(timeout=5)
+            except Exception:
+                api_proc.kill()
+        raise
     print(f"      API healthy: provider={health.get('render_provider')} schema={health.get('schema_revision')}")
 
     if provider == "comfyui" and not args.skip_service_validation:
