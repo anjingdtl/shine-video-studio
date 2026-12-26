@@ -1515,10 +1515,16 @@ def build_reference_manifest(
     current_images = sum(1 for b in ordered if b.use_as.value in {"subject", "picture"}) + pending_cont_images
     current_total = len(ordered) + len(pending_references)
     scene_plates_emitted = 0
+    opening_guides_emitted = 0
 
     label_counts = {"subject": 0, "video": 0, "audio": 0}
     image_position = 0
     manifest: list[ReferenceManifestItem] = []
+    open_placements = (
+        getattr(shot_spec, "opening_placements", None)
+        if isinstance(shot_spec, ShotSpec)
+        else (shot_spec.get("opening_placements") if isinstance(shot_spec, Mapping) else None)
+    ) or {}
     for binding in ordered:
         asset = assets[binding.asset_id]
         use_as = binding.use_as.value
@@ -1527,10 +1533,14 @@ def build_reference_manifest(
             and getattr(asset, "role", None) == "scene"
             and binding.role != "continuity_derivative"
             and binding.frame_role is None
+            # A picture the person named as the frame-0 guide is their opening frame, not a spare
+            # plate to prune on a tight budget or to fan out into extra angle views.
+            and open_placements.get(asset.id) != "guide_frame_0"
         )
         if is_scene_plate and has_scene_anchor:
-            # The photographed view can stand in for the empty plate on a tight budget.
-            if scene_plates_emitted >= 1 and current_images > 1:
+            # The photographed view can stand in for the empty plate on a tight budget; an opening
+            # guide already sent counts as the one picture standing beside it.
+            if (scene_plates_emitted + opening_guides_emitted) >= 1 and current_images > 1:
                 current_images -= 1
                 current_total -= 1
                 continue
@@ -1572,6 +1582,11 @@ def build_reference_manifest(
                             duration_s=asset.duration_s,
                             entity_id=asset.entity_id,
                             asset_role=getattr(asset, "role", None),
+                            opening_placement=(
+                                open_placements.get(asset.id)
+                                if str(getattr(binding.use_as, "value", binding.use_as)) in {"subject", "picture"}
+                                else None
+                            ),
                         )
                     )
                 continue
@@ -1579,6 +1594,8 @@ def build_reference_manifest(
 
         if use_as in {"subject", "picture"}:
             image_position += 1
+        if use_as == "picture" and open_placements.get(asset.id) == "guide_frame_0":
+            opening_guides_emitted += 1
         if use_as == "picture":
             label = f"<Picture {image_position}>"
         else:
@@ -1607,6 +1624,9 @@ def build_reference_manifest(
                 entity_id=asset.entity_id,
                 asset_role=getattr(asset, "role", None),
                 layout_regions=asset_regions or None,
+                opening_placement=(
+                    open_placements.get(asset.id) if use_as in {"subject", "picture"} else None
+                ),
             )
         )
     return manifest
@@ -1702,17 +1722,20 @@ def reference_manifest_identity_sha256(
     at director-package build time matches the digest verified when the Worker
     later creates the shot's Job after predecessor media is derived.
     """
-    rows = [
-        {
+    rows = []
+    for item in manifest:
+        if item.role == "continuity_derivative":
+            continue
+        row: dict[str, Any] = {
             "asset_id": item.asset_id,
             "use_as": item.use_as.value,
             "role": item.role,
             "frame_role": item.frame_role.value if item.frame_role else None,
             "sha256": item.sha256,
         }
-        for item in manifest
-        if item.role != "continuity_derivative"
-    ]
+        if item.opening_placement == "guide_frame_0":
+            row["opening_placement"] = "guide_frame_0"
+        rows.append(row)
     return hashlib.sha256(canonical_json(rows).encode("utf-8")).hexdigest()
 
 
@@ -2901,6 +2924,38 @@ def make_render_request(
             db=db, settings=settings,
         )
     )
+    from shine.foundation.h3 import (
+        ref2va_guide_slot_blockers,
+        requested_guide_asset_ids,
+        resolve_ref2va_first_frame_guide_slot,
+    )
+
+    mode_for_guide = compiled.mode.value
+    guide_blockers = ref2va_guide_slot_blockers(
+        manifest,
+        generation_mode=mode_for_guide,
+        holds_tail=hold_latent is not None,
+        accelerator_id=(
+            strategy.accelerator_id
+            if strategy is not None and body.provider == RenderProvider.COMFYUI
+            else None
+        ),
+        requested_guide_asset_ids=requested_guide_asset_ids(spec),
+    )
+    if guide_blockers:
+        raise HTTPException(409, detail={
+            "code": "STRATEGY_BLOCKED",
+            "message": guide_blockers[0]["message"],
+            "blockers": guide_blockers,
+            "shot_id": shot.id,
+            "shot_code": shot.name,
+        })
+    unified_guide_slot = resolve_ref2va_first_frame_guide_slot(
+        manifest,
+        spec.continuity.mode.value,
+        generation_mode=mode_for_guide,
+        holds_tail=hold_latent is not None,
+    )
     if strategy is not None and body.provider == RenderProvider.COMFYUI:
         # Per-shot dynamic compilation preflight: build this shot's graph now
         # so the request carries its real execution identity (graph hash and
@@ -2913,7 +2968,6 @@ def make_render_request(
             GraphCompileError,
             H3ExecutionError,
             compile_h3_graph,
-            continuity_first_frame_guide_slot,
             decide_low_vram_attention,
             low_vram_threshold_from_env,
             render_reference_counts,
@@ -2924,7 +2978,7 @@ def make_render_request(
         shot_mode = compiled.mode.value
         is_fl2va_graph = is_keyframe_mode(shot_mode)
         counts = render_reference_counts(manifest)
-        guide_slot = None if is_fl2va_graph else continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)
+        guide_slot = None if is_fl2va_graph else unified_guide_slot
         ref_blockers = (
             []
             if is_fl2va_graph
@@ -2997,6 +3051,13 @@ def make_render_request(
         tela_strat = (
             strategy if strategy is not None else DEFAULT_STRATEGY.model_copy(update={"accelerator_id": "native20"})
         )
+        tela_frame_pin = (
+            resolve_ref2va_first_frame_guide_slot(
+                manifest, spec.continuity.mode.value,
+                generation_mode=shot_mode, holds_tail=hold_latent is not None,
+            )
+            if shot_mode == "Ref2VA" and hold_latent is None else None
+        )
         tela_blockers = render_backend_blockers(
             "tela",
             tela_strat,
@@ -3004,6 +3065,7 @@ def make_render_request(
             settings,
             shots_needing_continuity=[shot_label] if spec.continuity.mode.value != "cut" else None,
             shots_needing_tail_save=[shot_label] if save_tail else None,
+            shots_needing_frame_guide=[shot_label] if tela_frame_pin is not None else None,
             shots_non_ref2va=[shot_label] if shot_mode != "Ref2VA" else None,
             shots_with_motion_loras=[shot_label] if motion_resolution.get("motion_loras") else None,
             frozen_tela_runtime=frozen_tela_runtime,
@@ -3034,7 +3096,6 @@ def make_render_request(
         if tela_runtime.get("protocol") == MIE_TELA_PROTOCOL:
             from shine.comfy.client import ComfyWorkflowError
             from shine.foundation.h3 import (
-                continuity_first_frame_guide_slot,
                 render_reference_counts,
                 request_tail_inputs,
             )
@@ -3048,8 +3109,7 @@ def make_render_request(
                     tela_runtime, **render_reference_counts(manifest),
                     render_frames=align_h3_frame_count(spec.duration_target_s),
                     hold_tail=hold_latent is not None, save_tail=bool(tail_inputs.get("tail_latent")),
-                    frame_pin=(None if hold_latent else
-                               continuity_first_frame_guide_slot(manifest, spec.continuity.mode.value)),
+                    frame_pin=tela_frame_pin,
                     fps=float(out_fps),
                 )
             except ComfyWorkflowError as exc:
@@ -3951,7 +4011,24 @@ def apply_shot_continuity(
     db: Session, shot: Shot, mode: ContinuityMode | str, reference_start_s: float | None,
     reference_end_s: float | None, notes: str, actor: str, *, predecessor: str | None,
 ) -> bool:
-    """Record the user-approved transition used when the next request is created."""
+    """Record the user-approved transition used when the next request is created.
+
+    One normalizer for the boundary and one converter for the clock: a relation that
+    drops a planned pre-roll takes the dialogue, staging and cuts back with it, so a
+    row never keeps a ``pre_roll_s`` its new mode forbids (the next ``ShotSpec`` read
+    would refuse the whole row). The shot revision is deliberately left alone: this
+    entry is also the pre-submit recovery path, which re-creates the unsubmitted take
+    of the revision it already checked.
+    """
+    from shine.director.contracts import apply_continuity_boundary_to_spec
+    from shine.foundation.grouped_continuity import (
+        BOUNDARY_CONTINUE,
+        BOUNDARY_INDEPENDENT,
+        BOUNDARY_SAME_SCENE_CUT,
+        BOUNDARY_UNCHANGED,
+    )
+    from shine.h3.grouped_boundary import continuity_equivalent, normalize_7stage_continuity
+
     mode = ContinuityMode(mode)
     if mode != ContinuityMode.CUT and predecessor is None:
         raise HTTPException(422, detail={
@@ -3959,17 +4036,37 @@ def apply_shot_continuity(
             "message": f"「{shot.name}」是项目的第一个镜头，前面没有可承接的成片；第一镜只能独立开场。",
         })
     spec = ShotSpec.model_validate(shot.spec)
-    continuity = spec.continuity.model_copy(update={
-        "mode": mode,
-        "previous_shot_id": predecessor if mode != ContinuityMode.CUT else None,
-        "previous_job_id": None,
+    cur_cont = spec.continuity
+    intent = {
+        ContinuityMode.CUT: BOUNDARY_INDEPENDENT,
+        ContinuityMode.LAST_FRAME: BOUNDARY_CONTINUE,
+        ContinuityMode.SAME_SCENE_CUT: BOUNDARY_SAME_SCENE_CUT,
+    }.get(mode, BOUNDARY_UNCHANGED)
+    if intent == BOUNDARY_CONTINUE:
+        # Keep the shot's own planned boundary and technical pre-roll: this entry changes
+        # the relation, it does not re-plan the cut.
+        cur_kind = cur_cont.boundary_kind or (
+            "internal_cut" if cur_cont.mode == ContinuityMode.LAST_FRAME and cur_cont.pre_roll_s
+            else "continuous"
+        )
+        keep_kind: str | None = cur_kind
+        keep_preroll = cur_cont.pre_roll_s
+        keep_mode = None
+    else:
+        keep_kind = None
+        keep_preroll = None
+        keep_mode = mode if intent == BOUNDARY_UNCHANGED else None
+    continuity = normalize_7stage_continuity(
+        cur_cont, intent=intent, mode=keep_mode, boundary_kind=keep_kind, pre_roll_s=keep_preroll,
+        previous_shot_id=predecessor, notes=notes,
+    ).model_copy(update={
         "reference_start_s": reference_start_s,
         "reference_end_s": reference_end_s,
-        "notes": notes,
     })
-    if continuity == spec.continuity:
+    continuity = type(continuity).model_validate(continuity.model_dump())
+    if continuity_equivalent(continuity, cur_cont):
         return False
-    shot.spec = spec.model_copy(update={"continuity": continuity}).model_dump(mode="json")
+    shot.spec = apply_continuity_boundary_to_spec(spec, continuity).model_dump(mode="json")
     add_audit(db, actor, "SHOT_CONTINUITY_SET", "shot", shot.id,
               {"mode": mode.value, "reference_start_s": reference_start_s, "reference_end_s": reference_end_s},
               project_id=shot.project_id)

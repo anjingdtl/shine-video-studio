@@ -11,7 +11,16 @@
  * 三个面板都只做显示与意图提交：执行全部由常驻 Worker 完成，页面刷新或切换后从
  * 已持久化状态恢复。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { frameSize } from '../outputFrame';
+import { shootFrameSelection, storedShootStrategy } from '../productionProfile';
+import { ImagePreview } from '../shared/ImagePreview';
+import { OpeningWorkshopLink } from '../shared/OpeningWorkshopLink';
+
+function openingPictureUrl(picture: {asset_id: string; scene_view_sha256?: string | null}) {
+  return API + '/assets/' + encodeURIComponent(picture.asset_id) + '/media' +
+    (picture.scene_view_sha256 ? '?view_sha256=' + encodeURIComponent(picture.scene_view_sha256) : '');
+}
 import { imageStyleInput, StyleLoraAssemblyPanel, type StyleLoraConfig } from '../shared/StyleLoraAssemblyPanel';
 import { CharacterSheetToggle } from '../shared/CharacterSheetToggle';
 import {
@@ -44,6 +53,9 @@ import {
   retryEpisodeStoryboard,
   API,
   applyShotAdoption,
+  applyStoryboardBoundaries,
+  previewStoryboardBoundaries,
+  suggestStoryboardBoundaries,
   fetchDirectorRequirements,
   commitDirectorMaterials,
   previewShotAdoption,
@@ -58,6 +70,10 @@ import {
   type EpisodeStoryboardState,
   type ShotSubtitleLine,
   type StoryboardBook,
+  type StoryboardBoundaryChangeItem,
+  type StoryboardBoundaryResult,
+  type StoryboardBoundaryRowView,
+  type StoryboardBoundPicture,
   type Style,
   type StyleDimension,
   type StyleVersion,
@@ -726,6 +742,58 @@ const REFUSAL_LABELS: Record<string, string> = {
   EXCLUDED_REFERENCE_USED: '镜头把风格图或末帧图当成了参考图',
 };
 
+type EpisodeTable = {
+  shots: EpisodeShotRow[]; total: number;
+  target?: number | null; tolerance?: number | null;
+  verdict?: { deviation_seconds: number } | null;
+  confirmedSeconds?: number | null;
+  stale?: boolean; confirmedVersion?: number | null; confirmedCount?: number;
+  /** 分镜边界的乐观并发令牌：随表读回，批量预览与应用带回同一个值。 */
+  boundaryRevision?: string | null;
+};
+
+type BoundaryChoice = 'cut' | 'continue' | 'internal_cut' | 'same_scene_cut' | 'special';
+
+/** 这一镜在衔接下拉里的当前选项；保留的特殊切法（硬帧锚定、视频参考等）单列，不被改写。 */
+function boundaryChoiceOf(shot: EpisodeShotRow): BoundaryChoice {
+  if (shot.continuity_mode === 'same_scene_cut') return 'same_scene_cut';
+  if (shot.continuity_mode === 'last_frame') {
+    return shot.continuity_boundary_kind === 'internal_cut' ? 'internal_cut' : 'continue';
+  }
+  if (shot.continuity_mode === 'cut') return 'cut';
+  return 'special';
+}
+
+const SPECIAL_BOUNDARY_LABELS: Record<string, string> = {
+  hard_frame_anchor: '硬帧锚定',
+  video_reference: '视频参考',
+  audio_reference: '音频参考',
+};
+
+const BOUNDARY_VIEW_LABELS: Record<string, string> = {
+  cut: '独立起拍', last_frame: '钉住续写', same_scene_cut: '保留同场参考',
+  continuous: '续接前镜', internal_cut: '镜内切', independent: '独立起拍',
+};
+
+function boundaryViewLabel(view?: StoryboardBoundaryRowView | null): string {
+  if (!view) return '—';
+  if (view.continuity_mode === 'last_frame') {
+    return view.boundary_kind === 'internal_cut' ? '镜内切（钉住续写）' : '续接前镜（钉住续写）';
+  }
+  return BOUNDARY_VIEW_LABELS[view.continuity_mode] ?? view.continuity_mode;
+}
+
+/** 分组事实由服务端从整集边界派生；这里只读成一句话，字段缺失时不渲染。 */
+function describeShotGroup(shot: EpisodeShotRow): string {
+  const group = shot.continuity_group;
+  if (!group || typeof group.group_no !== 'number') return '';
+  if (group.is_group_start) {
+    return `第 ${group.group_no} 组 · 组首${group.clean_independent ? ' · 独立起拍' : ''}`;
+  }
+  const index = typeof group.group_index === 'number' ? group.group_index : '?';
+  return `第 ${group.group_no} 组 · 第 ${index} 镜${group.saves_tail ? ' · 存尾段' : ''}`;
+}
+
 function refusalReason(rejection: { code?: string; rejection_reason_code?: string;
                                     provider_finish_reason?: string | null;
                                     external_outcome?: string | null;
@@ -760,13 +828,22 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
   onGoStage?: (target: ErrorActionTarget) => void;
 }) {
   const [state, setState] = useState<EpisodeStoryboardState | null>(null);
-  const [tables, setTables] = useState<Record<string, {
-    shots: EpisodeShotRow[]; total: number;
-    target?: number | null; tolerance?: number | null;
-    verdict?: { deviation_seconds: number } | null;
-    confirmedSeconds?: number | null;
-    stale?: boolean; confirmedVersion?: number | null; confirmedCount?: number;
-  }>>({});
+  const [tables, setTables] = useState<Record<string, EpisodeTable>>({});
+  /** 分组建议的预览：应用前逐镜对照；冲突未清空前不能应用。 */
+  const [boundaryDraft, setBoundaryDraft] = useState<{
+    episodeId: string;
+    changes: StoryboardBoundaryChangeItem[];
+    preview: StoryboardBoundaryResult | null;
+    error: string;
+  } | null>(null);
+  const [groupSize, setGroupSize] = useState(2);
+  /** 正在展开「开场图」面板的那一镜。 */
+  const [picturesShotId, setPicturesShotId] = useState<string | null>(null);
+  const openingFrame = useMemo(() => {
+    if (!picturesShotId || !active) return undefined;
+    const selection = shootFrameSelection(storedShootStrategy(projectId));
+    return frameSize(selection.orientation, selection.resolutionScale);
+  }, [projectId, active, picturesShotId]);
   const [editing, setEditing] = useState<{ shotId: string; duration: string } | null>(null);
   const [busy, setBusy] = useState('');
   const [problem, setProblem] = useState('');
@@ -787,11 +864,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     const rows = await fetchDirectorStoryboardState(projectId);
     setState(rows);
     if (rows.episodes.length) {
-      const next: Record<string, { shots: EpisodeShotRow[]; total: number;
-        target?: number | null; tolerance?: number | null;
-        verdict?: { deviation_seconds: number } | null;
-        confirmedSeconds?: number | null;
-        stale?: boolean; confirmedVersion?: number | null; confirmedCount?: number }> = {};
+      const next: Record<string, EpisodeTable> = {};
       await Promise.all(rows.episodes.map(async (episode) => {
         try {
           const table = await fetchEpisodeShots(projectId, episode.episode_id);
@@ -802,6 +875,7 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
             confirmedSeconds: table.confirmed_seconds,
             stale: table.confirmation_stale, confirmedVersion: table.confirmed_version,
             confirmedCount: table.confirmed_shot_ids?.length,
+            boundaryRevision: table.boundary_revision,
           };
         } catch { next[episode.episode_id] = { shots: [], total: 0 }; }
       }));
@@ -911,14 +985,101 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     });
     setEditing(null);
   });
-  /** 衔接由用户确认：尾帧镜内切 / 连续接拍延续上一镜末帧，切开为独立镜头（显式断开继承）。 */
-  const toggleContinuity = (shot: EpisodeShotRow) => act(`continuity-${shot.shot_id}`, async () => {
-    const isInherited = shot.continuity_mode === 'last_frame';
-    await editEpisodeShotRow(projectId, shot.shot_id, {
-      expected_revision: shot.revision,
-      continuity_mode: isInherited ? 'cut' : 'last_frame',
+  /** 衔接由用户逐镜选定：独立起拍 / 续接前镜（钉住续写）/ 镜内切 / 保留同场参考。 */
+  const changeBoundary = (shot: EpisodeShotRow, choice: Exclude<BoundaryChoice, 'special'>) =>
+    act(`continuity-${shot.shot_id}`, async () => {
+      const body: Parameters<typeof editEpisodeShotRow>[2] = { expected_revision: shot.revision };
+      let done = '已改为保留同场参考（切镜，但引用前一镜的定场图）。';
+      if (choice === 'cut') {
+        body.continuity_mode = 'cut';
+        done = '已改为独立起拍（显式断开继承，不读上一镜尾段）。';
+      } else if (choice === 'continue') {
+        body.continuity_mode = 'last_frame';
+        body.continuity_boundary_kind = 'continuous';
+        done = '已改为接拍（钉住续写，保留上一镜尾段）。';
+      } else if (choice === 'internal_cut') {
+        body.continuity_mode = 'last_frame';
+        body.continuity_boundary_kind = 'internal_cut';
+        done = '已改为镜内切（钉住续写接拍后在镜内硬切，预卷在后期自动剪除）。';
+      } else {
+        body.continuity_mode = 'same_scene_cut';
+      }
+      const result = await editEpisodeShotRow(projectId, shot.shot_id, body);
+      // 引导图与这次边界不能同时生效时，服务端具名说明；这里照实转述，不替用户改选。
+      const blocker = result.opening_guide_blockers?.find((b) => b.code === 'GUIDE_CONFLICTS_WITH_TAIL_HOLD');
+      onMessage?.(blocker ? `${done} ${blocker.message}` : done);
     });
-  }, shot.continuity_mode === 'last_frame' ? '已改为切开（显式断开继承）。' : '已改为接拍（钉住续写，保留上一镜尾段）。');
+
+  /** 开场图用途：普通参考，或作为第 0 帧引导（一次只留一张；生效与否由服务端按实际图序裁决）。 */
+  const setPictureOpening = (shot: EpisodeShotRow, picture: StoryboardBoundPicture, placement: 'reference' | 'guide_frame_0') =>
+    act(`opening-${shot.shot_id}`, async () => {
+      const next: Record<string, 'reference' | 'guide_frame_0'> = {};
+      for (const [assetId, place] of Object.entries(shot.opening_placements ?? {})) {
+        if (place === 'guide_frame_0' && assetId !== picture.asset_id) next[assetId] = 'reference';
+      }
+      next[picture.asset_id] = placement;
+      const result = await editEpisodeShotRow(projectId, shot.shot_id, {
+        expected_revision: shot.revision, opening_placements: next,
+      });
+      const name = picture.label || picture.filename || '这张图';
+      if (placement === 'reference') onMessage?.(`${name} 已改回普通参考。`);
+      else if (result.opening_guide_slot != null) onMessage?.(`${name} 已设为第 0 帧引导（图位 ${result.opening_guide_slot}）。`);
+      else {
+        const blocker = result.opening_guide_blockers?.[0];
+        onMessage?.(blocker ? `已记录用途，但引导现在不生效：${blocker.message}` : `已记录 ${name} 的第 0 帧引导用途。`);
+      }
+    });
+
+  /** 续接镜里被钉住尾段压住的引导图：由用户选一边——独立起拍后用它引导，或把它改回普通参考。 */
+  const resolveGuideConflict = (shot: EpisodeShotRow, action: 'independent' | 'reference') => {
+    if (action === 'independent') {
+      void changeBoundary(shot, 'cut');
+      return;
+    }
+    const guide = shot.bound_pictures?.find((p) => p.opening_placement === 'guide_frame_0');
+    if (guide) void setPictureOpening(shot, guide, 'reference');
+  };
+
+  /** 按连续表演分组：建议只是意向，先经同一套转换预览，确认后才原子应用。 */
+  const suggestGrouping = (episodeId: string) => act(`group-suggest-${episodeId}`, async () => {
+    const suggestion = await suggestStoryboardBoundaries(projectId, episodeId, groupSize);
+    const changes: StoryboardBoundaryChangeItem[] = suggestion.proposals.map((p) => ({
+      shot_id: p.shot_id, boundary: p.boundary, reason: p.reason,
+    }));
+    const preview = await previewStoryboardBoundaries(projectId, episodeId, {
+      base_revision: suggestion.base_revision, changes,
+    });
+    setBoundaryDraft({ episodeId, changes, preview, error: '' });
+  });
+
+  const keepCurrentInDraft = (shotId: string) => act('group-preview', async () => {
+    if (!boundaryDraft) return;
+    const changes = boundaryDraft.changes.map((c) => (
+      c.shot_id === shotId ? { ...c, boundary: 'unchanged' as const } : c
+    ));
+    const preview = await previewStoryboardBoundaries(projectId, boundaryDraft.episodeId, {
+      base_revision: boundaryDraft.preview?.base_revision ?? null, changes,
+    });
+    setBoundaryDraft({ ...boundaryDraft, changes, preview, error: '' });
+  });
+
+  const applyGrouping = () => act('group-apply', async () => {
+    if (!boundaryDraft?.preview) return;
+    const draft = boundaryDraft;
+    try {
+      const result = await applyStoryboardBoundaries(projectId, draft.episodeId, {
+        base_revision: draft.preview?.base_revision ?? null,
+        changes: draft.changes,
+        idempotency_key: `storyboard-grouping-${Date.now()}`,
+      });
+      setBoundaryDraft(null);
+      onMessage?.(`分组已应用：修改 ${result.applied_count} 镜边界`
+        + `${result.needs_refreeze ? '；有镜头需要重新冻结提示词，相关已出片结果会失效' : ''}。`);
+    } catch (error) {
+      setBoundaryDraft({ ...draft, error: describeError(error) });
+      throw error;
+    }
+  });
 
   /** 字幕按集读取一次，找到这一镜现有的行；保存后由子面板回调刷新。 */
   const openSubtitle = async (episodeId: string, shot: EpisodeShotRow) => {
@@ -1082,6 +1243,58 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
     {problem && <p role="alert" className="form-error">{problem}</p>}
     {failure != null && <RequiredActionNotice error={failure} onGoStage={onGoStage} />}
     {subtitleResult && <p className="run-hint ok-hint"><Check size={12} /> {subtitleResult}</p>}
+    {boundaryDraft && <div className="notice" role="dialog" aria-label="分组边界预览">
+      <p><b>按连续表演分组 · 每 {groupSize} 镜一个新组</b></p>
+      <p className="run-hint">
+        组首从本镜独立起拍、不读前镜尾段；组内镜头续接前镜（钉住续写）。确认后整批一次写入；
+        有冲突时整批不写入。已选定的特殊切法和写了理由的衔接保持不动。
+      </p>
+      {boundaryDraft.error && <p role="alert" className="form-error">{boundaryDraft.error}</p>}
+      {boundaryDraft.preview && (() => {
+        const preview = boundaryDraft.preview as StoryboardBoundaryResult;
+        const changeByShot = new Map(boundaryDraft.changes.map((c) => [c.shot_id, c] as const));
+        const blocked = preview.conflicts.length > 0 || Boolean(preview.base_revision_stale);
+        return <>
+          <p className="run-hint">
+            将修改 {preview.applied_count} 镜边界
+            {preview.needs_refreeze ? '；有镜头需要重新冻结提示词，相关已出片结果会失效' : ''}
+            {preview.base_revision_stale ? '；分镜边界在编辑期间已被修改，请关闭后重新发起' : ''}
+          </p>
+          {preview.conflicts.length > 0 && <ul role="alert" className="rule-violation-list">
+            {preview.conflicts.map((conflict) => (
+              <li key={`${conflict.shot_id ?? ''}-${conflict.code}`}>第 {conflict.position ?? '?'} 镜：{conflict.message}</li>
+            ))}
+          </ul>}
+          <ul className="rule-violation-list">
+            {preview.items.map((item) => {
+              const change = changeByShot.get(item.shot_id);
+              return <li key={item.shot_id} data-testid={`storyboard-boundary-row-${item.position}`}>
+                第 {item.position} 镜 · {boundaryViewLabel(item.before)}
+                {' → '}
+                {item.changed ? <b>{boundaryViewLabel(item.after)}</b> : '保持现状'}
+                {item.after?.group_no != null && ` · 第 ${item.after.group_no} 组 · ${item.after.reads_tail ? '组内续接' : '组首'}`}
+                {item.prompt_frozen_before && item.prompt_status_after !== 'frozen' ? ' · 需重新冻结提示词' : ''}
+                {item.invalidated_job_ids?.length ? ` · ${item.invalidated_job_ids.length} 个已出片结果失效` : ''}
+                {change && change.boundary !== 'unchanged' && item.changed && <>
+                  {' '}
+                  <button type="button" className="btn-text" disabled={busy !== ''}
+                    onClick={() => void keepCurrentInDraft(item.shot_id)}>这镜保持现状</button>
+                </>}
+                {change?.reason ? <span className="muted"> — {change.reason}</span> : null}
+              </li>;
+            })}
+          </ul>
+          <button type="button" className="btn-secondary" disabled={busy !== ''}
+            onClick={() => setBoundaryDraft(null)}>取消</button>
+          {' '}
+          <button type="button" className="btn-primary"
+            disabled={busy !== '' || blocked || preview.applied_count === 0}
+            onClick={() => void applyGrouping()}>
+            {preview.applied_count === 0 ? '已经是这个分组，无需应用' : `应用分组（修改 ${preview.applied_count} 镜）`}
+          </button>
+        </>;
+      })()}
+    </div>}
 
     {episodes.map((episode) => {
       const table = tables[episode.episode_id];
@@ -1182,6 +1395,21 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
             </div>;
           })()}
           {table && (table.shots.length > 0 || (frontierUnit && (blocked || running))) && <>
+            {confirmedVersion && !table.stale && <p className="run-hint">
+              本集已确认。修改衔接或开场图用途会创建镜头新修订，相关下游镜头需复核，历史成片保留。
+            </p>}
+            {table.shots.length >= 2 && <div className="episode-actions shot-group-actions">
+              <label className="run-hint">
+                每组
+                <select className="shot-boundary-select" aria-label="每组镜头数" disabled={busy !== ''}
+                  value={groupSize} onChange={(event) => setGroupSize(Number(event.target.value))}>
+                  {[2, 3, 4, 5, 6].map((n) => <option key={n} value={n}>{n} 镜</option>)}
+                </select>
+              </label>
+              <button type="button" className="btn-secondary" disabled={busy !== '' || running}
+                title="每隔 N 镜从本镜独立起拍一次，组内镜头续接前镜（钉住续写）。先逐镜预览，确认后才一次写入。"
+                onClick={() => void suggestGrouping(episode.episode_id)}>按连续表演分组</button>
+            </div>}
             <div className="shot-table-wrap">
             <table className="shot-table shot-table-fixed">
               <colgroup>
@@ -1196,8 +1424,13 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                 <th>成片秒</th><th>衔接</th><th>提示词</th><th>字幕</th><th>操作</th>
               </tr></thead>
               <tbody>
-                {table.shots.map((shot) => <tr key={shot.shot_id} className="shot-table-row">
-                  <td>{shot.position}</td>
+                {table.shots.map((shot) => <Fragment key={shot.shot_id}>
+                <tr className="shot-table-row">
+                  <td>
+                    {shot.position}
+                    {describeShotGroup(shot) && <small className="shot-group-note"
+                      title={shot.continuity_group?.input_summary}>{describeShotGroup(shot)}</small>}
+                  </td>
                   <td className="shot-scene">{sectionLabels.get(shot.section_id ?? '') ?? '—'}</td>
                   <td className="shot-beat">
                     {shot.story_beat.split('\n')[0].slice(0, 56)}
@@ -1220,20 +1453,30 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                         : shot.duration_target_s}
                   </td>
                   <td>
-                    <button type="button" className="btn-text"
-                      disabled={busy !== '' || (!!confirmedVersion && !table?.stale) ||
-                        (shot.position === 1 && shot.continuity_mode === 'cut')}
-                      title={
-                        shot.continuity_mode === 'last_frame' && shot.continuity_boundary_kind === 'internal_cut'
-                          ? `继承上镜尾帧并在镜内约 ${shot.pre_roll_s ?? 0.5}s 硬切，后期自动剪除预卷；点击改为切开（显式断开）`
-                          : '接拍使用钉住续写，保留上一镜尾段；切开为独立镜头。'
-                      }
-                      onClick={() => void toggleContinuity(shot)}>
-                      {shot.continuity_mode === 'last_frame' || shot.continuity_mode === 'hard_frame_anchor'
-                        ? (shot.continuity_boundary_kind === 'internal_cut' ? '镜内切（钉住续写）' : '接拍（钉住续写）')
-                        : shot.continuity_mode === 'same_scene_cut'
-                          ? '同场切镜（参考）' : shot.position === 1 ? '首镜 · 独立' : '切开'}
-                    </button>
+                    {shot.position === 1 && shot.continuity_mode === 'cut'
+                      ? <span className="muted" title="本集第一镜，前面没有可续接的成片，天然是组首。">首镜 · 独立</span>
+                      : <select
+                        className="shot-boundary-select"
+                        aria-label={`第 ${shot.position} 镜 衔接`}
+                        disabled={busy !== '' || running}
+                        value={boundaryChoiceOf(shot)}
+                        title="组首从本镜自己的参考起拍；续接读上一镜尾段（钉住续写）；镜内切在预卷后硬切；保留同场参考切镜但引用前一镜定场图。"
+                        onChange={(event) => void changeBoundary(shot, event.target.value as Exclude<BoundaryChoice, 'special'>)}
+                      >
+                        <option value="cut">独立起拍</option>
+                        <option value="continue">续接前镜（钉住续写）</option>
+                        <option value="internal_cut">镜内切（钉住续写）</option>
+                        <option value="same_scene_cut">保留同场参考</option>
+                        {boundaryChoiceOf(shot) === 'special' && <option value="special">
+                          {SPECIAL_BOUNDARY_LABELS[shot.continuity_mode] ?? shot.continuity_mode}（保留）
+                        </option>}
+                      </select>}
+                    {shot.opening_guide_slot != null && <small className="shot-group-note ok-hint">
+                      第 0 帧引导 · 图位 {shot.opening_guide_slot}
+                    </small>}
+                    {(shot.opening_guide_blockers ?? []).length > 0 && <small className="shot-group-note form-error">
+                      开场图引导未生效
+                    </small>}
                   </td>
                   <td>
                     <span className={`head-chip ${shot.prompt?.status === 'frozen' ? 'ok'
@@ -1265,8 +1508,79 @@ export function EpisodeStoryboardPanel({ projectId, active = true, onMessage, on
                       onClick={() => void openSubtitle(episode.episode_id, shot)}>字幕</button>
                     <button type="button" className="btn-text" disabled={busy !== ''}
                       onClick={() => setAssetTarget(shot)}>+素材</button>
+                    <button type="button" className="btn-text" disabled={busy !== ''}
+                      aria-expanded={picturesShotId === shot.shot_id}
+                      title="这一镜每张绑定图的开场用途：普通参考，或作为第 0 帧引导"
+                      onClick={() => setPicturesShotId(picturesShotId === shot.shot_id ? null : shot.shot_id)}>开场图</button>
                   </td>
-                </tr>)}
+                </tr>
+                {picturesShotId === shot.shot_id && <tr className="shot-detail-row">
+                  <td colSpan={9}>
+                    <div className="shot-opening-panel" role="group" aria-label={`第 ${shot.position} 镜 开场图`}>
+                      {openingFrame && <p className="run-hint">
+                        按⑤拍摄配置预览第 0 帧中心裁切 · {openingFrame.width}×{openingFrame.height} · 点击缩略图看原图。普通参考不锁定构图。
+                      </p>}
+                      <p className="run-hint">
+                        组首可以带一张图作为第 0 帧引导：成片从这张图起画，图同时留在原图片位作参考。
+                        续接前镜（钉住续写）时两者不能同时生效；首尾帧模式用原生首尾帧，不与引导混用。
+                      </p>
+                      <p className="run-hint">
+                        续接时建议描述接下来的动作。钉住只保留上镜尾段，新画面仍可能突然换景别，请回看接缝。
+                        还没有目标机位的画面时，可到
+                        <OpeningWorkshopLink context={{ shot: '七阶 · ' + shot.name, action: shot.story_beat,
+                          blocking: shot.opening_workshop_facts?.join('；') || shot.blocking_anchor || shot.continuity_note, ...openingFrame,
+                          references: (shot.bound_pictures ?? []).filter(p => !p.role?.startsWith('scene_angle_ending:')).map(p => ({ label: p.label, filename: p.filename,
+                            role: p.opening_placement === 'guide_frame_0' ? 'composition' : p.role?.startsWith('scene_angle') ? 'scene_view' : p.reference_family || p.role || 'subject',
+                            media_url: openingPictureUrl(p),
+                            version_id: p.library_version_id, sha256: p.sha256, width: p.width, height: p.height })) }}>
+                          素材中心图片工坊</OpeningWorkshopLink>
+                        用多图参考制作后在素材清单采纳：空的场景机位图放第 1 位定构图，定妆照放第 2 位只提供脸；
+                        以定妆照为主体时可能生成特写。核对视线、持物手和起步动作后再选引导。
+                      </p>
+                      {(shot.bound_pictures ?? []).length === 0
+                        ? <span className="muted">这一镜还没有绑定图片；先在素材清单里采纳图片。</span>
+                        : (shot.bound_pictures ?? []).map((picture) => (
+                          <div className="shot-opening-row" key={picture.asset_id + ':' + picture.slot}>
+                            <ImagePreview
+                              thumbnail={openingPictureUrl(picture)}
+                              original={openingPictureUrl(picture)}
+                              label={picture.filename || picture.label}
+                              buttonClassName="shot-opening-preview"
+                              openingFrame={openingFrame}
+                            />
+                            <span>{picture.label || `图位 ${picture.slot}`} · {picture.filename || picture.asset_id.slice(0, 8)}</span>
+                            {picture.frame_role && <span className="head-chip">
+                              原生{picture.frame_role === 'first_frame' ? '首帧' : picture.frame_role === 'last_frame' ? '尾帧' : '帧位'}
+                            </span>}
+                            <select
+                              className="shot-boundary-select"
+                              aria-label={`${picture.label || picture.filename} 开场用途`}
+                              disabled={busy !== '' || running}
+                              value={picture.opening_placement === 'guide_frame_0' ? 'guide_frame_0' : 'reference'}
+                              onChange={(event) => void setPictureOpening(
+                                shot, picture, event.target.value as 'reference' | 'guide_frame_0')}
+                            >
+                              <option value="reference">普通参考</option>
+                              <option value="guide_frame_0">引导第 0 帧</option>
+                            </select>
+                            {shot.opening_guide_slot === picture.slot && <span className="head-chip ok">引导生效</span>}
+                          </div>
+                        ))}
+                      {(shot.opening_guide_blockers ?? []).map((blocker) => (
+                        <div className="notice" role="alert" key={blocker.code}>
+                          <p>{blocker.message}</p>
+                          {blocker.code === 'GUIDE_CONFLICTS_WITH_TAIL_HOLD' && <>
+                            <button type="button" className="btn-secondary" disabled={busy !== ''}
+                              onClick={() => resolveGuideConflict(shot, 'independent')}>改为独立起拍，用这张图引导第 0 帧</button>
+                            <button type="button" className="btn-secondary" disabled={busy !== ''}
+                              onClick={() => resolveGuideConflict(shot, 'reference')}>改回普通参考</button>
+                          </>}
+                        </div>
+                      ))}
+                    </div>
+                  </td>
+                </tr>}
+                </Fragment>)}
                 {frontierUnit && (blocked || running) && <tr className="scene-blocked-row">
                   <td>{frontierPosition}</td>
                   <td className="shot-scene">{sectionLabels.get(frontierUnit.production_section_id) ?? '—'}</td>

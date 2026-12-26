@@ -416,6 +416,58 @@ def retime_shot_spec_preroll(
     )
 
 
+def apply_continuity_boundary_to_spec(
+    spec: ShotSpec,
+    target_cont: Any,
+    *,
+    max_shot_seconds: float | None = None,
+    default_internal_cut_preroll_s: float = DEFAULT_INTERNAL_CUT_PREROLL_S,
+) -> ShotSpec:
+    """Apply a normalized planned ``ContinuitySettings`` to a planned ``ShotSpec`` once.
+
+    Uses ``retime_shot_spec_preroll`` for the single story<->model clock shift so story seconds
+    ``E = G - P`` stay unchanged and a round trip ``P: 0 -> 0.5 -> 0`` restores exact timestamps
+    without cumulative drift. Strips ``held_tail_frames`` (H belongs only to frozen requests).
+    Validates the final ``ShotSpec`` and raises ``ValueError`` on an illegal result.
+    """
+    cur_p = shot_pre_roll_seconds(spec)
+    target_p = 0.0
+    is_internal_cut = (
+        target_cont.mode.value == "last_frame" and target_cont.boundary_kind == "internal_cut"
+    )
+    if spec.continuity.held_tail_frames:
+        # H lives only on frozen requests: take the tail off the clock first so P is
+        # edited on the plan (t_model = t_story + P), never on top of a held tail.
+        hold = round(int(spec.continuity.held_tail_frames) / H3_MODEL_FPS, 3)
+        spec = _shift_shot_timeline(
+            spec, delta=-hold, pre_roll_s=max(0.0, round(cur_p - hold, 3)),
+            boundary_kind=spec.continuity.boundary_kind, mode=spec.continuity.mode.value,
+            held_tail_frames=0,
+        )
+        cur_p = shot_pre_roll_seconds(spec)
+    if is_internal_cut:
+        target_p = (
+            float(target_cont.pre_roll_s)
+            if target_cont.pre_roll_s is not None and float(target_cont.pre_roll_s) > 0
+            else float(default_internal_cut_preroll_s)
+        )
+    working = spec
+    if abs(target_p - cur_p) > 1e-6:
+        working = retime_shot_spec_preroll(
+            spec,
+            target_pre_roll_s=target_p,
+            max_shot_seconds=max_shot_seconds,
+            boundary_kind=(target_cont.boundary_kind or "independent"),
+            mode=target_cont.mode.value,
+        )
+    cont_data = target_cont.model_dump()
+    cont_data["pre_roll_s"] = round(target_p, 3) if target_p > 0 else None
+    cont_data["held_tail_frames"] = None
+    cont = type(target_cont).model_validate(cont_data)
+    edited = working.model_copy(update={"continuity": cont})
+    return ShotSpec.model_validate(edited.model_dump(mode="json"))
+
+
 def retime_shot_spec_for_hold(spec: ShotSpec, hold_seconds: float) -> ShotSpec:
     """Put a held tail ahead of a shot on the model's timeline (t_model = t_story + P + H).
 

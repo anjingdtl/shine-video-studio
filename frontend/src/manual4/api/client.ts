@@ -887,6 +887,15 @@ export type M4ProductionShot = {
   effective_accelerator_id?: string | null;
   second_pass_supported?: boolean;
   frame_roles?: Record<string, 'first_frame' | 'last_frame'>;
+  /** 本镜的开场状态与图位：由服务端按实际图序解析，前端只显示。 */
+  anchor_shot_id?: string | null;
+  carry_prev_tail?: boolean;
+  blocking_anchor?: string;
+  first_frame_guide_slot?: number | null;
+  opening_guide?: M4OpeningGuide | null;
+  latent_hold_frames?: number;
+  pre_roll_s?: number;
+  continuity_group?: M4ContinuityGroup | null;
   stage1_source_prompt?: string | null;
   stage1_prompt_origin?: 'source_prompt' | 'storyboard_summary' | null;
   reference_manifest: M4PromptRevision['reference_manifest'];
@@ -902,6 +911,8 @@ export type M4ProductionShot = {
 
 export type M4ProductionState = {
   confirmed_revision: { id: string; revision: number } | null;
+  /** 分镜边界的乐观并发令牌：批量预览与应用必须带回同一个值，过期即拒绝覆盖。 */
+  boundary_revision?: string | null;
   promoted_assets?: M4AssetVersion[];
   episodes: Array<{
     id: string;
@@ -970,6 +981,9 @@ export function updateM4ShotOptions(
     generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA';
     motion_lora_preset?: string;
     frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
+    anchor_shot_id?: string | null;
+    carry_prev_tail?: boolean;
+    blocking_anchor?: string;
   },
 ): Promise<{ shot_id: string; state: M4ProductionState }> {
   return m4Request(`/manual4/projects/${projectId}/shots/${shotId}/render-options`, {
@@ -1349,5 +1363,170 @@ export function openM4DeliveryFolder(
 ): Promise<{ folder: string; file: string }> {
   return m4Request(`/manual4/projects/${projectId}/deliveries/${deliveryId}/open-folder`, {
     method: 'POST',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 分组接续：组号由服务端从边界事实派生；批量预览与应用是同一套转换。
+// ---------------------------------------------------------------------------
+
+export type M4ContinuityGroup = {
+  shot_key: string;
+  shot_code: string;
+  group_no: number;
+  group_index: number;
+  chain_length: number;
+  is_group_start: boolean;
+  reads_tail: boolean;
+  saves_tail: boolean;
+  clean_independent: boolean;
+  source_kind: string;
+  source_summary: string;
+  input_summary: string;
+  locked: boolean;
+};
+
+export type M4OpeningGuideConflict = {
+  code: string;
+  message: string;
+  options?: string[];
+};
+
+/** 本镜显式选定的第 0 帧引导图位，以及它不能生效时的具名原因。 */
+export type M4OpeningGuide = {
+  slot: number | null;
+  asset_version_id?: string | null;
+  placement?: string | null;
+  requested_placement?: string | null;
+  h3_label?: string | null;
+  first_frame_candidates?: Array<{ slot: number; asset_version_id: string; h3_label?: string | null }>;
+  conflict?: M4OpeningGuideConflict | null;
+  suppressed_reason?: string | null;
+};
+
+export type M4Boundary = 'unchanged' | 'independent' | 'continue' | 'same_scene_cut';
+
+export type M4BoundaryOpening = {
+  asset_version_id?: string | null;
+  placement?: 'reference' | 'guide_frame_0' | 'remove' | null;
+};
+
+export type M4BoundaryChangeItem = {
+  shot_id?: string | null;
+  shot_code?: string | null;
+  boundary: M4Boundary;
+  reason?: string;
+  anchor_shot_id?: string | null;
+  carry_prev_tail?: boolean | null;
+  opening?: M4BoundaryOpening | null;
+};
+
+export type M4BoundaryConflict = {
+  code: string;
+  shot_id?: string | null;
+  shot_code?: string | null;
+  message: string;
+  options?: string[];
+  detail?: Record<string, unknown>;
+};
+
+export type M4BoundaryShotState = {
+  shot_id?: string;
+  shot_code?: string;
+  shot_revision?: number;
+  continuity_mode: string;
+  anchor_shot_id?: string | null;
+  carry_prev_tail?: boolean;
+  frame_roles?: Record<string, string | null>;
+  manifest_sha256?: string;
+  bound_asset_version_ids?: string[];
+  guide_slot?: number | null;
+  guide_placement?: string;
+  latent_hold_frames?: number;
+  target_seconds?: number;
+  group?: M4ContinuityGroup | null;
+};
+
+export type M4BoundaryResult = {
+  ok: boolean;
+  base_revision?: string | null;
+  base_revision_stale?: boolean;
+  current_base_revision?: string | null;
+  changes_count?: number;
+  applied?: boolean;
+  already_applied?: boolean;
+  idempotent_replay?: boolean;
+  applied_count: number;
+  needs_refreeze: Array<{ shot_id: string; shot_code: string; reason: string | null }>;
+  image_jobs_to_create?: number;
+  locked_items?: Array<{ shot_id: string; shot_code: string; reason: string }>;
+  conflicts: M4BoundaryConflict[];
+  items: Array<{
+    shot_id: string;
+    shot_code: string;
+    before: M4BoundaryShotState;
+    after: M4BoundaryShotState;
+    changed: boolean;
+    needs_refreeze: boolean;
+    refreeze_reason?: string | null;
+    has_frozen_prompt?: boolean;
+    reason?: string;
+  }>;
+  groups_after?: M4ContinuityGroup[];
+  state?: M4ProductionState;
+};
+
+export type M4BoundaryProposal = {
+  shot_id: string;
+  shot_code: string;
+  boundary: M4Boundary;
+  current_mode: string;
+  mode_override?: string | null;
+  is_episode_first?: boolean;
+  reason: string;
+};
+
+/** 纯读的分组意向；精确的前后对照与冲突仍由 previewM4Boundaries 给出。 */
+export type M4BoundarySuggestion = {
+  base_revision: string | null;
+  group_size: number;
+  episode_id?: string | null;
+  proposals: M4BoundaryProposal[];
+};
+
+export function previewM4Boundaries(
+  projectId: string,
+  body: { base_revision?: string | null; changes: M4BoundaryChangeItem[] },
+): Promise<M4BoundaryResult> {
+  return m4Request(`/manual4/projects/${projectId}/shots/boundary-preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export function applyM4Boundaries(
+  projectId: string,
+  body: {
+    base_revision?: string | null;
+    changes: M4BoundaryChangeItem[];
+    idempotency_key?: string | null;
+  },
+): Promise<M4BoundaryResult> {
+  return m4Request(`/manual4/projects/${projectId}/shots/boundary-apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export function suggestM4Boundaries(
+  projectId: string,
+  body: { episode_id?: string | null; shot_ids?: string[]; group_size?: number },
+): Promise<M4BoundarySuggestion> {
+  return m4Request(`/manual4/projects/${projectId}/shots/boundary-suggest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
 }

@@ -286,9 +286,21 @@ def _build_shot_generation_snapshot(
             ),
         )
 
+    from shine.foundation.h3 import resolve_ref2va_first_frame_guide_slot
+
+    snap_guide_slot = (
+        resolve_ref2va_first_frame_guide_slot(
+            reference_manifest,
+            spec.continuity.mode.value,
+            generation_mode=mode_resolution.mode.value,
+            holds_tail=bool(mode_resolution.holds_tail_latent),
+        )
+        if mode_resolution.mode.value == "Ref2VA" else None
+    )
     return {
         "route_schema_version": SHOT_GENERATION_ROUTE_SCHEMA_VERSION,
         "mode": mode_resolution.mode.value,
+        **({"first_frame_guide_slot": snap_guide_slot} if snap_guide_slot is not None else {}),
         "mode_resolution": mode_resolution.to_dict(),
         "effective_strategy": (
             projection.effective_strategy.model_dump(mode="json") if projection is not None else None
@@ -1340,12 +1352,48 @@ def _compiled_shot_blockers(
                     ))
                 if ref_blockers:
                     continue
+                from shine.foundation.h3 import (
+                    ref2va_guide_slot_blockers,
+                    requested_guide_asset_ids,
+                    resolve_ref2va_first_frame_guide_slot,
+                )
+
+                holds_tail_ro = bool(
+                    ((frozen_gen or {}).get("mode_resolution") or {}).get("holds_tail_latent")
+                )
+                guide_blockers_ro = ref2va_guide_slot_blockers(
+                    compile_manifest,
+                    generation_mode=shot_mode_str,
+                    holds_tail=holds_tail_ro,
+                    accelerator_id=shot_effective_strategy.accelerator_id,
+                    requested_guide_asset_ids=requested_guide_asset_ids(spec),
+                )
+                for gb in guide_blockers_ro:
+                    problems.append(_blocker(
+                        gb["code"],
+                        f"镜头「{shot.name}」{gb['message']}",
+                        shot_id=shot.id,
+                        options=gb.get("options") or [],
+                        slots=gb.get("slots") or [],
+                    ))
+                if guide_blockers_ro:
+                    continue
+                guide_slot_ro = (
+                    None if shot_is_fl2va else resolve_ref2va_first_frame_guide_slot(
+                        compile_manifest,
+                        spec.continuity.mode.value,
+                        generation_mode=shot_mode_str,
+                        holds_tail=holds_tail_ro,
+                    )
+                )
                 binding_output = binding.get("output") if isinstance(binding.get("output"), dict) else {}
                 low_vram_decision = decide_low_vram_attention(
                     width=binding_output.get("width"),
                     height=binding_output.get("height"),
                     duration_s=binding_output.get("clip_seconds") or spec.duration_target_s,
-                    guide_frame_count=counts["image_count"] if shot_is_fl2va else 0,
+                    guide_frame_count=(
+                        counts["image_count"] if shot_is_fl2va else (1 if guide_slot_ro is not None else 0)
+                    ),
                     threshold=low_vram_threshold_from_env(),
                     **counts,
                 )
@@ -1357,6 +1405,7 @@ def _compiled_shot_blockers(
                         variant_id=shot_effective_strategy.model_variant_id,
                         accelerator_id=shot_effective_strategy.accelerator_id,
                         second_pass=None if shot_is_fl2va else shot_effective_strategy.second_pass_spec(),
+                        first_frame_guide_slot=guide_slot_ro,
                         low_vram_attention=low_vram_decision.enabled,
                         low_vram_decision=low_vram_decision,
                         style_loras=shot_effective_strategy.style_lora_specs(),

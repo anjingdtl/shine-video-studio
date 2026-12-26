@@ -1905,6 +1905,18 @@ export type EpisodeShotRow = {
   continuity_boundary_kind?: 'continuous' | 'internal_cut' | 'independent' | 'same_scene_cut' | string;
   continuity_note?: string;
   previous_shot_id: string | null;
+  /** 分组事实由服务端从整集边界派生；这里只读，不在前端另算。 */
+  continuity_group?: ContinuityGroupProjection | null;
+  /** 每张绑定图在本镜的开场用途；图位与冲突由服务端按实际图序解析。 */
+  opening_placements?: Record<string, 'reference' | 'guide_frame_0' | string>;
+  opening_guide_slot?: number | null;
+  opening_guide_blockers?: StoryboardOpeningGuideBlocker[];
+  /** 本镜真实绑定的图片（按实际图位）：表格里每张图的开场用途从这里读、也写回同一处。 */
+  bound_pictures?: StoryboardBoundPicture[];
+  opening_workshop_facts?: string[];
+  blocking_anchor?: string;
+  anchor_shot_id?: string;
+  carry_prev_tail?: boolean;
   required_asset_ids: string[];
   requested_assets?: Array<{ family: string; name: string; description?: string }>;
   prompt?: { status: 'compiled' | 'frozen' | 'inactive' | string; reason?: string | null;
@@ -1964,7 +1976,9 @@ export const fetchEpisodeShots = (projectId: string, episodeId: string) =>
                              tolerance_seconds: number; window_low_s: number; window_high_s: number;
                              deviation_seconds: number } | null;
         confirmed_seconds?: number | null;
-        confirmed_shot_ids?: string[]; confirmed_version?: number | null; confirmation_stale?: boolean }>(
+        confirmed_shot_ids?: string[]; confirmed_version?: number | null; confirmation_stale?: boolean;
+        /** 分镜边界的乐观并发令牌：批量预览与应用必须带回同一个值。 */
+        boundary_revision?: string | null }>(
     `/projects/${projectId}/director/storyboard/episodes/${encodeURIComponent(episodeId)}/shots`);
 
 /** 一集确认的是它全部落下的镜头；时长偏差由 acknowledgeDurationDeviation 显式接受，不裁掉结尾。 */
@@ -1982,12 +1996,165 @@ export const retryEpisodeStoryboard = (projectId: string, episodeId: string, exp
 export const editEpisodeShotRow = (projectId: string, shotId: string, body: {
   expected_revision: number;
   duration_target_s?: number;
-  continuity_mode?: 'cut' | 'last_frame';
+  continuity_mode?: 'cut' | 'last_frame' | 'same_scene_cut';
   continuity_boundary_kind?: 'continuous' | 'internal_cut' | 'independent';
   pre_roll_s?: number;
   continuity_note?: string;
-}) => api<{ shot_id: string; revision: number; changed: boolean }>(
+  anchor_shot_id?: string;
+  carry_prev_tail?: boolean;
+  opening_placements?: Record<string, 'reference' | 'guide_frame_0' | null>;
+}) => api<{ shot_id: string; revision: number; changed: boolean; invalidated_job_ids?: string[];
+              opening_guide_slot?: number | null; opening_guide_blockers?: StoryboardOpeningGuideBlocker[] }>(
   `/projects/${projectId}/director/storyboard/shots/${shotId}`, json('PATCH', body));
+
+/* ------------------------------------------------------------------------- *
+ * ③ 分组接续：组号由服务端从整集边界派生；建议 → 预览 → 应用走同一套转换。
+ * ------------------------------------------------------------------------- */
+
+export type ContinuityGroupProjection = {
+  shot_key: string;
+  shot_code: string;
+  group_no: number;
+  group_index: number;
+  chain_length: number;
+  is_group_start: boolean;
+  reads_tail: boolean;
+  saves_tail: boolean;
+  clean_independent: boolean;
+  source_kind: string;
+  source_summary: string;
+  input_summary: string;
+  locked?: boolean;
+};
+
+export type StoryboardOpeningGuideBlocker = {
+  code: string;
+  message: string;
+  options?: string[];
+  slots?: number[];
+};
+
+export type StoryboardBoundPicture = {
+  asset_id: string; scene_view_sha256?: string | null;
+  reference_family?: string | null; library_version_id?: string | null;
+  sha256?: string; width?: number | null; height?: number | null;
+  /** 1 基真实图位（主体图与图片一起按清单顺序计），与渲染器上传顺序一致。 */
+  slot: number;
+  label: string;
+  filename: string;
+  role?: string | null;
+  frame_role?: string | null;
+  opening_placement: 'reference' | 'guide_frame_0' | string;
+};
+
+export type StoryboardBoundary = 'unchanged' | 'independent' | 'continue' | 'internal_cut' | 'same_scene_cut';
+
+export type StoryboardBoundaryChangeItem = {
+  shot_id: string;
+  boundary: StoryboardBoundary;
+  pre_roll_s?: number | null;
+  anchor_shot_id?: string | null;
+  carry_prev_tail?: boolean | null;
+  reason?: string;
+  opening?: { asset_id: string; placement: 'reference' | 'guide_frame_0' | 'remove' } | null;
+};
+
+export type StoryboardBoundaryConflict = {
+  shot_id?: string | null;
+  position?: number | null;
+  code: string;
+  message: string;
+  options?: string[];
+  slots?: number[];
+  status_code?: number;
+};
+
+export type StoryboardBoundaryRowView = {
+  continuity_mode: string;
+  boundary_kind: string | null;
+  pre_roll_s: number | null;
+  previous_shot_id: string | null;
+  duration_target_s: number;
+  editorial_seconds: number;
+  opening_placements: Record<string, string>;
+  opening_guide_slot: number | null;
+  opening_guide_blockers: StoryboardOpeningGuideBlocker[];
+  group_no: number | null;
+  chain_length: number | null;
+  reads_tail: boolean | null;
+  saves_tail: boolean | null;
+  input_summary: string | null;
+  source_kind: string | null;
+};
+
+export type StoryboardBoundaryItem = {
+  shot_id: string;
+  position: number;
+  name: string;
+  boundary: StoryboardBoundary;
+  reason: string;
+  changed: boolean;
+  revision: number;
+  invalidated_job_ids: string[];
+  before: StoryboardBoundaryRowView;
+  after?: StoryboardBoundaryRowView;
+  prompt_frozen_before: boolean;
+  prompt_status_after?: string | null;
+  needs_refreeze?: boolean;
+};
+
+export type StoryboardBoundaryResult = {
+  ok: boolean;
+  episode_id: string;
+  base_revision: string | null;
+  current_base_revision: string | null;
+  base_revision_stale?: boolean;
+  applied?: boolean;
+  already_applied?: boolean;
+  idempotent_replay?: boolean;
+  applied_count: number;
+  unchanged_count: number;
+  needs_refreeze: boolean;
+  invalidated_job_ids: string[];
+  conflicts: StoryboardBoundaryConflict[];
+  items: StoryboardBoundaryItem[];
+  groups_after?: Array<{ shot_id: string; position: number } & ContinuityGroupProjection>;
+};
+
+export type StoryboardBoundaryProposal = {
+  shot_id: string;
+  position: number;
+  name: string;
+  current_mode: string;
+  current_boundary_kind: string;
+  boundary: StoryboardBoundary;
+  reason: string;
+};
+
+export type StoryboardBoundarySuggestion = {
+  episode_id: string;
+  base_revision: string | null;
+  group_size: number;
+  proposals: StoryboardBoundaryProposal[];
+  groups_preview?: Array<{ shot_id: string; position: number } & ContinuityGroupProjection>;
+};
+
+const storyboardBoundaryBase = (projectId: string, episodeId: string) =>
+  `/projects/${projectId}/director/storyboard/episodes/${encodeURIComponent(episodeId)}/boundaries`;
+
+/** 纯读的分组意向；不写任何状态。 */
+export const suggestStoryboardBoundaries = (projectId: string, episodeId: string, groupSize: number) =>
+  api<StoryboardBoundarySuggestion>(`${storyboardBoundaryBase(projectId, episodeId)}/suggest`,
+    json('POST', { group_size: groupSize }));
+
+export const previewStoryboardBoundaries = (projectId: string, episodeId: string,
+  body: { base_revision?: string | null; changes: StoryboardBoundaryChangeItem[] }) =>
+  api<StoryboardBoundaryResult>(`${storyboardBoundaryBase(projectId, episodeId)}/preview`, json('POST', body));
+
+export const applyStoryboardBoundaries = (projectId: string, episodeId: string,
+  body: { base_revision?: string | null; changes: StoryboardBoundaryChangeItem[];
+          idempotency_key?: string | null }) =>
+  api<StoryboardBoundaryResult>(`${storyboardBoundaryBase(projectId, episodeId)}/apply`, json('POST', body));
 
 /** ④ 按镜头素材清单：匹配主素材 + 用户决策 + 送素材中心。 */
 export type ShotMaterialRequirement = {

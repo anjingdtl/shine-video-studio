@@ -2490,6 +2490,12 @@
     {
       "body": {
         "fields": {
+          "anchor_shot_id": {
+            "type": "string"
+          },
+          "carry_prev_tail": {
+            "type": "boolean"
+          },
           "continuity_boundary_kind": {
             "type": "string"
           },
@@ -2506,6 +2512,9 @@
             "minimum": 1.0,
             "type": "integer"
           },
+          "opening_placements": {
+            "type": "object"
+          },
           "pre_roll_s": {
             "type": "number"
           }
@@ -2517,6 +2526,27 @@
         "schema": {
           "additionalProperties": false,
           "properties": {
+            "anchor_shot_id": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "carry_prev_tail": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "continuity_boundary_kind": {
               "anyOf": [
                 {
@@ -2537,6 +2567,7 @@
                 {
                   "enum": [
                     "cut",
+                    "same_scene_cut",
                     "last_frame"
                   ],
                   "type": "string"
@@ -2573,6 +2604,30 @@
               "minimum": 1.0,
               "type": "integer"
             },
+            "opening_placements": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "reference",
+                          "guide_frame_0"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "pre_roll_s": {
               "anyOf": [
                 {
@@ -2591,7 +2646,7 @@
           ],
           "type": "object"
         },
-        "schema_digest": "7d01a8cab68ffb5e4d6dddf100bdefa717a80a95e30989536e1e6f2ca5213c4b"
+        "schema_digest": "b3254641526cb1ffc6e3dc2084e91fc009f92a5082490825639b18d41b4c6b57"
       },
       "operation": "PATCH /api/v1/projects/{}/director/storyboard/shots/{}",
       "parameters": [
@@ -7048,7 +7103,7 @@
     },
     {
       "action_id": "shot_revise",
-      "api_contract_digest": "356ce25213d0e77765b4f239a2e4e94ac3db9db4350fe4decda1b2276b32e1da",
+      "api_contract_digest": "59b738f8f8e61e59eef2c05c5b034ade6b46229ff866c90bf91e4d61af0785f9",
       "api_operations": [
         "PATCH /api/v1/projects/{}/director/storyboard/shots/{}",
         "GET /api/v1/projects/{}/shots"
@@ -7057,8 +7112,8 @@
       "authority": "GET /api/v1/projects/{project_id}/shots",
       "availability": "AVAILABLE",
       "confirmation_policy": "展示镜头修订差异与版本变化。",
-      "contract_digest": "8eab98e4b4809d66c6f8c43b07c9e05d3302fd59ec79d726772122788781e20b",
-      "contract_revision": 2,
+      "contract_digest": "d1654b36b7a1dabe94634eed15ccfaae3240dfb8d312c48eb4d3a2cf7e3c93e9",
+      "contract_revision": 3,
       "description": "修订单个镜头的成片秒数、连续性模式（CUT/last_frame）或分镜梗概，经过接拍连续性校验。",
       "dispatch": "shot_revise",
       "examples": [
@@ -7087,6 +7142,7 @@
           "default": null,
           "enum": [
             "cut",
+            "same_scene_cut",
             "last_frame"
           ],
           "has_default": true,
@@ -9452,9 +9508,9 @@
     }
   ],
   "digests": {
-    "api_contract": "37b4a391db13075a47e9656dee063cd227f62f955bbd88cdeed96ec810eb1136",
-    "api_schema": "f3b9b969d70ca1b24e5a22887fb2ba47e652fb58fd7b5c9965689f8ad83da661",
-    "contracts": "a48277383764d7e04bf7e2bcc4aa0fe7acb6970bc97e5f76601167ee897d7e96"
+    "api_contract": "3e6b06a366500a65d3b3d1cf8b268f523e5af97fdebe67799690bd6b4d113846",
+    "api_schema": "216bc4d3abf1becff738635be3e96d1d865e69207b291392d6f8cfe92dd70c7b",
+    "contracts": "ab2e47497cc01bfc3d9b8d9e1f462c1829502b47871937cca31b19b9f1525e25"
   },
   "discovered": [
     {
@@ -11176,6 +11232,24 @@
     {
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/shots/boundary-apply",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/shots/boundary-preview",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/manual4/projects/{}/shots/boundary-suggest",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/manual4/projects/{}/shots/{}/prompt/freeze",
       "status": "DISCOVERED"
     },
@@ -11201,6 +11275,24 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/mv/projects/{}/analysis",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/continuity/boundaries/apply",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/continuity/boundaries/preview",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/mv/projects/{}/continuity/boundaries/suggest",
       "status": "DISCOVERED"
     },
     {
@@ -11495,6 +11587,24 @@
       "executable": false,
       "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
       "route": "POST /api/v1/projects/{}/director/outline/revision",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/projects/{}/director/storyboard/episodes/{}/boundaries/apply",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/projects/{}/director/storyboard/episodes/{}/boundaries/preview",
+      "status": "DISCOVERED"
+    },
+    {
+      "executable": false,
+      "reason": "构建期发现但未声明受控合同；只作说明，不获得执行权。",
+      "route": "POST /api/v1/projects/{}/director/storyboard/episodes/{}/boundaries/suggest",
       "status": "DISCOVERED"
     },
     {

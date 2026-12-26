@@ -800,6 +800,11 @@ class ShotSpec(APIModel):
     motion_lora_preset: str = Field(default="auto", max_length=80)
     #: Optional FL2VA tail-frame continuity bridge to the succeeding shot's frame 0.
     tail_continuity_mode: Literal["auto", "next_first_frame", "off"] | None = None
+    #: Optional per-asset opening placement intent: "reference" (ordinary Ref2VA reference,
+    #: the default) or "guide_frame_0" (also anchor at frame 0 via MiniMaxH3AddGuide on Ref2VA).
+    #: Keyed by asset_id, never UI picture index. Omitted while empty so historical specs and
+    #: their hashes stay byte-identical.
+    opening_placements: dict[str, Literal["reference", "guide_frame_0"]] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_empty_optional_lists(self, handler):
@@ -834,6 +839,8 @@ class ShotSpec(APIModel):
                 data.pop("motion_lora_preset", None)
             if data.get("tail_continuity_mode") in (None, "", "auto"):
                 data.pop("tail_continuity_mode", None)
+            if not data.get("opening_placements"):
+                data.pop("opening_placements", None)
         return data
 
     @model_validator(mode="after")
@@ -1197,6 +1204,7 @@ class ReferenceManifestItem(APIModel):
     entity_id: str | None = None
     asset_role: str | None = None
     layout_regions: list[dict[str, str]] | None = None
+    opening_placement: Literal["reference", "guide_frame_0"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_asset_role(self, handler):
@@ -1206,6 +1214,8 @@ class ReferenceManifestItem(APIModel):
                 data.pop("asset_role", None)
             if data.get("layout_regions") is None:
                 data.pop("layout_regions", None)
+            if data.get("opening_placement") is None:
+                data.pop("opening_placement", None)
         return data
 
 

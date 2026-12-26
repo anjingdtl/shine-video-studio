@@ -1841,7 +1841,20 @@ def director_storyboard_state(db, project_id: str) -> dict[str, Any]:
         AgentTaskRecord.role_id == DIRECTOR_STORYBOARD_RUN,
     ).order_by(AgentTaskRecord.created_at.desc())).first()
     if row is None:
-        return {"task_id": None, "status": None, "episodes": [],
+        # Manually landed shots have a confirmed plan but no storyboard task.
+        # Use the same membership as episode_shot_table, without inventing a run.
+        plan = _latest_plan(db, project_id)
+        payload = plan.payload if plan is not None and plan.status == "CONFIRMED" else {}
+        manual_episodes = []
+        if payload.get("mode") == "shots":
+            for order, episode in enumerate(payload.get("episodes", []), start=1):
+                if episode.get("shot_ids"):
+                    manual_episodes.append({
+                        "episode_id": episode["episode_id"], "order": order,
+                        "units": [], "sections": [], "shot_ids": episode["shot_ids"],
+                        "status": "APPLIED", "blocker": None,
+                    })
+        return {"task_id": None, "status": None, "episodes": manual_episodes,
                 "stale_for_basis": False, "basis_changed_reason": None}
     project = require_project(db, project_id)
     trace = row.trace or {}
@@ -2229,6 +2242,109 @@ def episode_of_shot(db, project_id: str, shot_id: str) -> str:
     return "unassigned"
 
 
+def _manifest_field(item: Any, name: str) -> Any:
+    return item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+
+
+def _opening_workshop_facts(spec: dict[str, Any]) -> list[str]:
+    """Read already-frozen opening facts. No next-cut actors, after-state or reconstructed pose."""
+    def line(label, values):
+        return label + "：" + "，".join(str(s) for s in values if s) if any(values) else ""
+
+    continuity = spec.get("continuity") or {}
+    world, env = spec.get("world") or {}, spec.get("environment") or {}
+    camera, blocking = spec.get("camera") or {}, spec.get("blocking") or {}
+    rows = [line("站位", [continuity.get("blocking_anchor")]), line("空间地标", world.get("landmarks") or []),
+            line("尺度与景深", [world.get("scale"), env.get("depth")]),
+            line("机位", [camera.get(k) for k in ("shot_size", "camera_setup", "composition", "camera_height")]),
+            line("光源", [env.get("light") or camera.get("lighting")])]
+    actors = {a.get("character"): a for a in world.get("actors") or []}
+    for placed in blocking.get("placements") or []:
+        name = placed.get("character")
+        if not name:
+            continue
+        physical = actors.get(name) or {}
+        values = [physical.get("position") or physical.get("region_id"), placed.get("zone"),
+                  placed.get("posture") or physical.get("posture"), placed.get("facing"), placed.get("gaze_target"),
+                  *(placed.get("props") or [])]
+        rows.append(line(name, values))
+    opening_beat = next(iter(spec.get("timeline") or []), {})
+    rows.append(line("起步", [opening_beat.get("action"), opening_beat.get("expression")]))
+    return [row for row in rows if row]
+
+
+def opening_guide_view(db: Any, shot: Any, spec: Any = None) -> dict[str, Any]:
+    """Where a shot's explicit first-frame guide sits, and every named reason it cannot be honoured.
+
+    Only an explicit ``guide_frame_0`` placement produces a guide or a blocker; an ordinary
+    reference never does. A pure read: it binds nothing and drops no picture. "Reads the previous
+    tail" is answered by the plan itself (``shot_holds_tail``), the same verdict the request uses.
+    ``pictures`` lists the shot's real bound pictures in their image-slot order, so the table can
+    show each picture's opening use from the same manifest the request will upload.
+    """
+    from pathlib import PurePath
+
+    from shine.asset_center.scene_sheet import find_scene_sheet_view_by_sha
+    from shine.director.contracts import shot_holds_tail
+    from shine.foundation.h3 import (
+        manifest_bound_pictures,
+        ref2va_guide_slot_blockers,
+        requested_guide_asset_ids,
+        resolve_ref2va_first_frame_guide_slot,
+    )
+    from shine.schemas import ShotSpec
+    from shine.services import manifest_from_shot_bindings
+
+    plan = spec if spec is not None else ShotSpec.model_validate(shot.spec)
+    override = str(plan.generation_mode_override or "auto")
+    generation_mode = override if override in {"Ref2VA", "I2VA", "L2VA", "FL2VA"} else "Ref2VA"
+    holds_tail = shot_holds_tail(plan)
+    from shine.models import Asset
+
+    manifest = manifest_from_shot_bindings(db, shot, spec=plan)
+    bound = manifest_bound_pictures(manifest)
+    ids = [_manifest_field(item, "asset_id") for _, item, _ in bound]
+    # Read references only in this shot's project; never infer library ownership from similar bytes.
+    originals = {asset.id: asset for asset in db.scalars(
+        select(Asset).where(Asset.project_id == shot.project_id, Asset.id.in_(ids))
+    )} if ids else {}
+    pictures = []
+    for slot, item, placement in bound:
+        original = originals.get(_manifest_field(item, "asset_id"))
+        provenance = (original.provenance or {}) if original else {}
+        view = find_scene_sheet_view_by_sha(provenance, _manifest_field(item, "sha256") or "")
+        library_version = provenance.get("library_version_id") if (
+            provenance.get("source") == "shine_assets_library" and
+            provenance.get("library_sha256") == _manifest_field(item, "sha256")
+        ) else None
+        frame_role = _manifest_field(item, "frame_role")
+        pictures.append({
+            "asset_id": _manifest_field(item, "asset_id"),
+            "slot": slot,
+            "label": str(_manifest_field(item, "label") or ""),
+            "filename": PurePath(str(_manifest_field(item, "storage_key") or "").replace("\\", "/")).name,
+            "role": _manifest_field(item, "role"),
+            "frame_role": getattr(frame_role, "value", frame_role),
+            "opening_placement": placement or "reference",
+            "reference_family": _manifest_field(item, "asset_role"),
+            "sha256": _manifest_field(item, "sha256"),
+            "library_version_id": library_version,
+            "scene_view_sha256": view[1]["sha256"] if view else None,
+            "width": view[1]["width"] if view else original.width if original else None,
+            "height": view[1]["height"] if view else original.height if original else None,
+        })
+    return {
+        "slot": resolve_ref2va_first_frame_guide_slot(
+            manifest, plan.continuity.mode.value, generation_mode=generation_mode, holds_tail=holds_tail,
+        ),
+        "blockers": ref2va_guide_slot_blockers(
+            manifest, generation_mode=generation_mode, holds_tail=holds_tail,
+            requested_guide_asset_ids=requested_guide_asset_ids(plan),
+        ),
+        "pictures": pictures,
+    }
+
+
 def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
     """The editable shot table of one episode, read from the landed shots.
 
@@ -2325,6 +2441,14 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
         boundary_kind = shot_boundary_kind(shot)
         total += editorial_s
         continuity = spec.get("continuity") or {}
+        # The guide, its blockers and the bound pictures all come from the one manifest the request
+        # uploads; a bad row yields an empty view instead of taking the table down (the batch names it).
+        row_guide_info: tuple[int | None, list[dict[str, Any]], list[dict[str, Any]]] = (None, [], [])
+        try:
+            guide = opening_guide_view(db, shot)
+            row_guide_info = (guide["slot"], guide["blockers"], guide["pictures"])
+        except Exception:  # noqa: BLE001
+            row_guide_info = (None, [], [])
         rows.append({
             "shot_id": shot.id,
             "position": position + 1,
@@ -2344,6 +2468,11 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
             "continuity_boundary_kind": boundary_kind,
             "continuity_note": str(continuity.get("notes") or "").strip(),
             "previous_shot_id": continuity.get("previous_shot_id"),
+            "opening_placements": dict(spec.get("opening_placements") or {}),
+            "opening_guide_slot": row_guide_info[0],
+            "opening_guide_blockers": row_guide_info[1],
+            "bound_pictures": row_guide_info[2],
+            "opening_workshop_facts": _opening_workshop_facts(spec),
             **(
                 {"anchor_shot_id": continuity.get("anchor_shot_id")}
                 if continuity.get("anchor_shot_id")
@@ -2376,6 +2505,45 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
                 "line_count": len(subtitle_row.lines or []) if subtitle_row is not None else 0,
             },
         })
+    from shine.foundation.grouped_continuity import boundary_revision_digest, derive_group_projection
+
+    group_proj = derive_group_projection(
+        [
+            {
+                "shot_key": r["shot_id"],
+                "shot_code": str(r["position"]),
+                "reads_tail": r["continuity_mode"] in {"last_frame", "hard_frame_anchor"},
+                "has_source": r["position"] > 1,
+                "uses_prev_still": r["continuity_mode"] == "same_scene_cut",
+                "uses_prev_video": bool(r.get("carry_prev_tail")),
+                "source_kind": (
+                    "same_scene_anchor_and_tail"
+                    if r["continuity_mode"] == "same_scene_cut" and r.get("carry_prev_tail")
+                    else "same_scene_anchor" if r["continuity_mode"] == "same_scene_cut"
+                    else "video_context" if r["continuity_mode"] == "video_reference"
+                    else ""
+                ),
+                "opening_note": "引导第 0 帧" if r.get("opening_guide_slot") is not None else "",
+            }
+            for r in rows
+        ]
+    )
+    for r, g in zip(rows, group_proj, strict=True):
+        r["continuity_group"] = g
+    boundary_token = boundary_revision_digest(
+        [
+            {
+                "shot_id": r["shot_id"],
+                "revision": r["revision"],
+                "mode": r["continuity_mode"],
+                "kind": r["continuity_boundary_kind"],
+                "p": r["pre_roll_s"],
+                "prev": r["previous_shot_id"],
+                "open": r.get("opening_placements") or {},
+            }
+            for r in rows
+        ]
+    )
     live_ids = [row["shot_id"] for row in rows]
     # ③ inherits ②'s confirmed duration goal: the same verdict function the
     # confirmation gate uses, so the table can never show a bare total that
@@ -2398,6 +2566,7 @@ def episode_shot_table(db, project_id: str, episode_id: str) -> dict[str, Any]:
     stale = bool(confirmed_version is not None and confirmed_shot_ids
                  and live_ids != confirmed_shot_ids)
     return {"episode_id": episode_id, "shots": rows,
+            "boundary_revision": boundary_token,
             "total_editorial_seconds": round(total, 3), "shot_count": len(rows),
             "target_seconds": target, "tolerance_seconds": tolerance,
             "duration_verdict": verdict,
@@ -2814,19 +2983,20 @@ def revise_director_shot(
     carry_prev_tail: bool | None = None,
     blocking_anchor: str | None = None,
     story_beat: str | None = None,
+    opening_placements: dict[str, str | None] | None = None,
     actor: str = "local-user",
 ) -> dict[str, Any]:
     """Authoritative single executor for revising a landed shot row."""
     from shine.agents.continuity_engine import check_continuation_opening
     from shine.director.contracts import (
         DEFAULT_INTERNAL_CUT_PREROLL_S,
-        retime_shot_spec_preroll,
+        apply_continuity_boundary_to_spec,
         shorten_visual_timeline,
-        shot_boundary_kind,
-        shot_pre_roll_seconds,
     )
+    from shine.foundation.grouped_continuity import normalize_opening_placement
+    from shine.h3.grouped_boundary import continuity_equivalent, normalize_7stage_continuity
     from shine.models import Shot, StyleVersion
-    from shine.schemas import ContinuityMode, ShotSpec
+    from shine.schemas import ContinuityMode, ContinuitySettings, ShotSpec
     from shine.services import require_project, revise_shot_record
 
     project = require_project(db, project_id)
@@ -2864,128 +3034,219 @@ def revise_director_shot(
                 422,
                 {"code": "SHOT_DURATION_BELOW_DIALOGUE", "message": "成片秒数装不下这一镜的台词"},
             )
-        update["duration_target_s"] = duration_target_s
-        update.update(shorten_visual_timeline(spec, duration_target_s))
-    continuity_patch: dict[str, Any] = {}
-    target_mode = ContinuityMode(continuity_mode) if continuity_mode is not None else spec.continuity.mode
-    target_kind = continuity_boundary_kind
-    if continuity_mode is not None:
-        if target_mode == ContinuityMode.CUT and target_kind is None:
-            target_kind = "independent"
-        elif target_mode == ContinuityMode.LAST_FRAME and target_kind is None:
-            # Keep existing boundary_kind if already set, else default to continuous when no pre_roll requested.
-            target_kind = spec.continuity.boundary_kind or ("internal_cut" if pre_roll_s else "continuous")
-    if continuity_mode is not None or continuity_boundary_kind is not None or pre_roll_s is not None:
-        prev_shot_id_auto: str | None = spec.continuity.previous_shot_id
-        if target_mode == ContinuityMode.LAST_FRAME:
-            episode_id = episode_of_shot(db, project_id, shot.id)
-            prev_spec: dict[str, Any] | None = None
-            if episode_id != "unassigned":
-                ordered_ids = episode_shot_table(db, project_id, episode_id).get("shots") or []
-                shot_ids = [
-                    str(row.get("shot_id") or row.get("id") or "")
-                    for row in ordered_ids
-                    if isinstance(row, dict)
-                ]
-                if shot.id in shot_ids:
-                    idx = shot_ids.index(shot.id)
-                    if idx > 0:
-                        prev_shot_id_auto = prev_shot_id_auto or shot_ids[idx - 1]
-                        prev_row = db.get(Shot, shot_ids[idx - 1])
-                        if prev_row is not None and isinstance(prev_row.spec, dict):
-                            prev_spec = dict(prev_row.spec)
-            if target_kind != "internal_cut":
-                conflicts = check_continuation_opening(
-                    prev_spec,
-                    spec.model_dump(mode="json"),
-                    mode="last_frame",
-                    shot_id=shot.id,
-                )
-                if conflicts:
-                    raise HTTPException(
-                        409,
-                        {"code": "CONTINUATION_OPENING_CONFLICT", "conflicts": conflicts},
-                    )
-            if prev_shot_id_auto and not spec.continuity.previous_shot_id:
-                continuity_patch["previous_shot_id"] = prev_shot_id_auto
-        elif target_mode == ContinuityMode.CUT:
-            continuity_patch["previous_shot_id"] = None
-            continuity_patch["previous_job_id"] = None
+        if float(duration_target_s) != float(spec.duration_target_s):
+            # Re-saving the same seconds is a no-op: it must not bump the revision
+            # and invalidate takes that are still valid.
+            update["duration_target_s"] = duration_target_s
+            update.update(shorten_visual_timeline(spec, duration_target_s))
+    boundary_args_given = any(
+        x is not None
+        for x in (continuity_mode, continuity_boundary_kind, pre_roll_s, anchor_shot_id, carry_prev_tail)
+    )
+    adj_prev_id: str | None = None
+    if boundary_args_given:
+        episode_id = episode_of_shot(db, project_id, shot.id)
+        if episode_id != "unassigned":
+            ordered_ids = episode_shot_table(db, project_id, episode_id).get("shots") or []
+            shot_ids = [
+                str(row.get("shot_id") or row.get("id") or "")
+                for row in ordered_ids
+                if isinstance(row, dict)
+            ]
+            if shot.id in shot_ids:
+                idx = shot_ids.index(shot.id)
+                if idx > 0:
+                    adj_prev_id = shot_ids[idx - 1]
 
-        desired_preroll: float | None = None
-        if target_mode != ContinuityMode.LAST_FRAME or target_kind in {"continuous", "independent"}:
-            desired_preroll = 0.0
-        elif target_kind == "internal_cut":
-            desired_preroll = (
-                float(pre_roll_s)
-                if pre_roll_s is not None
-                else (shot_pre_roll_seconds(spec) or DEFAULT_INTERNAL_CUT_PREROLL_S)
-            )
-        elif pre_roll_s is not None:
-            desired_preroll = float(pre_roll_s)
-
+    try:
+        target_cont = spec.continuity
         if continuity_mode is not None:
-            continuity_patch["mode"] = target_mode
-        if target_kind is not None and (
-            target_kind != shot_boundary_kind(spec) or spec.continuity.boundary_kind is not None
-        ):
-            continuity_patch["boundary_kind"] = target_kind
-        if desired_preroll is not None and abs(desired_preroll - shot_pre_roll_seconds(spec)) > 1e-6:
-            try:
-                retimed = retime_shot_spec_preroll(
-                    spec.model_copy(update=update) if update else spec,
-                    target_pre_roll_s=desired_preroll,
-                    max_shot_seconds=max_shot_s,
-                    boundary_kind=target_kind,
-                    mode=target_mode.value,
-                )
-            except ValueError as exc:
-                raise HTTPException(
-                    422,
-                    {"code": "SHOT_PREROLL_RETIME_OUT_OF_RANGE", "message": f"调整预卷后物理时长超出允许范围：{exc}"},
-                ) from exc
-            spec = retimed
-            update = {
-                "duration_target_s": retimed.duration_target_s,
-                "dialogue": retimed.dialogue,
-                "timeline": retimed.timeline,
-                "internal_cuts": retimed.internal_cuts,
-                "blocking": retimed.blocking,
-                "continuity": retimed.continuity,
-            }
-            continuity_patch.pop("mode", None)
-            continuity_patch.pop("boundary_kind", None)
-    if continuity_note is not None:
-        continuity_patch["notes"] = continuity_note.strip()[:500]
-    if anchor_shot_id is not None:
-        continuity_patch["anchor_shot_id"] = anchor_shot_id.strip() or None
-    if carry_prev_tail is not None:
-        continuity_patch["carry_prev_tail"] = bool(carry_prev_tail)
-    if blocking_anchor is not None:
-        continuity_patch["blocking_anchor"] = blocking_anchor.strip()[:240]
-    if continuity_patch:
-        base_cont = update.get("continuity") or spec.continuity
-        update["continuity"] = base_cont.model_copy(update=continuity_patch)
-    if story_beat is not None and story_beat.strip():
-        update["story_beat"] = story_beat.strip()
-    if not update:
-        return {"shot_id": shot.id, "revision": shot.revision, "changed": False}
-    edited = spec.model_copy(update=update)
-    if duration_target_s is not None:
-        # model_copy(update=...) skips validation. Do not persist a row the next stage cannot read.
+            target_mode = ContinuityMode(str(continuity_mode).strip())
+        else:
+            target_mode = spec.continuity.mode
+    except ValueError as exc:
+        raise HTTPException(
+            422, {"code": "CONTINUITY_MODE_INVALID", "message": f"不支持的衔接方式：{continuity_mode}"},
+        ) from exc
+
+    if continuity_mode is not None or continuity_boundary_kind is not None or pre_roll_s is not None:
         try:
-            edited = ShotSpec.model_validate(edited.model_dump(mode="json"))
+            if target_mode == ContinuityMode.CUT:
+                target_cont = normalize_7stage_continuity(
+                    spec.continuity, intent="independent",
+                    notes=continuity_note, blocking_anchor=blocking_anchor,
+                )
+            elif target_mode == ContinuityMode.LAST_FRAME:
+                explicit_kind = (
+                    continuity_boundary_kind
+                    if continuity_boundary_kind in {"continuous", "internal_cut"}
+                    else None
+                )
+                cur_kind = (
+                    spec.continuity.boundary_kind
+                    if spec.continuity.mode == ContinuityMode.LAST_FRAME
+                    and spec.continuity.boundary_kind in {"continuous", "internal_cut"}
+                    else None
+                )
+                kind_for_continue = (
+                    explicit_kind or cur_kind or ("internal_cut" if (pre_roll_s or 0) > 0 else "continuous")
+                )
+                bound_prev = adj_prev_id or spec.continuity.previous_shot_id
+                prev_spec = None
+                if bound_prev:
+                    prev_row = db.get(Shot, bound_prev)
+                    if prev_row is not None and isinstance(prev_row.spec, dict):
+                        prev_spec = dict(prev_row.spec)
+                if kind_for_continue != "internal_cut":
+                    conflicts = check_continuation_opening(
+                        prev_spec,
+                        spec.model_dump(mode="json"),
+                        mode="last_frame",
+                        shot_id=shot.id,
+                    )
+                    if conflicts:
+                        raise HTTPException(
+                            409, {"code": "CONTINUATION_OPENING_CONFLICT", "conflicts": conflicts},
+                        )
+                target_cont = normalize_7stage_continuity(
+                    spec.continuity, intent="continue", boundary_kind=kind_for_continue,
+                    pre_roll_s=pre_roll_s, previous_shot_id=bound_prev,
+                    notes=continuity_note, blocking_anchor=blocking_anchor,
+                    default_internal_cut_preroll_s=DEFAULT_INTERNAL_CUT_PREROLL_S,
+                )
+            elif target_mode == ContinuityMode.SAME_SCENE_CUT:
+                target_cont = normalize_7stage_continuity(
+                    spec.continuity, intent="same_scene_cut",
+                    previous_shot_id=adj_prev_id or spec.continuity.previous_shot_id,
+                    anchor_shot_id=(anchor_shot_id if anchor_shot_id is not None else spec.continuity.anchor_shot_id),
+                    carry_prev_tail=carry_prev_tail,
+                    notes=continuity_note, blocking_anchor=blocking_anchor,
+                )
+            else:
+                cont_data = spec.continuity.model_dump()
+                cont_data["mode"] = target_mode
+                cont_data["held_tail_frames"] = None
+                if target_mode != ContinuityMode.LAST_FRAME:
+                    cont_data["pre_roll_s"] = None
+                    cont_data["boundary_kind"] = None
+                cont_data["previous_job_id"] = None
+                if continuity_note is not None:
+                    cont_data["notes"] = continuity_note.strip()[:500]
+                if blocking_anchor is not None:
+                    cont_data["blocking_anchor"] = blocking_anchor.strip()[:240]
+                target_cont = ContinuitySettings.model_validate(cont_data)
+        except ValueError as exc:
+            raise HTTPException(
+                422, {"code": "SHOT_CONTINUITY_INVALID", "message": f"边界参数组合不合法：{exc}"},
+            ) from exc
+
+        base_for_retime = spec.model_copy(update=update) if update else spec
+        try:
+            retimed = apply_continuity_boundary_to_spec(
+                base_for_retime, target_cont, max_shot_seconds=max_shot_s,
+                default_internal_cut_preroll_s=DEFAULT_INTERNAL_CUT_PREROLL_S,
+            )
         except ValueError as exc:
             raise HTTPException(
                 422,
-                {"code": "SHOT_DURATION_OUT_OF_RANGE", "message": "时长无法容纳预卷或表演时序，请调整成片秒数。"},
+                {"code": "SHOT_PREROLL_RETIME_OUT_OF_RANGE", "message": f"调整预卷后物理时长超出允许范围：{exc}"},
             ) from exc
+        for fname in ("duration_target_s", "dialogue", "timeline", "internal_cuts", "blocking"):
+            if getattr(retimed, fname) != getattr(spec, fname) or fname in update:
+                update[fname] = getattr(retimed, fname)
+        # The same boundary spelled the same way it already was is not an edit of the shot.
+        if not continuity_equivalent(retimed.continuity, spec.continuity):
+            update["continuity"] = retimed.continuity
+    else:
+        # Note / blocking text only (plus same_scene anchor tweaks when already same_scene_cut).
+        if any(x is not None for x in (continuity_note, blocking_anchor, anchor_shot_id, carry_prev_tail)):
+            allow_anchor = spec.continuity.mode == ContinuityMode.SAME_SCENE_CUT
+            try:
+                nc = normalize_7stage_continuity(
+                    spec.continuity,
+                    intent="unchanged",
+                    anchor_shot_id=(anchor_shot_id if allow_anchor else None),
+                    carry_prev_tail=(carry_prev_tail if allow_anchor else None),
+                    blocking_anchor=blocking_anchor,
+                    notes=continuity_note,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, {"code": "SHOT_CONTINUITY_INVALID", "message": str(exc)}) from exc
+            if not continuity_equivalent(nc, spec.continuity):
+                update["continuity"] = nc
+
+    if opening_placements is not None:
+        next_open = dict(spec.opening_placements or {})
+        try:
+            for aid, raw_place in opening_placements.items():
+                key = str(aid or "").strip()
+                if not key:
+                    continue
+                place_norm = normalize_opening_placement(raw_place)
+                if place_norm in (None, "remove", "reference"):
+                    next_open.pop(key, None)
+                else:
+                    next_open[key] = place_norm
+        except ValueError as exc:
+            raise HTTPException(422, {"code": "OPENING_PLACEMENT_INVALID", "message": str(exc)}) from exc
+        wanted_guides = sorted(a for a, place in next_open.items() if place == "guide_frame_0")
+        if wanted_guides:
+            # A guide must be a picture this shot really holds: a placement naming an unbound asset
+            # would be a fact nothing uploads, so the one write entry refuses it by name.
+            from shine.foundation.h3 import manifest_bound_pictures
+            from shine.services import manifest_from_shot_bindings
+
+            bound = {
+                _manifest_field(item, "asset_id")
+                for _slot, item, _place in manifest_bound_pictures(
+                    manifest_from_shot_bindings(db, shot, spec=spec)
+                )
+            }
+            unbound = [a for a in wanted_guides if a not in bound]
+            if unbound:
+                raise HTTPException(422, {
+                    "code": "OPENING_ASSET_NOT_BOUND",
+                    "message": "第 0 帧引导图必须是本镜已绑定的图片；请先在素材清单里采纳这张图，再来指定用途。",
+                    "asset_ids": unbound,
+                })
+        if next_open != (spec.opening_placements or {}):
+            update["opening_placements"] = next_open
+
+    if story_beat is not None and story_beat.strip():
+        if story_beat.strip() != str(spec.story_beat or "").strip():
+            update["story_beat"] = story_beat.strip()
+    if not update:
+        existing_guide = opening_guide_view(db, shot, spec) if spec.opening_placements else {}
+        return {
+            "shot_id": shot.id,
+            "revision": shot.revision,
+            "changed": False,
+            "invalidated_job_ids": [],
+            "opening_guide_slot": existing_guide.get("slot"),
+            "opening_guide_blockers": existing_guide.get("blockers") or [],
+        }
+    edited = spec.model_copy(update=update)
+    try:
+        edited = ShotSpec.model_validate(edited.model_dump(mode="json"))
+    except ValueError as exc:
+        raise HTTPException(
+            422,
+            {"code": "SHOT_DURATION_OUT_OF_RANGE", "message": f"时长或边界无法容纳预卷、对白或表演时序：{exc}"},
+        ) from exc
     result = revise_shot_record(db, project, shot, spec=edited, actor=actor)
+    guide: dict[str, Any] = {"slot": None, "blockers": []}
+    if edited.opening_placements:
+        try:
+            guide = opening_guide_view(db, shot, edited)
+        except Exception:  # noqa: BLE001 - the edit is valid; the table and the request name a bad guide
+            guide = {"slot": None, "blockers": []}
     return {
         "shot_id": shot.id,
         "revision": result["revision"],
         "changed": True,
         "invalidated_job_ids": result["invalidated_job_ids"],
+        "opening_guide_slot": guide.get("slot"),
+        "opening_guide_blockers": guide.get("blockers") or [],
     }
 
 

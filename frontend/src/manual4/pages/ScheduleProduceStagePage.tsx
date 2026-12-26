@@ -5,6 +5,7 @@ import { FolderOpen } from 'lucide-react';
 import {
   adoptM4JobOutputAsReference,
   adoptM4LibraryVersion,
+  applyM4Boundaries,
   applyM4BulkPrompts,
   batchFreezeM4Prompts,
   controlM4Run,
@@ -14,6 +15,7 @@ import {
   freezeM4Prompt,
   openM4JobFolder,
   parseM4BulkPrompts,
+  previewM4Boundaries,
   previewM4PromptDraft,
   previewM4Snapshot,
   promoteM4Asset,
@@ -22,9 +24,13 @@ import {
   retakeM4Shot,
   saveM4PromptDraft,
   searchM4Library,
+  suggestM4Boundaries,
   updateM4ShotOptions,
   uploadM4Asset,
   type M4AssetVersion,
+  type M4BoundaryChangeItem,
+  type M4BoundaryResult,
+  type M4ContinuityGroup,
   type M4BulkPromptParseResult,
   type M4BulkPromptSegment,
   type M4Job,
@@ -41,6 +47,7 @@ import {
 import { AssetCenterPicker } from '../../shared/AssetCenterPicker';
 import { formatElapsedSeconds } from '../../shared/formatElapsed';
 import { ImagePreview } from '../../shared/ImagePreview';
+import { OpeningWorkshopLink } from '../../shared/OpeningWorkshopLink';
 import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector, type SecondPassMode } from '../../shared/SecondPassSelector';
 import { StyleLoraAssemblyPanel, type StyleLoraConfig } from '../../shared/StyleLoraAssemblyPanel';
 import { MotionLoraBadge, MotionLoraPresetPanel } from '../../shared/MotionLoraPresetPanel';
@@ -64,6 +71,25 @@ type BulkPreviewRow = M4BulkPromptSegment & {
 
 function normalizePromptWhitespace(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
+}
+
+const CONTINUITY_LABELS: Record<string, string> = {
+  cut: '独立起拍',
+  last_frame: '钉住续写',
+  same_scene_cut: '保留同场参考',
+};
+
+/** 分组事实由服务端从边界派生；这里只把它读成一句话，字段缺失时不渲染。 */
+function describeGroup(group: M4ContinuityGroup | null | undefined): string | null {
+  if (!group || typeof group.group_no !== 'number') return null;
+  const head = group.is_group_start
+    ? `第 ${group.group_no} 组 · 组首（${group.clean_independent ? '独立起拍' : group.source_summary || '保留前序参考'}）`
+    : `第 ${group.group_no} 组 · 第 ${typeof group.group_index === 'number' ? group.group_index : '?'} 镜`;
+  return [
+    head,
+    group.reads_tail ? '读前镜尾段' : '',
+    group.saves_tail ? '存本镜尾段给后镜' : '',
+  ].filter(Boolean).join(' · ');
 }
 
 type M4ScheduleConfigSnapshot = {
@@ -203,6 +229,14 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     shotId: string; source: string; result: M4PromptPreview;
   } | null>(null);
   const [retakeConfirmShotId, setRetakeConfirmShotId] = useState<string | null>(null);
+  /** 分组建议的预览：应用前逐镜对照；冲突未清空前不能应用。 */
+  const [boundaryDraft, setBoundaryDraft] = useState<{
+    title: string;
+    changes: M4BoundaryChangeItem[];
+    preview: M4BoundaryResult | null;
+    error: string;
+  } | null>(null);
+  const [groupSize, setGroupSize] = useState(2);
   const [centerPickerShot, setCenterPickerShot] = useState<M4ProductionShot | null>(null);
   const [videoCenterPickerShot, setVideoCenterPickerShot] = useState<M4ProductionShot | null>(null);
   const [clipTarget, setClipTarget] = useState<{ shotId: string; asset: M4AssetVersion } | null>(null);
@@ -745,6 +779,8 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
       generation_mode_override?: 'auto' | 'Ref2VA' | 'I2VA' | 'L2VA' | 'FL2VA';
       motion_lora_preset?: string;
       frame_roles?: Record<string, 'first_frame' | 'last_frame' | null>;
+      anchor_shot_id?: string | null;
+      carry_prev_tail?: boolean;
     },
   ) => {
     setBusyKey(`opt:${shotId}`);
@@ -758,30 +794,146 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
     }
   };
 
-  const handleBatchContinuity = async (
-    shotsToUpdate: Array<{ id: string; continuity_mode: string }>,
-    mode: 'last_frame' | 'cut',
-  ) => {
-    const targets = shotsToUpdate
-      .map((shot, index) => ({ ...shot, next: index === 0 ? 'cut' : mode }))
-      .filter((shot) => shot.continuity_mode !== shot.next);
-    if (targets.length === 0) return;
+  const boundaryErrorMessage = (err: unknown): string =>
+    err instanceof Error ? err.message : String(err);
+
+  /** 批量边界的唯一提交口：先经同一套转换预览（拿到逐镜冲突与过期令牌），没有冲突才原子应用。 */
+  const commitBoundaries = async (
+    changes: M4BoundaryChangeItem[],
+    baseRevision: string | null | undefined,
+    keyPrefix: string,
+  ): Promise<M4BoundaryResult> => {
+    const preview = await previewM4Boundaries(projectId, { base_revision: baseRevision ?? null, changes });
+    if (preview.conflicts.length > 0) {
+      throw new Error(preview.conflicts.map((c) => `${c.shot_code ?? ''}：${c.message}`).join('；'));
+    }
+    if (preview.base_revision_stale) {
+      throw new Error('镜头边界在编辑期间已被修改，请查看最新状态后重试。');
+    }
+    return applyM4Boundaries(projectId, {
+      base_revision: baseRevision ?? null,
+      changes,
+      idempotency_key: `${keyPrefix}-${Date.now()}`,
+    });
+  };
+
+  /** 整集统一衔接：一次批量原子写入，首镜保持独立起拍。 */
+  const handleBatchContinuity = async (epShots: M4ProductionShot[], mode: 'last_frame' | 'cut') => {
+    const changes: M4BoundaryChangeItem[] = epShots.map((sh, index) => ({
+      shot_id: sh.id,
+      boundary: index === 0 || mode === 'cut' ? 'independent' : 'continue',
+    }));
     setBusyKey(`batch-continuity:${mode}`);
     try {
-      let latestState: M4ProductionState | null = null;
-      for (const sh of targets) {
-        const res = await updateM4ShotOptions(projectId, sh.id, { continuity_mode: sh.next });
-        latestState = res.state;
-      }
-      if (latestState) {
-        await applyState(latestState);
-      }
+      const result = await commitBoundaries(changes, state?.boundary_revision, 'm4-boundary');
+      await applyState(result.state ?? await fetchM4ProductionState(projectId));
+      const refreeze = result.needs_refreeze?.length ?? 0;
       onMessage?.(
-        `已将该集 ${targets.length} 镜统一设为「${mode === 'last_frame' ? '钉住续写' : 'CUT 硬切'}」。`,
+        `已将该集 ${result.applied_count} 镜设为「${mode === 'last_frame' ? '钉住续写' : '独立起拍'}」`
+          + `${refreeze > 0 ? `，${refreeze} 镜需重新冻结提示词` : ''}。`,
         'success',
       );
     } catch (err) {
-      onMessage?.(`批量更新衔接配置失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      onMessage?.(`批量更新衔接配置失败：${boundaryErrorMessage(err)}`, 'error');
+      void onRefresh();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  /** 按连续表演分组：建议只是意向，先经同一套转换预览，确认后才原子应用。 */
+  const handleSuggestGrouping = async (epId: string, title: string) => {
+    setBusyKey(`group-suggest:${epId}`);
+    try {
+      const suggestion = await suggestM4Boundaries(projectId, { episode_id: epId, group_size: groupSize });
+      const changes: M4BoundaryChangeItem[] = suggestion.proposals.map((p) => ({
+        shot_id: p.shot_id,
+        boundary: p.boundary,
+        reason: p.reason,
+      }));
+      const preview = await previewM4Boundaries(projectId, {
+        base_revision: suggestion.base_revision,
+        changes,
+      });
+      setBoundaryDraft({ title, changes, preview, error: '' });
+    } catch (err) {
+      onMessage?.(`分组建议失败：${boundaryErrorMessage(err)}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDraftKeepCurrent = async (index: number) => {
+    if (!boundaryDraft) return;
+    const changes = boundaryDraft.changes.map((c, i) => (
+      i === index ? { ...c, boundary: 'unchanged' as const } : c
+    ));
+    setBusyKey('group-preview');
+    try {
+      const preview = await previewM4Boundaries(projectId, {
+        base_revision: boundaryDraft.preview?.base_revision ?? state?.boundary_revision ?? null,
+        changes,
+      });
+      setBoundaryDraft({ ...boundaryDraft, changes, preview, error: '' });
+    } catch (err) {
+      setBoundaryDraft({ ...boundaryDraft, changes, error: boundaryErrorMessage(err) });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleApplyGrouping = async () => {
+    if (!boundaryDraft?.preview) return;
+    const draft = boundaryDraft;
+    setBusyKey('group-apply');
+    try {
+      const result = await commitBoundaries(draft.changes, draft.preview?.base_revision, 'm4-grouping');
+      await applyState(result.state ?? await fetchM4ProductionState(projectId));
+      const refreeze = result.needs_refreeze?.length ?? 0;
+      setBoundaryDraft(null);
+      onMessage?.(
+        `分组已应用：修改 ${result.applied_count} 镜边界${refreeze > 0 ? `，${refreeze} 镜需重新冻结提示词` : ''}。`,
+        'success',
+      );
+    } catch (err) {
+      setBoundaryDraft({ ...draft, error: boundaryErrorMessage(err) });
+      void onRefresh();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  /** 续接镜里被钉住尾段压住的首帧图：由用户选一边，要么独立起拍后用它引导第 0 帧，要么改回普通参考。 */
+  const handleGuideResolve = async (shot: M4ProductionShot, action: 'independent' | 'reference') => {
+    const roles = shot.frame_roles ?? {};
+    const guideVersionId = shot.opening_guide?.first_frame_candidates?.[0]?.asset_version_id
+      ?? Object.keys(roles).find((id) => roles[id] === 'first_frame') ?? null;
+    if (!guideVersionId) return;
+    setBusyKey(`guide-resolve:${shot.id}`);
+    try {
+      if (action === 'independent') {
+        const result = await commitBoundaries(
+          [{
+            shot_id: shot.id,
+            boundary: 'independent',
+            opening: { asset_version_id: guideVersionId, placement: 'guide_frame_0' },
+          }],
+          state?.boundary_revision,
+          'm4-guide',
+        );
+        await applyState(result.state ?? await fetchM4ProductionState(projectId));
+        onMessage?.(`${shot.shot_code} 已改为独立起拍，标记的首帧图将引导第 0 帧。`, 'success');
+      } else {
+        const nextRoles: Record<string, 'first_frame' | 'last_frame' | null> = { ...roles };
+        for (const id of Object.keys(nextRoles)) {
+          if (nextRoles[id] === 'first_frame') delete nextRoles[id];
+        }
+        const res = await updateM4ShotOptions(projectId, shot.id, { frame_roles: nextRoles });
+        await applyState(res.state);
+        onMessage?.(`${shot.shot_code} 的首帧标记已撤掉，这张图只作为普通参考。`, 'success');
+      }
+    } catch (err) {
+      onMessage?.(`调整首帧引导失败：${boundaryErrorMessage(err)}`, 'error');
     } finally {
       setBusyKey(null);
     }
@@ -2044,6 +2196,125 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
         </div>
       )}
 
+      {boundaryDraft && (
+        <div className="m4-ep-card m4-bulk-inline-panel" role="dialog" aria-label="分组边界预览">
+          <div className="m4-panel-head">
+            <div>
+              <h3>{boundaryDraft.title}</h3>
+              <p className="m4-panel-desc">
+                组首从本镜独立起拍、不读前镜尾段；组内镜头续接前镜（钉住续写）。应用前请逐镜核对，
+                有冲突的镜头会列出原因且整批不写入。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busyKey !== null}
+              onClick={() => setBoundaryDraft(null)}
+            >
+              取消
+            </button>
+          </div>
+
+          {boundaryDraft.error && (
+            <div className="m4-error-box" role="alert">
+              {boundaryDraft.error}
+            </div>
+          )}
+
+          {boundaryDraft.preview && (() => {
+            const preview = boundaryDraft.preview as M4BoundaryResult;
+            const changeByShot = new Map(
+              boundaryDraft.changes.map((c) => [c.shot_id ?? '', c] as const),
+            );
+            const stale = Boolean(preview.base_revision_stale);
+            const blocked = preview.conflicts.length > 0 || stale;
+            return (
+              <>
+                <div className="m4-toolbar">
+                  <span className="m4-badge ok">
+                    将修改 {preview.applied_count} 镜边界
+                    {preview.needs_refreeze.length > 0 ? ` · ${preview.needs_refreeze.length} 镜需重新冻结提示词` : ''}
+                  </span>
+                  {stale && (
+                    <span className="m4-badge warn">镜头边界在编辑期间已被修改，请关闭后重新发起。</span>
+                  )}
+                </div>
+                {preview.conflicts.length > 0 && (
+                  <div className="m4-error-box" role="alert">
+                    {preview.conflicts.map((c) => (
+                      <div key={`${c.shot_id ?? ''}-${c.code}`}>{c.shot_code ?? ''}：{c.message}</div>
+                    ))}
+                  </div>
+                )}
+                <div className="m4-cand-list">
+                  {preview.items.map((it) => {
+                    const change = changeByShot.get(it.shot_id);
+                    const keepsCurrent = change?.boundary === 'unchanged';
+                    return (
+                      <div
+                        key={it.shot_id}
+                        className="m4-footer-note"
+                        data-testid={`m4-boundary-row-${it.shot_code}`}
+                      >
+                        <strong>{it.shot_code}</strong>
+                        {' · '}
+                        {CONTINUITY_LABELS[it.before.continuity_mode] ?? it.before.continuity_mode}
+                        {' → '}
+                        {keepsCurrent || !it.changed
+                          ? '保持现状'
+                          : <strong>{CONTINUITY_LABELS[it.after.continuity_mode] ?? it.after.continuity_mode}</strong>}
+                        {describeGroup(it.after.group) ? ` · ${describeGroup(it.after.group)}` : ''}
+                        {' · '}
+                        {it.needs_refreeze
+                          ? <span className="m4-badge warn">需重新冻结提示词</span>
+                          : it.has_frozen_prompt ? '提示词保持冻结' : '尚未冻结提示词'}
+                        {!keepsCurrent && it.changed && change && (
+                          <button
+                            type="button"
+                            className="m4-link-btn"
+                            style={{ marginLeft: 8 }}
+                            disabled={busyKey !== null}
+                            onClick={() => void handleDraftKeepCurrent(boundaryDraft.changes.indexOf(change))}
+                          >
+                            这镜保持现状
+                          </button>
+                        )}
+                        {change?.reason ? <div>{change.reason}</div> : null}
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="m4-footer-bar">
+                  <div className="m4-toolbar">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busyKey !== null}
+                      onClick={() => setBoundaryDraft(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={busyKey !== null || blocked || preview.applied_count === 0}
+                      onClick={() => void handleApplyGrouping()}
+                    >
+                      {busyKey === 'group-apply'
+                        ? '应用中...'
+                        : preview.applied_count === 0
+                          ? '已经是这个分组，无需应用'
+                          : `应用分组（修改 ${preview.applied_count} 镜）`}
+                    </button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
       {loading && !state ? (
         <div className="m4-empty-box">正在加载四阶排片与分镜工作台...</div>
       ) : (
@@ -2086,7 +2357,37 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                     void handleBatchContinuity(ep.shots, 'cut');
                   }}
                 >
-                  整集 CUT 硬切
+                  整集独立起拍
+                </button>
+                <label
+                  className="m4-footer-note"
+                  title="每隔多少镜从本镜独立起拍一次；组内镜头续接前镜（钉住续写）。集首天然是组首。"
+                  onClick={(e) => e.preventDefault()}
+                >
+                  每组
+                  <select
+                    className="m4-input"
+                    style={{ width: 76 }}
+                    aria-label="每组镜头数"
+                    disabled={busyKey !== null}
+                    value={groupSize}
+                    onChange={(e) => setGroupSize(Number(e.target.value))}
+                  >
+                    {[2, 3, 4, 5, 6].map((n) => (
+                      <option key={n} value={n}>{n} 镜</option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busyKey !== null || hasActiveRun || ep.shots.length < 3}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleSuggestGrouping(ep.id, `${ep.episode_code} 按连续表演分组`);
+                  }}
+                >
+                  按连续表演分组
                 </button>
               </span>
             </summary>
@@ -2134,6 +2435,17 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                           {sh.shot_code} · 时长 {sh.target_seconds}s（只读锁定） · 版本 v{sh.revision}
                         </strong>
                         <div className="m4-footer-note">{sh.summary}</div>
+                        {(() => {
+                          const groupLine = describeGroup(sh.continuity_group);
+                          return groupLine ? (
+                            <div className="m4-footer-note" data-testid={`m4-group-${sh.shot_code}`}>
+                              {groupLine}
+                              {sh.continuity_group?.reads_tail
+                                ? '。建议描述接下来的动作。钉住只保留上镜尾段，新画面仍可能突然换景别，请回看接缝。'
+                                : ''}
+                            </div>
+                          ) : null;
+                        })()}
                       </div>
                     </div>
                     <div className="m4-toolbar">
@@ -2177,17 +2489,53 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       衔接：
                       <select
                         className="m4-input"
-                        style={{ width: 130 }}
+                        style={{ width: 156 }}
                         aria-label={`${sh.shot_code} 镜间衔接`}
                         disabled={busyKey !== null || hasActiveRun || shotIndex === 0}
                         value={shotIndex === 0 ? 'cut' : sh.continuity_mode}
                         onChange={(e) => void handleOptionChange(sh.id, { continuity_mode: e.target.value })}
                       >
-                        <option value="cut">{shotIndex === 0 ? '首镜 · 独立' : 'CUT 硬切'}</option>
+                        <option value="cut">{shotIndex === 0 ? '首镜 · 独立起拍' : '独立起拍（CUT）'}</option>
                         <option value="last_frame">钉住续写</option>
-                        {sh.continuity_mode === 'same_scene_cut' && <option value="same_scene_cut">同场切镜</option>}
+                        <option value="same_scene_cut">保留同场参考</option>
                       </select>
                     </label>
+                    {shotIndex > 0 && sh.continuity_mode === 'same_scene_cut' && (
+                      <>
+                        <label title="保留哪一镜的定场图作为场景参考；默认是相邻的前一镜。">
+                          定场镜：
+                          <select
+                            className="m4-input"
+                            style={{ width: 120 }}
+                            aria-label={`${sh.shot_code} 同场定场镜`}
+                            disabled={busyKey !== null || hasActiveRun}
+                            value={sh.anchor_shot_id ?? ''}
+                            onChange={(e) => void handleOptionChange(sh.id, {
+                              continuity_mode: 'same_scene_cut',
+                              anchor_shot_id: e.target.value,
+                            })}
+                          >
+                            <option value="">相邻前镜</option>
+                            {ep.shots.slice(0, shotIndex).map((prev) => (
+                              <option key={prev.id} value={prev.id}>{prev.shot_code}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label title="同时把前一镜的尾段视频作为参考送入 H3。">
+                          <input
+                            type="checkbox"
+                            aria-label={`${sh.shot_code} 并引用前镜尾段视频`}
+                            disabled={busyKey !== null || hasActiveRun}
+                            checked={Boolean(sh.carry_prev_tail)}
+                            onChange={(e) => void handleOptionChange(sh.id, {
+                              continuity_mode: 'same_scene_cut',
+                              carry_prev_tail: e.target.checked,
+                            })}
+                          />
+                          并引用前镜尾段视频
+                        </label>
+                      </>
+                    )}
                     {sh.next_first_frame_source?.has_next_shot && (
                       <label>
                         尾帧：
@@ -2272,14 +2620,66 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       {sh.mode_resolution.reason}
                     </div>
                   )}
-                  {!hasActiveRun && displayedMode === 'Ref2VA' &&
-                    Object.values(sh.frame_roles || {}).includes('first_frame') && (
-                      <div className="m4-footer-note" style={{ marginTop: 4 }}>
-                        {sh.mode_resolution?.holds_tail_latent
-                          ? '本镜以钉住续写接拍；已标记的首帧图只作为普通参考。'
-                          : '已绑定此镜的起始画面，不使用上一镜尾帧。'}
-                      </div>
-                    )}
+                  {!hasActiveRun && displayedMode === 'Ref2VA' && sh.opening_guide && (() => {
+                    // 开场图用途由服务端按实际图序解析：生效、被压住、多张冲突各给一句话，不在这里另判。
+                    const guide = sh.opening_guide;
+                    const guideLabel = guide.h3_label ?? guide.first_frame_candidates?.[0]?.h3_label ?? '已标记的首帧图';
+                    if (guide.slot != null && !guide.conflict) {
+                      return (
+                        <span
+                          className="m4-badge ok"
+                          style={{ marginTop: 4, display: 'inline-block' }}
+                          title="这张图作为第 0 帧引导：成片从它起画，同时仍留在原图片位作为参考。"
+                        >
+                          第 0 帧引导：{guideLabel} · 不读上一镜尾段
+                        </span>
+                      );
+                    }
+                    if (guide.suppressed_reason === 'latent_hold') {
+                      return (
+                        <div
+                          className="m4-blocker-box"
+                          role="alertdialog"
+                          style={{ marginTop: 4 }}
+                          data-testid={`m4-guide-conflict-${sh.shot_code}`}
+                        >
+                          <div>
+                            {guideLabel} 被标记为首帧，但本镜以钉住续写接拍：第 0 帧引导与钉住尾段互斥，这张图现在只作为普通参考。
+                          </div>
+                          <div className="m4-toolbar">
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={busyKey !== null}
+                              onClick={() => void handleGuideResolve(sh, 'independent')}
+                            >
+                              改为独立起拍，用这张图引导第 0 帧
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={busyKey !== null}
+                              onClick={() => void handleGuideResolve(sh, 'reference')}
+                            >
+                              改回普通参考
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+                    if (guide.conflict) {
+                      return (
+                        <div
+                          className="m4-badge warn"
+                          style={{ marginTop: 4, display: 'inline-block' }}
+                          role="alert"
+                        >
+                          {guide.conflict.message}
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                   {!hasActiveRun && displayedMode === 'FL2VA' && !sh.mode_resolution?.blocked_code && (
                     <div className="m4-footer-note" style={{ marginTop: 4 }}>
                       FL2VA 帧源：首帧 = {sh.mode_resolution?.uses_continuity_first_frame ? '上一镜尾帧' : '绑定首帧图'}
@@ -2342,6 +2742,12 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                               && !sh.reference_manifest.some((other) => other.asset_version_id === a.id),
                           );
                           const isUnusedRef = unreferencedAssetIds.has(m.asset_version_id);
+                          const openingFrame = displayedMode === 'Ref2VA'
+                            && sh.opening_guide?.asset_version_id === m.asset_version_id
+                            && sh.opening_guide?.slot != null
+                            ? state?.options.frames?.find((frame) =>
+                              frame.aspect_ratio === sh.aspect_ratio && frame.scale === resolutionScale)
+                            : undefined;
                           const clipAsset = m.use_as === 'video' && !isVirtualContinuity
                             ? promotedAssets.find((a) => a.id === m.asset_version_id) ?? null
                             : null;
@@ -2355,12 +2761,14 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                                   thumbnail={m.media_url}
                                   original={m.media_url}
                                   label={`${sh.shot_code} ${m.h3_label} ${m.role_label}`}
-                                  buttonClassName="m4-thumb-btn"
+                                  buttonClassName={openingFrame ? 'shot-opening-preview' : 'm4-thumb-btn'}
+                                  openingFrame={openingFrame}
                                   imgClassName="m4-thumb-sm"
                                 />
                               )}
                               <span>
                                 {m.h3_label} = {m.role_label}
+                                {openingFrame && <small> · 首帧中心裁切 {openingFrame.width}×{openingFrame.height} · 点击看原图</small>}
                                 {isUnusedRef ? '（提示词未引用）' : ''}
                                 {m.use_as === 'video' && !isVirtualContinuity && (
                                   <>
@@ -2553,6 +2961,26 @@ export function ScheduleProduceStagePage({ overview, stage, refreshTrigger, onRe
                       >
                         从素材中心导入
                       </button>
+                      {sh.continuity_group?.is_group_start !== false && (
+                        <OpeningWorkshopLink
+                          className="btn-secondary"
+                          context={{ shot: '四阶 · ' + sh.shot_code, action: sh.summary, blocking: sh.blocking_anchor,
+                            ...state?.options.frames?.find(f => f.aspect_ratio === sh.aspect_ratio && f.scale === resolutionScale),
+                            references: sh.reference_manifest.filter(m => m.use_as === 'image' && !isVirtualContinuityRef(m))
+                              .map(m => {
+                                const a = promotedAssets.find(a => a.id === m.asset_version_id);
+                                return { label: m.entity_name || a?.entity_name || m.h3_label,
+                                  filename: a?.filename || m.h3_label, role: sh.opening_guide?.asset_version_id === m.asset_version_id ? 'composition' : a?.family || m.family || m.role_label,
+                                  media_url: m.media_url || a?.media_url || '', sha256: m.sha256,
+                                  version_id: a?.sha256 === m.sha256 ? a.library_version_id : null,
+                                  width: a?.width, height: a?.height };
+                              }) }}
+                          data-testid={`m4-make-opening-${sh.shot_code}`}
+                          title="组首需要目标机位的开场画面时：到素材中心的图片工坊制作并晋升，再回到这里「从素材中心导入」，把它的开场用途设为「首帧」。固定机位优先直接用已有的定妆图或场景图，不必再生图；续接前镜的镜头不能同时用第 0 帧引导。多图参考生图时，把空的场景机位图放第 1 位定构图、定妆照放第 2 位只提供脸；拿定妆照当主体参考会出特写，锚不住站位与持物。"
+                        >
+                          去素材中心制作开场图
+                        </OpeningWorkshopLink>
+                      )}
                     </div>
                     <div className="m4-toolbar">
                       <label className="btn-secondary m4-file-btn">

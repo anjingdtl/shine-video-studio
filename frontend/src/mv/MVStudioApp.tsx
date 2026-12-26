@@ -1,6 +1,7 @@
 import { api } from '../api';
 import type { SetupSummary } from '../components/SetupEnvironmentStatus';
 import { renderEngineLabel } from '../shared/RenderEnginePicker';
+import { OpeningWorkshopLink, type OpeningSource } from '../shared/OpeningWorkshopLink';
 import { PostEnhancementPanel } from '../shared/PostEnhancementPanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -17,6 +18,8 @@ import {
   type MVOverview,
   type MVPerformanceMode,
   type MVProposal,
+  type MVBoundaryPreview,
+  type MVBoundarySuggestion,
   type MVReferenceBinding,
   type MVSegmentPayload,
   type MVStageKey,
@@ -61,6 +64,13 @@ const SHORT_CONT_LABELS: Record<MVContinuityMode, string> = {
   internal_cut: '镜内切接续',
   independent: '独立切镜',
 };
+
+/** 分组事实由服务端从整条时间轴的边界派生；这里只读成一句话，字段缺失时不渲染。 */
+function describeMvGroup(group: { group_no?: number; group_index?: number; is_group_start?: boolean; input_summary?: string } | null | undefined): string {
+  if (!group || typeof group.group_no !== 'number') return '';
+  if (group.is_group_start) return `第 ${group.group_no} 组 · 组首`;
+  return `第 ${group.group_no} 组 · 第 ${typeof group.group_index === 'number' ? group.group_index : '?'} 段`;
+}
 
 const PRIMARY_MV_PROFILES: MVDeliveryProfile[] = ['lossless_mkv', 'prores_mov'];
 
@@ -244,6 +254,12 @@ export function MVStudioApp({
   const [selectedSegKey, setSelectedSegKey] = useState<string>('');
   const [splitAtSeconds, setSplitAtSeconds] = useState<string>('');
   const [proposal, setProposal] = useState<MVProposal | null>(null);
+  /** 分组建议的预演：只读自服务端已保存的时间轴；「放入草稿」后才改本地草稿，仍经「保存时间轴」一次落库。 */
+  const [groupDraft, setGroupDraft] = useState<{
+    suggestion: MVBoundarySuggestion;
+    preview: MVBoundaryPreview | null;
+  } | null>(null);
+  const [groupSize, setGroupSize] = useState(2);
 
   // Delivery controls
   const [deliveryProfile, setDeliveryProfile] = useState<MVDeliveryProfile>('lossless_mkv');
@@ -296,6 +312,7 @@ export function MVStudioApp({
     overviewEpoch.current += 1;
     setOverview(ov);
     if (!resetDrafts) return;
+    setGroupDraft(null);
     if (!keepSettings) {
       setDirectorIntent(ov.settings.director_intent);
       setLyricsText(ov.settings.lyrics_text);
@@ -630,6 +647,83 @@ export function MVStudioApp({
       prev.map((seg) => (seg.locked_by_user ? seg : { ...seg, reference_bindings: [...selectedDraft.reference_bindings] })),
     );
     reportInfo('已将当前段的参考素材绑定应用到所有未锁定片段（点击「保存时间轴」后落库）。');
+  };
+
+  /** 这条绑定「本来」的用途：本项目参考图自带的用途，或公共素材中心里的类别。 */
+  const originalBindingRole = (b: MVReferenceBinding): string => {
+    if (b.source === 'asset') return overview?.references.find((r) => r.id === b.asset_id)?.role ?? 'subject';
+    const item = libraryAssets.find((a) => a.current_version_id === b.library_version_id);
+    return item?.category === 'scene' ? 'scene' : 'subject';
+  };
+
+  const setBindingRole = (index: number, role: string) => {
+    if (!selectedDraft) return;
+    updateSelectedDraft({
+      reference_bindings: selectedDraft.reference_bindings.map((b, idx) => (idx === index ? { ...b, role } : b)),
+    });
+  };
+
+  const removeBindingAt = (index: number) => {
+    if (!selectedDraft) return;
+    updateSelectedDraft({ reference_bindings: selectedDraft.reference_bindings.filter((_, idx) => idx !== index) });
+  };
+
+  /** 按连续表演分组：建议与预演只读；放入草稿后仍由「保存时间轴」这一个入口落库。 */
+  const handleSuggestGrouping = async () => {
+    if (!overview?.timeline || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const suggestion = await mvApi.suggestBoundaries(projectId, { group_size: groupSize });
+      setGroupDraft({ suggestion, preview: suggestion.preview ?? null });
+    } catch (err) {
+      setError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const putGroupingIntoDraft = () => {
+    const preview = groupDraft?.preview;
+    const base = draftBase.current;
+    if (!preview || !base || preview.revision_stale || preview.revision_no !== base.revision
+        || preview.master_sha256 !== base.masterSha) {
+      setError('时间轴版本已变化，当前草稿已保留。请核对时间轴后重新预演。');
+      return;
+    }
+    const conflicting = new Set(preview.conflicts.map((c) => c.segment_key ?? ''));
+    const byKey = new Map(preview.items.map((item) => [item.segment_key, item]));
+    let toIndependent = 0;
+    let toContinue = 0;
+    let skipped = 0;
+    const next = draftSegments.map((seg, idx) => {
+      const key = seg.segment_key ?? '';
+      const item = byKey.get(key);
+      if (!item?.changed || item.skipped_locked || conflicting.has(key)) return seg;
+      // A local edit or split can outlive the saved revision used for rehearsal.
+      // Never re-infer a different source or overwrite a locally locked boundary.
+      if (seg.locked_by_user || seg.start_sample !== item.timing.start_sample
+          || seg.end_sample !== item.timing.end_sample
+          || seg.continuity_mode !== item.before.continuity_mode
+          || (seg.continuity_source_segment_key ?? null) !== item.before.continuity_source_segment_key
+          || (item.after.continuity_source_segment_key
+            && item.after.continuity_source_segment_key !== draftSegments[idx - 1]?.segment_key)) {
+        skipped += 1;
+        return seg;
+      }
+      if (item.after.continuity_mode === 'independent') toIndependent += 1;
+      else toContinue += 1;
+      return { ...seg, continuity_mode: item.after.continuity_mode,
+        continuity_source_segment_key: item.after.continuity_source_segment_key };
+    });
+    if (toIndependent + toContinue) setDraftSegments(next);
+    setGroupDraft(null);
+    reportInfo(
+      `分组建议已放入草稿：${toIndependent} 段改为独立起拍，${toContinue} 段续接前段`
+      + `${skipped ? `，${skipped} 段保留本地修改或锁定` : ''}`
+      + `${conflicting.size ? `，${conflicting.size} 段因冲突跳过` : ''}`
+      + (toIndependent + toContinue ? '。点「保存时间轴」后生效。' : '。'),
+    );
   };
 
   const handleSplitSelected = () => {
@@ -1199,11 +1293,78 @@ export function MVStudioApp({
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handlePropose(false)}>
                     按音乐节奏分镜
                   </button>
+                  {timeline.segments.length >= 3 && <>
+                    <label className="mv-field" style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                      title="每隔多少段从本段独立起拍一次；组内段落续接前段（钉住续写）。建议先预演，放入草稿后仍由「保存时间轴」一次落库。">
+                      <span>每组</span>
+                      <select aria-label="每组段数" value={groupSize} disabled={busy}
+                        onChange={(e) => setGroupSize(Number(e.target.value))} style={{ width: 84 }}>
+                        {[2, 3, 4, 5, 6].map((n) => <option key={n} value={n}>{n} 段</option>)}
+                      </select>
+                    </label>
+                    <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleSuggestGrouping()}>
+                      按连续表演分组
+                    </button>
+                  </>}
                   <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleSaveTimeline()}>
                     保存时间轴
                   </button>
                 </div>
               </div>
+
+              {groupDraft && (
+                <div className="mv-card" role="dialog" aria-label="分组接续预演" style={{ borderColor: '#818cf8' }} data-testid="mv-group-draft">
+                  <div className="mv-row" style={{ justifyContent: 'space-between' }}>
+                    <span><b>按连续表演分组 · 每 {groupDraft.suggestion.group_size} 段一个新组</b></span>
+                    <button type="button" className="btn-text" onClick={() => setGroupDraft(null)}>忽略</button>
+                  </div>
+                  <small style={{ opacity: 0.8, display: 'block', marginTop: 4 }}>
+                    组首从本段独立起拍、不读前段尾段；组内段落续接前段（钉住续写）。段数、音乐区间、歌词与演唱分工都不变；
+                    手工锁定段和已选定的特殊切法保持不动。预演基于已保存的时间轴
+                    {groupDraft.preview ? ` v${groupDraft.preview.revision_no}` : ''}，放入草稿后点「保存时间轴」才落库。
+                  </small>
+                  {groupDraft.preview?.revision_stale && (
+                    <div className="mv-advisory warn" role="alert" style={{ marginTop: 6 }}>时间轴在预演期间已更新，请忽略后重新发起。</div>
+                  )}
+                  {(groupDraft.preview?.conflicts ?? []).length > 0 && (
+                    <div className="mv-advisory warn" role="alert" style={{ marginTop: 6 }}>
+                      有 {(groupDraft.preview?.conflicts ?? []).length} 段不能这样调整，放入草稿时会跳过：
+                      {(groupDraft.preview?.conflicts ?? []).map((c) => (
+                        <div key={`${c.segment_key ?? ''}-${c.code}`}>{c.segment_key}：{c.message}</div>
+                      ))}
+                    </div>
+                  )}
+                  <ol style={{ margin: '8px 0', paddingLeft: 20, fontSize: '0.84rem' }}>
+                    {groupDraft.suggestion.changes.filter((c) => c.boundary !== 'unchanged').map((c) => {
+                      const item = groupDraft.preview?.items.find((it) => it.segment_key === c.segment_key);
+                      const conflicting = (groupDraft.preview?.conflicts ?? []).some((x) => x.segment_key === c.segment_key);
+                      return (
+                        <li key={c.segment_key ?? ''} data-testid={`mv-group-row-${c.segment_key}`}
+                          style={conflicting ? { opacity: 0.55 } : undefined}>
+                          #{item?.ordinal ?? '?'} {c.segment_key}：{SHORT_CONT_LABELS[item?.before.continuity_mode ?? 'independent']}
+                          {' → '}
+                          <b>{c.boundary === 'independent' ? '独立起拍（新组首）' : '续接前段（钉住续写）'}</b>
+                          {item?.after.group && typeof item.after.group.group_no === 'number' ? ` · 第 ${item.after.group.group_no} 组` : ''}
+                          {c.reason ? ` — ${c.reason}` : ''}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                  {(groupDraft.suggestion.locked_items.length > 0 || groupDraft.suggestion.preserved_items.length > 0) && (
+                    <small style={{ opacity: 0.75, display: 'block' }}>
+                      保持不动：{[
+                        ...groupDraft.suggestion.locked_items.map((x) => `${x.segment_key}（${x.reason}）`),
+                        ...groupDraft.suggestion.preserved_items.map((x) => `${x.segment_key}（${x.reason}）`),
+                      ].join('、')}
+                    </small>
+                  )}
+                  <div className="mv-row" style={{ marginTop: 8 }}>
+                    <button type="button" className="btn-primary" disabled={busy} onClick={putGroupingIntoDraft}>
+                      放入草稿
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {proposal && (
                 <div className="mv-card" style={{ borderColor: '#818cf8' }}>
@@ -1319,7 +1480,17 @@ export function MVStudioApp({
               <fieldset className="mv-grid-2 mv-shot-edits" disabled={busy}>
                 <div className="mv-card">
                   <div className="mv-row" style={{ justifyContent: 'space-between' }}>
-                    <h3>编辑片段 #{selectedDraftIndex + 1} ({selectedDraft.segment_key})</h3>
+                    <div>
+                      <h3>编辑片段 #{selectedDraftIndex + 1} ({selectedDraft.segment_key})</h3>
+                      {describeMvGroup(selectedServerSeg?.continuity_group) && (
+                        <small style={{ opacity: 0.75 }} title={selectedServerSeg?.continuity_group?.input_summary}
+                          data-testid={`mv-segment-group-${selectedServerSeg?.segment_key}`}>
+                          已保存时间轴：{describeMvGroup(selectedServerSeg?.continuity_group)}
+                          {' · '}{SHORT_CONT_LABELS[selectedServerSeg?.continuity_mode ?? selectedDraft.continuity_mode]}
+                          {segmentsEdited ? '（草稿有未保存的改动，组号随保存后更新）' : ''}
+                        </small>
+                      )}
+                    </div>
                     <label className="mv-row" style={{ fontSize: '0.82rem', cursor: 'pointer' }}>
                       <input
                         type="checkbox"
@@ -1476,6 +1647,24 @@ export function MVStudioApp({
                 <div className="mv-card">
                   <div className="mv-row" style={{ justifyContent: 'space-between' }}>
                     <h3>绑定参考素材（Ref2VA 必选至少 1 项）</h3>
+                    {selectedDraft.continuity_mode === 'independent' && <OpeningWorkshopLink
+                      className="btn-text" context={{ shot: 'MV · ' + selectedDraft.segment_key,
+                        action: selectedDraft.prompt_text || PERF_LABELS[selectedDraft.performance_mode],
+                        width: overview.settings.width, height: overview.settings.height,
+                        references: selectedDraft.reference_bindings.flatMap((b): OpeningSource[] => {
+                          if (b.source === 'asset') {
+                            const ref = overview.references.find(r => r.id === b.asset_id && r.family === 'image');
+                            return ref ? [{ label: ref.name, filename: ref.filename, media_url: ref.media_url,
+                              role: b.role, sha256: ref.sha256 }] : [];
+                          }
+                          const chosen = libraryAssets.find(a => a.current_version_id === b.library_version_id);
+                          const ver = chosen?.current_version;
+                          if (!chosen || !ver || !(chosen.kind === 'image' || ver.content_type?.startsWith('image/'))) return [];
+                          return [{ label: chosen.title, filename: ver.filename, role: b.role,
+                            media_url: ver.media_url || '/api/v1/asset-center/versions/' + ver.id + '/media',
+                            version_id: ver.id, sha256: ver.content_sha256, width: ver.width, height: ver.height }];
+                        }) }}>
+                      去图片工坊制作构图参考</OpeningWorkshopLink>}
                     <button type="button" className="btn-text" onClick={applySelectedBindingsToAll}>
                       应用到全部未锁定段
                     </button>
@@ -1510,6 +1699,35 @@ export function MVStudioApp({
                     <p style={{ opacity: 0.75, fontSize: '0.84rem' }}>
                       本项目暂无本地上传参考图，可回「① 音乐与创意」上传，或直接从下方公共素材中心选用。
                     </p>
+                  )}
+
+                  {selectedDraft.reference_bindings.length > 0 && (
+                    <div className="mv-row" style={{ flexWrap: 'wrap', gap: 8, marginTop: 10 }} aria-label="本段已绑定参考">
+                      <small style={{ opacity: 0.75 }}>本段已绑定：</small>
+                      {selectedDraft.reference_bindings.map((b, idx) => {
+                        const original = originalBindingRole(b);
+                        const name = b.name
+                          || overview.references.find((r) => r.id === b.asset_id)?.name
+                          || libraryAssets.find((a) => a.current_version_id === b.library_version_id)?.title
+                          || b.asset_id?.slice(0, 8) || b.library_version_id?.slice(0, 8) || '参考';
+                        return (
+                          <span key={`${b.source}-${b.asset_id ?? b.library_version_id ?? idx}`}
+                            className="mv-row" style={{ gap: 6, fontSize: '0.82rem' }}>
+                            <span>{name}</span>
+                            <select aria-label={`${name} 用途`} value={b.role === 'composition' ? 'composition' : original}
+                              onChange={(e) => setBindingRole(idx, e.target.value)}>
+                              <option value={original}>参考（{original === 'subject' ? '人物' : original === 'scene' ? '场景' : original}）</option>
+                              <option value="composition">构图参考（开场画面）</option>
+                            </select>
+                            <button type="button" className="btn-text" aria-label={`移除 ${name}`}
+                              onClick={() => removeBindingAt(idx)}>移除</button>
+                          </span>
+                        );
+                      })}
+                      <small style={{ opacity: 0.7, flexBasis: '100%' }}>
+                        构图参考只作为普通图片参考送入 H3，用来交代这一段的开场画面与站位；不会自动替换人物或场景主素材。
+                      </small>
+                    </div>
                   )}
 
                   {libraryAssets.filter((a) => a.current_version_id).length > 0 && (
@@ -1699,6 +1917,11 @@ export function MVStudioApp({
                     <tr key={seg.id}>
                       <td>
                         <b>#{seg.ordinal} {seg.segment_key}</b>
+                        {describeMvGroup(seg.continuity_group) && (
+                          <div style={{ fontSize: '0.76rem', opacity: 0.8 }} title={seg.continuity_group?.input_summary}>
+                            {describeMvGroup(seg.continuity_group)}
+                          </div>
+                        )}
                         <div style={{ fontSize: '0.76rem', opacity: 0.7 }}>
                           素材 {seg.reference_bindings.length} 项
                         </div>

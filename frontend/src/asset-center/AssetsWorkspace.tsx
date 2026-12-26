@@ -5,6 +5,7 @@ import {
   RefreshCw, RotateCcw, RotateCw, Search, ShieldCheck, Sparkles, Star, Trash2, Upload, WandSparkles, X,
 } from 'lucide-react';
 import { ApiError } from '../api';
+import { openingSeed, readOpening } from '../shared/OpeningWorkshopLink';
 import { formatElapsedSeconds } from '../shared/formatElapsed';
 import { ImagePreview } from '../shared/ImagePreview';
 import type { Asset, Project } from '../api';
@@ -294,9 +295,14 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   onOpenImageSetup?: () => void;
   projectId: string;
 }) {
-  const draftStorageKey = 'shine-assets-image-draft-v1';
-  const base = storedObject(draftStorageKey);
-  const pendingIntentStorageKey = 'shine-assets-pending-image-intent-v1';
+  const [opening] = useState(() => readOpening(window.location.hash));
+  const draftStorageKey = opening ? 'shine-opening-edits:' + opening.id : 'shine-assets-image-draft-v1';
+  const [base] = useState<Record<string, any>>(() => {
+    if (!opening) return storedObject(draftStorageKey);
+    try { const raw = sessionStorage.getItem(draftStorageKey); if (raw) return JSON.parse(raw); } catch { /* use bound sources */ }
+    return opening.context ? openingSeed(opening.context) : {};
+  });
+  const pendingIntentStorageKey = 'shine-assets-pending-image-intent-v1' + (opening ? ':' + opening.id : '');
   // A named home shortcut picks a tool, never submits a task. Direct workshop
   // entry resumes the stored draft. Match selectMode's RGBA mask boundary.
   const startMask = shortcut && base.mode === 'RGBA' ? null : base.maskMedia ?? null;
@@ -358,7 +364,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   const mossSheetFamily = category === 'scene' ? 'scene' : ['character', 'costume'].includes(category) ? 'character' : null;
   const hybridFamily = isMoss && mode === 'T2I' && mossSheet ? mossSheetFamily : null;
   const isMossRefine = isMoss && mode === 'I2I';
-  const inheritsProject = Boolean(projectId) && !isCharacterSheet && (mode === 'T2I' || (mode === 'RGBA' && references.length === 0));
+  const inheritsProject = !opening && Boolean(projectId) && !isCharacterSheet && (mode === 'T2I' || (mode === 'RGBA' && references.length === 0));
   useEffect(() => {
     if (!projectId || !inheritsProject) { setVisualFacts(null); return; }
     let alive = true;
@@ -435,7 +441,7 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
     return () => window.clearInterval(interval);
   }, [tasksLoading, busy, hasPendingTask, refreshTasks]);
   useEffect(() => {
-    window.localStorage.setItem(draftStorageKey, JSON.stringify({
+    (opening ? window.sessionStorage : window.localStorage).setItem(draftStorageKey, JSON.stringify({
       mode, title, prompt, category, width, height, candidateCount, transparent, references, maskMedia, targetAssetId,
       styleLoras, stylePreset, characterSheet, characterSheetNote,
       imageEngine, refinerDenoise, mossVariant, mossFast, mossSheet,
@@ -689,6 +695,17 @@ function ImageWorkshop({ capabilities, onNavigate, onValidated, onOpenImageSetup
   return <div className="asset-workshop-layout">
     <section className="asset-card asset-workshop-form" ref={formRef} aria-label="图片创作表单">
       <div className="asset-card-heading"><div><div className="asset-eyebrow">图片工坊</div><h2>创作一组可审核的图片候选</h2><p>原图和参考图会保留来源，生成任务刷新后仍可查看。</p></div></div>
+      {opening && <div className="asset-capability-next" role="note" aria-label="开场图来源">
+        {opening.context ? <><b>{opening.context.shot} · 开场图草稿</b>
+          <p>核对站位、视线、持物手和光向后再生成。候选不会自动替换原图；审核采用后，回原作品页绑定。</p>
+          {opening.context.references.some(r => !r.version_id) && <div>
+            以下原图仅供核对，尚无可在工坊复用的素材库版本，不会作为生图输入：
+            {opening.context.references.filter(r => !r.version_id).map((r, index) =>
+              <span key={r.media_url + ':' + index}>{r.media_url && <ImagePreview thumbnail={r.media_url} original={r.media_url}
+                label={r.label} buttonClassName="shot-opening-preview" />} {r.label} </span>)}
+            如需参与生图，请先按原素材库流程收藏、审核并采用。
+          </div>}</> : <p>没有找到此镜头的草稿。请从原作品的镜头重新打开；不会读取其他作品的草稿。</p>}
+      </div>}
       <div className="asset-mode-grid asset-engine-picker" role="group" aria-label="图像引擎">
         <button type="button" className={!isMoss ? 'active' : ''} aria-pressed={!isMoss} disabled={busy}
           onClick={() => selectEngine('qwen_image_2_1')}>Qwen-Image 2.1 标准</button>

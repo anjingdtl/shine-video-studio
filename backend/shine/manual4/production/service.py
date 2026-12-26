@@ -11,6 +11,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from shine.foundation.grouped_continuity import (
+    boundary_revision_digest,
+    derive_group_projection,
+)
 from shine.foundation.h3 import (
     LMS_SECOND_PASS_RECIPE,
     MAX_AUDIO_SLOTS,
@@ -222,18 +226,108 @@ def _m4_visible_characters(shot: M4Shot, manifest: list[dict[str, Any]]) -> list
     return names
 
 
+def resolve_m4_opening_guide(
+    manifest: list[dict[str, Any]],
+    frame_roles: dict[str, str] | None,
+    *,
+    mode: str,
+    holds_tail: bool,
+) -> dict[str, Any]:
+    """Resolve a user-bound opening first-frame guide once for state, preview and freeze.
+
+    ``slot`` is 1-based in the worker's real image upload order (non-continuity ``use_as == "image"``
+    entries of the frozen manifest, identical to ``image_slot`` and ``reference_image_N``). The
+    image stays in Ref2VA ``ref_images`` too, so ``<Subject k>`` / ``<Picture k>`` labels never shift.
+    Multiple images competing for ``first_frame`` in a non-holding Ref2VA shot yield a named conflict
+    instead of silently picking the first one. FL2VA-family modes keep native keyframe semantics
+    (``MiniMaxH3ImageToVideo``), never Ref2VA AddGuide mixing.
+    """
+    roles = frame_roles if isinstance(frame_roles, dict) else {}
+    images = [m for m in manifest if m.get("use_as") == "image" and not m.get("is_continuity_slot")]
+    candidates: list[dict[str, Any]] = []
+    for slot, item in enumerate(images, 1):
+        vid = str(item.get("asset_version_id") or "")
+        if roles.get(vid) == "first_frame":
+            candidates.append(
+                {
+                    "slot": slot,
+                    "asset_version_id": vid,
+                    "h3_label": item.get("h3_label"),
+                    "image_slot": item.get("image_slot"),
+                }
+            )
+    # An explicit first-frame intent whose picture is no longer bound is named, never dropped:
+    # the person asked for a guide and would otherwise get an unguided take with no word about it.
+    bound_ids = {str(m.get("asset_version_id") or "") for m in images}
+    unbound_first = sorted(
+        vid for vid, role in roles.items() if role == "first_frame" and vid and vid not in bound_ids
+    )
+    slot_out: int | None = None
+    conflict: dict[str, Any] | None = None
+    suppressed_reason: str | None = None
+    if not candidates and unbound_first and mode == "Ref2VA":
+        conflict = {
+            "code": "M4_GUIDE_ASSET_UNBOUND",
+            "message": "指定为首帧引导的图片已不在本镜的绑定图片里：请重新绑定这张图，或清掉它的首帧用途。",
+            "missing_asset_version_ids": unbound_first,
+        }
+    if candidates:
+        if mode == "Ref2VA" and not holds_tail:
+            if len(candidates) == 1:
+                slot_out = int(candidates[0]["slot"])
+            else:
+                conflict = {
+                    "code": "M4_GUIDE_MULTIPLE_CANDIDATES",
+                    "message": "多张图片同时标记为首帧引导，请只保留一张引导图，或把其余改为普通参考。",
+                    "candidates": candidates,
+                }
+        elif holds_tail:
+            suppressed_reason = "latent_hold"
+        else:
+            suppressed_reason = f"native_mode:{mode}"
+    return {
+        "slot": slot_out,
+        "asset_version_id": candidates[0]["asset_version_id"] if slot_out is not None else None,
+        "placement": "guide_frame_0" if slot_out is not None else "reference",
+        "requested_placement": "guide_frame_0" if candidates else "reference",
+        "h3_label": candidates[0]["h3_label"] if slot_out is not None else None,
+        "first_frame_candidates": candidates,
+        "conflict": conflict,
+        "suppressed_reason": suppressed_reason,
+    }
+
+
 def _explicit_ref2va_first_frame_slot(
     manifest: list[dict[str, Any]], frame_roles: dict[str, str], *, mode: str, holds_tail: bool,
 ) -> int | None:
     """Resolve a user-bound opening image in the worker's frozen image upload order."""
-    if mode != "Ref2VA" or holds_tail:
-        return None
-    images = (m for m in manifest if m.get("use_as") == "image" and not m.get("is_continuity_slot"))
-    return next(
-        (slot for slot, item in enumerate(images, 1)
-         if frame_roles.get(str(item.get("asset_version_id"))) == "first_frame"),
-        None,
-    )
+    return resolve_m4_opening_guide(manifest, frame_roles, mode=mode, holds_tail=holds_tail)["slot"]
+
+
+def m4_boundary_token_entries(shots: list[M4Shot]) -> list[dict[str, Any]]:
+    """Effective ordered boundary facts hashed into ``boundary_revision``."""
+    entries: list[dict[str, Any]] = []
+    for s in shots:
+        override, frame_roles, _tail_cm = _m4_shot_mode_settings(s)
+        entries.append(
+            {
+                "id": s.id,
+                "shot_code": s.shot_code,
+                "episode_id": s.episode_id,
+                "shot_no": s.shot_no,
+                "revision": s.revision,
+                "continuity_mode": s.continuity_mode,
+                "anchor_shot_id": s.anchor_shot_id,
+                "carry_prev_tail": bool(s.carry_prev_tail),
+                "generation_mode_override": override,
+                "frame_roles": frame_roles,
+            }
+        )
+    return entries
+
+
+def m4_boundary_revision(shots: list[M4Shot]) -> str:
+    return boundary_revision_digest(m4_boundary_token_entries(shots))
 
 
 def _resolve_m4_shot_mode(
@@ -411,6 +505,12 @@ def get_production_state(
                 next_shot_code=(next_sh.shot_code if next_sh is not None else None),
             )
             guide_slot = shot_continuity_guide_slot(m4_db, sh, manifest)
+            opening_guide = resolve_m4_opening_guide(
+                manifest,
+                frame_roles,
+                mode=mode_res.mode.value,
+                holds_tail=bool(mode_res.holds_tail_latent),
+            )
             revs = prompts_by_shot.get(sh.id, [])
             frozen = next((r for r in revs if r.status == "FROZEN"), None)
             draft = next((r for r in revs if r.status == "DRAFT"), None)
@@ -479,6 +579,10 @@ def get_production_state(
                     "anchor_shot_id": sh.anchor_shot_id,
                     "carry_prev_tail": bool(sh.carry_prev_tail),
                     "blocking_anchor": str(sh.blocking_anchor or ""),
+                    "first_frame_guide_slot": opening_guide["slot"],
+                    "opening_guide": opening_guide,
+                    "latent_hold_frames": int(TAIL_LATENT_FRAMES if mode_res.holds_tail_latent else 0),
+                    "pre_roll_s": 0.0,
                     "stage1_source_prompt": seed_text or None,
                     "stage1_prompt_origin": (
                         seed_origin if seed_origin in {"source_prompt", "storyboard_summary"} else None
@@ -498,6 +602,28 @@ def get_production_state(
                 }
             )
         for ep in episodes:
+            ep_shot_dicts = shots_by_ep.get(ep.id, [])
+            proj = derive_group_projection(
+                [
+                    {
+                        "shot_key": d["id"],
+                        "shot_code": d["shot_code"],
+                        "reads_tail": bool(d["latent_hold_frames"]),
+                        "has_source": bool(d["latent_hold_frames"]),
+                        "uses_prev_still": d["continuity_mode"] == "same_scene_cut",
+                        "uses_prev_video": bool(d["continuity_mode"] == "same_scene_cut" and d["carry_prev_tail"]),
+                        "source_kind": (
+                            "same_scene_anchor_and_tail"
+                            if d["continuity_mode"] == "same_scene_cut" and d["carry_prev_tail"]
+                            else "same_scene_anchor" if d["continuity_mode"] == "same_scene_cut" else ""
+                        ),
+                        "opening_note": "引导第 0 帧" if d.get("first_frame_guide_slot") is not None else "",
+                    }
+                    for d in ep_shot_dicts
+                ]
+            )
+            for d, g in zip(ep_shot_dicts, proj, strict=True):
+                d["continuity_group"] = g
             episodes_data.append(
                 {
                     "id": ep.id,
@@ -505,7 +631,7 @@ def get_production_state(
                     "episode_code": ep.episode_code,
                     "title": ep.title,
                     "planned_total_seconds": ep.planned_total_seconds,
-                    "shots": shots_by_ep.get(ep.id, []),
+                    "shots": ep_shot_dicts,
                 }
             )
 
@@ -572,6 +698,7 @@ def get_production_state(
     ]
     return {
         "confirmed_revision": {"id": confirmed.id, "revision": confirmed.revision} if confirmed else None,
+        "boundary_revision": m4_boundary_revision(list(shots)) if confirmed else None,
         "promoted_assets": promoted_assets,
         "episodes": episodes_data,
         "runs": [
@@ -1037,6 +1164,31 @@ def _build_snapshot_payload(
             if idx_c + 1 < len(all_confirmed_shots) and all_confirmed_shots[idx_c + 1].episode_id == csh.episode_id
             else None
         )
+    group_by_shot_id: dict[str, dict[str, Any]] = {}
+    by_ep_for_group: dict[str, list[M4Shot]] = {}
+    for csh in all_confirmed_shots:
+        by_ep_for_group.setdefault(csh.episode_id, []).append(csh)
+    for ep_rows in by_ep_for_group.values():
+        proj = derive_group_projection(
+            [
+                {
+                    "shot_key": s.id,
+                    "shot_code": s.shot_code,
+                    "reads_tail": s.continuity_mode == "last_frame",
+                    "has_source": idx_e > 0,
+                    "uses_prev_still": s.continuity_mode == "same_scene_cut",
+                    "uses_prev_video": bool(s.continuity_mode == "same_scene_cut" and s.carry_prev_tail),
+                    "source_kind": (
+                        "same_scene_anchor_and_tail"
+                        if s.continuity_mode == "same_scene_cut" and s.carry_prev_tail
+                        else "same_scene_anchor" if s.continuity_mode == "same_scene_cut" else ""
+                    ),
+                }
+                for idx_e, s in enumerate(ep_rows)
+            ]
+        )
+        for s, g in zip(ep_rows, proj, strict=True):
+            group_by_shot_id[s.id] = g
 
     normalized_upscale = _normalize_upscale_config(upscale)
     try:
@@ -1329,9 +1481,33 @@ def _build_snapshot_payload(
         if motion_loras:
             tela_shots_with_motion_loras.append(sh.shot_code)
 
-        guide_slot = _explicit_ref2va_first_frame_slot(
+        opening_guide = resolve_m4_opening_guide(
             manifest, frame_roles, mode=shot_mode, holds_tail=bool(hold_frames),
         )
+        if opening_guide["conflict"] is not None:
+            raise HTTPException(
+                422,
+                {
+                    **opening_guide["conflict"],
+                    "shot_id": sh.id,
+                    "shot_code": sh.shot_code,
+                },
+            )
+        guide_slot = opening_guide["slot"]
+        if guide_slot is not None and str(eff_accelerator_id or "") == "pika6":
+            raise HTTPException(
+                422,
+                {
+                    "code": "PIKA_REF2VA_UNSUPPORTED",
+                    "shot_id": sh.id,
+                    "shot_code": sh.shot_code,
+                    "message": (
+                        f"镜头 {sh.shot_code} 的 Pika 6步只开放普通图片参考及钉住续写，不支持额外指定首帧引导；"
+                        "请将首帧改为普通参考，或改用 PDD8 / native20。"
+                    ),
+                    "options": ["use_reference", "switch_accelerator_pdd8", "switch_accelerator_native20"],
+                },
+            )
         if guide_slot is not None:
             tela_shots_needing_frame_guide.append(sh.shot_code)
         tail_inputs: dict[str, Any] = {
@@ -1485,6 +1661,8 @@ def _build_snapshot_payload(
                 "strategy_warnings": list(projection.warnings),
                 "frame_roles": frame_roles,
                 **({"first_frame_guide_slot": guide_slot} if guide_slot is not None else {}),
+                "opening_guide": {**opening_guide, "slot": guide_slot},
+                "continuity_group": group_by_shot_id.get(sh.id),
                 "tail_continuity_mode": tail_cm,
                 "uses_continuity_first_frame": bool(mode_res.uses_continuity_first_frame),
                 "uses_continuity_last_frame": bool(mode_res.uses_continuity_last_frame),

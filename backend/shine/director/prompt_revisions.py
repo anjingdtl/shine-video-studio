@@ -619,6 +619,21 @@ def _prompt_preview_body(db, project, shot: Shot):
     return CreateJob(shot_id=shot.id, strategy=template.model_dump(mode="json"))
 
 
+def _opening_guide(db, shot: Shot, plan) -> dict[str, Any]:
+    """The shot's explicit first-frame guide and the named reasons it cannot be honoured.
+
+    Nothing is derived for a shot nobody chose a guide for: an ordinary picture stays ordinary.
+    """
+    from shine.director.streamline import opening_guide_view
+
+    if not getattr(plan, "opening_placements", None):
+        return {"slot": None, "blockers": []}
+    try:
+        return opening_guide_view(db, shot, plan)
+    except Exception:  # noqa: BLE001 - a bad binding is the table's and the request's to name
+        return {"slot": None, "blockers": []}
+
+
 def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False) -> dict[str, Any]:
     """The prompt a person would edit: the compiler's preview plus the frozen row."""
     # The timeline the prompt is written on: a continued shot's sits behind its held tail, so the
@@ -641,6 +656,10 @@ def shot_prompt_view(db, project, shot: Shot, *, compiler_preview: bool = False)
         "motion_lora_preset": spec.motion_lora_preset,
         "tail_continuity_mode": spec.tail_continuity_mode or "auto",
         "next_first_frame_source": next_first_info,
+        # What the person chose for this shot's opening picture, and whether it can be honoured:
+        # read off the plan, so the editor shows it before any request is attempted.
+        "opening_placements": dict(spec.opening_placements or {}),
+        "opening_guide": _opening_guide(db, shot, _spec_of(shot)),
         "mode_resolution": None,
     }
     try:

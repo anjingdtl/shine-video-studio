@@ -2906,7 +2906,7 @@ def _run_tela_job(
         H3ExecutionError,
         H3ExecutionRequest,
         H3ReferenceInput,
-        continuity_first_frame_guide_slot,
+        resolve_ref2va_first_frame_guide_slot,
     )
     from shine.media.artifacts import safe_asset_path
     from shine.media.output_layout import output_root
@@ -2981,7 +2981,10 @@ def _run_tela_job(
             tela_runtime=frozen_runtime if mie else None,
             frozen_graph_sha256=request.workflow_profile_hash if mie else None,
             first_frame_guide_slot=(
-                continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
+                resolve_ref2va_first_frame_guide_slot(
+                    manifest, request.shot_spec.continuity.mode.value,
+                    generation_mode="Ref2VA", holds_tail=held_ref is not None,
+                )
                 if mie and held_ref is None else None
             ),
             dialogue=[line.model_dump(mode="json") for line in request.shot_spec.dialogue] if mie else [],
@@ -3344,13 +3347,13 @@ def _run_comfy_job(
             H3ExecutionError,
             StyleLoraError,
             compile_h3_graph,
-            continuity_first_frame_guide_slot,
             decide_low_vram_attention,
             evaluate_style_lora_selection,
             is_low_vram_guard_variant,
             render_reference_counts,
             request_tail_inputs,
             resolve_frozen_graph_execution_form,
+            resolve_ref2va_first_frame_guide_slot,
         )
         from shine.strategy import GenerationStrategy
 
@@ -3427,7 +3430,12 @@ def _run_comfy_job(
             guide_slot = (
                 None
                 if is_fl2va_job
-                else continuity_first_frame_guide_slot(manifest, request.shot_spec.continuity.mode.value)
+                else resolve_ref2va_first_frame_guide_slot(
+                    manifest,
+                    request.shot_spec.continuity.mode.value,
+                    generation_mode=shot_mode,
+                    holds_tail=(request.hold_latent is not None),
+                )
             )
             # The tail arguments come from the frozen request itself, so the graph compiled here is
             # the one the request builder recorded the hash of.  Saving a tail and holding one are

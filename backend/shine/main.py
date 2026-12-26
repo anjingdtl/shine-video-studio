@@ -1017,15 +1017,24 @@ def create_app(
         return jsonable_encoder([_asset_data(asset) for asset in assets])
 
     @app.get("/api/v1/assets/{asset_id}/media")
-    def asset_media(asset_id: str, db: DBSession) -> FileResponse:
-        """Serve one uploaded master so the workbench can show a thumbnail."""
+    def asset_media(asset_id: str, db: DBSession, view_sha256: str | None = None) -> FileResponse:
+        """Serve this asset's original bytes, or its scoped, already indexed single-angle scene plate."""
         asset = db.get(Asset, asset_id)
         if not asset:
             raise HTTPException(status_code=404, detail="Asset not found")
-        path = safe_asset_path(_asset_root(db), asset.storage_path)
+        storage = asset.storage_path
+        if view_sha256 is not None:
+            from shine.asset_center.scene_sheet import find_scene_sheet_view_by_sha
+
+            view = find_scene_sheet_view_by_sha(asset.provenance, view_sha256)
+            if view is None:
+                raise HTTPException(status_code=404, detail="Scene angle is not part of this asset")
+            storage = view[1]["storage_path"]
+        path = safe_asset_path(_asset_root(db), storage)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Asset file is missing on disk")
-        return FileResponse(path, media_type=asset.content_type, headers={"Cache-Control": "no-store"})
+        return FileResponse(path, media_type=None if view_sha256 is not None else asset.content_type,
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/assets/{asset_id}/thumbnail")
     def asset_thumbnail(asset_id: str, request: Request, db: DBSession):

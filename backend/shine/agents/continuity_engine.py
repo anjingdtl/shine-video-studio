@@ -2308,6 +2308,75 @@ def resolve_board_preroll_s(
     return round(min(3.0, max(0.0, val)), 3)
 
 
+def _explicit_group_boundary(
+    verdict: BoardVerdict, view: ShotView, shots: list[dict[str, Any]],
+    *, has_predecessor: bool, default_preroll_s: float,
+) -> bool:
+    """Consume a planned boundary once, before the default policy and its warnings."""
+    shot = shots[view.index]
+    locked = bool(shot.get("boundary_locked"))
+    raw = shot.get("boundary_intent")
+    if raw is None and not locked:
+        return False
+
+    from shine.foundation.grouped_continuity import normalize_boundary_intent
+    from shine.h3.grouped_boundary import normalize_7stage_continuity
+
+    cont = shot.get("continuity") if isinstance(shot.get("continuity"), dict) else {}
+    kind = shot.get("boundary_kind") or cont.get("boundary_kind")
+    if locked:
+        # A proposal never takes precedence over an explicitly locked relation.
+        raw = shot.get("continuity_mode") or cont.get("mode") or raw
+    try:
+        intent = normalize_boundary_intent(raw)
+    except ValueError:
+        # Unrecognized board hints are not instructions to sever the chain.
+        return False
+    if intent not in {"continue", "internal_cut", "independent", "same_scene_cut"}:
+        return False
+    if intent == "internal_cut":
+        intent, kind = "continue", "internal_cut"
+    if intent != "independent" and view.index == 0 and not has_predecessor:
+        verdict.warnings.append({"code": "CONTINUATION_IGNORED_WITHOUT_PREDECESSOR", "shot_id": view.id})
+        intent = "independent"
+    if intent == "continue" and view.index > 0:
+        prev = str(shots[view.index - 1].get("location") or "").strip()
+        here = str(shot.get("location") or "").strip()
+        if prev and here and prev != here:
+            verdict.warnings.append({"code": "CONTINUATION_IGNORED_ON_LOCATION_CHANGE",
+                                     "shot_id": view.id, "from": prev, "to": here})
+            intent = "independent"
+    try:
+        boundary = normalize_7stage_continuity(
+            None, intent=intent, boundary_kind=kind,
+            pre_roll_s=shot.get("pre_roll_s", cont.get("pre_roll_s")),
+            default_internal_cut_preroll_s=default_preroll_s,
+            anchor_shot_id=shot.get("anchor_shot_id", cont.get("anchor_shot_id")),
+            carry_prev_tail=shot.get("carry_prev_tail", cont.get("carry_prev_tail")),
+        )
+    except (TypeError, ValueError):
+        return False
+    view.mode = boundary.mode.value
+    view.motivation = str(shot.get("transition_motivation") or "")
+    view.blocking_anchor = str(shot.get("blocking_anchor") or cont.get("blocking_anchor") or "").strip()
+    view.boundary_kind = boundary.boundary_kind or view.mode
+    view.pre_roll_s = float(boundary.pre_roll_s or 0.0)
+    view.anchor_shot_id = boundary.anchor_shot_id
+    view.carry_prev_tail = bool(boundary.carry_prev_tail)
+    entry: dict[str, Any] = {
+        "shot_id": view.id, "mode": view.mode, "boundary_kind": view.boundary_kind,
+        "motivation": view.motivation, "grouped_boundary": True,
+    }
+    if view.mode == "last_frame":
+        entry["pre_roll_s"] = view.pre_roll_s
+    elif view.mode == "same_scene_cut":
+        entry["carry_prev_tail"] = view.carry_prev_tail
+        if view.anchor_shot_id:
+            entry["anchor_shot_id"] = view.anchor_shot_id
+    verdict.boundaries.append(entry)
+    return True
+
+
 def _decide_boundaries(
     verdict: BoardVerdict,
     views: list[ShotView],
@@ -2319,10 +2388,27 @@ def _decide_boundaries(
     pre_roll_s: float = DEFAULT_INTERNAL_CUT_PREROLL_S,
 ) -> None:
     """The mode of every boundary, from the director's stated reason."""
+    def grouped(view: ShotView, count: int) -> int | None:
+        if not _explicit_group_boundary(
+            verdict, view, shots, has_predecessor=has_predecessor, default_preroll_s=pre_roll_s,
+        ):
+            return None
+        if view.mode != "last_frame":
+            return 0
+        count += 1
+        if count >= 3:
+            verdict.warnings.append({"code": "CONTINUATION_CHAIN_LONG", "shot_id": view.id,
+                                     "consecutive_last_frame": count})
+        return count
+
     if policy == CONTINUITY_POLICY_CONTINUOUS_INTERNAL_CUT:
         consecutive_continuous = 0
         eff_preroll = round(max(0.0, float(pre_roll_s)), 3)
         for view in views:
+            explicit = grouped(view, consecutive_continuous)
+            if explicit is not None:
+                consecutive_continuous = explicit
+                continue
             cur_shot = shots[view.index]
             motivation = str(cur_shot.get("transition_motivation") or "")
             raw_cont = cur_shot.get("continuity")
@@ -2460,6 +2546,12 @@ def _decide_boundaries(
     prev_same_scene_view: ShotView | None = None
 
     for view in views:
+        explicit = grouped(view, consecutive_last_frame)
+        if explicit is not None:
+            consecutive_last_frame = explicit
+            if view.mode == "same_scene_cut":
+                prev_same_scene_view = view
+            continue
         cur_shot = shots[view.index]
         motivation = str(cur_shot.get("transition_motivation") or "")
         explicit_mode = str(

@@ -528,6 +528,8 @@ def assemble_episode_delivery(
 
     overrides = dict(job_overrides or {})
     clips_with_dialogue: list[tuple[M4ClipSpec, list[dict[str, Any]], M4Job]] = []
+    overlap_trimmed_by_clip: list[bool] = []
+    prev_chosen_job: M4Job | None = None
     fresh_by_shot, frozen_by_shot = _fresh_passed_jobs_by_shot(m4_db, project.id, shots)
     for sh in shots:
         chosen: M4Job | None = None
@@ -564,19 +566,30 @@ def assemble_episode_delivery(
             )
         dur = float(chosen.measured_duration_s or sh.target_seconds)
         # A take that continues the previous shot opens with that shot's real tail (kept as
-        # latents so the join adds no generation); it was already shown, so it is cut here.
+        # latents so the join adds no generation); it was already shown, so it is cut here --
+        # but only when the immediately preceding clip in this EDL is that exact source job.
+        # An independent group start (or a reordered/subset placement without its source right
+        # before it) never has its opening overlap trimmed away.
+        hold_overlap = int(chosen.hold_overlap_frames or 0)
+        overlap_trimmed = bool(
+            hold_overlap > 0
+            and prev_chosen_job is not None
+            and chosen.previous_job_id == prev_chosen_job.id
+        )
         clip = M4ClipSpec(
             job_id=chosen.id,
             shot_id=sh.id,
             shot_code=sh.shot_code,
             storage_path=chosen.output_storage_path,
             expected_sha256=chosen.output_sha256,
-            in_s=float(chosen.hold_overlap_frames or 0) / 24.0,
+            in_s=(float(hold_overlap) / 24.0) if overlap_trimmed else 0.0,
             out_s=dur,
             target_width=int(chosen.measured_width or 1344),
             target_height=int(chosen.measured_height or 768),
         )
         clips_with_dialogue.append((clip, list(sh.dialogue or []), chosen))
+        overlap_trimmed_by_clip.append(overlap_trimmed)
+        prev_chosen_job = chosen
 
     font_size = clamp_m4_subtitle_font_size(subtitle_font_size)
     srt_text = build_episode_srt([(c, d) for c, d, _j in clips_with_dialogue]) if include_subtitles else ""
@@ -590,6 +603,7 @@ def assemble_episode_delivery(
             "sha256": c.expected_sha256,
             "in_s": c.in_s,
             "out_s": c.out_s,
+            "overlap_trimmed": overlap_trimmed_by_clip[idx],
         }
         for idx, (c, _d, _j) in enumerate(clips_with_dialogue)
     ]

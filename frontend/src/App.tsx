@@ -114,7 +114,7 @@ function resolveHash(hash: string): {
     return { ui: 'director', page: 'creative', m4Stage: valid.includes(stageRaw) ? stageRaw : 'storyboard' };
   }
   if (raw.startsWith('a/')) {
-    const page = raw.slice(2) as AssetCenterPage;
+    const page = raw.slice(2).split('?')[0] as AssetCenterPage;
     const pages: AssetCenterPage[] = ['home', 'images', 'voices', 'library', 'assignments'];
     return { ui: 'assets', page: 'projects', assetPage: pages.includes(page) ? page : 'home' };
   }

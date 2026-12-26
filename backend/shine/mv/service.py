@@ -40,6 +40,7 @@ from shine.foundation.delivery_format import (
     DELIVERY_FORMAT_LOSSLESS_MKV,
     DELIVERY_FORMAT_PRORES_MOV,
 )
+from shine.foundation.grouped_continuity import derive_group_projection
 from shine.foundation.h3 import (
     StyleLoraConfig,
     StyleLoraError,
@@ -419,6 +420,34 @@ def _segment_performance_facts(
             "off_screen": has_off_screen,
         })
     return {"phrases": phrases}
+
+
+def _mv_group_for(seg: MVSegment, all_segs: list[MVSegment]) -> dict[str, Any]:
+    """Derive group/chain projection from the full ordered timeline (never a filtered subset)."""
+    ordered = sorted(all_segs, key=lambda s: (int(s.ordinal), int(s.start_sample)))
+    rows = []
+    for idx, s in enumerate(ordered):
+        mode = s.continuity_mode
+        rows.append(
+            {
+                "shot_key": s.segment_key,
+                "shot_code": f"{idx + 1:02d}",
+                "reads_tail": mode == "latent_hold",
+                "has_source": idx > 0,
+                "uses_prev_still": mode == "internal_cut",
+                "uses_prev_video": mode == "video_context",
+                "source_kind": (
+                    "video_context" if mode == "video_context"
+                    else "internal_cut" if mode == "internal_cut"
+                    else ""
+                ),
+                "locked": bool(s.locked_by_user),
+            }
+        )
+    for g in derive_group_projection(rows):
+        if g["shot_key"] == seg.segment_key:
+            return g
+    return {}
 
 
 def _director_plan(seg: MVSegment) -> dict[str, Any] | None:
@@ -1692,10 +1721,20 @@ def _create_timeline_revision(
             cont_mode = "independent"
 
         cont_src = raw.get("continuity_source_segment_key")
-        if cont_mode == "independent":
+        if cont_mode == "independent" or not created_segs:
             cont_src = None
-        elif not cont_src and span.ordinal > 1:
+        elif cont_mode == "latent_hold":
+            # Pinned latent hold always continues the immediate predecessor in the full ordered
+            # timeline: a stale key from merge/reorder must never pull another group's tail.
             cont_src = created_segs[-1].segment_key
+        else:
+            # video_context / internal_cut keep an explicit prior source only when it still
+            # exists before this segment; dangling, self or forward keys are repaired to neighbour.
+            prior_keys = {s.segment_key for s in created_segs}
+            if not cont_src or str(cont_src) not in prior_keys:
+                cont_src = created_segs[-1].segment_key
+            else:
+                cont_src = str(cont_src)
 
         old_seg = old_by_key.get(seg_key)
         same_clock = old_seg is not None and (
@@ -4060,6 +4099,7 @@ def get_mv_workspace_overview(
                         "audio_lock_mode": s.audio_lock_mode,
                         "continuity_mode": s.continuity_mode,
                         "continuity_source_segment_key": s.continuity_source_segment_key,
+                        "continuity_group": _mv_group_for(s, segs),
                         "prompt_text": s.prompt_text,
                         "compiled_prompt_text": s.compiled_prompt_text,
                         "compiled_prompt_sha256": s.compiled_prompt_sha256,

@@ -6,6 +6,8 @@ export type ImagePreviewProps = {
   label: string;
   buttonClassName?: string;
   imgClassName?: string;
+  /** 只用于开场构图核对。缩略图按目标中心裁切，放大仍展示原图。 */
+  openingFrame?: { width: number; height: number };
 };
 
 /**
@@ -20,6 +22,7 @@ export function ImagePreview({
   label,
   buttonClassName = 'media-preview-button',
   imgClassName,
+  openingFrame,
 }: ImagePreviewProps) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -50,7 +53,9 @@ export function ImagePreview({
       <button
         type="button"
         className={buttonClassName}
-        title={`点击放大预览：${label}`}
+        title={openingFrame
+          ? `中心裁切预览 · ${openingFrame.width}×${openingFrame.height} · 点击查看原图`
+          : `点击放大预览：${label}`}
         aria-label={`放大查看 ${label}`}
         onClick={() => setOpen(true)}
       >
@@ -61,6 +66,11 @@ export function ImagePreview({
             src={thumbnail}
             alt={label}
             className={imgClassName}
+            style={openingFrame ? {
+              width: openingFrame.width > openingFrame.height ? 144 : 78,
+              height: 'auto', aspectRatio: `${openingFrame.width} / ${openingFrame.height}`,
+              objectFit: 'cover', objectPosition: 'center',
+            } : undefined}
             loading="lazy"
             decoding="async"
             onError={() => setFailed(true)}

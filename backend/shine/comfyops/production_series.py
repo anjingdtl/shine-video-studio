@@ -74,14 +74,16 @@ def _items(db, series_id: str) -> list[ProductionSeriesItem]:
     )
 
 
-def _item_public(item: ProductionSeriesItem, job: Job | None) -> dict[str, Any]:
+def _item_public(
+    item: ProductionSeriesItem, job: Job | None, *, mode: str | None = None,
+) -> dict[str, Any]:
     return {
         "id": item.id,
         "shot_id": item.shot_id,
         "position": item.position,
         "status": item.status,
         "job_id": item.job_id,
-        "continuity_mode": item.continuity_mode,
+        "continuity_mode": mode or item.continuity_mode,
         "failure_code": item.failure_code,
         "job_status": job.status if job is not None else None,
         "job_artifact_id": job.artifact_id if job is not None else None,
@@ -118,7 +120,8 @@ def series_public(db, series: ProductionSeries) -> dict[str, Any]:
         "created_at": series.created_at.isoformat() if series.created_at else None,
         "started_at": series.started_at.isoformat() if series.started_at else None,
         "finished_at": series.finished_at.isoformat() if series.finished_at else None,
-        "items": [_item_public(item, jobs.get(item.job_id or "")) for item in items],
+        "items": [_item_public(item, jobs.get(item.job_id or ""), mode=_item_mode(db, item))
+                  for item in items],
     }
 
 
@@ -127,6 +130,20 @@ def _continuity_mode(shot: Shot) -> str:
         return str(ShotSpec.model_validate(shot.spec).continuity.mode.value)
     except Exception:
         return "cut"
+
+
+def _item_mode(db: Any, item: ProductionSeriesItem, shot: Shot | None = None) -> str:
+    """The item's live relation to its predecessor, read off the shot.
+
+    ``item.continuity_mode`` is the relation as it was when the series was built.  A person
+    can still move a boundary before the take is created, so every decision about sources
+    reads the shot itself; the stored copy only stands in for a shot that is gone.
+    """
+    if shot is None:
+        shot = db.get(Shot, item.shot_id)
+    if shot is None:
+        return str(item.continuity_mode or "cut")
+    return _continuity_mode(shot)
 
 
 def _effective_spec(
@@ -1080,7 +1097,7 @@ def _next_runnable_item(db, series_id: str) -> tuple[ProductionSeriesItem | None
             item.status = "BLOCKED"
             item.failure_code = job.failure_code or "SERIES_SHOT_NEEDS_REVIEW"
             continue
-        if item.continuity_mode != "cut":
+        if _item_mode(db, item) != "cut":
             blocked_by_dep = False
             for _role_slot, dep_item, _dep_shot_id, _explicit_job in _source_items(db, item, items):
                 if dep_item is not None:
@@ -1142,7 +1159,7 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
         if item.job_id:
             return item.job_id
         project_id = series.project_id
-        if item.continuity_mode != "cut":
+        if _item_mode(db, item, shot) != "cut":
             sources = _resolve_item_sources(db, series, item, shot)
             source_slots = [(role_slot, src.id) for role_slot, src in sources]
             spec = ShotSpec.model_validate(shot.spec)
@@ -1204,7 +1221,7 @@ def _create_item_job(session_factory, series_id: str, item_id: str, *, settings,
         previous_shot_id = None
         anchor_job_id = None
         anchor_shot_id = None
-        if item.continuity_mode != "cut":
+        if _item_mode(db, item, shot) != "cut":
             sources = _resolve_item_sources(db, series, item, shot)
             if [(slot, src.id) for slot, src in sources] != source_slots:
                 raise HTTPException(409, "PRODUCTION_SERIES_SOURCE_CHANGED")
@@ -2092,7 +2109,7 @@ def peek_series_resume_plan(db, series: ProductionSeries) -> dict[str, Any]:
         if job is not None and job.status in {"FAILED", "NEEDS_REVIEW"}:
             blocked_items.append(item)
             continue
-        if item.continuity_mode != "cut":
+        if _item_mode(db, item) != "cut":
             dep_blocked = False
             for _role_slot, dep_item, _dep_shot_id, _explicit_job in _source_items(db, item, items):
                 if dep_item is not None:

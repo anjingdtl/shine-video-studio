@@ -40,7 +40,7 @@ import { describeBlocker, type ErrorActionTarget } from '../errorActions';
 import { GuideTip } from './GuideTip';
 import { ArmedButton } from './ArmedButton';
 import { RequiredAction } from './RequiredAction';
-import { rememberShootStrategy, storedShootStrategy } from '../productionProfile';
+import { rememberShootStrategy, shootFrameSelection, storedShootStrategy } from '../productionProfile';
 import { buildSecondPass, lmsDefaultStrength, readSecondPassMode, secondPassLabel, SecondPassSelector } from '../shared/SecondPassSelector';
 
 function packageBlockers(error: unknown) {
@@ -277,8 +277,8 @@ export function DirectorShootPanel({ projectId, overview, demo, mode, refreshEpo
   const [acceleratorId, setAcceleratorId] = useState(typeof stored?.acceleratorId === 'string' ? stored.acceleratorId : 'native20');
   // 画幅/分辨率在七阶段里只有这一个控制节点：产出 OutputSpec 宽高，
   // 随开拍冻结进导演包，派发读同一份 binding.output。
-  const [orientation, setOrientation] = useState<Orientation>(stored?.orientation === 'portrait' ? 'portrait' : 'landscape');
-  const [resolutionScale, setResolutionScale] = useState(typeof stored?.resolutionScale === 'number' ? stored.resolutionScale : 1.0);
+  const [orientation, setOrientation] = useState<Orientation>(shootFrameSelection(stored).orientation);
+  const [resolutionScale, setResolutionScale] = useState(shootFrameSelection(stored).resolutionScale);
   const [secondPassMode, setSecondPassMode] = useState(() => readSecondPassMode(stored?.secondPassMode, stored?.secondPass === true));
   // 没人选过强度时取服务端选项矩阵里的默认值（唯一定义在后端合同），前端不另写一个数。
   const [lmsStrengthChoice, setLmsStrengthChoice] = useState<number | null>(() => chosenLmsStrength(stored));

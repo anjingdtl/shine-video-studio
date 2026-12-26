@@ -22,6 +22,11 @@ from shine.manual4.api.deps import (
 from shine.manual4.api.deps import (
     require_m4_project as _project,
 )
+from shine.manual4.production.continuity import (
+    apply_m4_boundary_changes,
+    preview_m4_boundary_changes,
+    suggest_m4_boundary_grouping,
+)
 from shine.manual4.production.service import (
     control_production_run,
     create_production_run,
@@ -186,6 +191,112 @@ def m4_update_shot_options(
     m4_db.commit()
     settings = getattr(request.app.state, "settings", None)
     return {**res, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}
+
+
+class M4OpeningChangeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_version_id: str | None = None
+    placement: Literal["reference", "guide_frame_0", "remove"] | None = None
+
+
+class M4BoundaryChangeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shot_id: str | None = None
+    shot_code: str | None = None
+    boundary: str = "unchanged"
+    reason: str = Field(default="", max_length=300)
+    anchor_shot_id: str | None = None
+    carry_prev_tail: bool | None = None
+    opening: M4OpeningChangeBody | None = None
+
+
+class M4BoundaryBatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: str | None = None
+    changes: list[M4BoundaryChangeItem] = Field(default_factory=list, max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=120)
+
+
+def _boundary_change_dicts(body: M4BoundaryBatchBody) -> list[dict[str, Any]]:
+    return [item.model_dump() for item in body.changes]
+
+
+@production_router.post("/projects/{project_id}/shots/boundary-preview")
+def m4_preview_boundary_changes(
+    project_id: str,
+    body: M4BoundaryBatchBody,
+    request: Request,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    result = preview_m4_boundary_changes(
+        m4_db,
+        project,
+        changes=_boundary_change_dicts(body),
+        base_revision=body.base_revision,
+    )
+    if m4_db.in_transaction():
+        m4_db.rollback()
+    settings = getattr(request.app.state, "settings", None)
+    return {**result, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}
+
+
+class M4BoundarySuggestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    episode_id: str | None = None
+    shot_ids: list[str] = Field(default_factory=list, max_length=500)
+    group_size: int = Field(default=2, ge=1, le=12)
+
+
+@production_router.post("/projects/{project_id}/shots/boundary-suggest")
+def m4_suggest_boundary_grouping(
+    project_id: str,
+    body: M4BoundarySuggestBody,
+    request: Request,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    return suggest_m4_boundary_grouping(
+        m4_db,
+        project,
+        episode_id=body.episode_id,
+        shot_ids=body.shot_ids,
+        group_size=body.group_size,
+    )
+
+
+@production_router.post("/projects/{project_id}/shots/boundary-apply")
+def m4_apply_boundary_changes(
+    project_id: str,
+    body: M4BoundaryBatchBody,
+    request: Request,
+    actor: M4Operator,
+    platform_db: PlatformDB,
+    m4_db: M4DB,
+) -> dict[str, Any]:
+    project = _project(project_id, platform_db, m4_db)
+    begin_m4_write(m4_db)
+    try:
+        result = apply_m4_boundary_changes(
+            m4_db,
+            project,
+            actor=actor,
+            changes=_boundary_change_dicts(body),
+            base_revision=body.base_revision,
+            idempotency_key=body.idempotency_key,
+        )
+        m4_db.commit()
+    except Exception:
+        m4_db.rollback()
+        raise
+    settings = getattr(request.app.state, "settings", None)
+    return {**result, "state": get_production_state(m4_db, project, platform_db=platform_db, settings=settings)}
 
 
 @production_router.put("/projects/{project_id}/shots/{shot_id}/prompt/draft")

@@ -634,6 +634,11 @@ def isolated_deployment_env(tmp_path, monkeypatch):
     """
     from shine.comfyops import deployment
 
+    # A parent process may run an isolated stack while pytest uses per-test studios.
+    # Never let its activation file or recipe override the fixture or the operator's copy.
+    # Tests of the explicit override (including out-of-scope refusal) set their own value.
+    monkeypatch.delenv("SHINE_RUNTIME_ENV_PATH", raising=False)
+    monkeypatch.delenv("SHINE_SETUP_RECIPE", raising=False)
     monkeypatch.setattr(deployment, "ENV_PATH", tmp_path / "isolated-env")
 
 

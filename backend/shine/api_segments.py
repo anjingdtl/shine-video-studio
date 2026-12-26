@@ -168,25 +168,53 @@ def _same_render_binding(source: dict, retake: dict, key: str) -> bool:
     """
     if key != "workflow_profile_hash" or source.get(key) == retake.get(key):
         return source.get(key) == retake.get(key)
-    from shine.foundation.h3 import low_vram_attention_form_of_graph, render_reference_counts
+    from shine.foundation.h3 import (
+        low_vram_attention_form_of_graph,
+        render_reference_counts,
+        request_tail_inputs,
+        resolve_ref2va_first_frame_guide_slot,
+    )
     from shine.schemas import ReferenceManifestItem
     from shine.strategy import GenerationStrategy
 
+    def form_of(request: dict) -> bool | None:
+        """Which LowVRAM form this request's own hash is, on the graph it was really compiled with.
+
+        The tail inputs and the first-frame guide are part of that graph: a take that holds or
+        saves a tail, or carries a guide, must be resolved with them or its hash is not found
+        and a legal retake would read as a changed render binding.
+        """
+        parsed = RenderRequest.model_validate(request)
+        items = [ReferenceManifestItem.model_validate(item) for item in request.get("reference_manifest") or []]
+        counts = render_reference_counts(items)
+        shot_mode = parsed.generation_mode.value
+        holds_tail = parsed.hold_latent is not None
+        guide = (
+            None if shot_mode in {"I2VA", "L2VA", "FL2VA"}
+            else resolve_ref2va_first_frame_guide_slot(
+                items, parsed.shot_spec.continuity.mode.value,
+                generation_mode=shot_mode, holds_tail=holds_tail,
+            )
+        )
+        return low_vram_attention_form_of_graph(
+            request.get(key),
+            generation_mode=shot_mode,
+            variant_id=strategy.model_variant_id,
+            accelerator_id=strategy.accelerator_id,
+            second_pass=None if shot_mode in {"I2VA", "L2VA", "FL2VA"} else strategy.second_pass_spec(),
+            first_frame_guide_slot=guide,
+            style_loras=strategy.style_lora_specs(),
+            motion_loras=parsed.motion_loras if request.get("motion_loras") else (),
+            **counts,
+            **request_tail_inputs(
+                tail_latent=bool(parsed.tail_latent), hold_latent=holds_tail,
+                duration_s=parsed.expected_duration_s,
+            ),
+        )
+
     try:
         strategy = GenerationStrategy.model_validate(retake.get("strategy"))
-        manifest = [ReferenceManifestItem.model_validate(item) for item in retake.get("reference_manifest") or []]
-        forms = [
-            low_vram_attention_form_of_graph(
-                request.get(key),
-                variant_id=strategy.model_variant_id,
-                accelerator_id=strategy.accelerator_id,
-                second_pass=strategy.second_pass_spec(),
-                style_loras=strategy.style_lora_specs(),
-                motion_loras=RenderRequest.model_validate(request).motion_loras if request.get("motion_loras") else (),
-                **render_reference_counts(manifest),
-            )
-            for request in (source, retake)
-        ]
+        forms = [form_of(request) for request in (source, retake)]
     except ValueError:
         return False
     return None not in forms

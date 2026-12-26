@@ -233,7 +233,7 @@ function makeProductionState(overrides?: Partial<M4ProductionState>): M4Producti
     ] as unknown as M4ProductionState['runs'],
     options: {
       variants: [{ variant_id: 'h3-ref2va-int8-convrot', label: 'INT8', verified: true, accelerators: ['pdd8'] }],
-      accelerators: [{ accelerator_id: 'pdd8', label: 'PDD 8', verified: true }],
+      accelerators: [{ id: 'pdd8', steps: 8, requires_pdd: true, label: 'PDD 8', verified: true }] satisfies M4ProductionState['options']['accelerators'],
       frames: [],
     } as unknown as M4ProductionState['options'],
     readiness: {} as M4ProductionState['readiness'],

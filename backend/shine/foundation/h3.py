@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -398,6 +398,177 @@ def continuity_first_frame_guide_slot(manifest: Iterable, continuity_mode: str |
             if role in {"continuity_derivative", "last_frame_continuity"}:
                 return image_slot
     return None
+
+
+def manifest_bound_pictures(manifest: Iterable) -> list[tuple[int, Any, Any]]:
+    """The shot's real bound pictures as ``(1-based image slot, manifest item, opening placement)``.
+
+    Subject + picture in manifest order — the order of ``reference_image_k`` and the ``LoadImage``
+    nodes — with continuity derivatives (media the Worker derives) left out. This is the one place
+    that counts image slots; the guide resolver and the storyboard table both read it.
+    """
+    out: list[tuple[int, Any, Any]] = []
+    slot = 0
+    for item in manifest or ():
+        raw_use = item.get("use_as") if isinstance(item, dict) else getattr(item, "use_as", None)
+        use_as = str(getattr(raw_use, "value", raw_use) or "").lower()
+        if use_as in {"subject", "picture", "image"}:
+            slot += 1
+            role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+            if role == "continuity_derivative":
+                continue
+            placement = (
+                item.get("opening_placement") if isinstance(item, dict)
+                else getattr(item, "opening_placement", None)
+            )
+            out.append((slot, item, getattr(placement, "value", placement)))
+    return out
+
+
+def _manifest_image_items(manifest: Iterable) -> list[tuple[int, dict[str, Any]]]:
+    """1-based real image slots (subject + picture in manifest order) with raw item metadata."""
+    return [
+        (
+            slot,
+            {
+                "opening_placement": placement,
+                "asset_id": (
+                    item.get("asset_id") if isinstance(item, dict) else getattr(item, "asset_id", None)
+                ),
+            },
+        )
+        for slot, item, placement in manifest_bound_pictures(manifest)
+    ]
+
+
+def resolve_ref2va_first_frame_guide_slot(
+    manifest: Iterable,
+    continuity_mode: str | None = None,
+    *,
+    generation_mode: str = "Ref2VA",
+    holds_tail: bool = False,
+) -> int | None:
+    """Single pure slot resolver for Ref2VA ``MiniMaxH3AddGuide(frame_idx=0)`` and Mie ``frame_pin``.
+
+    Explicit ``opening_placement == "guide_frame_0"`` on a real bound image takes precedence
+    (1-based position across subject+picture, the same order as ``reference_image_k`` and
+    ``LoadImage`` nodes). Otherwise falls back to legacy ``continuity_first_frame_guide_slot``
+    so historical manifests replay byte-identical graphs. Never active for FL2VA-family modes
+    or while holding a previous tail latent.
+    """
+    if str(generation_mode or "Ref2VA") != "Ref2VA" or holds_tail:
+        return None
+    items = list(manifest or ())
+    explicit = [slot for slot, meta in _manifest_image_items(items) if meta["opening_placement"] == "guide_frame_0"]
+    if explicit:
+        # Two pictures asking for the same frame is a named conflict (see the blockers below),
+        # never a silent pick of whichever comes first.
+        return int(explicit[0]) if len(explicit) == 1 else None
+    return continuity_first_frame_guide_slot(items, continuity_mode)
+
+
+def requested_guide_asset_ids(shot_spec: Any) -> list[str]:
+    """Asset ids the person explicitly named as the frame-0 guide (``opening_placements``).
+
+    Shared by the storyboard table, the request and package readiness so a guide whose picture
+    went missing is answered the same way everywhere it is asked about.
+    """
+    placements = (
+        getattr(shot_spec, "opening_placements", None)
+        if not isinstance(shot_spec, Mapping)
+        else shot_spec.get("opening_placements")
+    ) if shot_spec is not None else None
+    if not isinstance(placements, Mapping):
+        return []
+    return sorted(str(asset_id) for asset_id, place in placements.items() if place == "guide_frame_0")
+
+
+def ref2va_guide_slot_blockers(
+    manifest: Iterable,
+    *,
+    generation_mode: str = "Ref2VA",
+    holds_tail: bool = False,
+    accelerator_id: str | None = None,
+    requested_guide_asset_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Named conflict items when explicit ``guide_frame_0`` intents cannot be honoured as chosen.
+
+    Only fires when the user explicitly requested ``guide_frame_0``; ordinary reference usage
+    never produces a blocker. Never silently drops the image, changes engine or switches model.
+    """
+    items = _manifest_image_items(manifest)
+    explicit = [
+        (slot, meta["asset_id"])
+        for slot, meta in items
+        if meta["opening_placement"] == "guide_frame_0"
+    ]
+    blockers: list[dict[str, Any]] = []
+    requested = {str(asset_id) for asset_id in (requested_guide_asset_ids or ()) if asset_id}
+    if requested and generation_mode == "Ref2VA":
+        present = {str(meta["asset_id"]) for _slot, meta in items if meta["asset_id"] is not None}
+        unbound = sorted(asset_id for asset_id in requested if asset_id not in present)
+        if unbound:
+            # The guide the person chose is no longer among this shot's pictures. Rendering on
+            # without it would hand back an unguided take with no word about the dropped intent.
+            blockers.append(
+                {
+                    "code": "OPENING_GUIDE_ASSET_UNBOUND",
+                    "message": (
+                        "指定为第 0 帧引导的图片已不在本镜的绑定图片里："
+                        "请重新采纳这张图，或把它的用途改回普通参考。"
+                    ),
+                    "asset_ids": unbound,
+                    "options": ["rebind_guide", "use_reference"],
+                }
+            )
+    if not explicit:
+        return blockers
+    if holds_tail:
+        blockers.append(
+            {
+                "code": "GUIDE_CONFLICTS_WITH_TAIL_HOLD",
+                "message": "第 0 帧引导与钉住续写互斥：请将本镜边界改为独立起拍，或将该图改回普通参考。",
+                "slots": [s for s, _ in explicit],
+                "options": ["independent", "use_reference"],
+            }
+        )
+    if generation_mode != "Ref2VA":
+        blockers.append(
+            {
+                "code": "GUIDE_REQUIRES_REF2VA",
+                "message": (
+                    f"第 0 帧图片引导只在 Ref2VA 参考协议内生效（当前模式 {generation_mode}）；"
+                    "首尾帧模式请使用原生首尾帧绑定，勿混用。"
+                ),
+                "slots": [s for s, _ in explicit],
+                "options": ["switch_mode_ref2va", "use_native_keyframe"],
+            }
+        )
+    if len(explicit) > 1:
+        blockers.append(
+            {
+                "code": "OPENING_GUIDE_MULTIPLE_CANDIDATES",
+                "message": (
+                    "多张图片同时指定第 0 帧引导"
+                    f"（图位 {', '.join(str(s) for s, _ in explicit)}），请只保留一张。"
+                ),
+                "slots": [s for s, _ in explicit],
+                "options": ["keep_one_guide"],
+            }
+        )
+    if str(accelerator_id or "") == "pika6":
+        blockers.append(
+            {
+                "code": "PIKA_REF2VA_UNSUPPORTED",
+                "message": (
+                    "Pika 6步只开放普通图片参考及钉住续写，不支持额外指定图片首帧；"
+                    "请改用普通参考或选择 PDD8 / native20。"
+                ),
+                "slots": [s for s, _ in explicit],
+                "options": ["use_reference", "switch_accelerator_pdd8", "switch_accelerator_native20"],
+            }
+        )
+    return blockers
 
 
 def compile_h3_ref2va_graph(
@@ -1527,6 +1698,10 @@ __all__ = [
     "compile_h3_ref2va_graph",
     "comfy_history_error_code",
     "continuity_first_frame_guide_slot",
+    "manifest_bound_pictures",
+    "ref2va_guide_slot_blockers",
+    "requested_guide_asset_ids",
+    "resolve_ref2va_first_frame_guide_slot",
     "decide_low_vram_attention",
     "enforce_h3_render_audio_contract",
     "ensure_h3_execution_prompt_contract",

@@ -2,8 +2,10 @@
  *
  * 2026-11-16 穿测：衔接列只读「切开」，用户无法按剧情调整连贯性；后端
  * edit_shot_row 其实接受 continuity_mode。本文件固定：
- * 1) 衔接列可点击切换，PATCH 带上 continuity_mode（暴露既有后端确认链）；
+ * 1) 衔接列可由用户改，PATCH 带上 continuity_mode（暴露既有后端确认链）；
  * 2) 落镜总时长超差时服务端具名拒绝，界面给出「接受偏差并确认」显式入口。
+ * 2026-12-26 分组接续：衔接由点击切换改为下拉（独立起拍 / 续接前镜 / 镜内切 / 保留同场参考），
+ * 仍然送到同一个修订接口；首镜且本就独立时只读。
  */
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -54,21 +56,26 @@ function stubAppliedEpisode(
 }
 
 describe('衔接确认入口', () => {
-  it('衔接列可点击切换，把 continuity_mode 送到既有修订接口', async () => {
+  it('衔接列是下拉：选择续接把 continuity_mode 送到既有修订接口，首镜固定为独立', async () => {
     stubAppliedEpisode(undefined, [
       shotRow({ shot_id: 's0', name: '镜头 1' }),
       shotRow({ position: 2, name: '镜头 2' }),
     ]);
     render(<EpisodeStoryboardPanel projectId={PROJECT} />);
-    expect(await screen.findByRole('button', { name: '首镜 · 独立' })).toBeDisabled();
-    const toggle = await screen.findByRole('button', { name: '切开' });
-    await userEvent.setup().click(toggle);
+    expect(await screen.findByText('首镜 · 独立')).toBeInTheDocument();
+    const select = screen.getByRole('combobox', { name: '第 2 镜 衔接' });
+    expect(select).toHaveValue('cut');
+    expect(Array.from(select.querySelectorAll('option')).map((option) => option.textContent)).toEqual([
+      '独立起拍', '续接前镜（钉住续写）', '镜内切（钉住续写）', '保留同场参考',
+    ]);
+    await userEvent.setup().selectOptions(select, 'continue');
     await waitFor(() => expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)).toHaveLength(1));
-    expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)[0].body)
-      .toMatchObject({ expected_revision: 1, continuity_mode: 'last_frame' });
+    expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)[0].body).toMatchObject({
+      expected_revision: 1, continuity_mode: 'last_frame', continuity_boundary_kind: 'continuous',
+    });
   });
 
-  it('尾帧镜内切镜头显示有效时长、预卷与「镜内切」徽标，点击可显式切开', async () => {
+  it('尾帧镜内切镜头显示有效时长、预卷与「镜内切」选项，可在下拉里显式切开', async () => {
     stub.add({ method: 'GET', pattern: /projects\/p1\/director\/storyboard\/state$/,
       respond: () => jsonResponse({
         task_id: 'run-1', status: 'SUCCEEDED', state_version: 3,
@@ -95,9 +102,11 @@ describe('衔接确认入口', () => {
     stub.add({ method: 'PATCH', pattern: /projects\/p1\/director\/storyboard\/shots\/s1$/,
       respond: () => jsonResponse({ shot_id: 's1', revision: 2, changed: true }) });
     render(<EpisodeStoryboardPanel projectId={PROJECT} />);
-    const toggle = await screen.findByRole('button', { name: '镜内切（钉住续写）' });
-    expect(screen.getByText('(+0.5)')).toBeInTheDocument();
-    await userEvent.setup().click(toggle);
+    expect(await screen.findByText('(+0.5)')).toBeInTheDocument();
+    const select = screen.getByRole('combobox', { name: '第 1 镜 衔接' });
+    expect(select).toHaveValue('internal_cut');
+    expect(screen.getByText('镜内切（钉住续写）')).toBeInTheDocument();
+    await userEvent.setup().selectOptions(select, 'cut');
     await waitFor(() => expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)).toHaveLength(1));
     expect(stub.callsOf('PATCH', /storyboard\/shots\/s1$/)[0].body)
       .toMatchObject({ expected_revision: 1, continuity_mode: 'cut' });

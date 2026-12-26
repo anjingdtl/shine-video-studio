@@ -253,6 +253,7 @@ Deliver actual **M0 + M1**, not design-only outputs. Prioritize working FastAPI 
 | MV 默认接续模式 / 接续参考与钉住承载片段构造 | `mv/timeline.py::MV_DEFAULT_CONTINUITY_MODE`（默认 `latent_hold`：上镜成片末尾 39 帧作噪声蒙版保留区原样带入，只续写其后画面，接缝不增加一代重绘）；有效接续只有 `latent_hold` / `video_context`（换机位、重新构图）/ `internal_cut`（镜内硬切）/ `independent`（独立生成）四种。`tail_context` 与 `last_frame`（`mv/__init__.py::MV_RETIRED_CONTINUITY_MODES`）已从生产架构彻底退役：两者都重绘上镜像素，连续多段逐代美颜化、蜡像化；旧策略名称只允许出现在历史作品提示、历史文档与退役回归测试中，不得再加回任何生产分支 / `mv/worker.py::_build_job_references`（唯一参考装配点；参考素材原样送入；带旧策略的任务具名失败 `MV_CONTINUITY_RETIRED`，绝不静默按独立处理）与 `mv/timeline.py::build_latent_hold_carrier`（钉住承载片段的唯一构造）；渲染侧的参考曝光归一化与交付侧的逐段曝光对齐均已退役——接缝的曝光由采样本身决定，下游再按均值平移只会在原本连续的接缝上制造台阶（2026-12-11 修订） |
 | MV 批次能否开始 / 幂等键归属 / 母带完整性 | `mv/service.py::start_mv_production_run`（唯一的批次入口，在 `BEGIN IMMEDIATE` 写事务内一次性裁决：同键同请求回同一批次、同键不同请求具名拒绝 `MV_IDEMPOTENCY_KEY_REUSED`、幂等键按项目归属存储在 `MVProductionRun.idempotency_key`、唯一活动批次由部分唯一索引 `uq_mv_run_active_project` 兜底；`control_mv_run` 的恢复走同一活动批次与接续策略裁决）/ `mv/timeline.py::open_verified_master`（按 `MVMusicMaster.sha256` 在出片前整批核验一次母带并生成私有副本，`slice_driving_audio` 只从该副本切片并记录其权威哈希）（2026-12-11 登记） |
 | MV 长镜头（超过一次采样上限的段）及其窗口接缝 / 单段上限 | `comfy/graph_compiler.py::ContextWindowSpec`（经 `validate_context_window_spec`；`MiniMaxH3ContextWindows` 一次采样，前 4 步逐窗续接、每窗钉住上一窗的整个重叠区，再联合收尾。每步都联合采样时相邻窗口各自理解同一份噪声，会在窗口边界重新构图）/ `mv/driver.py::_context_window_spec`（MV 的唯一取值处，数值在 `mv/timeline.py`）；上限 `MV_MAX_SEGMENT_S` 只取已实测的 24 秒（2026-12-11 登记） |
+| 七阶、四阶与 MV 分组接续 | 组号、组内序号由 `foundation/grouped_continuity.py::derive_group_projection` 按真实依赖投影，不另存分组台账。七阶经 `normalize_7stage_continuity` 与 `revise_director_shot`，四阶经 `update_shot_render_options` 与原素材绑定入口，MV 经 `save_timeline_segments` 落库。预览不改变采用版本或冻结请求，部分选区保持首镜与上游的关系。组首可沿用普通参考，显式第 0 帧引导按真实图序解析，七阶用 `resolve_ref2va_first_frame_guide_slot`，四阶用 `resolve_m4_opening_guide`。同镜不得混用引导与钉住尾段，存尾由下游需求决定。（2026-12-26 修订） |
 
 ### 3.4 V1.3 与个人桌面补充（原文保留）
 
@@ -670,5 +671,4 @@ scripts\build_test_package.ps1 -OutDir releases -Verify
   一轮复制了 16 GiB）。应在产品层改为就地核验或同卷硬链接；改之前靠 §6.4 的竣工清理兜底。
 - **历史记录里的本机路径**：`docs/AGENTS_HISTORY.md` 与早期验收文档保留着原文里的本机路径，它们只是当时的事实
   记录，不是现行落点；现行落点只看 §2 与本机的 `AGENTS.local.md`。
-- **审片（VLM）校准待重做**：2026-12-11 钉住续写复用到七阶 / 四阶并接入 L2VA 时改动了 `client_review_identity`
-  钉住的 `worker.py`，本轮未重做真实 VLM 正负校准，按 §3.2 如实记为「未校准」，旧校准证据不得复用。
+- **分组接续当前 VLM 已在隔离栈重新校准**（2026-12-26）。客户端 `011bbf370907…`；真实正/负样本及模型租约已对账，新审片能力修订 `363ad31a94ef…` 已正式采用。该校准只证明此版本能识别这两例，不是成片艺术验收。隔离新制片计划已选中该修订，未能完整冻结（缺少经审批的 H3/ASR 能力等）；无历史隔离计划要追溯改写，也未改日常作品或其冻结清单。详情见 `docs/acceptance_20261226_h3_grouped_continuity.md`。

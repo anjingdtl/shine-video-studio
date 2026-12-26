@@ -43,6 +43,13 @@ export function rememberDirectorPackage(projectId: string, packageId: string): v
  *  服务端开拍时仍做最终裁决，这里只记住人的选择。 */
 const SHOOT_KEY = (projectId: string) => `shine.shootStrategy.${projectId}`;
 
+export function shootFrameSelection(stored: Record<string, unknown> | null) {
+  return {
+    orientation: stored?.orientation === 'portrait' ? 'portrait' as const : 'landscape' as const,
+    resolutionScale: typeof stored?.resolutionScale === 'number' ? stored.resolutionScale : 1.0,
+  };
+}
+
 export function storedShootStrategy(projectId: string): Record<string, unknown> | null {
   try {
     const raw = localStorage.getItem(SHOOT_KEY(projectId));

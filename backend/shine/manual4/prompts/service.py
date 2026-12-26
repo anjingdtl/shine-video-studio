@@ -1063,6 +1063,11 @@ def update_shot_render_options(
         shot.carry_prev_tail = bool(carry_prev_tail)
     if blocking_anchor is not None:
         shot.blocking_anchor = blocking_anchor.strip()[:240]
+    # Invariant: anchor_shot_id / carry_prev_tail belong only to same_scene_cut. An independent cut
+    # (or pinned last_frame continuation) must never retain a stale establishing anchor or carry flag.
+    if shot.continuity_mode != "same_scene_cut":
+        shot.anchor_shot_id = None
+        shot.carry_prev_tail = False
     span_changed = False
     if motion_lora_preset is not None:
         from shine.manual4.comfy.h3_adapter import validate_motion_lora_preset

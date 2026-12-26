@@ -4234,6 +4234,7 @@ class H3PromptCompiler:
         """
         from shine.mv import (
             MV_COMPILER_VERSION,
+            MV_COMPILER_VERSION_COMPOSITION,
             MV_COMPILER_VERSION_DANCE_REFERENCE,
             MV_COMPILER_VERSION_PERFORMANCE,
             MV_PERFORMANCE_MODES,
@@ -4253,6 +4254,7 @@ class H3PromptCompiler:
         ref_identity_to_label: dict[str, str] = {}
         singer_label: str | None = None
         continuity_label: str | None = None
+        has_composition_ref = False
 
         for item in references:
             family = str(item.get("family") or "image").strip().lower()
@@ -4285,6 +4287,15 @@ class H3PromptCompiler:
                     subject_lines.append(
                         f"{label} defines the environment, architecture, and lighting mood for {desc}; it is an "
                         "environment reference only and is never shown as a frame of this segment."
+                    )
+                elif role == "composition":
+                    has_composition_ref = True
+                    desc = name or "the opening scene layout"
+                    subject_lines.append(
+                        f"{label} is a composition and staging reference for {desc}: use its camera framing, "
+                        "subject placement, spatial relations, and light direction as composition guidance "
+                        "while preserving performer facial identity, hairstyle, skin tone, and outfit from "
+                        "their own character references; it is an ordinary picture reference, not a pixel-locked frame."
                     )
                 elif role in {"outfit", "prop", "costume"}:
                     desc = name or "the featured outfit/prop"
@@ -4634,7 +4645,9 @@ class H3PromptCompiler:
         return CompiledPrompt(
             mode=GenerationMode.REF2VA,
             compiler_version=(
-                MV_COMPILER_VERSION_DANCE_REFERENCE if use_dance_motion_ref else effective_compiler_version
+                MV_COMPILER_VERSION_COMPOSITION
+                if has_composition_ref
+                else (MV_COMPILER_VERSION_DANCE_REFERENCE if use_dance_motion_ref else effective_compiler_version)
             ),
             rule_version=RULE_VERSION,
             skill_sha256=SKILL_SHA256,

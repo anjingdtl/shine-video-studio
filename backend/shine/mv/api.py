@@ -19,6 +19,11 @@ from shine.mv.audio_analysis import cancel_mv_audio_analysis, queue_mv_audio_ana
 from shine.mv.dance import DanceChoices
 from shine.mv.dance_arrangement import DanceAdoption
 from shine.mv.delivery import DEFAULT_MV_DELIVERY_PROFILE
+from shine.mv.grouping import (
+    apply_mv_boundary_changes,
+    preview_mv_boundary_changes,
+    suggest_mv_boundary_grouping,
+)
 from shine.mv.models import MVDelivery, MVMusicAnalysis, MVMusicMaster, MVRenderJob
 from shine.mv.service import (
     MVLoraSelection,
@@ -374,6 +379,98 @@ def post_mv_apply_proposal(
     )
     db.commit()
     return {**res, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
+
+
+class MVBoundaryOpeningBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_version_id: str | None = None
+    source: Literal["asset", "library"] | None = None
+    placement: Literal["reference", "guide_frame_0", "remove"] | None = None
+
+
+class MVBoundaryChangeItemBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    segment_key: str | None = None
+    boundary: str = "unchanged"
+    reason: str = Field(default="", max_length=300)
+    opening: MVBoundaryOpeningBody | None = None
+
+
+class MVBoundaryBatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changes: list[MVBoundaryChangeItemBody] = Field(default_factory=list, max_length=500)
+    expected_revision_no: int | None = None
+    expected_master_sha256: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=64)
+
+
+class MVBoundarySuggestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    segment_keys: list[str] | None = None
+    group_size: int = Field(default=2, ge=2, le=24)
+
+
+@router.post("/projects/{project_id}/continuity/boundaries/suggest")
+def post_mv_boundary_suggest(
+    project_id: str,
+    body: MVBoundarySuggestBody,
+    request: Request,
+    db: MVDB,
+    _actor: MVActor,
+) -> dict[str, Any]:
+    return suggest_mv_boundary_grouping(
+        db,
+        project_id,
+        segment_keys=body.segment_keys,
+        group_size=body.group_size,
+    )
+
+
+@router.post("/projects/{project_id}/continuity/boundaries/preview")
+def post_mv_boundary_preview(
+    project_id: str,
+    body: MVBoundaryBatchBody,
+    request: Request,
+    db: MVDB,
+    _actor: MVActor,
+) -> dict[str, Any]:
+    result = preview_mv_boundary_changes(
+        db,
+        project_id,
+        changes=[c.model_dump() for c in body.changes],
+        expected_revision_no=body.expected_revision_no,
+    )
+    return {**result, "overview": get_mv_workspace_overview(db, project_id, settings=request.app.state.settings)}
+
+
+@router.post("/projects/{project_id}/continuity/boundaries/apply")
+def post_mv_boundary_apply(
+    project_id: str,
+    body: MVBoundaryBatchBody,
+    request: Request,
+    db: MVDB,
+    actor: MVActor,
+) -> dict[str, Any]:
+    try:
+        result = apply_mv_boundary_changes(
+            db,
+            request.app.state.settings,
+            project_id,
+            actor=actor,
+            changes=[c.model_dump() for c in body.changes],
+            expected_revision_no=body.expected_revision_no,
+            expected_master_sha256=body.expected_master_sha256,
+            idempotency_key=body.idempotency_key,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 @router.post("/projects/{project_id}/runs", status_code=201)

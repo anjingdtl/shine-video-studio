@@ -236,10 +236,16 @@ class ShotRowEditBody(APIModel):
 
     expected_revision: int = Field(ge=1)
     duration_target_s: float | None = Field(default=None, ge=4, le=15)
-    continuity_mode: Literal["cut", "last_frame"] | None = None
+    #: ``cut`` starts an independent shot (a new group), ``last_frame`` continues the previous
+    #: tail (``continuous``, or ``internal_cut`` behind an in-shot cut's pre-roll), and
+    #: ``same_scene_cut`` keeps the same-scene anchor cut the person chose.
+    continuity_mode: Literal["cut", "last_frame", "same_scene_cut"] | None = None
     continuity_boundary_kind: Literal["continuous", "internal_cut", "independent"] | None = None
     pre_roll_s: float | None = Field(default=None, ge=0.0, le=3.0)
     continuity_note: str | None = Field(default=None, max_length=500)
+    anchor_shot_id: str | None = Field(default=None, max_length=64)
+    carry_prev_tail: bool | None = None
+    opening_placements: dict[str, Literal["reference", "guide_frame_0"] | None] | None = None
 
 
 @router.patch("/projects/{project_id}/director/storyboard/shots/{shot_id}")
@@ -255,11 +261,109 @@ def edit_shot_row(project_id: str, shot_id: str, body: ShotRowEditBody, actor: O
         continuity_boundary_kind=body.continuity_boundary_kind,
         pre_roll_s=body.pre_roll_s,
         continuity_note=body.continuity_note,
+        anchor_shot_id=body.anchor_shot_id,
+        carry_prev_tail=body.carry_prev_tail,
+        opening_placements=body.opening_placements,
         actor=actor,
     )
     if result.get("changed"):
         db.commit()
-    return {"shot_id": result["shot_id"], "revision": result["revision"], "changed": result["changed"]}
+    return {
+        "shot_id": result["shot_id"],
+        "revision": result["revision"],
+        "changed": result["changed"],
+        "invalidated_job_ids": result.get("invalidated_job_ids", []),
+        "opening_guide_slot": result.get("opening_guide_slot"),
+        "opening_guide_blockers": result.get("opening_guide_blockers") or [],
+    }
+
+
+class StoryboardBoundaryOpeningBody(APIModel):
+    asset_id: str = Field(min_length=1, max_length=64)
+    placement: Literal["reference", "guide_frame_0", "remove"]
+
+
+class StoryboardBoundaryChangeItem(APIModel):
+    """One row of a grouped-continuity batch.
+
+    ``boundary`` is the person's intent for the relation to the previous shot:
+    ``independent`` starts a new group from this shot's own references, ``continue``
+    reads the previous tail with no pre-roll, ``internal_cut`` reads it behind an
+    in-shot cut's pre-roll, ``same_scene_cut`` keeps the same-scene anchor cut, and
+    ``unchanged`` touches nothing on the row.
+    """
+
+    shot_id: str = Field(min_length=1, max_length=64)
+    boundary: Literal["unchanged", "independent", "continue", "internal_cut", "same_scene_cut"] = "unchanged"
+    pre_roll_s: float | None = Field(default=None, ge=0.0, le=3.0)
+    anchor_shot_id: str | None = Field(default=None, max_length=64)
+    carry_prev_tail: bool | None = None
+    reason: str = Field(default="", max_length=300)
+    opening: StoryboardBoundaryOpeningBody | None = None
+
+
+class StoryboardBoundaryBatchBody(APIModel):
+    base_revision: str | None = Field(default=None, max_length=64)
+    changes: list[StoryboardBoundaryChangeItem] = Field(default_factory=list, max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=120)
+
+
+class StoryboardBoundarySuggestBody(APIModel):
+    group_size: int = Field(default=2, ge=1, le=12)
+
+
+def _boundary_change_dicts(body: StoryboardBoundaryBatchBody) -> list[dict[str, Any]]:
+    changes: list[dict[str, Any]] = []
+    for item in body.changes:
+        data = item.model_dump()
+        opening = data.pop("opening", None)
+        if opening is not None and opening.get("placement") != "reference":
+            data["opening_placements"] = {str(opening["asset_id"]): opening["placement"]}
+        changes.append(data)
+    return changes
+
+
+@router.post("/projects/{project_id}/director/storyboard/episodes/{episode_id}/boundaries/suggest")
+def suggest_storyboard_boundaries(
+    project_id: str, episode_id: str, body: StoryboardBoundarySuggestBody, db: DBSession,
+) -> dict:
+    """Propose an even grouping; nothing is written until the person applies it."""
+    require_project(db, project_id)
+    from shine.director.grouped_continuity import suggest_7stage_boundary_grouping
+
+    return suggest_7stage_boundary_grouping(db, project_id, episode_id, group_size=body.group_size)
+
+
+@router.post("/projects/{project_id}/director/storyboard/episodes/{episode_id}/boundaries/preview")
+def preview_storyboard_boundaries(
+    project_id: str, episode_id: str, body: StoryboardBoundaryBatchBody, db: DBSession,
+) -> dict:
+    """The exact result of a batch, computed by the real write path and rolled back."""
+    require_project(db, project_id)
+    from shine.director.grouped_continuity import preview_7stage_boundary_changes
+
+    return preview_7stage_boundary_changes(
+        db, project_id, episode_id,
+        changes=_boundary_change_dicts(body), base_revision=body.base_revision,
+    )
+
+
+@router.post("/projects/{project_id}/director/storyboard/episodes/{episode_id}/boundaries/apply")
+def apply_storyboard_boundaries(
+    project_id: str, episode_id: str, body: StoryboardBoundaryBatchBody,
+    actor: Operator, db: DBSession,
+) -> dict:
+    """Apply a whole batch in one transaction, or write nothing and name every conflict."""
+    require_project(db, project_id)
+    from shine.director.grouped_continuity import apply_7stage_boundary_changes
+
+    result = apply_7stage_boundary_changes(
+        db, project_id, episode_id, actor=actor,
+        changes=_boundary_change_dicts(body), base_revision=body.base_revision,
+        idempotency_key=body.idempotency_key,
+    )
+    db.commit()
+    return result
 
 
 class ShotPromptBody(APIModel):

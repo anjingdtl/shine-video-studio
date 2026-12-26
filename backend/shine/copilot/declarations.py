@@ -761,6 +761,8 @@ WRITE_ACTIONS: tuple[CapabilityDeclaration, ...] = (
         page="导演模式",
         examples=("把第 8 镜改成 6 秒",),
         note="经 check_continuation_opening 门禁。",
+        # 同场参考切、开场图用途等新字段只对人工入口开放，不在这里声明为 Copilot 参数。
+        contract_revision=3,
     ),
     CapabilityDeclaration(
         action_id="material_derive",

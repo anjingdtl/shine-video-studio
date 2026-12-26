@@ -2262,6 +2262,21 @@ def put_shot_bindings(
 
     if prior_sig != next_sig:
         _invalidate_frozen_prompts_for_shots(m4_db, [shot.id], "M4_REFERENCE_MANIFEST_CHANGED")
+        # A picture that is no longer bound must not keep a keyframe / first-frame role: the role
+        # would otherwise point at an image the request no longer uploads.
+        span = dict(shot.source_span or {}) if isinstance(shot.source_span, dict) else {}
+        roles = dict(span.get("frame_roles") or {}) if isinstance(span.get("frame_roles"), dict) else {}
+        bound_ids = {str(item["asset_version_id"]) for item in created}
+        stale_roles = [vid for vid in roles if vid not in bound_ids]
+        if stale_roles:
+            for vid in stale_roles:
+                roles.pop(vid, None)
+            if roles:
+                span["frame_roles"] = roles
+            else:
+                span.pop("frame_roles", None)
+            shot.source_span = span
+            shot.updated_at = m4_utcnow()
 
     m4_db.add(
         M4AuditEvent(

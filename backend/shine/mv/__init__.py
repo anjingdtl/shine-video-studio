@@ -17,6 +17,9 @@ MV_COMPILER_VERSION = "shine-h3-mv-compiler/1.3.0"
 MV_COMPILER_VERSION_PERFORMANCE = "shine-h3-mv-compiler/1.4.0"
 # Exact opt-in motion-reference wording; ordinary and adopted-vocal rendering keep 1.3/1.4.
 MV_COMPILER_VERSION_DANCE_REFERENCE = "shine-h3-mv-compiler/1.5.0"
+# Opt-in composition/staging reference role (group opening ordinary picture); 1.3/1.4/1.5
+# inputs keep their exact published bytes.
+MV_COMPILER_VERSION_COMPOSITION = "shine-h3-mv-compiler/1.6.0"
 MV_WORKFLOW_DEFINITION = "shine.mv.ref2va.v1"
 
 MV_PERFORMANCE_MODES = ("singing", "dance", "narrative", "plate")
@@ -40,6 +43,7 @@ __all__ = [
     "MV_COMPILER_VERSION",
     "MV_COMPILER_VERSION_PERFORMANCE",
     "MV_COMPILER_VERSION_DANCE_REFERENCE",
+    "MV_COMPILER_VERSION_COMPOSITION",
     "MV_CONTINUITY_MODES",
     "MV_PERFORMANCE_MODES",
     "MV_PIPELINE_KIND",

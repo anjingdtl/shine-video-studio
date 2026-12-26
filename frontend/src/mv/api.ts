@@ -405,8 +405,79 @@ export type MVSegment = {
   active_candidate_job_id: string | null;
   /** Verdict on the selected take; `null` when nothing is selected. */
   selection?: MVCandidateValidity | null;
+  /** 分组事实由服务端从整条时间轴的边界派生，反映的是已保存的时间轴。 */
+  continuity_group?: MVContinuityGroup | null;
   revision: number;
   candidates: MVRenderJob[];
+};
+
+export type MVContinuityGroup = {
+  shot_key: string;
+  shot_code: string;
+  group_no: number;
+  group_index: number;
+  chain_length: number;
+  is_group_start: boolean;
+  reads_tail: boolean;
+  saves_tail: boolean;
+  clean_independent: boolean;
+  source_kind: string;
+  source_summary: string;
+  input_summary: string;
+  locked?: boolean;
+};
+
+export type MVBoundary = 'unchanged' | 'independent' | 'continue' | 'video_context' | 'internal_cut';
+
+export type MVBoundaryChange = {
+  segment_key?: string | null;
+  boundary: MVBoundary | string;
+  reason?: string;
+  opening?: {
+    asset_version_id?: string | null;
+    source?: 'asset' | 'library' | null;
+    placement?: 'reference' | 'guide_frame_0' | 'remove' | null;
+  } | null;
+};
+
+export type MVBoundaryConflict = {
+  code: string;
+  segment_key?: string | null;
+  message: string;
+  options?: string[];
+};
+
+export type MVBoundaryPreview = {
+  ok: boolean;
+  revision_no: number;
+  expected_revision_no: number | null;
+  revision_stale: boolean;
+  applied_count: number;
+  applied: boolean;
+  master_sha256: string | null;
+  conflicts: MVBoundaryConflict[];
+  items: Array<{
+    segment_key: string;
+    ordinal: number;
+    touched: boolean;
+    changed: boolean;
+    skipped_locked: boolean;
+    before: { continuity_mode: MVContinuityMode; continuity_source_segment_key: string | null; group?: MVContinuityGroup | null };
+    after: { continuity_mode: MVContinuityMode; continuity_source_segment_key: string | null; group?: MVContinuityGroup | null };
+    timing: { start_sample: number; end_sample: number; start_sample_unchanged: boolean; end_sample_unchanged: boolean };
+  }>;
+  locked_items?: Array<{ segment_key: string; reason: string }>;
+  overview?: MVOverview;
+};
+
+export type MVBoundarySuggestion = {
+  changes: MVBoundaryChange[];
+  reasons: Array<{ segment_key: string; reason: string }>;
+  preserved_items: Array<{ segment_key: string; continuity_mode: MVContinuityMode; reason: string }>;
+  locked_items: Array<{ segment_key: string; reason: string; continuity_mode: MVContinuityMode }>;
+  group_size: number;
+  scope_count: number;
+  preview?: MVBoundaryPreview | null;
 };
 
 export type MVProductionRun = {
@@ -617,6 +688,7 @@ export type MVSegmentPayload = {
 };
 
 export type SharedLibraryAssetSummary = {
+  kind?: string;
   id: string;
   title: string;
   category: string;
@@ -624,7 +696,7 @@ export type SharedLibraryAssetSummary = {
   current_version?: {
     id: string;
     filename: string;
-    content_type?: string;
+    content_type?: string; media_url?: string; content_sha256?: string; width?: number; height?: number;
   } | null;
 };
 
@@ -716,6 +788,10 @@ export const mvApi = {
     timeline_revision_id: string; revision_no: number; changed_segment_keys: string[];
     preserved_segment_keys: string[]; overview: MVOverview;
   }>(`/mv/projects/${projectId}/timeline/apply-proposal`, json('POST', { dance_director })),
+
+  /** 纯读的分组意向：不改段数、采样区间、歌词与演唱分工；预演基于已保存的时间轴。 */
+  suggestBoundaries: (projectId: string, payload: { segment_keys?: string[] | null; group_size: number }) =>
+    api<MVBoundarySuggestion>(`/mv/projects/${projectId}/continuity/boundaries/suggest`, json('POST', payload)),
 
   startRun: (
     projectId: string,
