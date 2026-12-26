@@ -279,6 +279,7 @@ def adopt_existing_installation(
     inspected: dict | None = None,
     verified: list[dict] | None = None,
     claim_guard=None,
+    refresh_mtimes: bool = False,
 ) -> dict:
     """Record a locally confirmed installation after exact weight hashing.
 
@@ -493,7 +494,14 @@ def adopt_existing_installation(
             ]
             covered_here = {_verified_key(item) for item in old_files
                             if (item.get("capability") or "h3") == capability}
+            mtime_drifted = refresh_mtimes and any(
+                item.get("source") and item.get("mtime_ns") is not None
+                and _source_mtime_differs(str(item["source"]), int(item["mtime_ns"]))
+                for item in old_files
+                if (item.get("capability") or "h3") == capability
+            )
             if (capability in covered and required <= covered_here
+                    and not mtime_drifted
                     and not adopted_installation_blockers(prior, catalog, capability=capability)):
                 return {
                     "status": "ALREADY_ADOPTED",
@@ -690,6 +698,45 @@ _ADOPTION_BLOCKERS_CACHE: dict[tuple[str, str, str, int], tuple[float, list[str]
 _ADOPTION_BLOCKERS_TTL = 30.0
 _ADOPTION_BLOCKERS_LOCK = threading.Lock()
 
+#: Thread-safe stat-keyed SHA-256 cache for mtime-drifted intact weights
+#: (for example, a persistent Drive SQLite ledger paired with weights freshly
+#: downloaded onto an ephemeral Colab VM). Per-key locking prevents concurrent
+#: /health probes from stampeding on the same multi-GB safetensors file while
+#: still re-hashing immediately if size or mtime_ns changes again.
+_WEIGHT_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+_WEIGHT_DIGEST_LOCKS: dict[tuple[str, int, int], threading.Lock] = {}
+_WEIGHT_DIGEST_GUARD = threading.Lock()
+
+
+def _source_mtime_differs(source_raw: str, recorded_mtime: int) -> bool:
+    try:
+        return Path(source_raw).stat().st_mtime_ns != recorded_mtime
+    except OSError:
+        return True
+
+
+def _cached_weight_sha256(source: Path, stat: os.stat_result) -> str:
+    from shine.media.integrity import file_sha256
+
+    key = (str(source), stat.st_mtime_ns, stat.st_size)
+    with _WEIGHT_DIGEST_GUARD:
+        cached = _WEIGHT_DIGEST_CACHE.get(key)
+        if cached is not None:
+            return cached
+        key_lock = _WEIGHT_DIGEST_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        with _WEIGHT_DIGEST_GUARD:
+            cached = _WEIGHT_DIGEST_CACHE.get(key)
+            if cached is not None:
+                return cached
+        digest = file_sha256(source)
+        with _WEIGHT_DIGEST_GUARD:
+            if len(_WEIGHT_DIGEST_CACHE) >= 128:
+                _WEIGHT_DIGEST_CACHE.clear()
+                _WEIGHT_DIGEST_LOCKS.clear()
+            _WEIGHT_DIGEST_CACHE[key] = digest
+        return digest
+
 
 def _confirmed_rows_for(adoption: dict, capability: str) -> list[dict]:
     confirmed_rows = [row for row in adoption.get("verified_files") or []
@@ -703,7 +750,7 @@ def _confirmed_rows_for(adoption: dict, capability: str) -> list[dict]:
 
 def _confirmed_weight_still_matches(item: dict) -> bool:
     """Detect size/content/same-size weight rewrites immediately outside TTL cache."""
-    from shine.media.integrity import file_sha256, sample_matches
+    from shine.media.integrity import sample_matches
 
     source = Path(item["source"]) if item.get("source") else None
     if source is None or not source.is_absolute() or source.resolve() != source or not source.is_file():
@@ -715,7 +762,7 @@ def _confirmed_weight_still_matches(item: dict) -> bool:
         return False
     if item.get("mtime_ns") is not None and stat.st_mtime_ns != item.get("mtime_ns"):
         expected = str(item.get("sha256") or "").lower()
-        if expected and file_sha256(source) != expected:
+        if expected and _cached_weight_sha256(source, stat) != expected:
             return False
     return True
 

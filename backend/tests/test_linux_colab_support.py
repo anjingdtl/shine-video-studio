@@ -149,3 +149,136 @@ def test_tela_shared_library_resolution_windows_vs_linux(tmp_path: Path) -> None
         so.write_bytes(b"fake-so")
         assert mie_runtime._tela_shared_library(exe) == so
 
+
+def test_confirmed_weight_caches_mtime_drifted_sha256_and_catches_tamper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import concurrent.futures
+    import time
+
+    from shine.comfyops import adoption
+    from shine.media import integrity
+
+    weight = tmp_path / "minimax_h3_test.safetensors"
+    # >128 KiB so the midpoint byte sits strictly outside the 64 KiB head/tail witness.
+    payload = b"shine-weight-payload" * 10_000
+    weight.write_bytes(payload)
+    orig_stat = weight.stat()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    sample = integrity.content_sample(weight, orig_stat.st_size)
+    assert sample is not None
+
+    # Simulate a fresh Colab VM re-downloading identical bytes with a newer mtime_ns.
+    drifted_mtime = orig_stat.st_mtime_ns + 5_000_000_000
+    os.utime(weight, ns=(orig_stat.st_atime_ns, drifted_mtime))
+    item = {
+        "source": str(weight.resolve()),
+        "size": orig_stat.st_size,
+        "sha256": expected_sha,
+        "mtime_ns": orig_stat.st_mtime_ns,
+        **sample,
+    }
+
+    adoption._WEIGHT_DIGEST_CACHE.clear()
+    adoption._WEIGHT_DIGEST_LOCKS.clear()
+    real_sha = integrity.file_sha256
+    calls = 0
+
+    def _counting_sha(path: Path) -> str:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return real_sha(path)
+
+    monkeypatch.setattr(integrity, "file_sha256", _counting_sha)
+
+    # Concurrent callers must de-duplicate on the per-key lock and hash only once.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: adoption._confirmed_weight_still_matches(item), range(4)))
+    assert results == [True, True, True, True]
+    assert calls == 1
+
+    # Subsequent calls reuse the stat-keyed cache without re-hashing.
+    assert adoption._confirmed_weight_still_matches(item) is True
+    assert calls == 1
+
+    # Same-size content rewrite with a new mtime_ns (same head/tail bytes) misses the
+    # cache and is immediately rejected by SHA-256 verification.
+    tampered = bytearray(payload)
+    tampered[len(tampered) // 2] ^= 0xFF
+    weight.write_bytes(bytes(tampered))
+    os.utime(weight, ns=(orig_stat.st_atime_ns, drifted_mtime + 10_000_000))
+    assert adoption._confirmed_weight_still_matches(item) is False
+    assert calls == 2
+
+
+def test_headless_detects_adopted_weight_mtime_drift(tmp_path: Path) -> None:
+    import importlib.util
+
+    from shine.comfyops.models import ComfyInstance
+    from shine.comfyops.runtime_configuration import ACTIVE_KEY
+    from shine.models import AppSetting
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "start_shine_headless.py"
+    spec = importlib.util.spec_from_file_location("start_shine_headless_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    db_url = f"sqlite:///{(data_dir / 'shine.sqlite3').as_posix()}"
+    engine = make_engine(db_url)
+    Base.metadata.create_all(engine)
+    factory = make_session_factory(engine)
+
+    weight = tmp_path / "w.safetensors"
+    weight.write_bytes(b"abc")
+    st = weight.stat()
+
+    with factory.begin() as db:
+        db.add(ComfyInstance(
+            id="inst-1",
+            payload={
+                "adoption": {
+                    "verified_files": [{
+                        "capability": "h3",
+                        "source": str(weight.resolve()),
+                        "mtime_ns": st.st_mtime_ns,
+                        "size": st.st_size,
+                    }]
+                }
+            },
+            sha256="a" * 64,
+            status="STOPPED",
+        ))
+        db.add(AppSetting(key=ACTIVE_KEY, value={"identity": {"instance_id": "inst-1"}}))
+
+    with factory() as db:
+        assert mod._adopted_weights_mtime_drifted(db) is False
+
+    os.utime(weight, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    with factory() as db:
+        assert mod._adopted_weights_mtime_drifted(db) is True
+    engine.dispose()
+
+
+def test_headless_wait_health_exits_fast_when_api_dies(tmp_path: Path) -> None:
+    import importlib.util
+    import subprocess
+    import sys
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "start_shine_headless.py"
+    spec = importlib.util.spec_from_file_location("start_shine_headless_test2", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    log_file = tmp_path / "api.log"
+    log_file.write_text("boom: simulated api crash\n", encoding="utf-8")
+    dead_proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
+    dead_proc.wait(timeout=5)
+    with pytest.raises(RuntimeError, match="exited early.*code=7"):
+        mod._wait_health("http://127.0.0.1:9", timeout_s=30.0, proc=dead_proc, log_path=log_file)
+
+
